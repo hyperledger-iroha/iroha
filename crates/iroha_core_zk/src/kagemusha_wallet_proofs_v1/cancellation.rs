@@ -54,28 +54,17 @@ cancellable_copy!(iroha_kagemusha_proof::omega::native::Error);
 
 // Native checkpoint families own the captured refusal; do not reconstruct its
 // diagnostic error after the decoder observer and enclosing scope have retired.
-macro_rules! checkpoint_error {
-    ($($ty:ty),+ $(,)?) => {$(
-        impl NativeProofError for $ty {
-            fn is_cancelled(&self) -> bool { <$ty>::is_cancelled(self) }
-            fn into_read_refusal(self) -> Option<norito::core::DecodeLocalRefusal> {
-                match self {
-                    Self::DecodeResource(original) => Some(original),
-                    _ => None,
-                }
-            }
+impl NativeProofError for iroha_kagemusha_proof::a_relation::native::Error {
+    fn is_cancelled(&self) -> bool {
+        self.is_cancelled()
+    }
+    fn into_read_refusal(self) -> Option<norito::core::DecodeLocalRefusal> {
+        match self {
+            Self::DecodeResource(original) => Some(original),
+            _ => None,
         }
-    )+};
+    }
 }
-checkpoint_error!(
-    iroha_kagemusha_proof::a_relation::native::bootstrap::Error,
-    iroha_kagemusha_proof::a_relation::native::load::Error,
-    iroha_kagemusha_proof::a_relation::native::send::Error,
-    iroha_kagemusha_proof::a_relation::native::receive::Error,
-    iroha_kagemusha_proof::a_relation::native::archive::Error,
-    iroha_kagemusha_proof::a_relation::native::consuming::Error,
-    iroha_kagemusha_proof::a_relation::native::refresh::Error,
-);
 
 // These APIs decode fixed metadata or derive pinned parameters during trusted
 // installation without taking a cancellation signal. Active wallet imports and

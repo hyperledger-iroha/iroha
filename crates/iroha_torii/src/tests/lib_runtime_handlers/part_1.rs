@@ -13,7 +13,7 @@ use iroha_config::parameters::{
     actual::{NoritoRpcTransport, TelemetryProfile},
     defaults,
 };
-use iroha_core::torii_proxy::ToriiRoutingPlanHintV1;
+use iroha_core::torii_proxy::{ToriiHostedHttpProxyRequestV1, ToriiRoutingPlanHintV1};
 use iroha_core::{
     kiso::KisoHandle,
     kura::Kura,
@@ -2669,9 +2669,20 @@ fn mk_app_state_for_tests_with_native_scope(
         )
         .expect("valid operator-signature defaults"),
     );
-    let soracloud_public_inflight_total = defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get();
-    let soracloud_public_inflight =
-        Arc::new(tokio::sync::Semaphore::new(soracloud_public_inflight_total));
+    let soracloud_hosted_http = iroha_config::parameters::actual::SoracloudHostedHttp::default();
+    let soracloud_public_lane =
+        super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
+            total: defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get(),
+            per_service: soracloud_hosted_http.max_inflight_per_service.get(),
+            per_remote: soracloud_hosted_http.max_inflight_per_client.get(),
+        });
+    let soracloud_proxy_lane = || {
+        super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
+            total: soracloud_hosted_http.proxy_max_inflight.get(),
+            per_service: soracloud_hosted_http.proxy_max_inflight_per_service.get(),
+            per_remote: soracloud_hosted_http.proxy_max_inflight_per_peer.get(),
+        })
+    };
     let soracloud_mutation_inflight = Arc::new(tokio::sync::Semaphore::new(
         defaults::torii::SORACLOUD_MUTATION_MAX_INFLIGHT.get(),
     ));
@@ -2899,7 +2910,13 @@ fn mk_app_state_for_tests_with_native_scope(
         #[cfg(feature = "app_api")]
         tx_history_access_policy: Arc::new(TxHistoryAccessPolicy::default()),
         telemetry,
-        soracloud_public_inflight,
+        unverified_body_shares: super::shares::Shares::new(64 * 1024 * 1024),
+        unverified_body_memory: super::ByteWeightedMemoryPool::new(64 * 1024 * 1024)
+            .expect("test body pool"),
+        soracloud_public_lane,
+        soracloud_forward_lane: soracloud_proxy_lane(),
+        soracloud_hosting_lane: soracloud_proxy_lane(),
+        soracloud_hosted_http,
         #[cfg(feature = "app_api")]
         inrou_routes: Default::default(),
         #[cfg(feature = "app_api")]

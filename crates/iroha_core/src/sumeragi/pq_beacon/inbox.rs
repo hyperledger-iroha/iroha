@@ -2,6 +2,7 @@
 //! File delivery provides availability only. Genesis selects the protocol,
 //! the original application tip selects the slot, and the native QC selects
 //! which of the proposals is allowed to become immutable public evidence.
+use super::ceremony::storage::remove_present;
 use super::*;
 use crate::{
     state::{State, StateReadOnly, WorldReadOnly},
@@ -12,13 +13,17 @@ use crate::{
 use iroha_data_model::{
     block::consensus::SumeragiRootScope, sumeragi::epoch::BeaconEpochBindingV1,
 };
-use iroha_fs::{PrivateDirectory, PublishMode};
+use iroha_fs::{CustodyEntryKind, PrivateDirectory, PublishMode};
 use parking_lot::Mutex;
 use std::{
     io,
     num::{NonZeroU16, NonZeroU64},
     time::{Duration, Instant},
 };
+
+// The worker removes staged frames after each round. This only bounds one scan
+// of a directory that accumulated frames before the first removal.
+const MAX_INPUT_ENTRIES: usize = 64 * 1024;
 
 pub(super) struct Inbox {
     pub(super) input: PrivateDirectory,
@@ -229,9 +234,14 @@ impl State {
     }
 }
 
+fn checked_prefix(height: u64) -> String {
+    format!("checked-{height:020}-")
+}
+
 pub(super) fn pinned_name(height: u64, control: &ControlWitness) -> String {
     format!(
-        "checked-{height:020}-{}.norito",
+        "{}{}.norito",
+        checked_prefix(height),
         hex::encode(iroha_crypto::Hash::new(control.as_slice()).as_ref())
     )
 }
@@ -287,6 +297,44 @@ impl Inbox {
             .lock()
             .take_if(|(h, c)| *h == height && c == control);
         Ok(())
+    }
+
+    /// Drop the staged frames of a finished round. The archive keeps the two
+    /// certified originals. If either is missing there, a staged copy may be
+    /// the only one left, so nothing is removed.
+    pub(super) fn retire(&self, boundary: u64) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let heights = [
+            boundary.checked_sub(2).ok_or(io::ErrorKind::InvalidInput)?,
+            boundary.checked_sub(1).ok_or(io::ErrorKind::InvalidInput)?,
+        ];
+        for height in heights {
+            match self.archive.custody_entry_kind(beacon_name(height)) {
+                Ok(CustodyEntryKind::File) => {}
+                Ok(_) => return Err(refused("archive")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        let originals = heights.map(beacon_name);
+        let checked = heights.map(checked_prefix);
+        let mut staged = Vec::new();
+        self.input
+            .visit_private_files(MAX_INPUT_ENTRIES, |name, _| {
+                if let Some(name) = name.to_str()
+                    && (originals.iter().any(|original| original == name)
+                        || checked.iter().any(|prefix| name.starts_with(prefix)))
+                {
+                    staged.push(name.to_owned());
+                }
+                Ok(())
+            })?;
+        for name in staged {
+            remove_present(&self.input, &name)?;
+        }
+        self.input.sync()
     }
 
     pub(super) fn read(

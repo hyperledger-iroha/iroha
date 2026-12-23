@@ -1,17 +1,17 @@
 //! Native final V1 Kaigi billing proof bound to the stored host commitment.
 
-use iroha_data_model::{kaigi::scalar::KaigiAuthorizationScalarV1, proof::VerifyingKeyBox};
-use kaigi_zk::{
-    authorization_v1::KaigiAuthorizationWitnessV1,
-    usage_v1::{KaigiUsageContextV1, compute_usage_v1},
+use iroha_core_zk::kaigi_client_v1::{
+    KaigiAuthorizationWitnessV1, KaigiClientErrorV1, KaigiUsageContextV1,
+    kaigi_usage_host_commitment_v1, prove_kaigi_usage_artifacts_v1,
 };
+use iroha_data_model::kaigi::scalar::KaigiAuthorizationScalarV1;
 use napi::{
     Env,
     bindgen_prelude::{BigInt, Buffer, Uint8Array, Uint8ArraySlice},
 };
 use napi_derive::napi;
 
-use super::kaigi_proof_v1::{consume_blinding, encode_verified_envelope, failure, invalid};
+use super::kaigi_proof_v1::{KaigiCodeV1, client_error, consume_blinding, invalid};
 
 /// Canonical proof of one host-authorized final V1 usage segment.
 #[napi(object)]
@@ -26,7 +26,7 @@ pub struct JsKaigiUsageProofV1 {
     pub proof: Buffer,
 }
 
-fn exact_u64(value: &BigInt, name: &str) -> napi::Result<u64> {
+fn exact_u64(value: &BigInt, name: &str) -> napi::Result<u64, KaigiCodeV1> {
     let (negative, value, lossless) = value.get_u64();
     if negative || !lossless {
         return Err(invalid(format!(
@@ -46,7 +46,7 @@ fn parse_context(
     segment: f64,
     duration: &BigInt,
     gas: &BigInt,
-) -> napi::Result<KaigiUsageContextV1> {
+) -> napi::Result<KaigiUsageContextV1, KaigiCodeV1> {
     let host_context = super::kaigi_authorization_v1::parse_context(
         network,
         domain,
@@ -79,7 +79,7 @@ fn parse_context(
     Ok(context)
 }
 
-fn parse_host_commitment(bytes: &[u8]) -> napi::Result<[u8; 32]> {
+fn parse_host_commitment(bytes: &[u8]) -> napi::Result<[u8; 32], KaigiCodeV1> {
     let bytes: [u8; 32] = bytes
         .try_into()
         .map_err(|_| invalid("hostCommitment must contain exactly 32 canonical Pasta Fp bytes"))?;
@@ -92,30 +92,22 @@ fn produce(
     context: KaigiUsageContextV1,
     expected_host: [u8; 32],
     witness: KaigiAuthorizationWitnessV1,
-) -> napi::Result<(JsKaigiUsageProofV1, VerifyingKeyBox)> {
-    let outputs = compute_usage_v1(&context, &witness).map_err(invalid)?;
-    let [host, usage] = outputs.canonical_bytes();
+) -> napi::Result<JsKaigiUsageProofV1, KaigiCodeV1> {
+    let host = kaigi_usage_host_commitment_v1(&context, &witness)
+        .map_err(client_error)?
+        .to_le_bytes();
     if host != expected_host {
-        return Err(invalid(
-            "blinding does not open the stored hostCommitment for this network, call and original host",
-        ));
+        return Err(client_error(KaigiClientErrorV1::BlindingMismatch(
+            "hostCommitment",
+        )));
     }
-    let key = iroha_core_zk::native_pipa_r::kaigi_verifying_key(
-        kaigi_zk::native::NativeRelationV1::Usage,
-    )
-    .map_err(failure)?;
-    let envelope =
-        iroha_core_zk::native_pipa_r::prove_kaigi_usage(context, witness).map_err(failure)?;
-    let proof = encode_verified_envelope(&envelope, &key)?;
-    Ok((
-        JsKaigiUsageProofV1 {
-            host_commitment: host.to_vec().into(),
-            usage_commitment: usage.to_vec().into(),
-            pre_roster_root: context.pre_roster_root.to_vec().into(),
-            proof: proof.into(),
-        },
-        key,
-    ))
+    let artifacts = prove_kaigi_usage_artifacts_v1(context, witness).map_err(client_error)?;
+    Ok(JsKaigiUsageProofV1 {
+        host_commitment: host.to_vec().into(),
+        usage_commitment: artifacts.usage_commitment.as_bytes().to_vec().into(),
+        pre_roster_root: context.pre_roster_root.to_vec().into(),
+        proof: artifacts.proof.into(),
+    })
 }
 
 /// Consume the original host opening and prove the exact current usage segment.
@@ -136,7 +128,7 @@ pub fn build_kaigi_usage_proof_v1(
     billed_gas: BigInt,
     host_commitment: Uint8Array,
     mut blinding: Uint8ArraySlice<'_>,
-) -> napi::Result<JsKaigiUsageProofV1> {
+) -> napi::Result<JsKaigiUsageProofV1, KaigiCodeV1> {
     // Retain the supplied public context if its JS view overlaps blinding.
     let network: Result<[u8; 32], _> = network_id.as_ref().try_into();
     let root: Result<[u8; 32], _> = pre_roster_root.as_ref().try_into();
@@ -156,16 +148,21 @@ pub fn build_kaigi_usage_proof_v1(
         &billed_gas,
     )?;
     let host = parse_host_commitment(&host)?;
-    produce(context, host, witness).map(|(artifacts, _)| artifacts)
+    produce(context, host, witness)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kaigi_proof_v1::{VK_BACKEND, take_witness};
+    use crate::kaigi_proof_v1::take_witness;
+    use iroha_core_zk::{
+        ZK_BACKEND_NATIVE_PIPA_R as VK_BACKEND, native_pipa_r::kaigi_verifying_key,
+    };
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::{account::AccountId, proof::ProofBox, zk::OpenVerifyEnvelope};
-    use kaigi_zk::usage_v1::{KAIGI_USAGE_CIRCUIT_ID_V1, KAIGI_USAGE_PUBLIC_INPUTS_SCHEMA_V1};
+    use kaigi_zk::usage_v1::{
+        KAIGI_USAGE_CIRCUIT_ID_V1, KAIGI_USAGE_PUBLIC_INPUTS_SCHEMA_V1, compute_usage_v1,
+    };
 
     fn host() -> String {
         AccountId::new(
@@ -257,14 +254,14 @@ mod tests {
         }
         assert_eq!(parse_host_commitment(&[0; 32]).unwrap(), [0; 32]);
         let mut secret = [0x11; 32];
-        assert!(
-            produce(
-                fixture_context(),
-                [0; 32],
-                take_witness(&mut secret).unwrap()
-            )
-            .is_err()
-        );
+        let refused = produce(
+            fixture_context(),
+            [0; 32],
+            take_witness(&mut secret).unwrap(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(refused.status.as_ref(), "BLINDING_MISMATCH");
         assert_eq!(secret, [0; 32]);
     }
 
@@ -276,7 +273,8 @@ mod tests {
         let [expected_host, expected_usage] = compute_usage_v1(&context, &witness)
             .unwrap()
             .canonical_bytes();
-        let (artifacts, key) = produce(context, expected_host, witness).unwrap();
+        let artifacts = produce(context, expected_host, witness).unwrap();
+        let key = kaigi_verifying_key(kaigi_zk::native::NativeRelationV1::Usage).unwrap();
         assert!(std::ptr::eq(
             kaigi_zk::native::NativeRelationV1::Usage.prover().unwrap(),
             kaigi_zk::native::NativeRelationV1::Usage.prover().unwrap()

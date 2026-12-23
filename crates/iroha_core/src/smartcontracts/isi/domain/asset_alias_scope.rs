@@ -1151,6 +1151,41 @@ fn ensure_account_not_retained_by_monetary_policy(
     Ok(())
 }
 
+/// A rekey retires the old account ID, but committed policies keep naming it. A due consensus
+/// slash whose sink is gone fails on every proposer, and no fee can reach a missing sink, so the
+/// policy must name another account before this one is rekeyed. Both cuts are bound: a pending
+/// replacement does not release the account that this block still pays.
+pub(crate) fn ensure_account_rekey_preserves_monetary_policy(
+    transaction: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> Result<(), Error> {
+    let cuts = &transaction.world.parameters;
+    for (cut, parameters) in [
+        ("original", cuts.get_before_block()),
+        ("pending/current", cuts.get()),
+    ] {
+        let fees = parameters.root_fees();
+        let staking = parameters.staking_policy();
+        let reference = if fees.is_some_and(|fees| &fees.fee_sink_account_id == account) {
+            Some("committed root fee sink")
+        } else if fees.is_some_and(|fees| &fees.sponsor_vault_custody_account_id == account) {
+            Some("committed sponsor vault custody")
+        } else if staking.is_some_and(|staking| &staking.stake_escrow_account_id == account) {
+            Some("committed staking escrow account")
+        } else if staking.is_some_and(|staking| &staking.slash_sink_account_id == account) {
+            Some("committed staking slash sink account")
+        } else {
+            None
+        };
+        if let Some(reference) = reference {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!("cannot rekey account {account}: it is the {reference} in the {cut} parameter cut").into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Preserve original and pending monetary currencies before individual or domain retirement.
 /// This borrowed preflight performs no alias resolution, JSON decode or policy cloning.
 pub(crate) fn ensure_asset_definition_not_retained_by_monetary_policy(
@@ -1661,7 +1696,7 @@ impl Execute for Unregister<Account> {
         ) {
             return Err(InstructionExecutionError::InvariantViolation(
                     format!(
-                        "cannot unregister account {account_id}: it is retained native escrow or VPN lease custody"
+                        "cannot unregister account {account_id}: it is retained Kaigi, native escrow or VPN lease custody"
                     )
                     .into(),
                 ));

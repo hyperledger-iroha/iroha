@@ -10944,7 +10944,8 @@ pub mod tests {
                 route.revisions.get_mut(&1).expect("revision").liability = 100 * ONE_XOR;
                 store::routes::insert(&mut stx, network, route).expect("backing liability");
                 let mut parameters = (*store::parameters::get(&*stx.world)).expect("SCCP");
-                parameters.max_exempt_transactions_per_block = 1;
+                parameters.max_exempt_transactions_per_block =
+                    iroha_data_model::sccp::params::SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1 + 1;
                 parameters.enabled = false;
                 store::parameters::set(&mut stx, Some(parameters));
                 for (nonce, signer) in recipients.iter().enumerate() {

@@ -1283,9 +1283,15 @@ mod app {
                 | IncentivesServiceCommand::Dashboard(_)
                 | IncentivesServiceCommand::Audit(_)
                 | IncentivesServiceCommand::ShadowRun(_)
-                | IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::AdoptBudget(_)
+                | IncentivesServiceCommand::Halt(_)
+                | IncentivesServiceCommand::Resume(_)
                 | IncentivesServiceCommand::SubmissionStatus(_)
                 | IncentivesServiceCommand::Daemon(_) => true,
+                IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::OwedTransfers(_)
+                | IncentivesServiceCommand::ResolveSubmissions(_)
+                | IncentivesServiceCommand::SignReport(_) => false,
             },
             SorafsCommand::Incentives(IncentivesCommand::Finalize(_))
             | SorafsCommand::Pin(_)
@@ -1303,7 +1309,8 @@ mod app {
             | SorafsCommand::Billing(_)
             | SorafsCommand::Hedging(_)
             | SorafsCommand::Gc(_)
-            | SorafsCommand::Fetch(_) => false,
+            | SorafsCommand::Fetch(_)
+            | SorafsCommand::PrivateRead(_) => false,
         }
     }
 }

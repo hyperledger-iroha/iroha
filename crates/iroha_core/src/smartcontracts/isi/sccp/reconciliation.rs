@@ -18,7 +18,7 @@ use iroha_data_model::{
             SccpEvent, SccpForgedMintProvenV1, SccpReconciledClaimSettledV1,
             SccpReconciliationOpenedV1, SccpReconciliationSettledV1,
         },
-        light_client::SccpLcPointV1,
+        light_client::{SccpLcCheckpointV1, SccpLcPointV1},
         params::{SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1, SCCP_MIN_HEARTBEAT_MS_V1},
         reconciliation::{SccpReconciliationRatioV1, SccpReconciliationStateV1},
         registry::SccpRouteActivationV1,
@@ -87,6 +87,46 @@ fn at_or_before(earlier: SccpLcPointV1, later: SccpLcPointV1) -> bool {
             && earlier.source_time_ms <= later.source_time_ms)
 }
 
+/// Whether an authenticated view of the source chain shows that `cut` is not on it: `head` is
+/// another block at its height, `head` orders the two points one way by height and the other
+/// way by clock, or `retained` is another block at the height of the cut.
+pub(crate) fn contradicts(
+    cut: SccpLcPointV1,
+    head: SccpLcPointV1,
+    retained: Option<&SccpLcCheckpointV1>,
+) -> bool {
+    !(at_or_before(cut, head) || at_or_before(head, cut))
+        || retained.is_some_and(|row| !is_at(row, cut))
+}
+
+fn is_at(checkpoint: &SccpLcCheckpointV1, point: SccpLcPointV1) -> bool {
+    checkpoint.data.source_height == point.source_height
+        && checkpoint.data.block_hash == point.block_hash
+        && checkpoint.data.source_time_ms == point.source_time_ms
+}
+
+/// Forget the heights that a discarded light client verified above its replacement's `head`.
+/// It was frozen because its data cannot be trusted, and nothing bounds a height it accepted:
+/// waiting for the honest chain to reach a forged one would close no window ever again.
+pub(super) fn forget_unvetted_heights(
+    state: &mut StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+    head: SccpLcPointV1,
+) -> Result<(), Error> {
+    let revisions = store::routes::get(&*state.world, &network)
+        .map(|route| route.revisions.keys().copied().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for revision in revisions {
+        let key = (network, revision);
+        let mut row = risk::get(&*state.world, key);
+        if row.latest_verified_height > head.source_height {
+            row.latest_verified_height = head.source_height;
+            risk::put(state, key, row)?;
+        }
+    }
+    Ok(())
+}
+
 /// A higher head does not override conflicting evidence at the pinned height.
 /// Checkpoints can expire, and TON has no per-height EVM checkpoint table.
 fn checkpoint_agrees(
@@ -95,11 +135,7 @@ fn checkpoint_agrees(
     cut: SccpLcPointV1,
 ) -> bool {
     view.checkpoint(network, cut.source_height)
-        .is_none_or(|row| {
-            row.data.source_height == cut.source_height
-                && row.data.block_hash == cut.block_hash
-                && row.data.source_time_ms == cut.source_time_ms
-        })
+        .is_none_or(|row| is_at(&row, cut))
 }
 
 /// After the finalized source cut, only proofs through that point may enroll.
@@ -433,8 +469,10 @@ fn bind_finalization(
 /// Wait for finalized source time to pass the last possible mint and allow a
 /// day to submit voids. Then pin that source prefix and give proof submitters
 /// an entire evidence grace in liability-clock time. An unusable client moves
-/// the next check forward. Reinitialization restarts the grace but never
-/// expands the set of eligible source events.
+/// the next check forward. Reinitialization restarts the grace without
+/// expanding the set of eligible source events, unless the replacement
+/// contradicts the cut. No event can then be proven through it, so the
+/// replacement's own finalized head becomes the cut.
 fn proof_grace(
     state: &mut StateTransaction<'_, '_>,
     key: records::Key,
@@ -446,6 +484,11 @@ fn proof_grace(
     let world = &*state.world;
     let mut row = risk::get(world, key);
     let target = cutoff_time(record.opened_at_ms, row.latest_deadline_ms)?;
+    let lc = *store::liability_clock::get(world);
+    // A profile enacted in this block owns the new subject revision, but the
+    // outgoing verifier still executes. Neither can start or finish grace yet.
+    let revision = light_clients::progress_revision(state, key.0);
+    let mut moved_cut = false;
     let point = store::light_clients::get(world, &key.0)
         .filter(|_| usable)
         .map(|client| client.head.latest_finalized)
@@ -453,14 +496,22 @@ fn proof_grace(
             point.source_time_ms >= target && point.source_height >= row.latest_verified_height
         })
         .filter(|point| {
-            let cut = row.proof_window.map_or(*point, |window| window.source);
-            at_or_before(cut, *point)
-                && checkpoint_agrees(&light_clients::WorldLightClientView(world), key.0, cut)
+            let Some(window) = row.proof_window else {
+                return true;
+            };
+            let cut = window.source;
+            // Only a later governed revision may overrule the cut. The client that pinned it
+            // cannot, however its own data came to conflict.
+            moved_cut = revision.is_some_and(|revision| revision > window.light_client_revision)
+                && contradicts(
+                    cut,
+                    *point,
+                    store::light_client_checkpoints::get(world, &(key.0, cut.source_height)),
+                );
+            moved_cut
+                || (at_or_before(cut, *point)
+                    && checkpoint_agrees(&light_clients::WorldLightClientView(world), key.0, cut))
         });
-    let lc = *store::liability_clock::get(world);
-    // A profile enacted in this block owns the new subject revision, but the
-    // outgoing verifier still executes. Neither can start or finish grace yet.
-    let revision = light_clients::progress_revision(state, key.0);
     let wait = if let Some((point, revision)) = point.zip(revision) {
         let parameters = store::parameters::get(world)
             .as_ref()
@@ -475,6 +526,9 @@ fn proof_grace(
         if window.light_client_revision != revision {
             window.light_client_revision = revision;
             window.start_lc = lc;
+            if moved_cut && !cfg!(all(test, sumeragi_core_mutation = "HC1060")) {
+                window.source = point;
+            }
         }
         let remaining = window
             .window_ms

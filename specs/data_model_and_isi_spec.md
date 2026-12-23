@@ -195,6 +195,8 @@ Norito key bytes. A current all-ledger reader may issue or revoke a direct
 account grant. This grant authorizes reading that key's value or absence
 on the signed Global State row proof route; it grants no other row or write
 authority. Activation rejects pre-existing direct grants carrying that name.
+Members of a typed Kaigi call read its rows without a grant
+([Who may read a call](kaigi_sessions.md#who-may-read-a-call)).
 
 A subsequent permission-only change selects `CanReadStateScope` on a keyed
 root. The issuer is a holder of the genesis-only `CanReadAllLedgerData`

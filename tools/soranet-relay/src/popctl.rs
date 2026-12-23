@@ -979,8 +979,10 @@ fn validate_attestation_inputs(
     }
     Ok(())
 }
-/// Verify the attestation bundle against the configured sigstore policy.
-pub fn verify_attestation(
+/// Compare the claims of an attestation bundle with the configured policy.
+///
+/// This checks no signature. The image must be verified separately.
+pub fn check_attestation_claims(
     policy: &SigstorePolicy,
     bundle: &SigstoreBundle,
 ) -> Result<(), AttestationError> {
@@ -1328,16 +1330,17 @@ mod tests {
             annotations,
             issued_at: None,
         };
-        verify_attestation(&policy, &bundle).expect("exact policy and bundle counts must pass");
+        check_attestation_claims(&policy, &bundle)
+            .expect("exact policy and bundle counts must pass");
         bundle
             .annotations
             .insert("annotation-plus-one".to_string(), "value".to_string());
-        assert!(verify_attestation(&policy, &bundle).is_err());
+        assert!(check_attestation_claims(&policy, &bundle).is_err());
         bundle.annotations.remove("annotation-plus-one");
         policy
             .trusted_oidc_issuers
             .push("https://issuer-plus-one.example".to_string());
-        assert!(verify_attestation(&policy, &bundle).is_err());
+        assert!(check_attestation_claims(&policy, &bundle).is_err());
     }
     #[test]
     fn pxe_input_accepts_exact_event_and_node_limits_and_rejects_plus_one() {
@@ -1589,7 +1592,7 @@ mod tests {
             annotations,
             issued_at: Some("2026-01-02T03:04:05Z".to_string()),
         };
-        verify_attestation(&config.sigstore, &bundle).expect("attestation should pass");
+        check_attestation_claims(&config.sigstore, &bundle).expect("attestation should pass");
     }
     #[test]
     fn attestation_missing_annotation_fails() {
@@ -1604,8 +1607,8 @@ mod tests {
             annotations: BTreeMap::new(),
             issued_at: None,
         };
-        let error =
-            verify_attestation(&config.sigstore, &bundle).expect_err("validation should fail");
+        let error = check_attestation_claims(&config.sigstore, &bundle)
+            .expect_err("validation should fail");
         match error {
             AttestationError::MissingAnnotation { key } => {
                 assert_eq!(key, "soranet.component");

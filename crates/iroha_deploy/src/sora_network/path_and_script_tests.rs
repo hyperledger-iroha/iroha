@@ -734,6 +734,9 @@ fn taira_lifecycle_is_exact_process_record_and_pidfd_only() {
     assert!(!start.contains("echo \"$peer_pid\" >"));
     assert!(stop.contains("stop_taira_process(env[\"IROHA_PEER_PROCESS_RECORD\"]"));
     assert!(stop.contains("_terminate_pidfd(descriptor)"));
+    // A hosting validator needs its guest grace and the bounded forced stop before SIGKILL.
+    assert!(stop.contains("_pidfd_wait(descriptor, _GRACEFUL_STOP_SECONDS)"));
+    assert!(stop.contains("_GRACEFUL_STOP_SECONDS = 90.0"));
     assert!(!stop.contains("ps -p"));
 }
 

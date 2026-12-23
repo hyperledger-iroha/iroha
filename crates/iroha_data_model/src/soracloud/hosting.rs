@@ -1,4 +1,7 @@
-/// Active opt-in validator host capability advert for authoritative Inrou placement.
+/// Latest opt-in validator host capability advert for authoritative Inrou placement.
+///
+/// The ledger keeps the row after withdrawal and expiry, because its `advertised_at_ms` is the
+/// watermark that refuses delayed adverts. A withdrawn advert ends at the instant it was made.
 #[derive(
     Clone,
     Debug,
@@ -32,9 +35,11 @@ pub struct SoraInrouHostCapabilityRecordV1 {
     pub max_memory_bytes: u64,
     /// Maximum aggregate hosted writable storage budget in bytes.
     pub max_storage_bytes: u64,
-    /// Timestamp when the advert was last refreshed.
+    /// Host time of this advert. Each accepted advert must be newer than the previous one.
     pub advertised_at_ms: u64,
-    /// Timestamp after which the advert is no longer eligible without a refresh.
+    /// Timestamp from which the advert is no longer eligible without a refresh.
+    ///
+    /// Equal to `advertised_at_ms` once the host has withdrawn the advert.
     pub heartbeat_expires_at_ms: u64,
 }
 impl SoraInrouHostCapabilityRecordV1 {
@@ -69,11 +74,21 @@ impl SoraInrouHostCapabilityRecordV1 {
                 "advertised_at_ms and heartbeat_expires_at_ms must be greater than zero",
             ));
         }
-        if self.heartbeat_expires_at_ms <= self.advertised_at_ms {
+        let lifetime_ms = self
+            .heartbeat_expires_at_ms
+            .checked_sub(self.advertised_at_ms)
+            .ok_or_else(|| {
+                invalid_field(
+                    "sora inrou host capability record",
+                    "heartbeat_expires_at_ms",
+                    "must not precede advertised_at_ms",
+                )
+            })?;
+        if lifetime_ms > SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1 {
             return Err(invalid_field(
                 "sora inrou host capability record",
                 "heartbeat_expires_at_ms",
-                "must be greater than advertised_at_ms",
+                "must not exceed the maximum advert lifetime after advertised_at_ms",
             ));
         }
         if self.max_hosted_replica_capacity != SORA_INROU_HOSTED_REPLICA_CAPACITY_V1 {
@@ -110,10 +125,26 @@ impl SoraInrouHostCapabilityRecordV1 {
         }
         Ok(())
     }
+    /// Return whether the host has withdrawn this advert.
+    #[must_use]
+    pub fn is_withdrawn(&self) -> bool {
+        self.heartbeat_expires_at_ms == self.advertised_at_ms
+    }
+    /// End this advert while keeping its signing time as the watermark for the next one.
+    pub fn withdraw(&mut self) {
+        self.heartbeat_expires_at_ms = self.advertised_at_ms;
+    }
     /// Return whether the advert remains eligible at the supplied timestamp.
     #[must_use]
     pub fn is_active_at(&self, now_ms: u64) -> bool {
-        self.heartbeat_expires_at_ms > now_ms
+        !self.is_withdrawn() && self.heartbeat_expires_at_ms > now_ms
+    }
+    /// Return whether every advert this row can fence has expired at the supplied timestamp.
+    #[must_use]
+    pub fn watermark_lapsed_at(&self, now_ms: u64) -> bool {
+        self.advertised_at_ms
+            .saturating_add(SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1)
+            <= now_ms
     }
     /// Return whether the advert may host placed replicas at the supplied timestamp.
     #[must_use]
@@ -737,6 +768,9 @@ pub struct SoraHfSharedLeaseMemberV1 {
     /// Total nominal amount charged to this member across joins/renewals.
     pub total_paid: Quantity,
     /// Total nominal amount refunded to this member by later joiners.
+    ///
+    /// It may exceed `total_paid`: a member that leaves gives up its share, and each later joiner
+    /// buys a share from the members that stayed.
     pub total_refunded: Quantity,
     /// Most recent nominal direct charge applied to this member.
     pub last_charge: Quantity,
@@ -771,13 +805,6 @@ impl SoraHfSharedLeaseMemberV1 {
                 "sora hf shared lease member",
                 "updated_at_ms",
                 "must be >= joined_at_ms",
-            ));
-        }
-        if self.total_refunded > self.total_paid {
-            return Err(invalid_field(
-                "sora hf shared lease member",
-                "total_refunded",
-                "must not exceed total_paid",
             ));
         }
         if self.last_charge > self.total_paid {
@@ -3555,11 +3582,20 @@ pub struct SoraInrouReplicaRuntimeStateV1 {
     pub load_factor_bps: u16,
     /// Active materialized bundle hash.
     pub materialized_bundle_hash: Hash,
+    /// Deployment process generation that this observation describes.
+    pub process_generation: u64,
+    /// Config generation that the observed guest was started with.
+    ///
+    /// Readiness requires the deployment's current generation. A smaller value describes a guest
+    /// that still runs with earlier config entries.
+    pub config_generation: u64,
     /// Hosted-service reporting epoch acknowledged before this replica serves.
     pub reporting_epoch: u64,
     /// Total authoritative egress bytes accounted for the placed replica so far.
     pub accounted_egress_bytes: u64,
-    /// Timestamp when this replica state was last refreshed.
+    /// Committed ledger time at which the host made this observation.
+    ///
+    /// Each accepted observation of a placement must be newer than the previous one.
     pub updated_at_ms: u64,
     /// Human-readable last runtime error, when present.
     #[norito(required)]
@@ -3610,6 +3646,13 @@ impl SoraInrouReplicaRuntimeStateV1 {
             return Err(invalid_field(
                 "sora inrou replica runtime state",
                 "updated_at_ms",
+                "must be greater than zero",
+            ));
+        }
+        if self.process_generation == 0 {
+            return Err(invalid_field(
+                "sora inrou replica runtime state",
+                "process_generation",
                 "must be greater than zero",
             ));
         }

@@ -7123,30 +7123,12 @@ pub struct SoranetVpn {
     /// Enable the native `SoraNet` VPN tunnel.
     #[config(default = "defaults::soranet::vpn::ENABLED")]
     pub enabled: bool,
-    /// Fixed cell size (bytes).
-    #[config(default = "defaults::soranet::vpn::CELL_SIZE_BYTES")]
-    pub cell_size_bytes: u16,
     /// Flow label width (bits).
     #[config(default = "defaults::soranet::vpn::FLOW_LABEL_BITS")]
     pub flow_label_bits: u8,
-    /// Cover-to-data ratio (permille).
-    #[config(default = "defaults::soranet::vpn::COVER_TO_DATA_PER_MILLE")]
-    pub cover_to_data_per_mille: u16,
-    /// Maximum burst of cover cells.
-    #[config(default = "defaults::soranet::vpn::MAX_COVER_BURST")]
-    pub max_cover_burst: u16,
-    /// Heartbeat cadence for keepalive cells (milliseconds).
-    #[config(default = "defaults::soranet::vpn::HEARTBEAT_MS")]
-    pub heartbeat_ms: u16,
-    /// Maximum jitter applied to scheduled slots (milliseconds).
-    #[config(default = "defaults::soranet::vpn::JITTER_MS")]
-    pub jitter_ms: u16,
     /// Padding budget to advertise in cell headers (milliseconds).
     #[config(default = "defaults::soranet::vpn::PADDING_BUDGET_MS")]
     pub padding_budget_ms: u16,
-    /// Guard/exit refresh cadence (seconds).
-    #[config(default = "defaults::soranet::vpn::guard_refresh_secs_u64()")]
-    pub guard_refresh_secs: u64,
     /// Control-plane lease duration (seconds).
     #[config(default = "defaults::soranet::vpn::lease_secs_u64()")]
     pub lease_secs: u64,
@@ -7169,7 +7151,7 @@ pub struct SoranetVpn {
     /// Fixed prepaid XOR lease fee.
     #[config(default = "defaults::soranet::vpn::lease_fee()")]
     pub lease_fee: Quantity,
-    /// Grace window after disconnect before unearned escrow can be refunded.
+    /// Time after the lease expiry in which only the operator can settle it. Then anyone can refund it.
     #[config(default = "defaults::soranet::vpn::SETTLEMENT_GRACE_SECS")]
     pub settlement_grace_secs: u64,
     /// Routes pushed to VPN clients.
@@ -7192,14 +7174,8 @@ impl Default for SoranetVpn {
     fn default() -> Self {
         Self {
             enabled: defaults::soranet::vpn::ENABLED,
-            cell_size_bytes: defaults::soranet::vpn::CELL_SIZE_BYTES,
             flow_label_bits: defaults::soranet::vpn::FLOW_LABEL_BITS,
-            cover_to_data_per_mille: defaults::soranet::vpn::COVER_TO_DATA_PER_MILLE,
-            max_cover_burst: defaults::soranet::vpn::MAX_COVER_BURST,
-            heartbeat_ms: defaults::soranet::vpn::HEARTBEAT_MS,
-            jitter_ms: defaults::soranet::vpn::JITTER_MS,
             padding_budget_ms: defaults::soranet::vpn::PADDING_BUDGET_MS,
-            guard_refresh_secs: defaults::soranet::vpn::guard_refresh_secs_u64(),
             lease_secs: defaults::soranet::vpn::lease_secs_u64(),
             dns_push_interval_secs: defaults::soranet::vpn::dns_push_interval_secs_u64(),
             exit_class: defaults::soranet::vpn::EXIT_CLASS.to_string(),
@@ -7226,14 +7202,8 @@ impl SoranetVpn {
     fn parse_with_file_source(self, files: &ConfigFiles<'_>) -> actual::SoranetVpn {
         let Self {
             enabled,
-            cell_size_bytes,
             flow_label_bits,
-            cover_to_data_per_mille,
-            max_cover_burst,
-            heartbeat_ms,
-            jitter_ms,
             padding_budget_ms,
-            guard_refresh_secs,
             lease_secs,
             dns_push_interval_secs,
             exit_class,
@@ -7250,23 +7220,12 @@ impl SoranetVpn {
             guard_directory_path,
             guard_directory_digest_hex,
         } = self;
-        let default_cell_size = defaults::soranet::vpn::CELL_SIZE_BYTES;
-        let cell_size_bytes = match cell_size_bytes {
-            0 => default_cell_size,
-            value if value == default_cell_size => value,
-            _ => panic!("network.soranet_vpn.cell_size_bytes must equal {default_cell_size}"),
-        };
         assert!(
             flow_label_bits == VpnFlowLabelV1::MAX_BITS,
             "network.soranet_vpn.flow_label_bits must be {} for the v1 helper/relay flow-label derivation",
             VpnFlowLabelV1::MAX_BITS
         );
-        let cover_to_data_per_mille = cover_to_data_per_mille.min(1_000);
-        let max_cover_burst = max_cover_burst.max(1);
-        let heartbeat_ms = heartbeat_ms.max(1);
         let padding_budget_ms = padding_budget_ms.max(1);
-        let jitter_ms = jitter_ms.min(heartbeat_ms);
-        let guard_refresh = Duration::from_secs(guard_refresh_secs.max(1));
         let lease_secs =
             u32::try_from(lease_secs.max(1)).expect("network.soranet_vpn.lease_secs exceeds u32");
         let lease = Duration::from_secs(u64::from(lease_secs));
@@ -7384,14 +7343,8 @@ impl SoranetVpn {
         );
         actual::SoranetVpn {
             enabled,
-            cell_size_bytes,
             flow_label_bits,
-            cover_to_data_per_mille,
-            max_cover_burst,
-            heartbeat_ms,
-            jitter_ms,
             padding_budget_ms,
-            guard_refresh,
             lease,
             dns_push_interval,
             exit_class,
@@ -7442,24 +7395,6 @@ mod soranet_vpn_tests {
             ..SoranetVpn::default()
         };
         let _ = cfg.parse();
-    }
-    #[test]
-    #[should_panic(expected = "network.soranet_vpn.cell_size_bytes must equal")]
-    fn soranet_vpn_rejects_mismatched_cell_size_bytes() {
-        let cfg = SoranetVpn {
-            cell_size_bytes: defaults::soranet::vpn::CELL_SIZE_BYTES.saturating_add(1),
-            ..SoranetVpn::default()
-        };
-        let _ = cfg.parse();
-    }
-    #[test]
-    fn soranet_vpn_allows_zero_cover_ratio() {
-        let cfg = SoranetVpn {
-            cover_to_data_per_mille: 0,
-            ..SoranetVpn::default()
-        };
-        let parsed = cfg.parse();
-        assert_eq!(0, parsed.cover_to_data_per_mille);
     }
     #[test]
     fn soranet_vpn_accepts_maximum_lease_secs() {
@@ -7745,7 +7680,7 @@ pub struct Network {
     /// Request QUIC transport (feature-gated).
     ///
     /// Runtime startup rejects `true` before binding pending transport requalification
-    /// with locked `quinn 0.11.12` / `quinn-proto 0.11.18`. TLS-over-TCP remains available.
+    /// with locked `quinn` and `quinn-proto`. TLS-over-TCP remains available.
     #[config(env = "P2P_QUIC", default)]
     pub quic_enabled: bool,
     /// Request QUIC DATAGRAM support for best-effort topics (feature-gated by QUIC).
@@ -12603,14 +12538,10 @@ pub struct SoracloudRuntime {
     /// Runtime-originated transaction submission settings.
     #[config(default)]
     pub submission: SoracloudRuntimeSubmission,
-    /// Outbound egress policy for embedded runtimes.
-    #[config(default)]
-    pub egress: SoracloudRuntimeEgress,
 }
 impl SoracloudRuntime {
     fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudRuntime {
         let production_mode = self.production_mode;
-        let egress = self.egress.parse(emitter);
         let submission = self.submission.parse(production_mode, emitter);
         let reconcile_interval = self.reconcile_interval_ms.get();
         if reconcile_interval < MIN_TIMER_INTERVAL {
@@ -12648,7 +12579,6 @@ impl SoracloudRuntime {
             cache_budgets: self.cache_budgets.parse(),
             inrou: self.inrou.parse(emitter),
             submission,
-            egress,
         }
     }
 }
@@ -12662,7 +12592,6 @@ struct SoracloudRuntimeFields {
     cache_budgets: Option<SoracloudRuntimeCacheBudgets>,
     inrou: Option<SoracloudRuntimeInrou>,
     submission: Option<SoracloudRuntimeSubmission>,
-    egress: Option<SoracloudRuntimeEgress>,
 }
 impl SoracloudRuntimeFields {
     fn set_unique<T, F>(
@@ -12734,12 +12663,6 @@ impl SoracloudRuntimeFields {
                 parser,
                 SoracloudRuntimeSubmission::json_deserialize,
             ),
-            "egress" => Self::set_unique(
-                &mut self.egress,
-                "egress",
-                parser,
-                SoracloudRuntimeEgress::json_deserialize,
-            ),
             other => Err(json::Error::Message(format!("unknown field {other}"))),
         }
     }
@@ -12765,7 +12688,6 @@ impl SoracloudRuntimeFields {
             cache_budgets: self.cache_budgets.unwrap_or_default(),
             inrou: self.inrou.unwrap_or_default(),
             submission: self.submission.unwrap_or_default(),
-            egress: self.egress.unwrap_or_default(),
         }
     }
 }
@@ -12907,6 +12829,13 @@ pub struct SoracloudRuntimeInrou {
     )]
     #[norito(default = "default_soracloud_runtime_inrou_stop_grace_ms")]
     pub stop_grace_ms: DurationMs,
+    /// How long the host keeps the disks of an ended lease, in milliseconds. Zero removes them in
+    /// the next pass. Ended leases that together use more than `max_storage_bytes` go sooner.
+    #[config(
+        default = "DurationMs(std::time::Duration::from_millis(defaults::soracloud_runtime::INROU_ENDED_LEASE_RETENTION_MS))"
+    )]
+    #[norito(default = "default_soracloud_runtime_inrou_ended_lease_retention_ms")]
+    pub ended_lease_retention_ms: DurationMs,
 }
 fn default_soracloud_runtime_inrou_enabled() -> bool {
     defaults::soracloud_runtime::INROU_ENABLED
@@ -12942,6 +12871,11 @@ fn default_soracloud_runtime_inrou_stop_grace_ms() -> DurationMs {
         defaults::soracloud_runtime::INROU_STOP_GRACE_MS,
     ))
 }
+fn default_soracloud_runtime_inrou_ended_lease_retention_ms() -> DurationMs {
+    DurationMs(std::time::Duration::from_millis(
+        defaults::soracloud_runtime::INROU_ENDED_LEASE_RETENTION_MS,
+    ))
+}
 impl_default!(SoracloudRuntimeInrou {
     enabled: defaults::soracloud_runtime::INROU_ENABLED,
     live_preseed: defaults::soracloud_runtime::INROU_LIVE_PRESEED,
@@ -12967,6 +12901,7 @@ impl_default!(SoracloudRuntimeInrou {
     stop_grace_ms: DurationMs(std::time::Duration::from_millis(
         defaults::soracloud_runtime::INROU_STOP_GRACE_MS,
     )),
+    ended_lease_retention_ms: default_soracloud_runtime_inrou_ended_lease_retention_ms(),
 });
 impl SoracloudRuntimeInrou {
     fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudRuntimeInrou {
@@ -13240,6 +13175,7 @@ impl SoracloudRuntimeInrou {
             bundle_archive_max_total_file_bytes,
             start_grace: self.start_grace_ms.get(),
             stop_grace: self.stop_grace_ms.get(),
+            ended_lease_retention: self.ended_lease_retention_ms.get(),
         }
     }
 }
@@ -13537,77 +13473,6 @@ impl SoracloudRuntimeSubmission {
         actual::SoracloudRuntimeSubmission { fee_payer, signer }
     }
 }
-/// User-level outbound egress policy for embedded Soracloud runtimes.
-#[derive(Debug, Clone, ReadConfig, norito::JsonDeserialize)]
-pub struct SoracloudRuntimeEgress {
-    /// Whether egress is allowed by default when a destination is not explicitly listed.
-    #[config(default = "defaults::soracloud_runtime::EGRESS_DEFAULT_ALLOW")]
-    pub default_allow: bool,
-    /// Explicit destination allowlist for outbound requests.
-    #[config(default = "defaults::soracloud_runtime::egress_allowed_hosts()")]
-    pub allowed_hosts: Vec<String>,
-    /// Optional outbound request-rate cap per service/minute.
-    pub rate_per_minute: Option<u32>,
-    /// Optional outbound byte budget per service/minute.
-    pub max_bytes_per_minute: Option<u64>,
-}
-impl Default for SoracloudRuntimeEgress {
-    fn default() -> Self {
-        Self {
-            default_allow: defaults::soracloud_runtime::EGRESS_DEFAULT_ALLOW,
-            allowed_hosts: defaults::soracloud_runtime::egress_allowed_hosts(),
-            rate_per_minute: None,
-            max_bytes_per_minute: None,
-        }
-    }
-}
-impl SoracloudRuntimeEgress {
-    fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudRuntimeEgress {
-        let mut seen_hosts = BTreeSet::new();
-        let mut allowed_hosts = Vec::with_capacity(self.allowed_hosts.len());
-        for host in self.allowed_hosts {
-            if host.is_empty() || host.trim() != host {
-                emitter.emit(
-                    Report::new(ParseError::InvalidSoracloudConfig).attach(format!(
-                        "soracloud_runtime.egress.allowed_hosts entry `{host}` must be non-empty and use its exact spelling"
-                    )),
-                );
-            } else if !seen_hosts.insert(host.clone()) {
-                emitter.emit(
-                    Report::new(ParseError::InvalidSoracloudConfig).attach(format!(
-                        "soracloud_runtime.egress.allowed_hosts contains duplicate entry `{host}`"
-                    )),
-                );
-            }
-            allowed_hosts.push(host);
-        }
-        allowed_hosts.sort();
-        let rate_per_minute = match self.rate_per_minute {
-            Some(0) => {
-                emitter.emit(Report::new(ParseError::InvalidSoracloudConfig).attach(
-                    "soracloud_runtime.egress.rate_per_minute must be nonzero when present",
-                ));
-                None
-            }
-            value => value.and_then(NonZeroU32::new),
-        };
-        let max_bytes_per_minute = match self.max_bytes_per_minute {
-            Some(0) => {
-                emitter.emit(Report::new(ParseError::InvalidSoracloudConfig).attach(
-                    "soracloud_runtime.egress.max_bytes_per_minute must be nonzero when present",
-                ));
-                None
-            }
-            value => value.and_then(NonZeroU64::new),
-        };
-        actual::SoracloudRuntimeEgress {
-            default_allow: self.default_allow,
-            allowed_hosts,
-            rate_per_minute,
-            max_bytes_per_minute,
-        }
-    }
-}
 #[derive(Clone, Copy)]
 struct RedactedConfigSecret(usize);
 impl RedactedConfigSecret {
@@ -13732,12 +13597,15 @@ pub struct Torii {
     pub soracloud_public_rate_per_ip_per_sec: Option<u32>,
     /// Public Soracloud local-read burst per remote IP (tokens). None disables.
     pub soracloud_public_burst_per_ip: Option<u32>,
-    /// Maximum concurrent public Soracloud local-read executions.
+    /// Maximum concurrent public Soracloud requests over all services.
     #[config(default = "defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT")]
     pub soracloud_public_max_inflight: NonZeroUsize,
-    /// Maximum hosted Soracloud response body buffered for P2P proxy forwarding.
+    /// Largest hosted Soracloud response body, whichever node hosts the replica.
     #[config(default = "defaults::torii::SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES")]
     pub soracloud_public_max_response_bytes: Bytes,
+    /// Bounds of the hosted Soracloud HTTP lane.
+    #[config(nested)]
+    pub soracloud_hosted_http: SoracloudHostedHttp,
     /// Signed Soracloud mutation rate per account+origin (tokens/sec). None disables.
     pub soracloud_mutation_rate_per_account_origin_per_sec: Option<u32>,
     /// Signed Soracloud mutation burst per account+origin (tokens). None disables.
@@ -15251,6 +15119,7 @@ impl Torii {
                 .and_then(std::num::NonZeroU32::new),
             soracloud_public_max_inflight: self.soracloud_public_max_inflight,
             soracloud_public_max_response_bytes: self.soracloud_public_max_response_bytes,
+            soracloud_hosted_http: self.soracloud_hosted_http.parse(emitter),
             soracloud_mutation_rate_per_account_origin_per_sec: self
                 .soracloud_mutation_rate_per_account_origin_per_sec
                 .or(super::defaults::torii::SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC)
@@ -19176,6 +19045,91 @@ impl AnonymousBallotIngress {
             max_body_bytes: self.max_body_bytes,
             submissions_per_sec: self.submissions_per_sec,
             submission_burst: self.submission_burst,
+        }
+    }
+}
+/// User-level bounds of the hosted Soracloud HTTP lane.
+#[derive(Debug, ReadConfig, Clone, Copy)]
+pub struct SoracloudHostedHttp {
+    /// Largest public request body, whichever node hosts the replica.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_MAX_REQUEST_BYTES")]
+    pub max_request_bytes: Bytes,
+    /// Public requests one service may hold at once under the global limit.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE")]
+    pub max_inflight_per_service: NonZeroUsize,
+    /// Public requests one client address may hold at once under the global limit.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT")]
+    pub max_inflight_per_client: NonZeroUsize,
+    /// Absolute deadline for reading one public request body.
+    #[config(default = "DurationMs(defaults::torii::SORACLOUD_HOSTED_HTTP_BODY_READ_TIMEOUT)")]
+    pub body_read_timeout_ms: DurationMs,
+    /// Longest time one public response body, streams included, may hold its admission.
+    #[config(default = "DurationMs(defaults::torii::SORACLOUD_HOSTED_HTTP_BODY_HOLD_TIMEOUT)")]
+    pub body_hold_timeout_ms: DurationMs,
+    /// Hosted requests this node exchanges with peers at once, separately in each direction.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT")]
+    pub proxy_max_inflight: NonZeroUsize,
+    /// Hosted peer requests one service may hold at once in each direction.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE")]
+    pub proxy_max_inflight_per_service: NonZeroUsize,
+    /// Hosted requests this node exchanges with one peer at once in each direction.
+    #[config(default = "defaults::torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER")]
+    pub proxy_max_inflight_per_peer: NonZeroUsize,
+    /// Time a tenant has to finish a body that this node returns to a peer in one message.
+    #[config(default = "DurationMs(defaults::torii::SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT)")]
+    pub proxy_body_timeout_ms: DurationMs,
+}
+impl Default for SoracloudHostedHttp {
+    fn default() -> Self {
+        use defaults::torii;
+        Self {
+            max_request_bytes: torii::SORACLOUD_HOSTED_HTTP_MAX_REQUEST_BYTES,
+            max_inflight_per_service: torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE,
+            max_inflight_per_client: torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT,
+            body_read_timeout_ms: DurationMs(torii::SORACLOUD_HOSTED_HTTP_BODY_READ_TIMEOUT),
+            body_hold_timeout_ms: DurationMs(torii::SORACLOUD_HOSTED_HTTP_BODY_HOLD_TIMEOUT),
+            proxy_max_inflight: torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT,
+            proxy_max_inflight_per_service:
+                torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE,
+            proxy_max_inflight_per_peer: torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER,
+            proxy_body_timeout_ms: DurationMs(torii::SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT),
+        }
+    }
+}
+impl SoracloudHostedHttp {
+    fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudHostedHttp {
+        for (field, zero) in [
+            ("max_request_bytes", self.max_request_bytes.get() == 0),
+            (
+                "body_read_timeout_ms",
+                self.body_read_timeout_ms.get().is_zero(),
+            ),
+            (
+                "body_hold_timeout_ms",
+                self.body_hold_timeout_ms.get().is_zero(),
+            ),
+            (
+                "proxy_body_timeout_ms",
+                self.proxy_body_timeout_ms.get().is_zero(),
+            ),
+        ] {
+            if zero {
+                emit_torii_config_error(
+                    emitter,
+                    format!("torii.soracloud_hosted_http.{field} must be greater than zero"),
+                );
+            }
+        }
+        actual::SoracloudHostedHttp {
+            max_request_bytes: self.max_request_bytes,
+            max_inflight_per_service: self.max_inflight_per_service,
+            max_inflight_per_client: self.max_inflight_per_client,
+            body_read_timeout: self.body_read_timeout_ms.get(),
+            body_hold_timeout: self.body_hold_timeout_ms.get(),
+            proxy_max_inflight: self.proxy_max_inflight,
+            proxy_max_inflight_per_service: self.proxy_max_inflight_per_service,
+            proxy_max_inflight_per_peer: self.proxy_max_inflight_per_peer,
+            proxy_body_timeout: self.proxy_body_timeout_ms.get(),
         }
     }
 }
@@ -23782,7 +23736,7 @@ pub struct SorafsProviderIngestRuntimeConfig {
     /// Maximum finalized pages reconciled in one tick.
     #[config(default = "defaults::sorafs::storage::provider_ingest_runtime::MAX_PAGES_PER_TICK")]
     pub max_pages_per_tick: usize,
-    /// Maximum source jobs performed in one tick.
+    /// Maximum source jobs started in one tick, and the most that transfer at one time.
     #[config(
         default = "defaults::sorafs::storage::provider_ingest_runtime::MAX_SOURCE_JOBS_PER_TICK"
     )]

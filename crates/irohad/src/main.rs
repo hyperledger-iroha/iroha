@@ -77,6 +77,8 @@ pub mod sorafs_reputation_finalized_query;
 pub mod sorafs_reputation_runtime;
 /// Supervised finalized reserve-event transparency ingestion.
 pub mod sorafs_reserve_transparency_runtime;
+/// What an optional `SoraFS` service does when it cannot go on.
+mod sorafs_service_supervision;
 /// Qualified stream-token gateway admission and durable callback reconciliation.
 mod sorafs_stream_token_gateway_runtime;
 /// Bounded local readers for startup trust-root artifacts.
@@ -3401,11 +3403,13 @@ impl Iroha {
         let state: Arc<State> = state;
         #[cfg(any(unix, windows))]
         if let Some(native) = native_provider_ingest.as_ref() {
-            native.bind_state(Arc::clone(&state)).map_err(|error| {
-                Report::new(StartError::StartTorii).attach(format!(
-                    "native provider ingest State binding rejected: {error}"
-                ))
-            })?;
+            native
+                .bind_state(Arc::clone(&state), supervisor.shutdown_signal())
+                .map_err(|error| {
+                    Report::new(StartError::StartTorii).attach(format!(
+                        "native provider ingest State binding rejected: {error}"
+                    ))
+                })?;
         }
         #[cfg(feature = "telemetry")]
         if let Some((queue_task, telemetry_task, registry_cfg_task)) =

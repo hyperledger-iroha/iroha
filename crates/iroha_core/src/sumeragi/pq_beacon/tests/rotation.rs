@@ -47,6 +47,8 @@ use std::{num::NonZeroU64, time::Duration};
 
 #[path = "rotation/publication.rs"]
 mod publication;
+#[path = "rotation/snapshot.rs"]
+mod snapshot;
 
 const EPOCH: u64 = 6;
 const FIRST: u64 = EPOCH * 2 + 1;
@@ -79,8 +81,9 @@ fn escrow() -> AssetId {
     AssetId::new(currency(), account(&key(0x63)))
 }
 
-fn funded() -> (CertifiedTestChain, CertifiedTestChain) {
-    let mut config = TestChainConfig::new(World::new(), 1_000);
+/// Two independent replicas of one funded genesis, each over its own copy of `world`.
+fn funded(world: fn() -> World) -> (CertifiedTestChain, CertifiedTestChain) {
+    let mut config = TestChainConfig::new(world(), 1_000);
     config.genesis_key = key(0x51);
     config.validator_keys = Some(fixture::validators());
     config.consensus_mode = SumeragiConsensusMode::Npos;
@@ -136,7 +139,7 @@ fn funded() -> (CertifiedTestChain, CertifiedTestChain) {
         ]);
     }
     let crypto = CryptoAdmissionPolicyV1::new(vec![Algorithm::MlDsa]).unwrap();
-    replicas(config, crypto, World::new())
+    replicas(config, crypto, world())
 }
 
 fn paid(
@@ -401,6 +404,21 @@ fn assert_activated(chain: &CertifiedTestChain, selected: &ValidatorCommitteePre
     assert_eq!(&chain.committed(FIRST).commitment().schedule.current, next);
 }
 
+/// A node restarting from a World snapshot at this tip accepts the retained progress.
+fn assert_restorable(chain: &CertifiedTestChain) {
+    let view = chain.state().view();
+    let hashes = view.block_hashes().iter().copied().collect::<Vec<_>>();
+    crate::state::validator_committee::validate_committed_progress(
+        view.world(),
+        view.chain_id(),
+        *view.network_id(),
+        &hashes,
+        chain.kura(),
+        &chain.state().ivm_execution_budget(),
+    )
+    .unwrap_or_else(|error| panic!("restore at height {}: {error:?}", chain.height()));
+}
+
 #[test]
 fn funded_pq_candidates_activate_and_recover_their_native_generation() {
     std::thread::Builder::new()
@@ -419,7 +437,7 @@ fn funded_pq_candidates_activate_and_recover_their_native_generation() {
 }
 
 fn rotate() {
-    let (mut chain, mut restart) = funded();
+    let (mut chain, mut restart) = funded(World::new);
     let scratch = tempfile::tempdir().unwrap();
     let directory =
         |name: &str| PrivateDirectory::open_or_create(scratch.path().join(name)).unwrap();
@@ -490,6 +508,9 @@ fn rotate() {
     }
     assert_activated(&chain, &selected);
     assert_bonds(&chain, &replacement);
+    // The activation replaced one ML-DSA beacon binding with another. A snapshot
+    // taken now or at any later height of this epoch must remain restorable.
+    assert_restorable(&chain);
 
     for _ in FIRST + 1..=LAST {
         run_epoch_step(&mut chain, &mut producer, &inbox, &replacement);
@@ -514,6 +535,7 @@ fn rotate() {
         let frame = archive.read(beacon_name(h), MAX_FREEZE_BYTES).unwrap();
         publish_beacon(&recovered, h, &frame).unwrap();
     }
+    assert_restorable(&chain);
     for h in 2..=LAST {
         restart
             .kura()

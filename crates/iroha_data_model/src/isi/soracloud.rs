@@ -13,8 +13,8 @@ use crate::{
         SecretEnvelopeV1, SoraAppInfraManifestV1, SoraAppInfraMutationPreconditionV1,
         SoraDeploymentBundleV1, SoraInrouHostCapabilityRecordV1, SoraInrouReplicaRuntimeStateV1,
         SoraOrderedMailboxResultV1, SoraRuntimeReceiptV1, SoraServiceMailboxMessageV1,
-        SoraServiceMutationPreconditionV1, SoraServiceRuntimeStateV1, SoraStateEncryptionV1,
-        SoraStateMutationOperationV1, SoraUploadedModelBundleV1, SoracloudFheBootstrapKeyProofV1,
+        SoraServiceMutationPreconditionV1, SoraStateEncryptionV1, SoraStateMutationOperationV1,
+        SoraUploadedModelBundleV1, SoracloudFheBootstrapKeyProofV1,
         SoracloudFheFullBootstrapExecutionProofV1, SoracloudFheGovernedMaterialV1,
         SoracloudFheInputAdmissionProofV1, SoracloudFhePolicyReferenceV1,
         SoracloudFhePublicKeyProofV1,
@@ -238,6 +238,8 @@ pub struct RollbackSoracloudService {
     pub service_name: Name,
     /// Explicit already-admitted target version.
     pub target_version: String,
+    /// Signed atomic condition binding the exact active revision observed by the caller.
+    pub precondition: SoraServiceMutationPreconditionV1,
     /// Provenance attestation over the rollback payload.
     pub provenance: ManifestProvenance,
 }
@@ -742,6 +744,8 @@ impl PartialOrd for AdvertiseSoracloudInrouHost {
 pub struct WithdrawSoracloudInrouHost {
     /// Validator account that owns the host advert.
     pub validator_account_id: AccountId,
+    /// `advertised_at_ms` of the exact advert to withdraw.
+    pub advertised_at_ms: u64,
     /// Provenance attestation over the withdrawal payload.
     pub provenance: ManifestProvenance,
 }
@@ -1505,6 +1509,8 @@ pub struct AdvanceSoracloudRollout {
     pub service_name: Name,
     /// Deterministic rollout handle.
     pub rollout_handle: String,
+    /// `updated_sequence` of the rollout state that this step continues.
+    pub expected_updated_sequence: u64,
     /// Health observation for the current rollout step.
     pub healthy: bool,
     /// Optional promotion target for healthy steps.
@@ -1521,35 +1527,10 @@ impl PartialOrd for AdvanceSoracloudRollout {
         Some(encoded_order(self, other))
     }
 }
-/// Upsert authoritative node/runtime state for a Soracloud service.
+/// Record one host observation of a placed Inrou replica.
 ///
-/// `CanManageSoracloud` holders may reconcile any service. Other callers must
-/// be active public-lane validators assigned to the exact service revision.
-#[derive(
-    Clone,
-    Debug,
-    PartialEq,
-    Eq,
-    Encode,
-    Decode,
-    IntoSchema,
-    DeriveJsonSerialize,
-    DeriveJsonDeserialize,
-)]
-#[norito(deny_unknown_fields)]
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_data_model::isi::soracloud::SetSoracloudRuntimeState")]
-pub struct SetSoracloudRuntimeState {
-    /// Runtime state to persist.
-    pub state: SoraServiceRuntimeStateV1,
-}
-impl crate::seal::Instruction for SetSoracloudRuntimeState {}
-impl PartialOrd for SetSoracloudRuntimeState {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(encoded_order(self, other))
-    }
-}
-/// Upsert authoritative runtime state for one placed Inrou replica.
+/// The observation must describe the deployment's current process generation and be newer than
+/// the retained observation of the same placement.
 #[derive(
     Clone,
     Debug,
@@ -1577,8 +1558,9 @@ impl PartialOrd for SetSoracloudInrouReplicaRuntimeState {
 /// Clear one exact authoritative Inrou replica runtime-state row.
 ///
 /// The validator recorded in the row may clear it after its placement or
-/// revision retires. The placement incarnation is an exact compare-and-swap
-/// guard, and clearing an already absent row is idempotent.
+/// revision retires. The placement incarnation, process generation and
+/// observation time name the exact row to remove, so a delayed clear cannot
+/// remove a newer observation. Clearing an already absent row is idempotent.
 #[derive(
     Clone,
     Debug,
@@ -1600,8 +1582,12 @@ pub struct ClearSoracloudInrouReplicaRuntimeState {
     pub service_version: String,
     /// One-based replica slot whose recorded state should be removed.
     pub replica_slot: u16,
-    /// Compare-and-swap incarnation of the runtime state being removed.
+    /// Placement incarnation of the runtime state being removed.
     pub expected_placement_incarnation: Hash,
+    /// Process generation of the runtime state being removed.
+    pub expected_process_generation: u64,
+    /// Observation time of the runtime state being removed.
+    pub expected_updated_at_ms: u64,
 }
 impl crate::seal::Instruction for ClearSoracloudInrouReplicaRuntimeState {}
 impl PartialOrd for ClearSoracloudInrouReplicaRuntimeState {
@@ -1799,6 +1785,7 @@ impl_soracloud_decode_from_slice!(UpgradeSoracloudService {
 impl_soracloud_decode_from_slice!(RollbackSoracloudService {
     service_name: Name,
     target_version: String,
+    precondition: SoraServiceMutationPreconditionV1,
     provenance: ManifestProvenance,
 });
 impl_soracloud_decode_from_slice!(SetSoracloudServiceConfig {
@@ -1904,6 +1891,7 @@ impl_soracloud_decode_from_slice!(AdvertiseSoracloudInrouHost {
 });
 impl_soracloud_decode_from_slice!(WithdrawSoracloudInrouHost {
     validator_account_id: AccountId,
+    advertised_at_ms: u64,
     provenance: ManifestProvenance,
 });
 impl_soracloud_unit_decode_from_slice!(ReconcileSoracloudInrouPlacements);
@@ -2069,13 +2057,11 @@ impl_soracloud_decode_from_slice!(FinalizeSoracloudUploadedModelBundle {
 impl_soracloud_decode_from_slice!(AdvanceSoracloudRollout {
     service_name: Name,
     rollout_handle: String,
+    expected_updated_sequence: u64,
     healthy: bool,
     promote_to_percent: Option<u8>,
     governance_tx_hash: Hash,
     provenance: ManifestProvenance,
-});
-impl_soracloud_decode_from_slice!(SetSoracloudRuntimeState {
-    state: SoraServiceRuntimeStateV1,
 });
 impl_soracloud_decode_from_slice!(SetSoracloudInrouReplicaRuntimeState {
     state: SoraInrouReplicaRuntimeStateV1,
@@ -2085,6 +2071,8 @@ impl_soracloud_decode_from_slice!(ClearSoracloudInrouReplicaRuntimeState {
     service_version: String,
     replica_slot: u16,
     expected_placement_incarnation: Hash,
+    expected_process_generation: u64,
+    expected_updated_at_ms: u64,
 });
 impl_soracloud_decode_from_slice!(ReportSoracloudServiceLeaseUsage {
     service_name: Name,
@@ -2141,12 +2129,34 @@ mod tests {
         ))
         .expect("canonical deployment bundle fixture")
     }
+    fn exact_current_revision() -> SoraServiceMutationPreconditionV1 {
+        SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+            SoraServiceExactCurrentRevisionPreconditionV1 {
+                service_version: "2026.4".to_owned(),
+                service_manifest_hash: hash("current-service-manifest"),
+                container_manifest_hash: hash("current-container-manifest"),
+                process_generation: 1,
+                config_generation: 0,
+                secret_generation: 0,
+            },
+        )
+    }
     #[test]
     fn soracloud_decode_from_slice_roundtrips_simple_instructions() {
         assert_slice_roundtrip(RollbackSoracloudService {
             service_name: name("portal"),
             target_version: "2026.5".to_owned(),
+            precondition: exact_current_revision(),
             provenance: provenance(1),
+        });
+        assert_slice_roundtrip(AdvanceSoracloudRollout {
+            service_name: name("portal"),
+            rollout_handle: "portal:rollout:2".to_owned(),
+            expected_updated_sequence: 11,
+            healthy: true,
+            promote_to_percent: Some(50),
+            governance_tx_hash: hash("governance"),
+            provenance: provenance(4),
         });
         assert_slice_roundtrip(SetSoracloudServiceConfig {
             service_name: name("portal"),
@@ -2161,6 +2171,7 @@ mod tests {
         });
         assert_slice_roundtrip(WithdrawSoracloudInrouHost {
             validator_account_id: account(5),
+            advertised_at_ms: 1_700_000_000_123,
             provenance: provenance(5),
         });
         assert_slice_roundtrip(ReconcileSoracloudInrouPlacements);
@@ -2202,6 +2213,8 @@ mod tests {
             service_version: "2026.5".to_owned(),
             replica_slot: 1,
             expected_placement_incarnation: hash("placement"),
+            expected_process_generation: 3,
+            expected_updated_at_ms: 1_700_000_000_456,
         });
         assert_slice_roundtrip(ReportSoracloudServiceLeaseUsage {
             service_name: name("portal"),
@@ -2256,6 +2269,7 @@ mod tests {
         let rollback = RollbackSoracloudService {
             service_name: name("portal"),
             target_version: "2026.5".to_owned(),
+            precondition: exact_current_revision(),
             provenance: provenance(9),
         };
         let canonical = norito::json::to_value(&rollback).expect("serialize rollback instruction");
@@ -2271,16 +2285,18 @@ mod tests {
         norito::json::from_value::<RollbackSoracloudService>(unknown)
             .expect_err("retired rollback history fields must be rejected");
 
-        let mut missing = canonical.clone();
-        assert!(
-            missing
-                .as_object_mut()
-                .expect("rollback instruction JSON object")
-                .remove("target_version")
-                .is_some()
-        );
-        norito::json::from_value::<RollbackSoracloudService>(missing)
-            .expect_err("rollback target_version must not be omitted");
+        for field in ["target_version", "precondition"] {
+            let mut missing = canonical.clone();
+            assert!(
+                missing
+                    .as_object_mut()
+                    .expect("rollback instruction JSON object")
+                    .remove(field)
+                    .is_some()
+            );
+            norito::json::from_value::<RollbackSoracloudService>(missing)
+                .expect_err("rollback target and precondition must not be omitted");
+        }
 
         let mut null = canonical;
         null.as_object_mut()
@@ -2372,16 +2388,7 @@ mod tests {
                 bundle,
                 initial_service_configs: BTreeMap::new(),
                 initial_service_secrets: BTreeMap::new(),
-                precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(
-                    SoraServiceExactCurrentRevisionPreconditionV1 {
-                        service_version: "2026.4".to_owned(),
-                        service_manifest_hash: hash("current-service-manifest"),
-                        container_manifest_hash: hash("current-container-manifest"),
-                        process_generation: 1,
-                        config_generation: 0,
-                        secret_generation: 0,
-                    },
-                ),
+                precondition: exact_current_revision(),
                 provenance: provenance(15),
             },
             UpgradeSoracloudService,
@@ -2391,6 +2398,7 @@ mod tests {
         let rollout = AdvanceSoracloudRollout {
             service_name: name("portal"),
             rollout_handle: "portal:rollout:2".to_owned(),
+            expected_updated_sequence: 11,
             healthy: false,
             promote_to_percent: None,
             governance_tx_hash: hash("governance"),
@@ -2406,16 +2414,18 @@ mod tests {
         );
         norito::json::from_value::<AdvanceSoracloudRollout>(canonical.clone())
             .expect("explicit null rollout target must decode");
-        let mut missing = canonical;
-        assert!(
-            missing
-                .as_object_mut()
-                .expect("rollout instruction JSON object")
-                .remove("promote_to_percent")
-                .is_some()
-        );
-        norito::json::from_value::<AdvanceSoracloudRollout>(missing)
-            .expect_err("omitted rollout promotion target must be rejected");
+        for field in ["promote_to_percent", "expected_updated_sequence"] {
+            let mut missing = canonical.clone();
+            assert!(
+                missing
+                    .as_object_mut()
+                    .expect("rollout instruction JSON object")
+                    .remove(field)
+                    .is_some()
+            );
+            norito::json::from_value::<AdvanceSoracloudRollout>(missing)
+                .expect_err("omitted rollout step fields must be rejected");
+        }
     }
 
     fn assert_instruction_json_closed<T>(value: &T, label: &str)
@@ -2702,7 +2712,6 @@ mod tests {
             FinalizeSoracloudUploadedModelBundle,
             "uploaded-model finalize instruction"
         );
-        assert_unknown_rejected!(SetSoracloudRuntimeState, "runtime-state instruction");
         assert_unknown_rejected!(
             ReportSoracloudServiceLeaseUsage,
             "service lease-usage instruction"
@@ -2936,6 +2945,7 @@ mod tests {
         assert_unknown_rejected!(
             WithdrawSoracloudInrouHost {
                 validator_account_id: validator.clone(),
+                advertised_at_ms: 1,
                 provenance: provenance(13),
             },
             WithdrawSoracloudInrouHost,
@@ -2955,6 +2965,8 @@ mod tests {
                     health_status: crate::soracloud::SoraServiceHealthStatusV1::Healthy,
                     load_factor_bps: 0,
                     materialized_bundle_hash: hash("bundle"),
+                    process_generation: 1,
+                    config_generation: 0,
                     reporting_epoch: 1,
                     accounted_egress_bytes: 0,
                     updated_at_ms: 1,
@@ -2970,6 +2982,8 @@ mod tests {
                 service_version: "2026.5".to_owned(),
                 replica_slot: 1,
                 expected_placement_incarnation: hash("placement"),
+                expected_process_generation: 1,
+                expected_updated_at_ms: 1,
             },
             ClearSoracloudInrouReplicaRuntimeState,
             "Inrou runtime-state clear instruction"
@@ -2983,6 +2997,7 @@ mod tests {
         let rollback = RollbackSoracloudService {
             service_name: name("portal"),
             target_version: "2026.5".to_owned(),
+            precondition: exact_current_revision(),
             provenance: provenance(9),
         };
         assert_registry_decodes(&registry, "soracloud::RollbackSoracloudService", rollback);

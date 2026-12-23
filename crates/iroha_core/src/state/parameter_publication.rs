@@ -371,6 +371,32 @@ impl StateTransaction<'_, '_> {
                     self.network_id(),
                     policy,
                 )?;
+                // Signed genesis may set the policy before it registers these accounts. Later,
+                // a sink that cannot receive a due slash would stop every proposer.
+                if !crate::executor::is_initial_genesis_context(self) {
+                    for account in [
+                        &policy.stake_escrow_account_id,
+                        &policy.slash_sink_account_id,
+                    ] {
+                        if self.world.accounts.get(account).is_none() {
+                            return Err(ParameterChangeError::Invalid(
+                                "staking policy names an unregistered escrow or slash sink",
+                            ));
+                        }
+                        super::asset_uid_enrollment::require_active_beneficial(
+                            &*self.world,
+                            &iroha_data_model::asset::AssetId::new(
+                                policy.stake_asset_id.clone(),
+                                account.clone(),
+                            ),
+                        )
+                        .map_err(|_| {
+                            ParameterChangeError::Invalid(
+                                "staking policy names custody without an enabled enrollment",
+                            )
+                        })?;
+                    }
+                }
             }
         }
         let event = ParameterIngressAttemptError::observe(|| {

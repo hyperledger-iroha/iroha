@@ -425,6 +425,13 @@ orchestrator. A machine-readable summary is emitted to stdout (and, when
 `--output` streams verified chunks to disk while downloads are still in flight,
 making it easy to compare the reconstructed payload against canonical fixtures.
 
+## Private reads
+
+`iroha app sorafs private-read` reads a public object through three SoraNet relays. It never
+contacts a gateway and refuses to start while the QUIC transport awaits qualification. The
+commands `evidence`, `update` and `fetch`, and what each party learns, are described in the
+[private read specification](soranet/private_reads.md).
+
 ## Moderation reproducibility validator
 
 Gateways and SREs can vet AI moderation calibration artefacts before admitting

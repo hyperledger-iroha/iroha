@@ -28,8 +28,6 @@ pub const MAX_MPT_PROOF_NODES: usize = 64;
 pub const MAX_MPT_NODE_BYTES: usize = 1024 * 1024;
 /// Maximum aggregate bytes of one Merkle-Patricia proof.
 pub const MAX_MPT_PROOF_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum logs in one receipt.
-pub const MAX_RECEIPT_LOGS: usize = 1_024;
 /// Maximum topics in one log.
 pub const MAX_LOG_TOPICS: usize = 4;
 /// Maximum bytes of one RLP execution header.
@@ -936,7 +934,7 @@ pub(crate) fn parse_rlp_list(bytes: &[u8], max_items: usize) -> Option<RlpItems<
     };
     parse_rlp_list_payload(payload, max_items)
 }
-/// Fixed protocol field table; receipt log collections use a separately admitted owner.
+/// Fixed protocol field table; the logs of a receipt are walked in place instead.
 pub(crate) struct RlpItems<'a> {
     items: [RlpItem<'a>; MAX_EXECUTION_HEADER_FIELDS],
     len: usize,
@@ -1534,22 +1532,13 @@ pub struct EthereumReceiptV1 {
 ///
 /// Returns [`EthereumExecutionError::MalformedReceipt`].
 pub fn decode_receipt(bytes: &[u8]) -> Result<EthereumReceiptV1, EthereumExecutionError> {
-    let memory = crate::native_memory::Memory::detached();
-    let receipt = memory
-        .finish(decode_receipt_native(bytes, &memory))
-        .map_err(|error| match error {
-            crate::native_memory::AttemptError::Protocol(error) => error,
-            crate::native_memory::AttemptError::Allocation(_) => {
-                EthereumExecutionError::ResourceLimit
-            }
-        })?;
+    let receipt = EthereumReceiptRef::decode(bytes)?;
     Ok(EthereumReceiptV1 {
         tx_type: receipt.tx_type,
         success: receipt.success,
         cumulative_gas_used: receipt.cumulative_gas_used,
         logs: receipt
-            .logs
-            .iter()
+            .logs_from(0)
             .map(|log| EthereumLogV1 {
                 address: log.address,
                 topics: log.topics().to_vec(),
@@ -1572,64 +1561,70 @@ impl EthereumLogRef<'_> {
         &self.topics[..self.topic_count]
     }
 }
-/// Indexed borrowed log descriptors retain their actual original allocation owner.
-pub(crate) struct EthereumReceiptOwner<'a> {
-    pub(crate) tx_type: u8,
+/// A completely validated receipt borrowing the authenticated proof bytes.
+///
+/// Its logs stay encoded and are walked in place. The size of the proof node
+/// therefore is the only bound on their number, and unrelated logs of the same
+/// transaction cost no memory.
+pub(crate) struct EthereumReceiptRef<'a> {
+    tx_type: u8,
     pub(crate) success: bool,
-    pub(crate) cumulative_gas_used: u64,
-    pub(crate) logs: crate::native_memory::Buffer<EthereumLogRef<'a>>,
+    cumulative_gas_used: u64,
+    logs: &'a [u8],
+    log_count: usize,
 }
-pub(crate) fn decode_receipt_native<'a>(
-    bytes: &'a [u8],
-    memory: &crate::native_memory::Memory<'_>,
-) -> Result<EthereumReceiptOwner<'a>, EthereumExecutionError> {
-    let bad = EthereumExecutionError::MalformedReceipt;
-    let (tx_type, body) = match bytes.first() {
-        Some(&first) if (0x01..=0x7f).contains(&first) => (first, &bytes[1..]),
-        Some(&first) if first >= 0xc0 => (0, bytes),
-        _ => return Err(bad),
-    };
-    let fields = parse_rlp_list(body, 4).ok_or(bad)?;
-    if fields.len() != 4 {
-        return Err(bad);
-    }
-    let success = match rlp_bytes(fields[0]) {
-        Some([]) => false,
-        Some([1]) => true,
-        _ => return Err(bad),
-    };
-    let cumulative_gas_used = canonical_u64(fields[1]).ok_or(bad)?;
-    if rlp_bytes(fields[2]).map(<[u8]>::len) != Some(256) {
-        return Err(bad);
-    }
-    let RlpItem::List { payload, .. } = fields[3] else {
-        return Err(bad);
-    };
-    // Validate cardinality before admitting the exact descriptor table; payload bytes stay borrowed.
-    let mut cursor = 0;
-    let mut count = 0;
-    while cursor < payload.len() {
-        parse_rlp_item_at(payload, &mut cursor).ok_or(bad)?;
-        count += 1;
-        if count > MAX_RECEIPT_LOGS {
+impl<'a> EthereumReceiptRef<'a> {
+    /// Decode the receipts-trie value and validate every log.
+    pub(crate) fn decode(bytes: &'a [u8]) -> Result<Self, EthereumExecutionError> {
+        let bad = EthereumExecutionError::MalformedReceipt;
+        let (tx_type, body) = match bytes.first() {
+            Some(&first) if (0x01..=0x7f).contains(&first) => (first, &bytes[1..]),
+            Some(&first) if first >= 0xc0 => (0, bytes),
+            _ => return Err(bad),
+        };
+        let fields = parse_rlp_list(body, 4).ok_or(bad)?;
+        if fields.len() != 4 {
             return Err(bad);
         }
+        let success = match rlp_bytes(fields[0]) {
+            Some([]) => false,
+            Some([1]) => true,
+            _ => return Err(bad),
+        };
+        let cumulative_gas_used = canonical_u64(fields[1]).ok_or(bad)?;
+        if rlp_bytes(fields[2]).map(<[u8]>::len) != Some(256) {
+            return Err(bad);
+        }
+        let RlpItem::List { payload: logs, .. } = fields[3] else {
+            return Err(bad);
+        };
+        let mut cursor = 0;
+        let mut log_count = 0;
+        while cursor < logs.len() {
+            decode_log_ref(parse_rlp_item_at(logs, &mut cursor).ok_or(bad)?)?;
+            log_count += 1;
+        }
+        Ok(Self {
+            tx_type,
+            success,
+            cumulative_gas_used,
+            logs,
+            log_count,
+        })
     }
-    let mut logs = memory
-        .buffer(count)
-        .ok_or(EthereumExecutionError::ResourceLimit)?;
-    cursor = 0;
-    while cursor < payload.len() {
-        let item = parse_rlp_item_at(payload, &mut cursor).ok_or(bad)?;
-        logs.push(decode_log_ref(item)?)
-            .ok_or(EthereumExecutionError::ResourceLimit)?;
+
+    pub(crate) const fn log_count(&self) -> usize {
+        self.log_count
     }
-    Ok(EthereumReceiptOwner {
-        tx_type,
-        success,
-        cumulative_gas_used,
-        logs,
-    })
+
+    /// The logs from position `first` on, in emission order.
+    pub(crate) fn logs_from(&self, first: usize) -> impl Iterator<Item = EthereumLogRef<'a>> {
+        let logs = self.logs;
+        let mut cursor = 0;
+        core::iter::from_fn(move || parse_rlp_item_at(logs, &mut cursor))
+            .skip(first)
+            .map_while(|item| decode_log_ref(item).ok())
+    }
 }
 fn decode_log_ref(item: RlpItem<'_>) -> Result<EthereumLogRef<'_>, EthereumExecutionError> {
     let bad = EthereumExecutionError::MalformedReceipt;
@@ -2035,6 +2030,43 @@ mod tests {
             decode_receipt(&encode_receipt(&too_many_topics, &[0; 256])),
             Err(EthereumExecutionError::MalformedReceipt)
         );
+    }
+    #[test]
+    fn receipt_logs_are_walked_in_place_and_all_validated() {
+        let log = |index: u32| EthereumLogV1 {
+            address: [0x11; 20],
+            topics: vec![[0x22; 32]; (index % 5) as usize],
+            data: index.to_be_bytes().to_vec(),
+        };
+        let receipt = EthereumReceiptV1 {
+            tx_type: 2,
+            success: true,
+            cumulative_gas_used: 21_000,
+            logs: (0..4_000).map(log).collect(),
+        };
+        let encoded = encode_receipt(&receipt, &[0; 256]);
+        let borrowed = EthereumReceiptRef::decode(&encoded).expect("any number of logs");
+        assert_eq!(borrowed.log_count(), 4_000);
+        for first in [0, 1, 1_024, 3_999, 4_000, usize::MAX] {
+            let walked: Vec<_> = borrowed
+                .logs_from(first)
+                .map(|log| (log.topics().to_vec(), log.data.to_vec()))
+                .collect();
+            let expected: Vec<_> = receipt
+                .logs
+                .iter()
+                .skip(first)
+                .map(|log| (log.topics.clone(), log.data.clone()))
+                .collect();
+            assert_eq!(walked, expected, "from {first}");
+        }
+        // One malformed log refuses the receipt, wherever it is.
+        for index in [0, 2_000, 3_999] {
+            let mut bad = receipt.clone();
+            bad.logs[index].topics = vec![[0; 32]; MAX_LOG_TOPICS + 1];
+            let encoded = encode_receipt(&bad, &[0; 256]);
+            assert!(EthereumReceiptRef::decode(&encoded).is_err(), "{index}");
+        }
     }
     #[test]
     fn execution_headers_are_read_by_index_and_hash() {

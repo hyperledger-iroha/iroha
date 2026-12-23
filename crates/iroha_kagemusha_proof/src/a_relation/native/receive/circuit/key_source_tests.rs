@@ -2,7 +2,8 @@
 
 use super::*;
 use ff::Field;
-use iroha_plonk::pcs::ipa::PinnedParams;
+use iroha_pasta::Fq;
+use iroha_plonk::{cs::Column, pcs::ipa::PinnedParams};
 
 // Tiny genuine VKs test only the installation witness view. They are never
 // passed to Receive::Plan (which requires the actual installed k16 profile),
@@ -56,14 +57,16 @@ fn omega_vk_values_are_unknown_in_key_source_and_descriptor_substitution_fails()
         second.kagemusha_digest(&binding).unwrap()
     );
     let plan = VerifierPlan::new(binding, params).unwrap();
-    let a = omega_key_source(&plan, &first, false).unwrap();
-    let b = omega_key_source(&plan, &second, false).unwrap();
+    let a = Cells { known: false }.key_source(&first).unwrap();
+    let b = Cells { known: false }.key_source(&second).unwrap();
     assert!(!a.representation.is_known());
     assert!(!b.representation.is_known());
     assert_eq!(a.fixed, b.fixed);
     assert_eq!(a.permutation, b.permutation);
     assert!(a.fixed.iter().chain(&a.permutation).all(|v| !v.is_known()));
-    let actual = omega_key_source(&plan, &first, true).unwrap();
+    let actual = Cells { known: true }
+        .key_source(installed_key(&plan, &first).unwrap())
+        .unwrap();
     assert!(actual.representation.is_known());
     assert!(
         actual
@@ -84,12 +87,9 @@ fn omega_vk_values_are_unknown_in_key_source_and_descriptor_substitution_fails()
         &config,
     )
     .unwrap();
+    assert!(installed_key(&plan, &second).is_ok());
     assert!(matches!(
-        omega_key_source(&plan, &foreign, false),
-        Err(Error::Synthesis)
-    ));
-    assert!(matches!(
-        omega_key_source(&plan, &foreign, true),
+        installed_key(&plan, &foreign),
         Err(Error::Synthesis)
     ));
 }

@@ -26,17 +26,6 @@ fn assert_no_inrou_transaction_paths(parent: &Path, root_name: &str) -> Result<(
     }
     Ok(())
 }
-fn create_inrou_application_bundle_archive_for_linux_test() -> Result<Vec<u8>> {
-    let files = [
-        BundleArchiveFile::new("bin/sh", 0o755, b"#!/bin/sh\nexec /bin/sh \"$@\"\n"),
-        BundleArchiveFile::new(
-            "app/inrou-health.py",
-            0o755,
-            INROU_HEALTH_SERVER_PY.as_bytes(),
-        ),
-    ];
-    Ok(write_gzip_ustar(Vec::new(), &files)?)
-}
 #[derive(Clone, Debug)]
 struct PortableInrouGuestImageSourceFile {
     logical_path: Vec<String>,
@@ -319,18 +308,6 @@ fn create_portable_inrou_operator_preseed_artifact(
         content_cid: encode_content_cid(stored.manifest_cid()),
     };
     Ok((store, artifact))
-}
-fn portable_smoke_required_env_path(name: &str) -> Result<PathBuf> {
-    let value = std::env::var(name)
-        .wrap_err_with(|| format!("missing required environment variable `{name}`"))?;
-    let path = PathBuf::from(value);
-    if !path.is_file() {
-        eyre::bail!(
-            "environment variable `{name}` must point to an existing file, got {}",
-            path.display()
-        );
-    }
-    Ok(path)
 }
 #[derive(Clone)]
 struct RemoteManifestFixture {
@@ -2831,9 +2808,6 @@ fn test_runtime_manager_config(state_dir: PathBuf) -> SoracloudRuntimeManagerCon
     config.inrou.portable_vm_uid = std::num::NonZeroU32::new(70_000);
     config.inrou.portable_vm_gid = std::num::NonZeroU32::new(70_000);
     config.inrou.trusted_guest_artifact = Some(sample_published_inrou_guest_image_artifact(0x41));
-    config.egress.default_allow = false;
-    config.egress.rate_per_minute = std::num::NonZeroU32::new(60);
-    config.egress.max_bytes_per_minute = std::num::NonZeroU64::new(1_048_576);
     config.submission.signer = Some(
         iroha_config::parameters::actual::SoracloudRuntimeMutationSignerBinding {
             handle: "test://soracloud/runtime-primary".to_owned(),
@@ -2961,15 +2935,19 @@ impl RecordingRuntimeMutationSink {
             .count()
     }
     fn submitted_inrou_host_withdrawals(&self) -> usize {
+        self.withdrawn_inrou_host_adverts().len()
+    }
+    /// `advertised_at_ms` named by each submitted withdrawal, in submission order.
+    fn withdrawn_inrou_host_adverts(&self) -> Vec<u64> {
         self.instructions
             .lock()
             .iter()
-            .filter(|instruction| {
+            .filter_map(|instruction| {
                 instruction
                     .as_any()
                     .downcast_ref::<iroha_data_model::isi::soracloud::WithdrawSoracloudInrouHost>()
-                    .is_some()
+                    .map(|withdrawal| withdrawal.advertised_at_ms)
             })
-            .count()
+            .collect()
     }
 }

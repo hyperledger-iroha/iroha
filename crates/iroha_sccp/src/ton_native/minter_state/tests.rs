@@ -181,10 +181,18 @@ fn open(data: Cell, code: SccpTonCodeRefV1) -> Result<TonMinterStateV1, TonNativ
     parse_minter_state(
         SccpNetworkV1::TonMainnet,
         &wire,
-        &root,
+        &entry(root),
         &[9; 32],
         &Memory::detached(),
     )
+}
+
+const fn entry(hash: H256) -> wallet_state::AccountEntry {
+    wallet_state::AccountEntry {
+        hash,
+        as_of_s: 1_900_000_000,
+        last_lt: 77,
+    }
 }
 
 fn root(
@@ -333,7 +341,8 @@ fn minter_storage_binds_the_global_id_in_its_config() {
     let account = account(data.root, locked_code_refs()[0]);
     let hash = *account.hash();
     let wire = proof_boc(account);
-    let open = |network| parse_minter_state(network, &wire, &hash, &[9; 32], &Memory::detached());
+    let open =
+        |network| parse_minter_state(network, &wire, &entry(hash), &[9; 32], &Memory::detached());
     assert_eq!(
         open(SccpNetworkV1::TonTestnet).unwrap().revision,
         init.route_revision
@@ -386,7 +395,7 @@ fn minter_storage_opens_exact_original_account_and_locked_code_references() {
         parse_minter_state(
             SccpNetworkV1::TonMainnet,
             &wire,
-            &[0; 32],
+            &entry([0; 32]),
             &[9; 32],
             &Memory::detached()
         )
@@ -396,7 +405,7 @@ fn minter_storage_opens_exact_original_account_and_locked_code_references() {
         parse_minter_state(
             SccpNetworkV1::TonMainnet,
             &wire,
-            &hash,
+            &entry(hash),
             &[8; 32],
             &Memory::detached()
         )
@@ -488,6 +497,21 @@ fn complete_recovery_dictionary_preserves_original_rows_and_rejects_false_absenc
     assert_eq!(state.recovery[1].operation_id, 2);
     assert_eq!(state.recovery[0].row_boc, first.to_boc().unwrap());
     assert_eq!(state.recovery[1].row_boc, second.to_boc().unwrap());
+    for (row, nonce) in state.recovery.iter().zip([7, 8]) {
+        assert_eq!((row.nonce, row.count), (nonce, 1));
+        assert!(row.covers(nonce));
+        assert!(!row.covers(nonce - 1) && !row.covers(nonce + 1));
+    }
+    let range = TonRecoveryStateV1 {
+        nonce: 512,
+        count: 512,
+        ..state.recovery[0].clone()
+    };
+    assert!(range.covers(512) && range.covers(1_023));
+    assert!(!range.covers(511) && !range.covers(1_024));
+    // An activation names its bucket, not a nonce.
+    let activation = TonRecoveryStateV1 { count: 0, ..range };
+    assert!(!activation.covers(512));
     for (first, count, next) in [
         (first.clone(), 1, 3),
         (first.clone(), 513, 3),

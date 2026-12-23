@@ -5,6 +5,11 @@ summary: Final specification for NSC-37a/b covering ticket schema, Halo2 circuit
 
 # Zero-Knowledge Privacy Tickets for SoraNet / SoraFS
 
+> **Mostly not implemented.** The ticket types with their commitment and signature checks
+> exist (`iroha_data_model::soranet::ticket`), and the streaming runtime keeps nullifiers.
+> The Halo2 circuit, issuance, the Torii routes, the CLI commands and the
+> `soranet_ticket_*` metrics do not exist.
+
 ## Goals & Scope
 - Finalise the Norito schema and cryptographic commitments for privacy tickets used by SoraNet and SoraFS streaming requests (NSC-37a).
 - Implement Halo2 proof generation/verification in `iroha_zkp_halo2` and thread validation through Torii/Streaming handles (NSC-37b).
@@ -102,11 +107,3 @@ summary: Final specification for NSC-37a/b covering ticket schema, Halo2 circuit
   1. Deploy to Sora Taira (feature-flagged), monitor metrics.
   2. Run chaos/latency tests; ensure no regressions.
   3. Promote verifying keys & governance config to Nexus; enable by default.
-
-## Implementation Checklist
-- [x] Finalise Norito schema + commitments with golden vectors (NSC-37a).
-- [x] Implement Halo2 circuits/proving/verification and host integration (NSC-37b).
-- [x] Update Torii/SDK tooling, metrics, and transparency pipeline.
-- [x] Document rollout and testing procedures.
-
-Delivering the above ensures privacy tickets can be issued and validated securely across SoraNet/SoraFS before Sora Nexus is exposed to public traffic.

@@ -22,10 +22,12 @@ import {
   KAIGI_EMPTY_ROSTER_ROOT_HEX_V1,
   sampleKaigiBlindingV1,
 } from "./kaigiScalarV1.js";
+import { kaigiStaleStateV1 } from "./kaigiStaleStateV1.js";
 
 export {
   CRYPTO_ALGORITHMS,
   KAIGI_EMPTY_ROSTER_ROOT_HEX_V1,
+  kaigiStaleStateV1,
   normalizeCryptoAlgorithm,
 };
 
@@ -442,6 +444,10 @@ export function buildKaigiUsageProofV1(options) {
   const blinding = options?.blinding;
   if (blinding instanceof Uint8Array) Reflect.apply(clearKaigiBlindingV1, blinding, [0]);
   return unsupported("buildKaigiUsageProofV1");
+}
+
+export function verifyKaigiProofV1() {
+  return unsupported("verifyKaigiProofV1");
 }
 
 export function deriveConfidentialKeyset() {

@@ -392,14 +392,16 @@ fn assert_captured_payload_service_name(
     body
 }
 fn fixture_container() -> SoraContainerManifestV1 {
-    load_json(&workspace_fixture(DEFAULT_CONTAINER_MANIFEST)).expect("container fixture")
+    scaffold_container_manifest().expect("container fixture")
 }
 fn fixture_service() -> SoraServiceManifestV1 {
-    load_json(&workspace_fixture(DEFAULT_SERVICE_MANIFEST)).expect("service fixture")
+    scaffold_service_manifest().expect("service fixture")
 }
 fn fixture_agent_apartment() -> AgentApartmentManifestV1 {
-    load_json(&workspace_fixture(DEFAULT_AGENT_APARTMENT_MANIFEST))
-        .expect("agent apartment fixture")
+    json::from_str(include_str!(
+        "../../../../../fixtures/soracloud/agent_apartment_manifest_v1.json"
+    ))
+    .expect("agent apartment fixture")
 }
 fn agent_apartment_status_fixture(
     apartment_name: &str,
@@ -1525,27 +1527,63 @@ fn uploaded_model_register_validation_error(
         .expect_err("uploaded-model register request must be rejected")
         .to_string()
 }
-#[test]
-fn decode_soracloud_tx_instructions_accepts_framed_payloads() {
-    use iroha::data_model::{
-        domain::Domain,
-        isi::{Register, framed_instruction_payload},
-    };
-    let instruction = InstructionBox::from(Register::domain(Domain::new(
-        iroha_model_base::domain::DomainId::try_new("wonderland", "universal").expect("domain id"),
-    )));
-    let (wire_id, framed) =
-        framed_instruction_payload(&instruction).expect("frame registered Soracloud instruction");
-    let key_pair = soracloud_fixture_key_pair(0x31);
-    let response = SoracloudMutationDraftResponse {
+/// Frame one instruction as Torii returns it in a mutation draft.
+fn draft_with_instruction(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    key_pair: &KeyPair,
+) -> SoracloudMutationDraftResponse {
+    let (wire_id, framed) = iroha::data_model::isi::framed_instruction_payload(instruction)
+        .expect("frame one registered instruction");
+    SoracloudMutationDraftResponse {
         ok: true,
-        authority: AccountId::new(key_pair.public_key().clone()),
+        authority: authority.clone(),
         signed_by: key_pair.public_key().clone(),
         tx_instructions: vec![SoracloudTxInstruction {
             wire_id: wire_id.to_owned(),
             payload_hex: hex::encode(framed),
         }],
-    };
+    }
+}
+/// A small Soracloud instruction for tests that do not inspect the draft.
+fn mock_soracloud_instruction(key_pair: &KeyPair) -> InstructionBox {
+    iroha::data_model::isi::soracloud::RestartSoracloudAgentApartment {
+        apartment_name: "test_apartment".parse().expect("apartment name"),
+        reason: "test".to_owned(),
+        provenance: signed_manifest_provenance(key_pair, b"test").expect("sign test payload"),
+    }
+    .into()
+}
+#[test]
+fn decode_soracloud_tx_instructions_rejects_instructions_of_other_modules() {
+    use iroha::data_model::{domain::Domain, isi::Register};
+    let key_pair = soracloud_fixture_key_pair(0x30);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let foreign = InstructionBox::from(Register::domain(Domain::new(
+        iroha_model_base::domain::DomainId::try_new("wonderland", "universal").expect("domain id"),
+    )));
+    let mut draft = draft_with_instruction(&foreign, &authority, &key_pair);
+    let error = decode_soracloud_tx_instructions(&draft).expect_err("foreign instruction");
+    assert!(
+        error.to_string().contains("not a Soracloud instruction"),
+        "{error}"
+    );
+    // One valid instruction does not cover another.
+    let valid = mock_soracloud_instruction(&key_pair);
+    draft.tx_instructions.splice(
+        0..0,
+        draft_with_instruction(&valid, &authority, &key_pair).tx_instructions,
+    );
+    let _ = decode_soracloud_tx_instructions(&draft).expect_err("mixed draft");
+}
+#[test]
+fn decode_soracloud_tx_instructions_accepts_framed_payloads() {
+    use iroha::data_model::isi::framed_instruction_payload;
+    let key_pair = soracloud_fixture_key_pair(0x31);
+    let instruction = mock_soracloud_instruction(&key_pair);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let response = draft_with_instruction(&instruction, &authority, &key_pair);
+    let wire_id = response.tx_instructions[0].wire_id.as_str();
     let decoded = decode_soracloud_tx_instructions(&response).expect("decode framed instructions");
     let decoded_instruction = decoded.first().expect("single instruction");
     assert_eq!(decoded.len(), 1);
@@ -2585,8 +2623,8 @@ fn prepare_http_service_bundle(dir: &Path, label: &str) -> PathBuf {
     .expect("pack direct HTTP service bundle");
     SyncManifestsArgs {
         app_manifest: None,
-        container: dir.join("container_manifest.json"),
-        service: dir.join("service_manifest.json"),
+        container: Some(dir.join("container_manifest.json")),
+        service: Some(dir.join("service_manifest.json")),
         bundle_file: Some(bundle_file.clone()),
     }
     .run()
@@ -2612,6 +2650,7 @@ impl MockHttpResponse {
 struct CapturedHttpRequest {
     method: String,
     path: String,
+    api_token: Option<String>,
     body: Vec<u8>,
 }
 #[derive(Clone, Debug)]
@@ -2666,7 +2705,10 @@ impl MockHttpServer {
                             && mutation_route.as_deref() == Some(path.as_str())
                         {
                             mutation_requested = true;
-                            if path == "/v1/soracloud/apps/deploy" {
+                            if matches!(
+                                path.as_str(),
+                                "/v1/soracloud/apps/deploy" | "/v1/soracloud/apps/upgrade"
+                            ) {
                                 mock_commit_app_status(&mut routes, &request.body);
                             }
                         }

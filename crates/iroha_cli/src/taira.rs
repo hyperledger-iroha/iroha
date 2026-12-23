@@ -2250,12 +2250,43 @@ fn prepared_inrou_report(
             Map::new(),
         )
     };
+    bind_prepared_inrou_report(
+        &mut report,
+        args.probe_scope,
+        envelope,
+        envelope_bytes,
+        stage,
+        PreparedInrouOutcome {
+            label: outcome,
+            applied_block_height,
+            evidence,
+        },
+    )?;
+    Ok(report)
+}
+
+/// What recovery found out about one prepared operation.
+struct PreparedInrouOutcome<'a> {
+    label: &'a str,
+    applied_block_height: Option<u64>,
+    evidence: Option<String>,
+}
+
+/// Bind a report to the exact prepared operation that it describes.
+fn bind_prepared_inrou_report(
+    report: &mut Value,
+    probe_scope: InrouProbeScope,
+    envelope: &PreparedInrouEnvelopeV1,
+    envelope_bytes: &[u8],
+    stage: &crate::soracloud::TairaInrouStageIdentity,
+    outcome: PreparedInrouOutcome<'_>,
+) -> Result<()> {
     let object = report
         .as_object_mut()
         .ok_or_else(|| eyre!("prepared Inrou report root is not an object"))?;
     object.insert(
         "probe_scope".to_owned(),
-        Value::String(args.probe_scope.label().to_owned()),
+        Value::String(probe_scope.label().to_owned()),
     );
     object.insert(
         "command".to_owned(),
@@ -2305,15 +2336,17 @@ fn prepared_inrou_report(
     );
     object.insert(
         "recovery_outcome".to_owned(),
-        Value::String(outcome.to_owned()),
+        Value::String(outcome.label.to_owned()),
     );
     object.insert(
         "applied_block_height".to_owned(),
-        applied_block_height.map_or(Value::Null, Value::from),
+        outcome
+            .applied_block_height
+            .map_or(Value::Null, Value::from),
     );
     object.insert(
         "evidence".to_owned(),
-        evidence.map_or(Value::Null, Value::String),
+        outcome.evidence.map_or(Value::Null, Value::String),
     );
     object.insert(
         "execution_expires_at_unix_ms".to_owned(),
@@ -2331,7 +2364,7 @@ fn prepared_inrou_report(
         "mutation_mode".to_owned(),
         Value::String(stage.stage_mode.clone()),
     );
-    Ok(report)
+    Ok(())
 }
 
 fn prove_inrou_predecessor_applied(
@@ -3231,10 +3264,11 @@ fn exact_inrou_local_placement(
         .and_then(Value::as_object)
         .and_then(|runtime| runtime.get("snapshot"))
         .ok_or_else(|| "runtime manager is missing its exact local snapshot".to_owned())?;
-    let snapshot = json::from_value::<iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot>(
-        snapshot_value.clone(),
-    )
-    .map_err(|error| format!("runtime manager snapshot is not exact V1 JSON: {error}"))?;
+    let snapshot =
+        json::from_value::<iroha_torii_shared::soracloud_status::SoracloudRuntimeStatus>(
+            snapshot_value.clone(),
+        )
+        .map_err(|error| format!("runtime manager snapshot is not exact V1 JSON: {error}"))?;
     if snapshot.schema_version
         != iroha_core::soracloud_runtime::SORACLOUD_RUNTIME_SNAPSHOT_VERSION_V1
     {
@@ -3266,12 +3300,10 @@ fn exact_inrou_local_placement(
     let inrou = plan.inrou.as_ref().ok_or_else(|| {
         "runtime manager is missing the exact x86_64 Inrou canary plan".to_owned()
     })?;
-    if plan.service_name != deployment.service_name
-        || plan.service_version != deployment.service_version
-        || plan.runtime != iroha::data_model::soracloud::SoraContainerRuntimeV1::Inrou
+    if plan.runtime != iroha::data_model::soracloud::SoraContainerRuntimeV1::Inrou
         || plan.execution_plane
             != iroha::data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService
-        || plan.role != iroha_core::soracloud_runtime::SoracloudRuntimeRevisionRole::Active
+        || !plan.active
         || plan.traffic_percent != 100
         || plan.bundle_hash != deployment.bundle_hash
         || plan.bundle_path != "/app/server.py"
@@ -3294,14 +3326,13 @@ fn exact_inrou_local_placement(
         );
     }
     let replica = &plan.local_replicas[0];
-    if plan.local_replica_slots.as_slice() != [replica.replica_slot]
-        || !(1..=4).contains(&replica.replica_slot)
+    if !(1..=4).contains(&replica.replica_slot)
         || !replica.host_availability.is_available()
         || replica.health_status != iroha::data_model::soracloud::SoraServiceHealthStatusV1::Healthy
         || replica.peer_id != local_peer_id
-        || replica.pid.is_none_or(|pid| pid == 0)
-        || replica.listen_base_url.is_none()
-        || replica.last_error.is_some()
+        || !replica.running
+        || !replica.listening
+        || replica.failed
     {
         return Err(
             "runtime manager local replica is not the exact healthy placement for this host"
@@ -3382,21 +3413,31 @@ fn validate_exact_inrou_canary_status(
         .and_then(Value::as_u64)
         .ok_or_else(|| "Soracloud status is missing exact active_capability_adverts".to_owned())?;
     let hosted_replicas = topology
-        .get("hosted_replica_count")
+        .get("healthy_replica_count")
         .and_then(Value::as_u64)
-        .ok_or_else(|| "Soracloud status is missing exact hosted_replica_count".to_owned())?;
+        .ok_or_else(|| "Soracloud status is missing exact healthy_replica_count".to_owned())?;
     let placed_hosts = topology
         .get("placed_host_count")
         .and_then(Value::as_u64)
         .ok_or_else(|| "Soracloud status is missing exact placed_host_count".to_owned())?;
-    let unavailable_replicas = topology
-        .get("unavailable_replica_count")
+    let desired_replicas = topology
+        .get("desired_replica_count")
         .and_then(Value::as_u64)
-        .ok_or_else(|| "Soracloud status is missing exact unavailable_replica_count".to_owned())?;
-    if active_adverts != 4 || placed_hosts != 4 || hosted_replicas != 4 || unavailable_replicas != 0
+        .ok_or_else(|| "Soracloud status is missing exact desired_replica_count".to_owned())?;
+    let assigned_replicas = topology
+        .get("assigned_replica_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "Soracloud status is missing exact assigned_replica_count".to_owned())?;
+    if [
+        active_adverts,
+        placed_hosts,
+        desired_replicas,
+        assigned_replicas,
+        hosted_replicas,
+    ] != [4; 5]
     {
         return Err(format!(
-            "requires exactly four available Inrou hosts and placements (adverts={active_adverts}, placed_hosts={placed_hosts}, replicas={hosted_replicas}, unavailable_replicas={unavailable_replicas})"
+            "requires exactly four available Inrou hosts and healthy replicas (adverts={active_adverts}, placed_hosts={placed_hosts}, desired={desired_replicas}, assigned={assigned_replicas}, healthy={hosted_replicas})"
         ));
     }
     let services = root
@@ -3988,19 +4029,19 @@ fn probe_inrou_service(
             }
             Err(error) => last_status_error = format!("{error:#}"),
         }
-        let mut health_url = health_base.clone();
-        health_url
-            .query_pairs_mut()
-            .append_pair("taira_inrou_probe", &nonce.to_string());
+        // Torii keeps one client on one replica, whatever the path or query. A distinct
+        // declared affinity per observation reaches every slot from this one client.
+        let affinity = format!("taira-inrou-probe-{nonce}");
         nonce = nonce.saturating_add(1);
         let Ok(request_budget) = inrou_request_budget(deadline) else {
             break;
         };
         let route_response = http
-            .get(health_url)
+            .get(health_base.clone())
             .timeout(request_budget)
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::HOST, deployment.route_host.as_str())
+            .header(iroha_torii_shared::SORACLOUD_AFFINITY_HEADER, affinity)
             .send();
         match route_response {
             Ok(response) => {
@@ -4206,6 +4247,26 @@ fn verify_inrou_check_until(
         .as_millis();
     let observed_at_unix_ms = u64::try_from(observed_at_unix_ms)
         .wrap_err("Inrou evidence timestamp exceeds the V1 u64 range")?;
+    Ok(inrou_check_report(
+        public_root,
+        stage,
+        observation,
+        observed_at_unix_ms,
+        probe_scope,
+    ))
+}
+
+/// Report one observation of the canary.
+///
+/// `scripts/taira_devnet.py` accepts exactly these fields. Both sides are checked against
+/// `fixtures/soracloud/taira_inrou_operator_reports_v1.json`.
+fn inrou_check_report(
+    public_root: &str,
+    stage: &crate::soracloud::TairaInrouStageIdentity,
+    observation: InrouProbeObservation,
+    observed_at_unix_ms: u64,
+    probe_scope: InrouProbeScope,
+) -> Value {
     let mut extra = Map::new();
     extra.insert(
         "probe_scope".to_owned(),
@@ -4306,7 +4367,7 @@ fn verify_inrou_check_until(
         "replica_identities".to_owned(),
         observation.replica_identities,
     );
-    Ok(report_value(
+    report_value(
         "taira_inrou_check",
         if observation.failures.is_empty() {
             "ok"
@@ -4318,7 +4379,7 @@ fn verify_inrou_check_until(
         Vec::new(),
         observation.failures,
         extra,
-    ))
+    )
 }
 fn validate_inrou_canary_timeout(timeout_secs: u64) -> Result<()> {
     if timeout_secs == 0 {
@@ -6913,7 +6974,6 @@ fn validate_soracloud_service_health(value: &Value) -> Result<&str, String> {
         "message",
         "observed_height",
         "observed_block_hash",
-        "state_dir",
         "service_revisions",
         "healthy_service_revisions",
         "hydrating_service_revisions",
@@ -6969,7 +7029,6 @@ fn validate_soracloud_service_health(value: &Value) -> Result<&str, String> {
         soracloud_status_u64(object, field, context)?;
     }
     validate_soracloud_nullable_bare_hash(object, "observed_block_hash", context)?;
-    soracloud_status_string(object, "state_dir", context)?;
     Ok(status)
 }
 fn validate_soracloud_routing(value: &Value) -> Result<(), String> {
@@ -7028,8 +7087,9 @@ fn validate_soracloud_topology(value: &Value) -> Result<(), String> {
     const FIELDS: &[&str] = &[
         "active_capability_adverts",
         "placed_host_count",
-        "hosted_replica_count",
-        "unavailable_replica_count",
+        "desired_replica_count",
+        "assigned_replica_count",
+        "healthy_replica_count",
     ];
     let context = "/v1/soracloud/status.hosted_http_topology";
     let object = exact_soracloud_status_object(value, context, FIELDS)?;
@@ -7041,7 +7101,6 @@ fn validate_soracloud_topology(value: &Value) -> Result<(), String> {
 fn validate_soracloud_runtime_pressure(value: &Value) -> Result<(), String> {
     const FULL_FIELDS: &[&str] = &[
         "enabled",
-        "state_dir",
         "observed_height",
         "service_revisions",
         "apartments",
@@ -7063,8 +7122,7 @@ fn validate_soracloud_runtime_pressure(value: &Value) -> Result<(), String> {
         return Ok(());
     }
     let object = exact_soracloud_status_object(value, context, FULL_FIELDS)?;
-    soracloud_status_string(object, "state_dir", context)?;
-    for field in &FULL_FIELDS[2..] {
+    for field in &FULL_FIELDS[1..] {
         soracloud_status_u64(object, field, context)?;
     }
     if soracloud_status_u64(object, "max_load_factor_bps", context)? > 10_000 {
@@ -7114,28 +7172,19 @@ fn validate_soracloud_failed_admissions(value: &Value) -> Result<(), String> {
     Ok(())
 }
 fn validate_soracloud_runtime_snapshot(value: &Value) -> Result<(), String> {
-    const FIELDS: &[&str] = &[
-        "schema_version",
-        "observed_height",
-        "observed_block_hash",
-        "local_peer_id",
-        "services",
-        "apartments",
-    ];
     let context = "/v1/soracloud/status.runtime_manager.snapshot";
-    let object = exact_soracloud_status_object(value, context, FIELDS)?;
-    if soracloud_status_u64(object, "schema_version", context)? != 1 {
+    let snapshot =
+        json::from_value::<iroha_torii_shared::soracloud_status::SoracloudRuntimeStatus>(
+            value.clone(),
+        )
+        .map_err(|error| format!("{context} is not exact V1 JSON: {error}"))?;
+    if snapshot.schema_version != 1 {
         return Err(format!("{context}.schema_version must equal 1"));
     }
-    soracloud_status_u64(object, "observed_height", context)?;
-    validate_soracloud_nullable_bare_hash(object, "observed_block_hash", context)?;
-    validate_soracloud_nullable_string(object, "local_peer_id", context)?;
-    for field in ["services", "apartments"] {
-        if !soracloud_status_field(object, field, context)?.is_object() {
-            return Err(format!("{context}.{field} must be an object"));
-        }
-    }
-    Ok(())
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{context} must be an object"))?;
+    validate_soracloud_nullable_bare_hash(object, "observed_block_hash", context)
 }
 fn validate_soracloud_runtime_manager(value: &Value) -> Result<bool, String> {
     let context = "/v1/soracloud/status.runtime_manager";
@@ -7150,9 +7199,7 @@ fn validate_soracloud_runtime_manager(value: &Value) -> Result<bool, String> {
         exact_soracloud_status_object(value, context, &["available"])?;
         return Ok(false);
     }
-    let object =
-        exact_soracloud_status_object(value, context, &["available", "state_dir", "snapshot"])?;
-    soracloud_status_string(object, "state_dir", context)?;
+    let object = exact_soracloud_status_object(value, context, &["available", "snapshot"])?;
     validate_soracloud_runtime_snapshot(soracloud_status_field(object, "snapshot", context)?)?;
     Ok(true)
 }
@@ -7656,22 +7703,12 @@ fn validate_soracloud_service(value: &Value, index: usize) -> Result<(), String>
         "latest_revision",
         "active_rollout",
         "last_rollout",
+        "inrou_requirements",
+        "inrou_readiness",
+        "inrou_placement",
     ];
     let context = format!("/v1/soracloud/status.control_plane.services[{index}]");
-    let mut fields = FIELDS.to_vec();
-    if value
-        .pointer("/latest_revision/runtime/runtime")
-        .and_then(Value::as_str)
-        == Some("Inrou")
-    {
-        fields.push("inrou_readiness");
-        for field in ["inrou_placement", "inrou_requirements"] {
-            if value.get(field).is_some() {
-                fields.push(field);
-            }
-        }
-    }
-    let object = exact_soracloud_status_object(value, &context, &fields)?;
+    let object = exact_soracloud_status_object(value, &context, FIELDS)?;
     soracloud_status_string(object, "service_name", &context)?;
     soracloud_status_string(object, "current_version", &context)?;
     for field in [
@@ -7715,6 +7752,7 @@ fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
         "audit_event_count",
         "active_inrou_hosts",
         "services",
+        "service_errors",
         "recent_audit_events",
     ];
     let context = "/v1/soracloud/status.control_plane";
@@ -7746,6 +7784,10 @@ fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
     for (index, service) in services.iter().enumerate() {
         validate_soracloud_service(service, index)?;
     }
+    json::from_value::<Vec<iroha_torii_shared::soracloud_status::ControlPlaneServiceError>>(
+        soracloud_status_field(object, "service_errors", context)?.clone(),
+    )
+    .map_err(|error| format!("{context}.service_errors is invalid: {error}"))?;
     let audit_events = soracloud_status_field(object, "recent_audit_events", context)?
         .as_array()
         .ok_or_else(|| format!("{context}.recent_audit_events must be an array"))?;
@@ -7836,12 +7878,12 @@ fn validate_soracloud_status(status: Option<&Value>) -> Result<(), String> {
         ));
     }
     let hosted_replicas = topology
-        .get("hosted_replica_count")
+        .get("healthy_replica_count")
         .and_then(Value::as_u64)
-        .ok_or_else(|| "/v1/soracloud/status is missing `hosted_replica_count`".to_owned())?;
+        .ok_or_else(|| "/v1/soracloud/status is missing `healthy_replica_count`".to_owned())?;
     if hosted_replicas < 4 {
         return Err(format!(
-            "/v1/soracloud/status reports {hosted_replicas} hosted Inrou replica placement(s); expected at least 4"
+            "/v1/soracloud/status reports {hosted_replicas} healthy Inrou replica(s); expected at least 4"
         ));
     }
     let services = status
@@ -9870,67 +9912,143 @@ mod tests {
         }
     }
 
+    fn prepared_inrou_envelope_fixture(operation: InrouCanaryOperation) -> PreparedInrouEnvelopeV1 {
+        let canary = final_canary_envelope_fixture();
+        let PreparedTransactionOperationV1::FinalCanary(final_operation) = &canary.operation else {
+            panic!("final-canary fixture");
+        };
+        let binding = crate::soracloud::TairaMutationBindingV1 {
+            authorization_sha256: canary.binding.authorization_sha256.clone(),
+            authorization_nonce: canary.binding.authorization_nonce.clone(),
+            kind: operation.mutation_kind().to_owned(),
+            phase: canary.binding.phase.clone(),
+            idempotency_key: canary.binding.idempotency_key.clone(),
+            execution_expires_at_unix_ms: canary.binding.execution_expires_at_unix_ms,
+        };
+        let transaction = PreparedInrouTransactionV1 {
+            schema: PREPARED_INROU_OPERATION_SCHEMA_V1.to_owned(),
+            binding: binding.clone(),
+            operation: operation.label().to_owned(),
+            transaction_hash_hex: final_operation.transaction_hash_hex.clone(),
+            signed_transaction_wire_hex: final_operation.signed_transaction_wire_hex.clone(),
+            signed_transaction_wire_sha256: final_operation.signed_transaction_wire_sha256.clone(),
+            fee_payment: final_operation.fee_payment.clone(),
+            fee_quote: final_operation.fee_quote.clone(),
+        };
+        let tagged = match operation {
+            InrouCanaryOperation::BundlePin => {
+                PreparedInrouOperationV1::InrouBundlePin(transaction)
+            }
+            InrouCanaryOperation::GuestPin => PreparedInrouOperationV1::InrouGuestPin(transaction),
+            InrouCanaryOperation::DiscoveryPin => {
+                PreparedInrouOperationV1::InrouDiscoveryPin(transaction)
+            }
+            InrouCanaryOperation::ServiceMutation => {
+                PreparedInrouOperationV1::InrouCanary(transaction)
+            }
+        };
+        PreparedInrouEnvelopeV1 {
+            schema: PREPARED_ENVELOPE_SCHEMA_V1.to_owned(),
+            probe_scope: "candidate".to_owned(),
+            binding,
+            public_root: canary.public_root.clone(),
+            chain_id: canary.chain_id.clone(),
+            network_id: canary.network_id.clone(),
+            authority: canary.authority.clone(),
+            stage: (&inrou_canary_stage_identity("deploy", "v1")).into(),
+            operation: tagged,
+        }
+    }
+
+    /// The field names of the reports that `scripts/taira_devnet.py` reads from this command.
+    #[test]
+    fn operator_report_fields_match_the_shared_contract() {
+        fn fields(value: &Value) -> Value {
+            let object = value.as_object().expect("report object");
+            Value::Array(object.keys().cloned().map(Value::String).collect())
+        }
+        let _chain = ChainDiscriminantGuard::enter(DEFAULT_CHAIN_DISCRIMINANT);
+        let root = "http://127.0.0.1:29080";
+        let stage = inrou_canary_stage_identity("deploy", "v1");
+        let envelope = prepared_inrou_envelope_fixture(InrouCanaryOperation::ServiceMutation);
+        let check_report = || {
+            inrou_check_report(
+                root,
+                &stage,
+                InrouProbeObservation {
+                    health_path: "/api/health".to_owned(),
+                    active_host_adverts: 4,
+                    hosted_replica_count: 4,
+                    checks: Vec::new(),
+                    failures: Vec::new(),
+                    replica_identities: Value::Array(Vec::new()),
+                    local_placement: None,
+                },
+                1,
+                InrouProbeScope::Public,
+            )
+        };
+        let bound = |mut report: Value| {
+            bind_prepared_inrou_report(
+                &mut report,
+                InrouProbeScope::Public,
+                &envelope,
+                b"{}\n",
+                &stage,
+                PreparedInrouOutcome {
+                    label: "Applied",
+                    applied_block_height: Some(1),
+                    evidence: None,
+                },
+            )
+            .expect("bind report");
+            report
+        };
+        let pin_report = report_value(
+            "taira_inrou_canary",
+            "ok",
+            root,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Map::new(),
+        );
+        let encoded = json::to_value(&envelope).expect("encode envelope");
+        let mut actual = Map::new();
+        for (name, report) in [
+            ("prepared_envelope", &encoded),
+            ("prepared_stage", &encoded["stage"]),
+            ("prepared_transaction", &encoded["operation"]["envelope"]),
+            ("check_report", &check_report()),
+            ("pin_report", &bound(pin_report)),
+            ("applied_service_report", &bound(check_report())),
+        ] {
+            actual.insert(name.to_owned(), fields(report));
+        }
+        let contract: Value = json::from_str(include_str!(
+            "../../../fixtures/soracloud/taira_inrou_operator_reports_v1.json"
+        ))
+        .expect("parse the shared contract");
+        assert_eq!(
+            Value::Object(actual),
+            contract,
+            "change fixtures/soracloud/taira_inrou_operator_reports_v1.json together with the CLI"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn typed_inrou_envelopes_reach_fd_and_exact_predecessor_consumers() {
         use std::{io::Seek as _, os::fd::AsRawFd as _};
 
         let _chain = ChainDiscriminantGuard::enter(DEFAULT_CHAIN_DISCRIMINANT);
-        let canary = final_canary_envelope_fixture();
-        let PreparedTransactionOperationV1::FinalCanary(final_operation) = &canary.operation else {
-            panic!("final-canary fixture");
-        };
         for operation in [
             InrouCanaryOperation::BundlePin,
             InrouCanaryOperation::GuestPin,
             InrouCanaryOperation::DiscoveryPin,
             InrouCanaryOperation::ServiceMutation,
         ] {
-            let binding = crate::soracloud::TairaMutationBindingV1 {
-                authorization_sha256: canary.binding.authorization_sha256.clone(),
-                authorization_nonce: canary.binding.authorization_nonce.clone(),
-                kind: operation.mutation_kind().to_owned(),
-                phase: canary.binding.phase.clone(),
-                idempotency_key: canary.binding.idempotency_key.clone(),
-                execution_expires_at_unix_ms: canary.binding.execution_expires_at_unix_ms,
-            };
-            let transaction = PreparedInrouTransactionV1 {
-                schema: PREPARED_INROU_OPERATION_SCHEMA_V1.to_owned(),
-                binding: binding.clone(),
-                operation: operation.label().to_owned(),
-                transaction_hash_hex: final_operation.transaction_hash_hex.clone(),
-                signed_transaction_wire_hex: final_operation.signed_transaction_wire_hex.clone(),
-                signed_transaction_wire_sha256: final_operation
-                    .signed_transaction_wire_sha256
-                    .clone(),
-                fee_payment: final_operation.fee_payment.clone(),
-                fee_quote: final_operation.fee_quote.clone(),
-            };
-            let tagged = match operation {
-                InrouCanaryOperation::BundlePin => {
-                    PreparedInrouOperationV1::InrouBundlePin(transaction)
-                }
-                InrouCanaryOperation::GuestPin => {
-                    PreparedInrouOperationV1::InrouGuestPin(transaction)
-                }
-                InrouCanaryOperation::DiscoveryPin => {
-                    PreparedInrouOperationV1::InrouDiscoveryPin(transaction)
-                }
-                InrouCanaryOperation::ServiceMutation => {
-                    PreparedInrouOperationV1::InrouCanary(transaction)
-                }
-            };
-            let envelope = PreparedInrouEnvelopeV1 {
-                schema: PREPARED_ENVELOPE_SCHEMA_V1.to_owned(),
-                probe_scope: "candidate".to_owned(),
-                binding,
-                public_root: canary.public_root.clone(),
-                chain_id: canary.chain_id.clone(),
-                network_id: canary.network_id.clone(),
-                authority: canary.authority.clone(),
-                stage: (&inrou_canary_stage_identity("deploy", "v1")).into(),
-                operation: tagged,
-            };
+            let envelope = prepared_inrou_envelope_fixture(operation);
             let produced = canonical_prepared_inrou_envelope_bytes(&envelope)
                 .expect("actual typed Inrou producer");
             let mut canonical = json::to_json(&json::to_value(&envelope).unwrap())
@@ -11215,84 +11333,66 @@ mod tests {
             SoraContainerRuntimeV1, SoraInrouGuestIsaV1, SoraInrouReplicaHostAvailabilityV1,
             SoraServiceExecutionPlaneV1, SoraServiceHealthStatusV1,
         };
-        use iroha_core::soracloud_runtime::{
-            SoracloudRuntimeInrouPlan, SoracloudRuntimeReplicaPlan, SoracloudRuntimeRevisionRole,
-            SoracloudRuntimeServicePlan, SoracloudRuntimeSnapshot,
+        use iroha_torii_shared::soracloud_status::{
+            SoracloudGuestStatus, SoracloudHostingState, SoracloudLocalReplicaStatus,
+            SoracloudRevisionStatus, SoracloudRuntimeStatus,
         };
         let validator_key_pair = fixture_key_pair(0x91);
         let peer_id = validator_key_pair.public_key().to_string();
         let validator_account_id =
             AccountId::new(validator_key_pair.public_key().clone()).to_string();
-        let plan = SoracloudRuntimeServicePlan {
-            service_name: "taira_inrou_canary".to_owned(),
-            service_version: version.to_owned(),
-            role: SoracloudRuntimeRevisionRole::Active,
+        let revision = SoracloudRevisionStatus {
+            active: true,
             traffic_percent: 100,
             runtime: SoraContainerRuntimeV1::Inrou,
             execution_plane: SoraServiceExecutionPlaneV1::HttpService,
             bundle_hash: Hash::new(b"taira-test-bundle").to_string(),
             bundle_path: "/app/server.py".to_owned(),
             entrypoint: "/app/server.py".to_owned(),
-            inrou: Some(SoracloudRuntimeInrouPlan {
+            inrou: Some(SoracloudGuestStatus {
                 selected_guest_isa: SoraInrouGuestIsaV1::X8664,
                 kernel_image_path: "/inrou/x86_64/vmlinux".to_owned(),
                 rootfs_image_path: "/inrou/x86_64/rootfs.ext4".to_owned(),
                 initrd_image_path: Some("/inrou/x86_64/initrd.img".to_owned()),
                 root_volume_name: "root_disk".to_owned(),
             }),
-            bundle_cache_path: "/runtime/cache/taira-inrou".to_owned(),
             bundle_available_locally: true,
             process_generation: Some(process_generation),
             desired_replica_count: 4,
-            local_replica_slots: vec![2],
-            local_replicas: vec![SoracloudRuntimeReplicaPlan {
-                replica_slot: 2,
-                lease_started_height: 1,
-                placement_incarnation: Hash::new(b"taira-test-placement").to_string(),
-                host_availability: SoraInrouReplicaHostAvailabilityV1::Available,
-                validator_account_id,
-                peer_id: peer_id.clone(),
-                materialization_dir: "/runtime/taira-inrou/replica-0002".to_owned(),
-                health_status: SoraServiceHealthStatusV1::Healthy,
-                listen_base_url: Some("http://127.0.0.1:18082".to_owned()),
-                pid: Some(1234),
-                last_error: None,
-            }],
             health_status: SoraServiceHealthStatusV1::Healthy,
             load_factor_bps: 0,
             authoritative_pending_mailbox_messages: 0,
             rollout_handle: None,
             config_generation: 0,
             secret_generation: 0,
-            quota_class: None,
-            service_lease_status: None,
-            lease_expires_height: None,
-            remaining_runtime_balance: None,
-            config_entry_count: 2,
-            secret_entry_count: 0,
-            config_exports: Vec::new(),
-            supports_host_read_config: false,
-            supports_host_read_secret_envelope: false,
-            materialization_dir: "/runtime/taira-inrou".to_owned(),
-            config_materialization_dir: "/runtime/taira-inrou/config".to_owned(),
-            effective_env: BTreeMap::new(),
-            effective_env_materialization_path: "/runtime/taira-inrou/env.json".to_owned(),
-            config_exports_materialization_dir: "/runtime/taira-inrou/exports".to_owned(),
-            secret_envelopes_materialization_dir: "/runtime/taira-inrou/secrets".to_owned(),
-            lease_volumes: Vec::new(),
-            mailboxes: Vec::new(),
-            artifacts: Vec::new(),
+            missing_artifact_count: 0,
+            local_replicas: vec![SoracloudLocalReplicaStatus {
+                replica_slot: 2,
+                lease_started_height: 1,
+                placement_incarnation: Hash::new(b"taira-test-placement").to_string(),
+                host_availability: SoraInrouReplicaHostAvailabilityV1::Available,
+                validator_account_id,
+                peer_id: peer_id.clone(),
+                health_status: SoraServiceHealthStatusV1::Healthy,
+                running: true,
+                listening: true,
+                failed: false,
+            }],
         };
-        json::to_value(&SoracloudRuntimeSnapshot {
+        json::to_value(&SoracloudRuntimeStatus {
             schema_version: 1,
             observed_height: 1,
             observed_block_hash: Some(observed_block_hash.to_owned()),
             local_peer_id: Some(peer_id),
             services: BTreeMap::from([(
                 "taira_inrou_canary".to_owned(),
-                BTreeMap::from([(version.to_owned(), plan)]),
+                BTreeMap::from([(version.to_owned(), revision)]),
             )]),
             apartments: BTreeMap::new(),
+            hosting: SoracloudHostingState::Hosting,
+            failed_services: Vec::new(),
+            failed_apartments: Vec::new(),
+            last_pass_clean: true,
         })
         .expect("serialize exact local Inrou runtime snapshot")
     }
@@ -11421,7 +11521,6 @@ mod tests {
                 "message": "embedded runtime manager reports healthy hosted workloads",
                 "observed_height": 1,
                 "observed_block_hash": (observed_block_hash.clone()),
-                "state_dir": "/tmp/taira-inrou-runtime",
                 "service_revisions": 1,
                 "healthy_service_revisions": 1,
                 "hydrating_service_revisions": 0,
@@ -11446,8 +11545,9 @@ mod tests {
             "hosted_http_topology": {
                 "active_capability_adverts": 4,
                 "placed_host_count": 4,
-                "hosted_replica_count": 4,
-                "unavailable_replica_count": 0
+                "desired_replica_count": 4,
+                "assigned_replica_count": 4,
+                "healthy_replica_count": 4
             },
             "resource_pressure": {
                 "queue_active": 0,
@@ -11458,7 +11558,6 @@ mod tests {
                 "high_load": false,
                 "runtime": {
                     "enabled": true,
-                    "state_dir": "/tmp/taira-inrou-runtime",
                     "observed_height": 1,
                     "service_revisions": 1,
                     "apartments": 0,
@@ -11476,7 +11575,6 @@ mod tests {
             },
             "runtime_manager": {
                 "available": true,
-                "state_dir": "/tmp/taira-inrou-runtime",
                 "snapshot": (exact_inrou_runtime_snapshot(
                     version,
                     revision_count,
@@ -11498,6 +11596,7 @@ mod tests {
                     "secret_entry_count": 0,
                     "service_lease": (exact_service_lease_snapshot(&placement)),
                     "inrou_placement": (json::to_value(&placement).unwrap()),
+                    "inrou_requirements": null,
                     "inrou_readiness": {
                         "service_version": version,
                         "container_manifest_hash": (Hash::new(b"taira-test-container-manifest")),
@@ -11505,7 +11604,28 @@ mod tests {
                         "process_generation": revision_count,
                         "desired_replicas": 4,
                         "healthy_replicas": 4,
-                        "ready": true
+                        "ready": true,
+                        "slots": (Value::from(
+                            placement
+                                .placements
+                                .iter()
+                                .map(|slot| {
+                                    json::to_value(
+                                        &iroha_torii_shared::soracloud_status::InrouSlotReadiness {
+                                            replica_slot: slot.replica_slot,
+                                            state: iroha_torii_shared::soracloud_status::InrouSlotState::Ready,
+                                            reason: None,
+                                            validator_account_id: Some(
+                                                slot.validator_account_id.clone(),
+                                            ),
+                                            peer_id: Some(slot.peer_id.clone()),
+                                            remaining_egress_bytes: Some(1_024),
+                                        },
+                                    )
+                                    .expect("serialize slot readiness")
+                                })
+                                .collect::<Vec<_>>()
+                        ))
                     },
                     "public_discovery_content_cid": (discovery.discovery_content_cid.clone()),
                     "public_discovery_url": (discovery.public_discovery_url.clone()),
@@ -11558,6 +11678,7 @@ mod tests {
                         "signed_by": (validator_signer.clone())
                     }
                 }],
+                "service_errors": [],
                 "recent_audit_events": [{
                     "sequence": revision_count,
                     "action": { "action": action, "value": null },
@@ -11607,8 +11728,9 @@ mod tests {
         for missing_field in [
             "active_capability_adverts",
             "placed_host_count",
-            "hosted_replica_count",
-            "unavailable_replica_count",
+            "desired_replica_count",
+            "assigned_replica_count",
+            "healthy_replica_count",
         ] {
             let mut missing = deploy_status.clone();
             missing
@@ -11771,7 +11893,8 @@ mod tests {
         assert!(validate_exact_inrou_canary_status(&extra_host, &upgrade).is_err());
         for (field, invalid) in [
             ("placed_host_count", 3_u64),
-            ("unavailable_replica_count", 1_u64),
+            ("assigned_replica_count", 3_u64),
+            ("healthy_replica_count", 3_u64),
         ] {
             let mut unavailable = upgrade_status.clone();
             *unavailable
@@ -12076,8 +12199,12 @@ mod tests {
             &iroha::data_model::soracloud::SoraServiceExecutionPlaneV1::DeterministicService,
         )
         .unwrap();
-        service.as_object_mut().unwrap().remove("inrou_readiness");
-        service.as_object_mut().unwrap().remove("inrou_placement");
+        for field in ["inrou_requirements", "inrou_readiness", "inrou_placement"] {
+            service
+                .as_object_mut()
+                .unwrap()
+                .insert(field.to_owned(), Value::Null);
+        }
         validate_soracloud_service(service, 0)
             .expect("the nested service_lease field is nullable for deterministic services");
 
@@ -12405,8 +12532,9 @@ mod tests {
         for field in [
             "active_capability_adverts",
             "placed_host_count",
-            "hosted_replica_count",
-            "unavailable_replica_count",
+            "desired_replica_count",
+            "assigned_replica_count",
+            "healthy_replica_count",
         ] {
             let mut missing = canonical.clone();
             missing
@@ -12905,6 +13033,36 @@ mod tests {
         assert_eq!(route_calls.load(Ordering::Acquire), 6);
         let requests = finish_mock(server);
         assert_eq!(requests.len(), 16);
+        assert_inrou_probe_varies_only_affinity(&requests, 6);
+    }
+    /// Replica selection must depend on the declared affinity alone: the request target
+    /// stays constant while every observation declares a new admissible value.
+    fn assert_inrou_probe_varies_only_affinity(requests: &[MockRequest], expected: usize) {
+        let probes = requests
+            .iter()
+            .filter(|request| path_only(&request.path) == "/api/v1/inrou-canary/health")
+            .collect::<Vec<_>>();
+        assert_eq!(probes.len(), expected);
+        assert!(
+            probes
+                .iter()
+                .all(|request| request.path == "/api/v1/inrou-canary/health"),
+            "the probe must not vary its request target"
+        );
+        let affinities = probes
+            .iter()
+            .map(|request| {
+                let values = request.header_values(iroha_torii_shared::SORACLOUD_AFFINITY_HEADER);
+                let [value] = values.as_slice() else {
+                    panic!("each probe declares exactly one affinity: {values:?}");
+                };
+                assert!(iroha_torii_shared::is_valid_soracloud_affinity(
+                    value.as_bytes()
+                ));
+                (*value).to_owned()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(affinities.len(), expected, "each probe varies its affinity");
     }
     #[test]
     fn inrou_check_separates_selected_status_origin_from_public_route_origin() {
@@ -12977,6 +13135,7 @@ mod tests {
         );
         let public_requests = finish_mock(public_server);
         assert_eq!(public_requests.len(), 8);
+        assert_inrou_probe_varies_only_affinity(&public_requests, 4);
         assert_eq!(
             public_requests
                 .iter()

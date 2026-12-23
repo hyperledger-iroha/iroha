@@ -108,14 +108,6 @@ enum RequiredEvent {
         optional: Option<u32>,
     },
 }
-#[derive(Debug, PartialEq, Eq, norito_derive::FastJson)]
-#[norito(tag = "kind", content = "payload")]
-enum FastRequiredEvent {
-    Record {
-        #[norito(required)]
-        optional: Option<u32>,
-    },
-}
 fn decode_fast<'a, T: FastFromJson<'a>>(input: &'a str) -> Result<T, norito::Error> {
     let mut walker = TapeWalker::new(input);
     let mut arena = Arena::new();
@@ -662,7 +654,7 @@ fn derived_missing_fields_remain_structured_on_every_object_decode_path() {
         "optional",
     );
     assert_fast_structured_missing_field(
-        decode_fast::<FastRequiredEvent>(r#"{"kind":"Record","payload":{}}"#)
+        decode_fast::<RequiredEvent>(r#"{"kind":"Record","payload":{}}"#)
             .expect_err("fast enum omission must reject"),
         "optional",
     );
@@ -786,11 +778,11 @@ fn required_option_is_enforced_in_tagged_enum_named_fields() {
         "optional",
     );
     assert_eq!(
-        decode_fast::<FastRequiredEvent>(explicit).expect("fast enum explicit null"),
-        FastRequiredEvent::Record { optional: None }
+        decode_fast::<RequiredEvent>(explicit).expect("fast enum explicit null"),
+        RequiredEvent::Record { optional: None }
     );
     assert_missing_field(
-        decode_fast::<FastRequiredEvent>(r#"{"kind":"Record","payload":{}}"#)
+        decode_fast::<RequiredEvent>(r#"{"kind":"Record","payload":{}}"#)
             .expect_err("fast enum omission must reject"),
         "optional",
     );
@@ -914,13 +906,8 @@ fn named_fields_track_presence_per_key_before_decoding_a_duplicate() {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, JsonDeserialize, JsonSerialize, norito_derive::FastJson)]
-#[norito(
-    tag = "kind",
-    content = "payload",
-    deny_unknown_fields,
-    no_fast_from_json
-)]
+#[derive(Debug, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(tag = "kind", content = "payload", deny_unknown_fields)]
 enum StrictHelperEvent {
     Combined {
         #[norito(json = "helper_bytes")]

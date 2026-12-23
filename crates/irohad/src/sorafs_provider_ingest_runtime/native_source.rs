@@ -1,4 +1,5 @@
-//! Bounded assignment-authorized native source fallback; one verified chunk is buffered at a time.
+//! Bounded assignment-authorized native source fallback; one verified run of chunks is buffered
+//! at a time.
 use super::*;
 use iroha_core::query::provider_ingest_source::{
     PublisherSourceBindingV1, authorize_provider_source_v1, authorize_provider_stream_v1,
@@ -10,6 +11,7 @@ use rand::{rand_core::TryRng as _, rngs::SysRng};
 use reqwest::Url;
 use sorafs_car::publisher::{
     PROVIDER_SOURCE_RESPONSE_MAX_BYTES_V1, ProviderSourceResponseV1, PublisherSourceHeaderV1,
+    PublisherSourceUploadV1,
 };
 use std::{
     collections::BTreeMap,
@@ -23,6 +25,10 @@ pub(super) struct NativeAssignedSourceV1 {
 }
 fn rejected() -> ProviderIngestSourceFetchErrorV1 {
     ProviderIngestSourceFetchErrorV1::Rejected
+}
+/// The answer is not known: the peer, the network or this host was not ready to give one.
+fn unavailable() -> ProviderIngestSourceFetchErrorV1 {
+    ProviderIngestSourceFetchErrorV1::Unavailable
 }
 pub(super) fn now() -> std::result::Result<u64, ProviderIngestSourceFetchErrorV1> {
     u64::try_from(
@@ -147,12 +153,11 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
         let origins = self.origins.clone();
         Box::pin(async move {
             // A timed-out async waiter cannot cancel queued blocking work.
-            // Charge queue time to the same deadline as every request and read.
+            // Charge queue time to the same deadline as the metadata request.
+            let timeout = Duration::from_millis(resolver.config.source_operation_timeout_ms);
             let deadline = Instant::now()
-                .checked_add(Duration::from_millis(
-                    resolver.config.source_operation_timeout_ms,
-                ))
-                .ok_or_else(rejected)?;
+                .checked_add(timeout)
+                .ok_or_else(unavailable)?;
             crate::panic_recovery::join_recoverable(
                 crate::panic_recovery::spawn_blocking_recoverable(move || {
                     if Instant::now() >= deadline {
@@ -162,14 +167,14 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
                     if authorization.provider_id() != *resolver.provider.as_bytes() {
                         return Err(rejected());
                     }
-                    let state = resolver.state().map_err(|_| rejected())?;
+                    let state = resolver.state().map_err(|_| unavailable())?;
                     let revision = {
                         let view = state.view();
                         let order = view
                             .world()
                             .replication_orders()
                             .get(&ReplicationOrderId::new(authorization.order_id()))
-                            .ok_or_else(rejected)?;
+                            .ok_or_else(unavailable)?;
                         order.assignment_revision
                     };
                     let floor = authorization.admission_finalized_cursor();
@@ -185,7 +190,10 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
                     };
                     let candidates = request
                         .sources_in_attempt_order()
-                        .filter_map(|id| origins.get(id).map(|origin| (*id, origin.clone())))
+                        .filter_map(|id| {
+                            let origin = origins.get(id)?.clone();
+                            Some(SourcePeerV1::new(*id, origin))
+                        })
                         .collect::<Vec<_>>();
                     let client = reqwest::blocking::Client::builder()
                         .no_proxy()
@@ -197,11 +205,14 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
                         .retry(reqwest::retry::never())
                         .connect_timeout(Duration::from_secs(5))
                         .build()
-                        .map_err(|_| rejected())?;
+                        .map_err(|_| unavailable())?;
                     let read_resolver = Arc::clone(&resolver);
+                    let stop_resolver = Arc::clone(&resolver);
                     let mut peers = SourcePeers {
                         candidates,
                         deadline,
+                        stall: timeout,
+                        stopping: Box::new(move || stop_resolver.is_stopping()),
                         fetch: move |origin: &Url,
                                      request: &SorafsAssignedSourceRequestV1,
                                      until: Instant| {
@@ -238,6 +249,9 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
                             }
                             Some((header, manifest, plan))
                         })?;
+                    peers.deadline = Instant::now()
+                        .checked_add(transfer_budget(timeout, authorization.content_length()))
+                        .ok_or_else(unavailable)?;
                     // Storage additionally checks the complete CAR, payload, PoR and PDP before pinning.
                     let reader = AssignedChunkReaderV1::new(
                         peers,
@@ -277,9 +291,9 @@ fn fetch_response(
     deadline: Instant,
 ) -> std::result::Result<ProviderSourceResponseV1, ProviderIngestSourceFetchErrorV1> {
     if Instant::now() >= deadline {
-        return Err(rejected());
+        return Err(unavailable());
     }
-    let state = resolver.state().map_err(|_| rejected())?;
+    let state = resolver.state().map_err(|_| unavailable())?;
     authorize_provider_source_v1(
         &state.view(),
         &resolver.completion_signer,
@@ -288,7 +302,7 @@ fn fetch_response(
     )
     .map_err(authorization_error)?;
     if Instant::now() >= deadline {
-        return Err(rejected());
+        return Err(unavailable());
     }
     let url = endpoint
         .join("v1/sorafs/provider/source")
@@ -298,7 +312,7 @@ fn fetch_response(
     let mut entropy = [0; 32];
     SysRng
         .try_fill_bytes(&mut entropy)
-        .map_err(|_| rejected())?;
+        .map_err(|_| unavailable())?;
     let nonce = hex::encode(entropy);
     let message = iroha_torii::canonical_network_request_signature_message(
         state.network_id_ref(),
@@ -313,7 +327,7 @@ fn fetch_response(
         Signature::try_new(resolver.key.private_key(), &message).map_err(|_| rejected())?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
-        .ok_or_else(rejected)?;
+        .ok_or_else(unavailable)?;
     let headers = crate::sorafs_repair_source::canonical_node_request_headers(
         &resolver.completion_signer,
         &resolver.key,
@@ -330,7 +344,8 @@ fn fetch_response(
     for (name, value) in headers {
         http = http.header(name, value);
     }
-    let mut response = http.body(bytes).send().map_err(|_| rejected())?;
+    // A lost connection says nothing about the payload, so the same request may be repeated.
+    let mut response = http.body(bytes).send().map_err(|_| unavailable())?;
     // A source whose signed-request replay window or query admission is full can serve the same
     // request shortly; report it as temporarily unavailable rather than as a rejection.
     if source_busy(response.status()) {
@@ -365,9 +380,9 @@ fn fetch_response(
         .by_ref()
         .take(PROVIDER_SOURCE_RESPONSE_MAX_BYTES_V1 as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| rejected())?;
+        .map_err(|_| unavailable())?;
     if Instant::now() >= deadline {
-        return Err(rejected());
+        return Err(unavailable());
     }
     let result = ProviderSourceResponseV1::decode(&bytes)
         .map_err(|_| ProviderIngestSourceFetchErrorV1::ContentRejected)?;
@@ -381,7 +396,9 @@ fn fetch_response(
     Ok(result)
 }
 
-// First and longest wait before re-requesting a chunk from a source that answered busy.
+// Longest wait for one bounded response, so a silent peer cannot use up the transfer.
+const SOURCE_REQUEST_TIMEOUT_V1: Duration = Duration::from_secs(60);
+// First and longest wait before asking again for chunks no source could serve just now.
 const SOURCE_BUSY_RETRY_INITIAL_V1: Duration = Duration::from_millis(250);
 const SOURCE_BUSY_RETRY_MAX_V1: Duration = Duration::from_secs(8);
 
@@ -393,15 +410,25 @@ fn source_busy(status: reqwest::StatusCode) -> bool {
 }
 
 // Sleep `delay` and double it (capped) when the attempt deadline still allows a retry after it.
-fn wait_for_busy_source(delay: &mut Duration, deadline: Instant) -> bool {
+// A stopping node does not wait.
+fn wait_for_busy_source(
+    delay: &mut Duration,
+    deadline: Instant,
+    stopping: &dyn Fn() -> bool,
+) -> bool {
     let wait = *delay;
-    if Instant::now()
+    let Some(resume) = Instant::now()
         .checked_add(wait)
-        .is_none_or(|resume| resume >= deadline)
-    {
+        .filter(|resume| *resume < deadline)
+    else {
         return false;
+    };
+    while let Some(left) = resume.checked_duration_since(Instant::now()) {
+        if stopping() {
+            return false;
+        }
+        std::thread::sleep(left.min(SOURCE_BUSY_RETRY_INITIAL_V1));
     }
-    std::thread::sleep(wait);
     *delay = next_busy_retry_delay(wait);
     true
 }
@@ -421,7 +448,9 @@ fn response_matches_request(
                 && header.order_id == request.order_id
                 && header.assignment_revision == request.assignment_revision
         }
-        (ProviderSourceResponseV1::Chunk(upload), Some(index)) if upload.index == index => true,
+        (ProviderSourceResponseV1::Chunks(run), Some(index)) => {
+            run.first().is_some_and(|upload| upload.index == index)
+        }
         _ => false,
     }
 }
@@ -437,9 +466,43 @@ fn peer_deadline(now: Instant, deadline: Instant, remaining: usize) -> Option<In
 
 type SourceResult<T> = std::result::Result<T, ProviderIngestSourceFetchErrorV1>;
 
+struct SourcePeerV1 {
+    provider: [u8; 32],
+    origin: Url,
+    /// How far its last answer to a chunk request fell behind the pace that the transfer
+    /// budget assumes. `None` before the first such request, and the maximum after a failure.
+    behind: Option<Duration>,
+}
+
+impl SourcePeerV1 {
+    fn new(provider: [u8; 32], origin: Url) -> Self {
+        Self {
+            provider,
+            origin,
+            behind: None,
+        }
+    }
+}
+
+/// How far behind the budgeted pace of one MiB per second an answer may fall before the next
+/// chunks are requested from a source that has not been tried, or that was faster.
+const SOURCE_PACE_TOLERANCE_V1: Duration = Duration::from_secs(1);
+
+fn behind_pace(elapsed: Duration, response: &ProviderSourceResponseV1) -> Duration {
+    let ProviderSourceResponseV1::Chunks(run) = response else {
+        return Duration::ZERO;
+    };
+    let bytes: u64 = run.iter().map(|upload| upload.bytes.len() as u64).sum();
+    elapsed.saturating_sub(transfer_budget(Duration::ZERO, bytes))
+}
+
 struct SourcePeers<F> {
-    candidates: Vec<([u8; 32], Url)>,
+    candidates: Vec<SourcePeerV1>,
     deadline: Instant,
+    /// Longest time without a verified response before the transfer gives up.
+    stall: Duration,
+    /// Whether the node is stopping, which ends the transfer without a charge.
+    stopping: Box<dyn Fn() -> bool + Send>,
     fetch: F,
 }
 
@@ -456,28 +519,44 @@ where
         mut request: SorafsAssignedSourceRequestV1,
         accept: impl Fn(ProviderSourceResponseV1) -> Option<T>,
     ) -> SourceResult<(SorafsAssignedSourceRequestV1, T)> {
+        let deadline = Instant::now()
+            .checked_add(self.stall)
+            .map_or(self.deadline, |stalled| stalled.min(self.deadline));
         let mut exhausted = ProviderIngestSourceFetchErrorV1::Unavailable;
         let mut delay = SOURCE_BUSY_RETRY_INITIAL_V1;
         loop {
-            let mut busy = false;
+            let (mut busy, mut refused) = (false, false);
             for index in 0..self.candidates.len() {
-                let Some(until) =
-                    peer_deadline(Instant::now(), self.deadline, self.candidates.len() - index)
+                if (self.stopping)() {
+                    return Err(ProviderIngestSourceFetchErrorV1::Unavailable);
+                }
+                let now = Instant::now();
+                let Some(share) = peer_deadline(now, deadline, self.candidates.len() - index)
                 else {
                     break;
                 };
-                let (provider, origin) = &self.candidates[index];
-                request.source_provider = *provider;
-                match (self.fetch)(origin, &request, until) {
+                let until = share.min(now + SOURCE_REQUEST_TIMEOUT_V1);
+                let peer = &mut self.candidates[index];
+                request.source_provider = peer.provider;
+                let response = (self.fetch)(&peer.origin, &request, until);
+                peer.behind = Some(Duration::MAX);
+                match response {
                     Ok(response) if Instant::now() < until => {
+                        let behind = behind_pace(now.elapsed(), &response);
                         if response_matches_request(&response, &request)
                             && let Some(value) = accept(response)
                         {
                             if Instant::now() >= until {
+                                busy = true;
                                 continue;
                             }
-                            // Try the last healthy source first for the next chunk.
-                            self.candidates.swap(0, index);
+                            peer.behind = Some(behind);
+                            if behind <= SOURCE_PACE_TOLERANCE_V1 {
+                                // Try the last healthy source first for the next chunk.
+                                self.candidates.swap(0, index);
+                            } else {
+                                self.candidates.sort_by_key(|peer| peer.behind);
+                            }
                             return Ok((request, value));
                         }
                         exhausted = ProviderIngestSourceFetchErrorV1::ContentRejected;
@@ -485,18 +564,27 @@ where
                     Err(ProviderIngestSourceFetchErrorV1::ContentRejected) => {
                         exhausted = ProviderIngestSourceFetchErrorV1::ContentRejected;
                     }
-                    Err(ProviderIngestSourceFetchErrorV1::Unavailable) => busy = true,
-                    _ => {}
+                    // An answer that came too late is no answer.
+                    Ok(_) | Err(ProviderIngestSourceFetchErrorV1::Unavailable) => busy = true,
+                    Err(ProviderIngestSourceFetchErrorV1::Rejected) => refused = true,
                 }
             }
-            // Preserve staged chunks on transient backpressure. A metadata
-            // miss can be deferred without discarding a partial transfer.
+            // Keep the staged chunks while a source is busy or out of reach. A
+            // metadata miss can be deferred without discarding a partial transfer.
             if !busy
                 || request.chunk_index.is_none()
-                || !wait_for_busy_source(&mut delay, self.deadline)
+                || !wait_for_busy_source(&mut delay, deadline, &self.stopping)
             {
                 // A bad payload uses the bounded retry budget even if another
                 // peer was busy. Only a clean absence can defer indefinitely.
+                if refused
+                    && !busy
+                    && request.chunk_index.is_some()
+                    && exhausted == ProviderIngestSourceFetchErrorV1::Unavailable
+                {
+                    // Every source offered the payload and then refused its chunks.
+                    return Err(ProviderIngestSourceFetchErrorV1::Rejected);
+                }
                 return Err(exhausted);
             }
         }
@@ -510,7 +598,10 @@ struct AssignedChunkReaderV1<F, A> {
     metadata_request: SorafsAssignedSourceRequestV1,
     header: PublisherSourceHeaderV1,
     contributors: Vec<[u8; 32]>,
+    /// Ordinal of the next chunk to request.
     index: usize,
+    /// Verified chunks that follow the one being read.
+    run: std::vec::IntoIter<PublisherSourceUploadV1>,
     chunk: io::Cursor<Vec<u8>>,
     authorize: A,
     failed: bool,
@@ -537,6 +628,7 @@ where
             header,
             contributors: vec![metadata_request.source_provider],
             index: 0,
+            run: Vec::new().into_iter(),
             chunk: io::Cursor::new(Vec::new()),
             authorize,
             failed: false,
@@ -544,46 +636,100 @@ where
     }
 
     fn check(&mut self) -> io::Result<()> {
-        if self.failed
-            || Instant::now() >= self.peers.deadline
-            || (self.authorize)(&self.metadata_request, &self.contributors).is_err()
-            || Instant::now() >= self.peers.deadline
-        {
-            self.failed = true;
-            return Err(io::Error::other(
-                "native assigned source authority unavailable",
-            ));
+        let refused = || io::Error::other("native assigned source authority unavailable");
+        if self.failed {
+            return Err(refused());
         }
+        let current = if Instant::now() >= self.peers.deadline {
+            Err(refused())
+        } else {
+            (self.authorize)(&self.metadata_request, &self.contributors).map_err(
+                |error| match error {
+                    // This node could not finish reading its own certified State. That says
+                    // nothing about the sources or the assignment.
+                    ProviderIngestSourceFetchErrorV1::Unavailable => io::Error::new(
+                        SOURCE_INTERRUPTED_V1,
+                        "native assigned source authority is not readable now",
+                    ),
+                    ProviderIngestSourceFetchErrorV1::Rejected
+                    | ProviderIngestSourceFetchErrorV1::ContentRejected => refused(),
+                },
+            )
+        };
+        let current = current.and_then(|()| {
+            if Instant::now() >= self.peers.deadline {
+                return Err(refused());
+            }
+            Ok(())
+        });
+        self.failed = current.is_err();
+        current
+    }
+
+    /// Obtain the next consecutive chunks from the first peer whose whole answer verifies.
+    fn fetch_run(&mut self) -> io::Result<()> {
+        let first = self.index;
+        let mut request = self.metadata_request;
+        request.chunk_index = Some(
+            u32::try_from(first).map_err(|_| io::Error::other("native source index rejected"))?,
+        );
+        let header = &self.header;
+        // The transfer budget ends before the stall limit does.
+        let last_wait = Instant::now()
+            .checked_add(self.peers.stall)
+            .is_none_or(|stalled| stalled >= self.peers.deadline);
+        let (source, run) = self
+            .peers
+            .verified(request, |response| match response {
+                ProviderSourceResponseV1::Chunks(run)
+                    if !run.is_empty()
+                        && run.iter().enumerate().all(|(position, upload)| {
+                            verified_chunk(header, first + position, upload)
+                        }) =>
+                {
+                    Some(run)
+                }
+                _ => None,
+            })
+            .map_err(|error| match error {
+                ProviderIngestSourceFetchErrorV1::Unavailable
+                    if last_wait && !(self.peers.stopping)() =>
+                {
+                    // A repeat would likely run out of time again, so it uses the retry budget.
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "native assigned sources were slower than the transfer budget",
+                    )
+                }
+                ProviderIngestSourceFetchErrorV1::Unavailable => {
+                    io::Error::new(SOURCE_INTERRUPTED_V1, "native assigned source unavailable")
+                }
+                ProviderIngestSourceFetchErrorV1::Rejected => {
+                    io::Error::other("native assigned sources refused the chunk")
+                }
+                ProviderIngestSourceFetchErrorV1::ContentRejected => {
+                    io::Error::other("native assigned source sent other chunks")
+                }
+            })?;
+        if let Err(index) = self.contributors.binary_search(&source.source_provider) {
+            self.contributors.insert(index, source.source_provider);
+        }
+        self.index += run.len();
+        self.run = run.into_iter();
         Ok(())
     }
 
     fn read_current(&mut self, output: &mut [u8]) -> io::Result<usize> {
         self.check()?;
-        if self.chunk.position() == self.chunk.get_ref().len() as u64
-            && self.index < self.header.chunks.len()
-        {
+        if self.chunk.position() == self.chunk.get_ref().len() as u64 {
+            // Free the finished chunk before waiting for more.
             self.chunk = io::Cursor::new(Vec::new());
-            let mut request = self.metadata_request;
-            request.chunk_index = Some(
-                u32::try_from(self.index)
-                    .map_err(|_| io::Error::other("native source index rejected"))?,
-            );
-            let (source, bytes) = self
-                .peers
-                .verified(request, |response| match response {
-                    ProviderSourceResponseV1::Chunk(upload)
-                        if verified_chunk(&self.header, self.index, &upload) =>
-                    {
-                        Some(upload.bytes)
-                    }
-                    _ => None,
-                })
-                .map_err(|_| io::Error::other("native assigned source unavailable"))?;
-            if let Err(index) = self.contributors.binary_search(&source.source_provider) {
-                self.contributors.insert(index, source.source_provider);
+            if self.run.len() == 0 && self.index < self.header.chunks.len() {
+                self.fetch_run()?;
             }
-            self.chunk = io::Cursor::new(bytes);
-            self.index += 1;
+            if let Some(next) = self.run.next() {
+                self.chunk = io::Cursor::new(next.bytes);
+            }
         }
         let count = self.chunk.read(output)?;
         if let Err(error) = self.check() {
@@ -619,7 +765,7 @@ where
 fn verified_chunk(
     header: &PublisherSourceHeaderV1,
     index: usize,
-    upload: &sorafs_car::publisher::PublisherSourceUploadV1,
+    upload: &PublisherSourceUploadV1,
 ) -> bool {
     usize::try_from(upload.index).ok() == Some(index)
         && header.chunks.get(index).is_some_and(|chunk| {
@@ -650,6 +796,7 @@ mod tests {
             completion_signer: AccountId::new(key.public_key().clone()),
             key,
             state: Arc::new(OnceLock::new()),
+            shutdown: Arc::new(OnceLock::new()),
         });
         let adapter = AuthenticatedSourceAdapterV1 {
             source: Arc::new(NativeAssignedSourceV1::new(resolver).unwrap()),
@@ -676,7 +823,7 @@ mod tests {
     }
     #[test]
     fn source_chunk_matches_the_retained_ordinal_length_and_commitment() {
-        use sorafs_car::publisher::{PublisherSourceChunkV1, PublisherSourceUploadV1};
+        use sorafs_car::publisher::PublisherSourceChunkV1;
         let bytes = b"one authenticated chunk".to_vec();
         let header = PublisherSourceHeaderV1 {
             version: 1,
@@ -715,7 +862,7 @@ mod tests {
             floor_block_hash: [5; 32],
         };
         let metadata = ProviderSourceResponseV1::Metadata(header);
-        let chunk = ProviderSourceResponseV1::Chunk(upload);
+        let chunk = ProviderSourceResponseV1::Chunks(vec![upload]);
         assert!(response_matches_request(&metadata, &request));
         assert!(!response_matches_request(&chunk, &request));
         request.chunk_index = Some(0);
@@ -747,7 +894,8 @@ mod tests {
         let mut delay = Duration::from_millis(1);
         assert!(wait_for_busy_source(
             &mut delay,
-            Instant::now() + Duration::from_secs(30)
+            Instant::now() + Duration::from_secs(30),
+            &|| false,
         ));
         assert_eq!(delay, Duration::from_millis(2));
         assert_eq!(
@@ -767,7 +915,14 @@ mod tests {
         let started = Instant::now();
         assert!(!wait_for_busy_source(
             &mut long,
-            Instant::now() + Duration::from_millis(5)
+            Instant::now() + Duration::from_millis(5),
+            &|| false,
+        ));
+        // Neither does a node that is stopping.
+        assert!(!wait_for_busy_source(
+            &mut long,
+            Instant::now() + Duration::from_secs(30),
+            &|| true,
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(long, SOURCE_BUSY_RETRY_MAX_V1);

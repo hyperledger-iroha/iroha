@@ -68,11 +68,11 @@ def withMeter (registered : World State) (epoch : Nat) : World State :=
 
 def meteredWorld := withMeter world1 4600
 
-/-- All eleven interfaces in `SORAFS_RELIABILITY.rebinds` have a single implementation. -/
-def measured := Reliability.selectedTelemetry 11 11 true
+/-- All seventeen interfaces in `SORAFS_RELIABILITY.rebinds` have a single implementation. -/
+def measured := Reliability.selectedTelemetry 17 17 true
 
 theorem original_owner_retry_succeeds :
-    let original := Reliability.selectedTelemetry 0 11 true owner report
+    let original := Reliability.selectedTelemetry 0 17 true owner report
     original.succeeds (adv original world1) = true := by decide +kernel
 
 theorem metered_succeeds : (measured meter report).succeeds meteredWorld = true := by decide +kernel
@@ -121,9 +121,42 @@ theorem metered_idle_succeeds :
     (measured meter { report with effective := 0, utilised := 0, egressBytes := 0 }).succeeds
       meteredWorld = true := by decide +kernel
 
+/-- The provider used 300 GiB over earlier windows and then renewed its declaration of 100 GiB
+under the original rules. -/
+def renewedWorld (registered : World State) : World State :=
+  { registered with fam := { registered.fam with
+      ledgers := fun p => if p = provider then
+        some { declared := 100, utilised := 300, lastStart := 100, lastEnd := 900, nonce := 0 }
+      else none } }
+
+/-- The original rules refuse every later report. The reliability rules accept the next one. -/
+theorem metered_after_renewal :
+    (Telemetry.exec owner report).succeeds (renewedWorld world1) = false ∧
+    (measured meter report).succeeds (renewedWorld meteredWorld) = true := by decide +kernel
+
+/-- The last window ended long before the current term. Only the time inside the term counts
+as a gap. -/
+theorem metered_after_lapse :
+    let lapsed := { report with windowStart := 300000, windowEnd := 303600 }
+    let register := Declare.exec owner { decl with validFrom := 299000 }
+    let now := renewedWorld (withMeter (adv register world0) 303600)
+    let old := renewedWorld (withMeter world1 303600)
+    register.succeeds world0 = true ∧ (measured meter lapsed).succeeds now = true ∧
+    (measured meter lapsed).succeeds old = false := by decide +kernel
+
+/-- With 1 unit of credit left the ledger still records the full fee and the credit ends
+at zero. -/
+theorem metered_exhausted_credit :
+    let poor : World State := { meteredWorld with fam := { meteredWorld.fam with
+      credit := fun p => if p = provider then some { credit with available := 1 } else none } }
+    let after := (adv (measured meter report) poor).fam
+    (measured meter report).succeeds poor = true ∧
+    (after.ledger provider).accrued = 211111111 * Pricing.nano ∧
+    (after.credit provider).map Credit.available = some 0 := by decide +kernel
+
 theorem incomplete_binding_refused :
-    (Reliability.selectedTelemetry 10 11 true meter report).succeeds meteredWorld = false ∧
-    (Reliability.selectedTelemetry 11 11 false meter report).succeeds meteredWorld = false := by
+    (Reliability.selectedTelemetry 16 17 true meter report).succeeds meteredWorld = false ∧
+    (Reliability.selectedTelemetry 17 17 false meter report).succeeds meteredWorld = false := by
   decide +kernel
 
 end Iroha.Isi.Witness.SorafsPin.Capacity

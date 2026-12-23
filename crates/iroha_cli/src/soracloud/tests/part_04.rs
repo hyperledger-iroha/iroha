@@ -532,6 +532,16 @@ fn normalize_public_service_base_url_uses_route_prefix() {
     let base_url = normalize_public_service_base_url(&bundle).expect("public base url");
     assert_eq!(base_url.as_str(), "https://solswap-indexer.taira.sora.org/");
 }
+fn current_revision() -> SoraServiceExactCurrentRevisionPreconditionV1 {
+    SoraServiceExactCurrentRevisionPreconditionV1 {
+        service_version: "1.1.0".to_owned(),
+        service_manifest_hash: Hash::new(b"current service"),
+        container_manifest_hash: Hash::new(b"current container"),
+        process_generation: 4,
+        config_generation: 2,
+        secret_generation: 3,
+    }
+}
 macro_rules! signed_request_signature_case {
     ($name:ident, $seed:expr, $builder:expr, $encoder:ident, $expectation:literal) => {
         #[test]
@@ -547,20 +557,20 @@ macro_rules! signed_request_signature_case {
 signed_request_signature_case!(
     signed_rollback_request_uses_verifiable_signature,
     0x24,
-    |authority, key_pair| signed_rollback_request("web_portal", "1.0.0", Some(authority), key_pair),
+    |_, key_pair| signed_rollback_request("web_portal", "1.0.0", current_revision(), key_pair),
     encode_rollback_signature_payload,
     "signed rollback request"
 );
 signed_request_signature_case!(
     signed_rollout_request_uses_verifiable_signature,
     0x25,
-    |authority, key_pair| signed_rollout_request(
+    |_, key_pair| signed_rollout_request(
         "web_portal",
         "web_portal:rollout:2",
+        7,
         true,
         Some(100),
         Hash::new(b"governance"),
-        Some(authority),
         key_pair,
     ),
     encode_rollout_signature_payload,
@@ -569,7 +579,6 @@ signed_request_signature_case!(
 #[test]
 fn signed_rollout_request_rejects_branch_target_mismatches() {
     let key_pair = soracloud_fixture_key_pair(0x26);
-    let authority = AccountId::new(key_pair.public_key().clone());
     for (healthy, promote_to_percent, expected) in [
         (true, None, "require --promote-to-percent"),
         (false, Some(25), "forbid --promote-to-percent"),
@@ -577,10 +586,10 @@ fn signed_rollout_request_rejects_branch_target_mismatches() {
         let error = signed_rollout_request(
             "web_portal",
             "web_portal:rollout:2",
+            7,
             healthy,
             promote_to_percent,
             Hash::new(b"governance"),
-            Some(&authority),
             &key_pair,
         )
         .expect_err("rollout branch/target mismatch must fail before submission");
@@ -1314,7 +1323,7 @@ fn soracloud_cli_output_graph_rejects_unknown_fields() {
         AppMutationOutput,
         AppServiceMutationOutput,
         ServiceWorkspaceScriptOutput,
-        ServiceWorkspaceMutationScriptOutput,
+        ServiceWorkspaceReleaseOutput,
         ServiceMutationOutput,
         ServiceLocalPlanOutput,
         ServiceWorkspaceScriptsOutput,
@@ -1329,7 +1338,6 @@ fn soracloud_cli_output_graph_rejects_unknown_fields() {
         AppLocalWorkspaceScriptsOutput,
         AppLocalDevOutput,
         AppBuildAndSyncOutput,
-        AppReleaseWorkspaceScriptOutput,
         AppLocalFrontendPlanOutput,
         AppLocalServicePlanOutput,
         AppLocalServiceWorkspaceScriptsOutput,
@@ -1457,11 +1465,13 @@ signature_payload_layout_case!(
     payload = RollbackPayload {
         service_name: "web_portal".to_owned(),
         target_version: "1.0.0".to_owned(),
+        precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(current_revision()),
     },
     encode_rollback_signature_payload,
     (
         payload.service_name.as_str(),
-        payload.target_version.as_str()
+        payload.target_version.as_str(),
+        payload.precondition.clone(),
     )
 );
 signature_payload_layout_case!(
@@ -1469,6 +1479,7 @@ signature_payload_layout_case!(
     payload = RolloutAdvancePayload {
         service_name: "web_portal".to_owned(),
         rollout_handle: "web_portal:rollout:2".to_owned(),
+        expected_updated_sequence: 7,
         healthy: true,
         promote_to_percent: Some(100),
         governance_tx_hash: Hash::new(b"governance"),
@@ -1477,6 +1488,7 @@ signature_payload_layout_case!(
     (
         payload.service_name.as_str(),
         payload.rollout_handle.as_str(),
+        payload.expected_updated_sequence,
         payload.healthy,
         payload.promote_to_percent,
         payload.governance_tx_hash,
@@ -1487,6 +1499,7 @@ fn rollout_advance_payload_rejects_unknown_fields() {
     let payload = RolloutAdvancePayload {
         service_name: "web_portal".to_owned(),
         rollout_handle: "web_portal:rollout:2".to_owned(),
+        expected_updated_sequence: 7,
         healthy: true,
         promote_to_percent: Some(100),
         governance_tx_hash: Hash::new(b"governance"),
@@ -1560,17 +1573,19 @@ fn rollback_payload_and_signed_request_wrappers_reject_unknown_fields() {
     }
 
     let key_pair = soracloud_fixture_key_pair(0x44);
-    let authority = AccountId::new(key_pair.public_key().clone());
     assert_unknown_rejected!(
         RollbackPayload {
             service_name: "web_portal".to_owned(),
             target_version: "1.0.0".to_owned(),
+            precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+                current_revision(),
+            ),
         },
         RollbackPayload,
         "rollback payload"
     );
     assert_unknown_rejected!(
-        signed_rollback_request("web_portal", "1.0.0", Some(&authority), &key_pair,)
+        signed_rollback_request("web_portal", "1.0.0", current_revision(), &key_pair)
             .expect("signed rollback request"),
         SignedRollbackRequest,
         "signed rollback request"
@@ -1579,10 +1594,10 @@ fn rollback_payload_and_signed_request_wrappers_reject_unknown_fields() {
         signed_rollout_request(
             "web_portal",
             "web_portal:rollout:2",
+            7,
             true,
             Some(100),
             Hash::new(b"governance"),
-            Some(&authority),
             &key_pair,
         )
         .expect("signed rollout request"),
@@ -1843,9 +1858,11 @@ fn agent_cli_accepts_only_committed_block_lease_flags() {
     }
     for operation in ["deploy", "lease-renew"] {
         let mut arguments = vec!["agent", operation, "--lease-blocks", "80"];
-        if operation == "lease-renew" {
-            arguments.extend(["--apartment-name", "ops_agent"]);
-        }
+        arguments.extend(if operation == "lease-renew" {
+            ["--apartment-name", "ops_agent"]
+        } else {
+            ["--manifest", "agent.json"]
+        });
         let parsed = AgentParser::try_parse_from(&arguments).expect("committed block lease flag");
         match parsed.command {
             AgentCommand::Deploy(args) => assert_eq!(args.lease_blocks, 80),
@@ -2699,7 +2716,7 @@ fn deploy_requires_torii_url_after_local_simulator_removal() {
     write_json(&service_path, &service).expect("write service manifest");
     let key_pair = soracloud_fixture_key_pair(0x3E);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let err = DeployArgs {
+    let err = ServiceReleaseArgs {
         container: container_path,
         service: service_path,
         bundle_file: dir.join("service.tgz"),
@@ -2711,6 +2728,7 @@ fn deploy_requires_torii_url_after_local_simulator_removal() {
         inrou_host_receipts: Vec::new(),
         torii_url: None,
         api_token: None,
+        api_token_file: None,
         timeout_secs: 10,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -2735,8 +2753,9 @@ fn deploy_returns_manifest_backed_service_projection() {
         "encode deploy response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let inrou_preseed_receipt = qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy");
-    let output = DeployArgs {
+    let inrou_preseed_receipt =
+        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy", None);
+    let output = ServiceReleaseArgs {
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         bundle_file,
@@ -2748,6 +2767,7 @@ fn deploy_returns_manifest_backed_service_projection() {
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: Some("token".to_owned()),
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -2815,7 +2835,7 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
     let bundle_file = prepare_http_service_bundle(&dir, "deploy-missing-guest");
     let key_pair = soracloud_fixture_key_pair(0x7A);
     let inrou_preseed_receipt =
-        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy-missing-guest");
+        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy-missing-guest", None);
     fs::remove_file(dir.join("http-service/inrou/aarch64/rootfs.ext4"))
         .expect("remove one required guest-image member");
     let authority = AccountId::new(key_pair.public_key().clone());
@@ -2831,7 +2851,7 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
         "encode deploy response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let error = DeployArgs {
+    let error = ServiceReleaseArgs {
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         bundle_file,
@@ -2843,6 +2863,7 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -2887,7 +2908,7 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
         "encode deploy response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let error = DeployArgs {
+    let error = ServiceReleaseArgs {
         container: container_path,
         service: service_path,
         bundle_file,
@@ -2899,6 +2920,7 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -2917,8 +2939,13 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
     let (dir, _) = service_fixture("deploy_empty_guest_image", InitTemplate::HttpService);
     let bundle_file = prepare_http_service_bundle(&dir, "deploy-empty-guest-image");
     let key_pair = soracloud_fixture_key_pair(0x7C);
-    let inrou_preseed_receipt =
-        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy-empty-guest-image");
+    let inrou_preseed_receipt = qualify_test_inrou_service(
+        &dir,
+        &bundle_file,
+        &key_pair,
+        "deploy-empty-guest-image",
+        None,
+    );
     fs::write(dir.join("http-service/inrou/aarch64/rootfs.ext4"), b"")
         .expect("truncate one required guest-image member");
     let authority = AccountId::new(key_pair.public_key().clone());
@@ -2934,7 +2961,7 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
         "encode deploy response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let error = DeployArgs {
+    let error = ServiceReleaseArgs {
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         bundle_file,
@@ -2946,6 +2973,7 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)

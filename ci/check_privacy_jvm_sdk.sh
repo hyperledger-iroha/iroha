@@ -230,6 +230,9 @@ cd "${ROOT_DIR}/kotlin"
   --tests org.hyperledger.iroha.sdk.core.model.instructions.CanonicalMultisigWireParityTest \
   --tests org.hyperledger.iroha.sdk.core.model.instructions.KaigiWirePayloadV1Test \
   --tests org.hyperledger.iroha.sdk.core.model.instructions.KaigiInstructionValidationTest \
+  --tests org.hyperledger.iroha.sdk.kaigi.KaigiPrivateCallsV1Test \
+  --tests org.hyperledger.iroha.sdk.kaigi.KaigiPrivateCallsJavaConsumerTest \
+  --tests org.hyperledger.iroha.sdk.kaigi.KaigiSessionCallsV1Test \
   --tests org.hyperledger.iroha.sdk.privacy.PrivacyNativeBridgeJavaConsumerTest \
   --tests org.hyperledger.iroha.sdk.privacy.ConfidentialNoteJavaConsumerTest \
   --tests org.hyperledger.iroha.sdk.privacy.ZkAssetMerklePathJavaConsumerTest \

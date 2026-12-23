@@ -2,12 +2,12 @@
 
 use super::{
     ALICE_ID, Account, AccountId, AssetId, Client, Domain, DomainId, FindDomainById, HasMetadata,
-    InstructionBox, Json, KaigiId, KaigiRecord, KeyPair, LedgerClock, Level, Log, NetworkBuilder,
-    NewKaigi, Register, Transfer, applied, bounded_client, identical_records,
-    read_on_dedicated_thread, rejected_unchanged, sandbox, smart_contract_error,
+    InstructionBox, Json, KaigiId, KaigiRecord, LedgerClock, Level, Log, NetworkBuilder, NewKaigi,
+    Register, Transfer, applied, bounded_client, identical_records, read_on_dedicated_thread,
+    rejected_unchanged, sandbox, smart_contract_error,
 };
 use eyre::{Result, ensure, eyre};
-use iroha_crypto::{Algorithm, hybrid::HybridKeyPair};
+use iroha_crypto::{Algorithm, KeyPair, hybrid::HybridKeyPair};
 use iroha_data_model::{
     alias_setup::{AccountAliasRoleV1, AccountProvisionV1},
     isi::kaigi::{

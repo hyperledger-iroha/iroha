@@ -202,6 +202,44 @@ fn raw_expiry_missing_height_and_foreign_status_never_retire_work() {
 }
 
 #[test]
+fn only_a_certified_cut_after_the_expiry_closes_a_lapsed_transaction() {
+    let (_, original, tx, proof, _) = certified(false);
+    let cut = std::time::Duration::from_millis(original.cut_time_ms());
+    let signer = iroha_crypto::KeyPair::random();
+    let expiring = |at: std::time::Duration, lifetime: std::time::Duration| {
+        let mut builder = iroha_data_model::transaction::TransactionBuilder::new(
+            *tx.network_id().unwrap(),
+            iroha_data_model::account::AccountId::new(signer.public_key().clone()),
+            tx.fee_payment_intent().clone(),
+        )
+        .with_instructions(core::iter::empty::<iroha_data_model::isi::InstructionBox>());
+        builder.set_creation_time(at);
+        builder.set_ttl(lifetime);
+        builder.sign(signer.private_key())
+    };
+    let tick = std::time::Duration::from_millis(1);
+    let before = |ticks: u32| cut.checked_sub(ticks * tick).unwrap();
+    let late = expiring(before(2), tick);
+    let outcome = lapsed(&original, &late, None).unwrap().unwrap();
+    assert_eq!(outcome.outcome, SccpStepOutcomeKindV1::Failed);
+    assert_eq!(outcome.transaction, late.hash().as_ref().to_vec());
+    let expired = status(&late, proof.height(), "Expired");
+    assert!(lapsed(&original, &late, Some(&expired)).unwrap().is_some());
+    // The node still reports it as executed, or as underway.
+    for kind in ["Applied", "Rejected", "Queued", "Approved", "Committed"] {
+        let known = status(&late, proof.height(), kind);
+        assert!(
+            lapsed(&original, &late, Some(&known)).unwrap().is_none(),
+            "{kind}"
+        );
+    }
+    // It can still be included after the cut.
+    for live in [expiring(before(1), tick), expiring(cut, tick)] {
+        assert!(lapsed(&original, &live, None).unwrap().is_none());
+    }
+}
+
+#[test]
 fn observe_leaves_a_transport_reported_expiry_pending() {
     use std::io::{Read as _, Write as _};
     let (_, original, tx, proof, _) = certified(false);
@@ -231,7 +269,7 @@ fn observe_leaves_a_transport_reported_expiry_pending() {
         stream.write_all(&response).unwrap();
     });
     let client = Client::builder(config).build().unwrap();
-    let outcome = observe(&client, &original, &tx);
+    let outcome = observe(&client, &original, &tx, false);
     server.join().unwrap();
     assert!(
         outcome.unwrap().is_none(),

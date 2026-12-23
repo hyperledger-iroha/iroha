@@ -842,6 +842,9 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC1019": {"queue/pending_order.rs"},
         "HC1020": {"sumeragi/lanes/step.rs"},
         "HC1041": {"sumeragi/penalties/funded_actions.rs"},
+        "HC1046": {"sumeragi/penalties.rs"},
+        "HC1047": {"sumeragi/penalties/funded_actions.rs"},
+        "HC1060": {"smartcontracts/isi/sccp/reconciliation.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -1683,17 +1686,23 @@ def test_current_network_xor_claim_control_owns_actual_public_fee_claim_and_orig
         assert all("signed_xor_claim" not in name for name in current.tests)
 
 
-def test_penalty_demand_mutation_identifies_the_original_registration_control():
-    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1041"]
-    name = "penalty_demand_excludes_unrelated_registrations_of_the_same_peer"
+@pytest.mark.parametrize(("identifier", "name", "marker"), [
+    ("HC1041", "penalty_demand_excludes_unrelated_registrations_of_the_same_peer",
+     "HC1041 unrelated registrations must not consume slash capacity"),
+    ("HC1046", "root_liability_includes_activation_and_excludes_the_deactivation_height",
+     "HC1046 root liability must use the half-open original tenure"),
+    ("HC1047", "lane_liability_excludes_a_later_registration_of_the_peer_on_the_same_owner_lane",
+     "HC1047 a later activation on the owner lane must not consume slash capacity"),
+])
+def test_penalty_demand_mutation_identifies_the_original_registration_control(identifier, name, marker):
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)[identifier]
     assert rule.tests == ("sumeragi::penalties::tests::" + name,)
     path = "crates/iroha_core/src/sumeragi/penalties.rs"
-    marker = "HC1041 unrelated registrations must not consume slash capacity"
     assert rule.causes == (gate.ExpectedFailure(marker, path),)
     body = (ROOT / path).read_text().split("fn " + name + "()", 1)[1].split("#[test]", 1)[0]
     assert marker in body
     rows = (ROOT / "specs/sumeragi.md").read_text().splitlines()
-    assert sum(row.startswith("| HC1041 |") and rule.tests[0] in row for row in rows) == 1
+    assert sum(row.startswith(f"| {identifier} |") and rule.tests[0] in row for row in rows) == 1
 
 
 def test_inline_beacon_sender_is_bound_to_the_original_epoch_seat():

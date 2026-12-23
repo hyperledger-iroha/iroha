@@ -5264,7 +5264,7 @@ baseTest("direct homes stay exact through Native draft views, signed inspection,
     assert.throws(() => transaction.signQuotedTransactionPayload({ networkId: common.networkId,
       payload: lossy, quotedFeePayment: common.feePayment, privateKey: Buffer.alloc(32, 1) }));
     const collision = structuredClone(draft.payload);
-    collision.metadata.marker = "__iroha-direct-dataspace-instruction-0__";
+    collision.metadata.marker = "__iroha-exact-u64-instruction-0__";
     assert.throws(() => transaction.signQuotedTransactionPayload({ networkId: common.networkId,
       payload: collision, quotedFeePayment: common.feePayment, privateKey: Buffer.alloc(32, 1) }),
     /marker collision/u);

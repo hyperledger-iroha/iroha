@@ -6395,6 +6395,8 @@ pub struct SorafsPinAlias<'a> {
 pub struct SorafsPinRegisterArgs<'a> {
     /// Exact canonical Norito `ManifestV1` bytes to register.
     pub manifest_payload: &'a [u8],
+    /// Payer selected for the registration transaction. The quote supplies its limits.
+    pub fee_payment: &'a FeePaymentIntent,
     /// Optional alias binding to attach to the manifest entry.
     pub alias: Option<SorafsPinAlias<'a>>,
     /// Optional predecessor manifest hash when rotating registrations.
@@ -11320,6 +11322,7 @@ mod evidence_http_tests {
         let manifest_payload = manifest.encode().expect("canonical manifest encoding");
         let instruction = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: Some(alias),
             successor_of: Some(successor),
         })
@@ -11354,6 +11357,7 @@ mod evidence_http_tests {
         let explicit_manifest_payload = manifest.encode().expect("canonical manifest encoding");
         let instruction = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &explicit_manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11367,6 +11371,7 @@ mod evidence_http_tests {
         let mismatched_manifest_bytes = b"not this manifest";
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: mismatched_manifest_bytes,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11386,6 +11391,7 @@ mod evidence_http_tests {
         };
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &legacy_manifest_bytes,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11401,6 +11407,7 @@ mod evidence_http_tests {
         let oversized = vec![0_u8; sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES + 1];
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &oversized,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11441,6 +11448,7 @@ mod evidence_http_tests {
         for alias in cases {
             let _ = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
                 manifest_payload: &manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
                 alias: Some(alias),
                 successor_of: None,
             })
@@ -11453,6 +11461,7 @@ mod evidence_http_tests {
         let manifest_payload = manifest.encode().expect("canonical manifest encoding");
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: Some([0; 32]),
         })
@@ -15508,7 +15517,7 @@ impl AccountClient {
         let instruction = Client::build_sorafs_pin_register_instruction(params)?;
         let mut payload = self.prepare_transaction(AccountTransactionDraft::new(
             [InstructionBox::from(instruction)],
-            FeePaymentIntent::authority(Vec::new(), None),
+            params.fee_payment.clone(),
             Metadata::default(),
         ))?;
         let quote = self
@@ -15550,8 +15559,9 @@ impl AccountClient {
     }
     /// Submit one signed transaction and wait for state-resolved `Applied` finality.
     ///
-    /// Queue-plan ambiguity is retained while finality is reconciled and attached
-    /// to an unresolved confirmation error without replaying the transaction.
+    /// The transaction is never sent twice. If its result stays unknown, the error is a
+    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities, also
+    /// when the node had accepted the transaction: it may still commit.
     /// Automatic polling uses the shorter configured timeout or remaining context deadline;
     /// preparation and submission never renew that inherited deadline.
     ///
@@ -15582,11 +15592,15 @@ impl AccountClient {
                 error.wrap_err(format!("Failed to send transaction with hash {hash:?}")),
             ),
         }?;
+        // An accepted transaction can still commit after this wait gives up on it.
         let outcome_unknown = match disposition {
-            TransactionSubmissionDisposition::Accepted => None,
-            TransactionSubmissionDisposition::TransactionDispatchOutcomeUnknown(context) => {
-                Some(context)
+            TransactionSubmissionDisposition::Accepted => {
+                TransactionDispatchOutcomeUnknownContext::with_diagnostic(
+                    expected,
+                    "the node accepted the transaction, but its result was not confirmed",
+                )
             }
+            TransactionSubmissionDisposition::TransactionDispatchOutcomeUnknown(context) => context,
         };
         let timeout = if client.transaction_status_timeout == Duration::ZERO {
             DEFAULT_MAX_QUEUED_DURATION
@@ -15612,9 +15626,7 @@ impl AccountClient {
             )
             .await
             .map(|_| hash)
-            .map_err(|error| {
-                finalize_transaction_confirmation_error(error, outcome_unknown.as_ref())
-            })
+            .map_err(|error| finalize_transaction_confirmation_error(error, Some(&outcome_unknown)))
     }
     /// Submit an already encoded transaction payload with the asynchronous HTTP transport.
     ///
@@ -18532,6 +18544,7 @@ impl Client {
     ) -> Result<iroha_data_model::isi::sorafs::RegisterPinManifest> {
         let SorafsPinRegisterArgs {
             manifest_payload,
+            fee_payment: _,
             alias,
             successor_of,
         } = params;
@@ -33974,6 +33987,57 @@ mod tests {
                     .query()
                     .is_some_and(|query| query.contains("scope=global"))
         }));
+    }
+    #[test]
+    fn an_accepted_transaction_without_a_result_keeps_its_identity() {
+        for (kind, may_commit) in [("Queued", true), ("Expired", false)] {
+            let mut client = client_with_base_url(
+                Url::parse("http://127.0.0.1:1/").expect("unreachable loopback URL"),
+            );
+            client.transaction_status_timeout = Duration::from_millis(200);
+            let transaction = empty_native_transaction(&client);
+            let status = PipelineTransactionStatusResponse::new(
+                transaction.hash().to_string(),
+                iroha_torii_shared::PipelineTransactionStatus {
+                    kind: kind.to_owned(),
+                    block_height: None,
+                },
+                "global".to_owned(),
+                "queue".to_owned(),
+            );
+            let status_body = norito::json::to_string(&status).expect("encode status");
+            let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let responder = {
+                let submissions = Arc::clone(&submissions);
+                move |snapshot: RequestSnapshot| {
+                    if snapshot.url.path() == torii_routes::pipeline::TRANSACTION.path() {
+                        submissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(empty_response(StatusCode::ACCEPTED))
+                    } else {
+                        Ok(json_response(StatusCode::OK, &status_body))
+                    }
+                }
+            };
+            let error = with_mock_http(responder, |mock_transport| {
+                let client = client
+                    .clone()
+                    .with_test_http_transport(mock_transport.clone());
+                mark_data_model_compatible(&client);
+                crate::blocking::Client::from_client(client)
+                    .expect("blocking client runtime should initialize")
+                    .submit_transaction_and_wait(&transaction)
+            })
+            .expect_err("the transaction was never applied");
+            let unknown = error
+                .downcast_ref::<TransactionDispatchOutcomeUnknownError>()
+                .map(|error| *error.signed_transaction_hash());
+            assert_eq!(
+                unknown,
+                may_commit.then(|| transaction.hash()),
+                "{kind}: {error:#}"
+            );
+            assert_eq!(submissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
     #[test]
     fn nonblocking_native_definite_http_rejection_stays_terminal() {

@@ -265,6 +265,42 @@ fn interrupted_atomic_staging_cleanup_preserves_original_state_and_lock() {
 }
 
 #[test]
+fn owner_directory_reclaims_only_interrupted_atomic_writes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().canonicalize().unwrap().join("project");
+    let directory = OwnerDirectory::open_or_create(&path).unwrap();
+    for name in ["state", ".iroha-fs-1-0.tmp", ".iroha-fs-77-12.tmp"] {
+        directory
+            .write_atomic_observed(name, b"bytes", PublishMode::CreateNew, 8, |_, _| Ok(()))
+            .unwrap();
+    }
+    // Close to the staging grammar, but not written by this crate.
+    fs::write(path.join(".iroha-fs-01-0.tmp"), b"foreign").unwrap();
+    assert!(directory.available_bytes().unwrap() > 0);
+    assert_eq!(directory.reclaim_atomic_staging().unwrap(), 2);
+    assert_eq!(directory.reclaim_atomic_staging().unwrap(), 0);
+    let mut left = fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    left.sort();
+    assert_eq!(left, [".iroha-fs-01-0.tmp", "state"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_directory_refuses_an_unsafe_staging_name() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().canonicalize().unwrap().join("project");
+    let directory = OwnerDirectory::open_or_create(&path).unwrap();
+    let target = temporary.path().join("target");
+    fs::write(&target, b"kept").unwrap();
+    std::os::unix::fs::symlink(&target, path.join(".iroha-fs-1-0.tmp")).unwrap();
+    assert!(directory.reclaim_atomic_staging().is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"kept");
+}
+
+#[test]
 fn atomic_staging_cleanup_never_recovers_a_missing_committed_file() {
     let (_temporary, store) = store();
     let lock = store.create_lock("lock").unwrap();

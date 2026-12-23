@@ -80,6 +80,15 @@ fn cli_publisher() -> KeyPair {
     KeyPair::from_seed(vec![0x9B; 32], iroha_crypto::Algorithm::Ed25519)
 }
 
+/// Asset of the reserve and of the pin fee, defined in this network's genesis.
+fn publication_asset() -> Result<AssetDefinitionId> {
+    let domain = DomainId::try_new("sorafspublication", "universal")?;
+    Ok(AssetDefinitionId::derive_from_components(
+        domain,
+        "xor".parse()?,
+    ))
+}
+
 fn cli_publisher_id() -> AccountId {
     AccountId::new(cli_publisher().public_key().clone())
 }
@@ -91,6 +100,9 @@ pub struct PublishedNetwork {
     pub layers: Vec<toml::Table>,
     pub http: reqwest::Client,
     pub manifest: ManifestV1,
+    /// Indices of the providers that hold the published copies, in ascending order. The ledger
+    /// chose them; the provider with index `n` runs on peer `n`.
+    pub assigned: Vec<usize>,
     pub floor: SumeragiFinalityCheckpoint,
     pub payload: Vec<u8>,
     cli_binary: PathBuf,
@@ -292,17 +304,25 @@ pub async fn fund_and_declare(
 }
 
 pub async fn refresh_adverts(published: &PublishedNetwork) -> Result<()> {
-    refresh_network_adverts(&published.http, &published.network, &published.authority).await
+    refresh_network_adverts(
+        &published.http,
+        &published.network,
+        &published.authority,
+        &[0, 1, 2],
+    )
+    .await
 }
+/// Deliver a fresh advert of every provider to the discovery service of each listed peer.
 pub async fn refresh_network_adverts(
     http: &reqwest::Client,
     network: &Network,
     authority: &PublicationAuthorityFixture,
+    gateways: &[usize],
 ) -> Result<()> {
     timeout(wire::DEADLINE, async {
         for provider in 0..3 {
             let advert = authority.advert(provider, network.network_id(), now()?)?;
-            for peer in network.peers().iter().take(3) {
+            for peer in gateways.iter().map(|&gateway| &network.peers()[gateway]) {
                 let response = http
                     .post(format!(
                         "{}{}",
@@ -333,11 +353,13 @@ pub async fn refresh_network_adverts(
 pub async fn create_and_publish(
     transform: impl FnOnce(NetworkBuilder) -> NetworkBuilder,
 ) -> Result<PublishedNetwork> {
-    create_publication_network(transform, |_, _, _| {}).await
+    create_publication_network(transform, 3, |_, _, _| {}).await
 }
 
+/// Publish with `replicas` copies on three providers. The ledger selects the providers.
 async fn create_publication_network(
     transform: impl FnOnce(NetworkBuilder) -> NetworkBuilder,
+    replicas: u16,
     configure_peer: impl Fn(usize, &std::path::Path, &mut toml::Table),
 ) -> Result<PublishedNetwork> {
     init_instruction_registry();
@@ -370,7 +392,7 @@ async fn create_publication_network(
     )?;
     let compliance = PublicationComplianceFixture::new(runtime_directory.path(), 3)?;
     let domain = DomainId::try_new("sorafspublication", "universal")?;
-    let asset = AssetDefinitionId::derive_from_components(domain.clone(), "xor".parse()?);
+    let asset = publication_asset()?;
     let fee_asset = asset.to_string();
     let treasury = BOB_ID.to_string();
     let mut builder = bounded_storage(
@@ -497,7 +519,7 @@ async fn create_publication_network(
     }
     let capacity_expiry =
         fund_and_declare(&network, &providers, asset, ProviderFixture::CAPACITY_GIB).await?;
-    refresh_network_adverts(&http, &network, &authority).await?;
+    refresh_network_adverts(&http, &network, &authority, &[0, 1, 2]).await?;
     let data = (0..128 * 1024)
         .map(|index| {
             u8::try_from((index * 17 + index / 251) % 251).expect("fixture residue is below 251")
@@ -521,10 +543,10 @@ async fn create_publication_network(
         .car_digest(*car.car_archive_digest.as_bytes())
         .car_size(car.car_size)
         .pin_policy(PinPolicy {
-            min_replicas: 3,
-            retention_epoch: now()? + 2 * u64::from(
-                iroha_data_model::sorafs::pin_registry::SORAFS_AUTO_REPLICATION_ORDER_INGEST_DEADLINE_SECS_V1,
-            ),
+            min_replicas: replicas,
+            // Keep the content exactly as long as every provider has committed its capacity.
+            // The reliability rules refuse a provider whose capacity ends before the pin does.
+            retention_epoch: capacity_expiry,
             storage_class: sorafs_manifest::StorageClass::Hot,
         })
         .build()?;
@@ -565,9 +587,27 @@ async fn create_publication_network(
     // Advance it separately so later requests bind the assertion's committed block.
     let assigned_floor =
         wire::advance_checkpoint(&http, &network, &checkpoint, assigned_height).await?;
+    let placement: ReplicationOrderV1 = wire::decode(&row.order.canonical_order, 256 << 10)?;
+    let mut assigned = placement
+        .assignments
+        .iter()
+        .map(|slot| {
+            providers
+                .iter()
+                .position(|provider| *provider.id.as_bytes() == slot.provider_id)
+                .ok_or_else(|| eyre!("the ledger selected a provider outside this network"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assigned.sort_unstable();
+    assigned.dedup();
+    ensure!(
+        assigned.len() == usize::from(replicas),
+        "the ledger must place each copy on its own provider"
+    );
+    let (first, second) = (assigned[0], assigned[1]);
     let source_request = iroha_data_model::sorafs::publication::SorafsAssignedSourceRequestV1 {
-        target_provider: *providers[1].id.as_bytes(),
-        source_provider: *providers[0].id.as_bytes(),
+        target_provider: *providers[second].id.as_bytes(),
+        source_provider: *providers[first].id.as_bytes(),
         order_id: *row.order.order_id.as_bytes(),
         assignment_revision: row.order.assignment_revision,
         manifest_digest: *digest.as_bytes(),
@@ -577,9 +617,9 @@ async fn create_publication_network(
     };
     for (key, request) in [
         (&*ALICE_KEYPAIR, source_request),
-        (&providers[1].owner_key, source_request),
+        (&providers[second].owner_key, source_request),
         (
-            &providers[1].completion_key,
+            &providers[second].completion_key,
             iroha_data_model::sorafs::publication::SorafsAssignedSourceRequestV1 {
                 assignment_revision: source_request.assignment_revision + 1,
                 ..source_request
@@ -589,7 +629,7 @@ async fn create_publication_network(
         let response = wire::post(
             &http,
             &network.network_id(),
-            &base,
+            &network.peers()[first].torii_url(),
             key,
             "v1/sorafs/provider/source",
             norito::encode_canonical(&request)?,
@@ -606,9 +646,9 @@ async fn create_publication_network(
     wire::stage(
         &http,
         &network.network_id(),
-        &base,
+        &network.peers()[first].torii_url(),
         &ALICE_KEYPAIR,
-        *providers[0].id.as_bytes(),
+        *providers[first].id.as_bytes(),
         &row,
         (&manifest, &plan, &payload),
     )
@@ -623,8 +663,8 @@ async fn create_publication_network(
     )
     .await?;
     ensure!(
-        complete.order.provider_completions.len() == 3,
-        "all three independent native completions required"
+        complete.order.provider_completions.len() == assigned.len(),
+        "every assigned provider must complete independently"
     );
     for completion in &complete.order.provider_completions {
         let provider = providers
@@ -663,6 +703,7 @@ async fn create_publication_network(
         layers,
         http,
         manifest,
+        assigned,
         floor,
         payload,
         cli_binary,
@@ -1368,3 +1409,5 @@ fn cid_encoding_uses_canonical_multibase_bits() {
 
 #[path = "sorafs_publication_da.rs"]
 mod da_lifecycle;
+#[path = "sorafs_publication_replacement.rs"]
+mod replacement;

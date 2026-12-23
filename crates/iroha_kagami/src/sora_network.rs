@@ -1,6 +1,6 @@
 //! CLI syntax for Sora network bundles: Nexus, the public Taira chain and the private dataspace
 //! presets. Developer networks come from `kagami localnet`.
-use crate::{Outcome, RunArgs};
+use crate::{Outcome, RunArgs, genesis::RuntimeFoundationArg};
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, eyre};
 use iroha_deploy::sora_network::{
@@ -142,6 +142,10 @@ pub struct Args {
     /// Leave unset to use the one-second default cadence.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_cadence_ms: Option<u64>,
+    /// Found the network on one compiled runtime addition instead of the plain baseline.
+    /// Inrou guests require `soracloud-hosting`.
+    #[arg(long, value_enum, value_name = "FOUNDATION")]
+    runtime_foundation: Option<RuntimeFoundationArg>,
 }
 impl<T: Write> RunArgs<T> for Args {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
@@ -159,6 +163,7 @@ impl<T: Write> RunArgs<T> for Args {
             base_p2p_port,
             out_dir,
             block_cadence_ms,
+            runtime_foundation,
         } = self;
         // Own the CLI seed in a zeroizing guard before any fallible request
         // validation. Once validation succeeds, `NetworkOptions` takes over
@@ -181,7 +186,17 @@ impl<T: Write> RunArgs<T> for Args {
         } else {
             FaucetSigner::NetworkDefault
         };
-        generate_network_with_faucet(&opts, writer, Some(&chain_id), chain_discriminant, signer)
+        let foundation = runtime_foundation
+            .map(RuntimeFoundationArg::parameter)
+            .transpose()?;
+        generate_network_with_faucet(
+            &opts,
+            writer,
+            Some(&chain_id),
+            chain_discriminant,
+            signer,
+            foundation,
+        )
     }
 }
 

@@ -2474,7 +2474,7 @@
    "attribution": "read",
    "open_reason": "Execution and quote readers borrow committed StateParameters fee policy. The three detector occurrences in executor.rs and executor/root_fees.rs pass nexus.fees to captured_execution_policy only as the alternate for test-only mutation HC396. Production requires original.root_fees() and refuses its absence; the alternate is never a fallback. Two Torii fee projection consumers remain recorded. Current-candidate native compilation, generated digests/fixtures, retained-parameter resource custody and combined network qualification remain pending; no complete F.4 or monetary qualification is claimed.",
    "sites": [
-    ["crates/iroha_core/src/executor.rs", "node_policy_read", "fees", 2],
+    ["crates/iroha_core/src/executor.rs", "node_policy_read", "fees", 1],
     ["crates/iroha_core/src/executor/root_fees.rs", "node_policy_read", "fees", 1],
     ["crates/iroha_torii/src/game.rs", "node_policy_read", "fees", 1],
     ["crates/iroha_torii/src/lib.rs", "node_policy_read", "fees", 2]
@@ -3004,7 +3004,7 @@
    "note": "QuantityLifecycleOrder, lifecycle layouts and `quantity_kind_matches_live_lifecycle` order and check the writes of one quantity through its creation, mutation and retirement inside a block (state/fastpq_quantity_capture.rs and the prover's quantity tape). Nothing is activated or made available.",
    "sites": [
     ["crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect/funded_preparation.rs", "activation", "lifecycle", 2],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "activation", "lifecycle", 20],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "activation", "lifecycle", 19],
     ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "activation", "lifecycle", 12],
     ["crates/iroha_data_model/src/fastpq/execution_effect.rs", "activation", "lifecycle", 1]
    ]
@@ -3912,9 +3912,10 @@
    "gates": "Kaigi: code that names an activation or a lifecycle state.",
    "decided_by": "Committed State already decides it.",
    "attribution": "path_rule",
-   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State.",
+   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State. runtime/catalog/kaigi_sessions.rs names the lifecycle module among the earlier modules that the typed-calls addition may follow; a governed selection in committed State activates it.",
    "sites": [
-    ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "activation", "lifecycle", 3]
+    ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "activation", "lifecycle", 3],
+    ["crates/iroha_core/src/runtime/catalog/kaigi_sessions.rs", "activation", "lifecycle", 1]
    ]
   },
   {
@@ -3927,11 +3928,17 @@
    "gates": "Kaigi: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`KaigiRelayHealthStatus::Unavailable` and its CLI argument (crates/iroha_data_model/src/kaigi.rs, crates/iroha_cli/src/commands/kaigi.rs): a reported relay health value stored as data. It gates no proof operation. CertifiedRosterError::Unavailable reports a missing certified membership view to the SDK reader.",
+   "note": "`KaigiRelayHealthStatus::Unavailable` and its CLI argument (crates/iroha_data_model/src/kaigi.rs, crates/iroha_cli/src/commands/kaigi.rs): a reported relay health value stored as data. It gates no proof operation. CertifiedRosterError::Unavailable reports a missing certified membership view to the SDK reader. KaigiLive passes it on. TicketError::Unavailable (kaigi/soranet.rs) and KaigiRouteCloseV1::Unavailable (soranet/kaigi_route.rs) tell a member that a relay, the hub or the call host cannot be reached now. KaigiClientErrorV1::VerificationUnavailable (iroha_core_zk) and its JavaScript code say that the native verifier refused work for lack of local resources. All of them are answers of client and transport code; no block depends on them.",
    "sites": [
     ["crates/iroha_cli/src/commands/kaigi.rs", "unavailable", "unavailable", 3],
     ["crates/iroha_data_model/src/kaigi.rs", "unavailable", "unavailable", 3],
-    ["crates/iroha/src/kaigi/certified.rs", "unavailable", "unavailable", 2]
+    ["crates/iroha/src/kaigi/certified.rs", "unavailable", "unavailable", 3],
+    ["crates/iroha/src/kaigi/live.rs", "unavailable", "unavailable", 1],
+    ["crates/iroha/src/kaigi/soranet.rs", "unavailable", "unavailable", 4],
+    ["crates/iroha_core_zk/src/kaigi_client_v1.rs", "unavailable", "unavailable", 5],
+    ["crates/iroha_core_zk/src/kaigi_client_v1/statement.rs", "unavailable", "unavailable", 1],
+    ["crates/iroha_data_model/src/soranet/kaigi_route.rs", "unavailable", "unavailable", 2],
+    ["crates/iroha_js_host/src/kaigi_proof_v1.rs", "unavailable", "unavailable", 1]
    ]
   },
   {
@@ -7596,6 +7603,7 @@
   "iroha": {
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0},
+   "kaigi-soranet": {"class": "service_surface", "reason": "The client's media transport over a SoraNet relay and a Kaigi hub. It adds the QUIC client and no validity rule."},
    "mutation-testing": {"class": "development_or_test", "reason": "Test-only mutation feature: the crate unconditionally includes its *_mutation_guard.rs, whose compile_error rejects this feature outside cfg(test). No shipping dependency/library build can enable it."},
    "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 1},
    "test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
@@ -7827,7 +7835,7 @@
  },
  "summary": {
   "entries": 253,
-  "sites": 1664,
+  "sites": 1671,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 39, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

@@ -142,7 +142,7 @@ use iroha_data_model::{
         SoraModelArtifactActionV1, SoraModelArtifactAuditEventV1, SoraModelArtifactRecordV1,
         SoraModelProvenanceKindV1, SoraModelProvenanceRefV1, SoraModelRegistryV1,
         SoraModelWeightActionV1, SoraModelWeightAuditEventV1, SoraModelWeightVersionRecordV1,
-        SoraRolloutStageV1, SoraRuntimeReceiptV1, SoraServiceAuditEventV1,
+        SoraRolloutStageV1, SoraRouteVisibilityV1, SoraRuntimeReceiptV1, SoraServiceAuditEventV1,
         SoraServiceConfigEntryV1, SoraServiceConfigMutationV1, SoraServiceDeploymentStateV1,
         SoraServiceExactCurrentRevisionPreconditionV1, SoraServiceExecutionPlaneV1,
         SoraServiceHandlerClassV1, SoraServiceHealthStatusV1, SoraServiceLeaseClockV1,
@@ -206,7 +206,7 @@ use iroha_data_model::{
 use iroha_model_base::name::Name;
 use iroha_primitives::{
     json::Json,
-    numeric::{Numeric, Quantity, RoundingMode},
+    numeric::{Numeric, NumericSpec, Quantity, RoundingMode},
 };
 use mv::storage::StorageReadOnly;
 use std::{
@@ -521,6 +521,7 @@ fn verify_rollback_provenance(
     authority: &AccountId,
     service_name: &iroha_model_base::name::Name,
     target_version: &str,
+    precondition: &SoraServiceMutationPreconditionV1,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
     if !provenance_signer_binds(authority, &provenance.signer)? {
@@ -528,8 +529,11 @@ fn verify_rollback_provenance(
             "rollback provenance signer must match the transaction authority",
         ));
     }
-    let payload = encode_rollback_provenance_payload(service_name.as_ref(), target_version)
-        .map_err(|err| invalid_parameter(format!("failed to encode rollback provenance: {err}")))?;
+    let payload =
+        encode_rollback_provenance_payload(service_name.as_ref(), target_version, precondition)
+            .map_err(|err| {
+                invalid_parameter(format!("failed to encode rollback provenance: {err}"))
+            })?;
     verify_signature_for_signer(&provenance.signature, &provenance.signer, &payload)
         .map_err(|_| invalid_parameter("rollback provenance signature verification failed"))?;
     Ok(())
@@ -635,7 +639,7 @@ fn verify_service_secret_delete_provenance(
 fn verify_rollout_provenance(
     authority: &AccountId,
     service_name: &iroha_model_base::name::Name,
-    rollout_handle: &str,
+    (rollout_handle, expected_updated_sequence): (&str, u64),
     healthy: bool,
     promote_to_percent: Option<u8>,
     governance_tx_hash: Hash,
@@ -649,6 +653,7 @@ fn verify_rollout_provenance(
     let payload = encode_rollout_provenance_payload(
         service_name.as_ref(),
         rollout_handle,
+        expected_updated_sequence,
         healthy,
         promote_to_percent,
         governance_tx_hash,
@@ -6480,7 +6485,6 @@ pub(crate) fn refresh_hosted_lease_status(
         SoraServiceLeaseStatusV1::Expired => {
             Some("service lease expired before additional usage could be billed".to_owned())
         }
-        SoraServiceLeaseStatusV1::Suspended => return Ok(()),
     };
     Ok(())
 }
@@ -6575,11 +6579,7 @@ pub fn project_http_service_lease_state(
             .checked_add(economics.lease_duration_blocks.get())
             .ok_or_else(|| invalid_parameter("hosted-service lease expiry height overflow"))?,
     };
-    let existing_status =
-        existing_lease.map_or(SoraServiceLeaseStatusV1::Active, |lease| lease.status);
-    let status = if existing_status == SoraServiceLeaseStatusV1::Suspended {
-        SoraServiceLeaseStatusV1::Suspended
-    } else if block_height >= lease_expires_height {
+    let status = if block_height >= lease_expires_height {
         SoraServiceLeaseStatusV1::Expired
     } else {
         SoraServiceLeaseStatusV1::Active
@@ -6638,52 +6638,30 @@ pub fn project_http_service_lease_state(
 fn build_http_service_lease_volume_states(
     bundle: &SoraDeploymentBundleV1,
     lease_state: Option<&SoraServiceLeaseStateV1>,
-    existing: Option<&SoraServiceDeploymentStateV1>,
-) -> Result<Vec<SoraServiceLeaseVolumeStateV1>, InstructionExecutionError> {
+) -> Vec<SoraServiceLeaseVolumeStateV1> {
     if bundle.service.execution_plane != SoraServiceExecutionPlaneV1::HttpService {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let Some(lease_state) = lease_state else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     bundle
         .service
         .lease_volumes
         .iter()
-        .map(|volume| {
-            let existing_state = existing.and_then(|deployment| {
-                deployment
-                    .lease_volume_states
-                    .iter()
-                    .find(|state| state.volume_name == volume.volume_name)
-            });
-            let unchanged = existing_state.is_some_and(|state| {
-                state.kind == volume.kind
-                    && state.storage_class == volume.storage_class
-                    && state.mount_path == volume.mount_path
-                    && state.max_total_bytes == volume.max_total_bytes.get()
-            });
-            let authoritative_generation = match existing_state {
-                None => 1,
-                Some(state) if unchanged => state.authoritative_generation,
-                Some(state) => next_service_material_generation(
-                    &bundle.service.service_name,
-                    "lease volume",
-                    state.authoritative_generation,
-                )?,
-            };
-            Ok(SoraServiceLeaseVolumeStateV1 {
-                schema_version: SORA_SERVICE_LEASE_VOLUME_STATE_VERSION_V1,
-                economic_clock: SoraServiceLeaseClockV1::CanonicalBlockHeight,
-                volume_name: volume.volume_name.clone(),
-                kind: volume.kind,
-                storage_class: volume.storage_class,
-                mount_path: volume.mount_path.clone(),
-                max_total_bytes: volume.max_total_bytes.get(),
-                lease_started_height: lease_state.lease_started_height,
-                lease_expires_height: lease_state.lease_expires_height,
-                authoritative_generation,
-            })
+        .map(|volume| SoraServiceLeaseVolumeStateV1 {
+            schema_version: SORA_SERVICE_LEASE_VOLUME_STATE_VERSION_V1,
+            economic_clock: SoraServiceLeaseClockV1::CanonicalBlockHeight,
+            volume_name: volume.volume_name.clone(),
+            kind: volume.kind,
+            storage_class: volume.storage_class,
+            mount_path: volume.mount_path.clone(),
+            max_total_bytes: volume.max_total_bytes.get(),
+            lease_started_height: lease_state.lease_started_height,
+            lease_expires_height: lease_state.lease_expires_height,
+            // Every revision of a service declares the same volumes, so one lease has one
+            // generation of each disk.
+            authoritative_generation: 1,
         })
         .collect()
 }
@@ -6727,6 +6705,7 @@ fn apply_service_config_mutation(
             &deployment.service_secrets,
         )
         .map_err(|err| InstructionExecutionError::InvariantViolation(err.to_string().into()))?;
+    require_canary_baseline_materials(state_transaction, &deployment)?;
     record_deployment_state(state_transaction, deployment.clone())?;
     Ok((deployment, bundle))
 }
@@ -6773,6 +6752,7 @@ fn apply_service_secret_mutation(
             &deployment.service_secrets,
         )
         .map_err(|err| InstructionExecutionError::InvariantViolation(err.to_string().into()))?;
+    require_canary_baseline_materials(state_transaction, &deployment)?;
     record_deployment_state(state_transaction, deployment.clone())?;
     Ok((deployment, bundle))
 }
@@ -6961,6 +6941,35 @@ fn inrou_host_heartbeat_only(
     refreshed.advertised_at_ms = next.advertised_at_ms;
     refreshed.heartbeat_expires_at_ms = next.heartbeat_expires_at_ms;
     &refreshed == next
+}
+/// Accept only a live advert that is newer than the last one from this host.
+///
+/// The retained row is the watermark, also after withdrawal, so a delayed advert can neither
+/// replace a newer one nor bring a withdrawn host back.
+fn require_newer_live_inrou_host_advert(
+    previous: Option<&SoraInrouHostCapabilityRecordV1>,
+    next: &SoraInrouHostCapabilityRecordV1,
+    now_ms: u64,
+) -> Result<(), InstructionExecutionError> {
+    if !next.is_active_at(now_ms) {
+        return Err(invalid_parameter(
+            "Inrou host advert has already expired at the block time",
+        ));
+    }
+    if next.heartbeat_expires_at_ms
+        > now_ms
+            .saturating_add(iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1)
+    {
+        return Err(invalid_parameter(
+            "Inrou host advert must expire within the maximum advert lifetime after the block time",
+        ));
+    }
+    if previous.is_some_and(|previous| next.advertised_at_ms <= previous.advertised_at_ms) {
+        return Err(invalid_parameter(
+            "Inrou host advert must be newer than the last accepted advert of this host",
+        ));
+    }
+    Ok(())
 }
 fn record_inrou_host_capability(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -7452,26 +7461,36 @@ fn reconcile_inrou_service_placements(
     state_transaction: &mut StateTransaction<'_, '_>,
     now_ms: u64,
 ) -> Result<(), InstructionExecutionError> {
-    let stale_capability_accounts = state_transaction
+    // An ended advert stays as the watermark that refuses delayed adverts. It can go once every
+    // older advert has expired too. A host whose peer binding lapsed must advertise again.
+    let mut lapsed_watermarks = Vec::new();
+    let mut unbound_hosts = Vec::new();
+    for (validator_account_id, capability) in state_transaction
         .world
         .soracloud_inrou_host_capabilities
         .iter()
-        .filter(|&(validator_account_id, capability)| {
-            !capability.can_host_replicas_at(now_ms)
-                || require_inrou_host_peer_binding(
-                    validator_account_id,
-                    &capability.peer_id,
-                    state_transaction,
-                )
-                .is_err()
-        })
-        .map(|(validator_account_id, _capability)| validator_account_id.clone())
-        .collect::<Vec<_>>();
-    for validator_account_id in stale_capability_accounts {
-        state_transaction
-            .world
-            .soracloud_inrou_host_capabilities
-            .remove(validator_account_id);
+    {
+        if capability.watermark_lapsed_at(now_ms) {
+            lapsed_watermarks.push(validator_account_id.clone());
+        } else if !capability.is_withdrawn()
+            && require_inrou_host_peer_binding(
+                validator_account_id,
+                &capability.peer_id,
+                state_transaction,
+            )
+            .is_err()
+        {
+            unbound_hosts.push(validator_account_id.clone());
+        }
+    }
+    let adverts = &mut state_transaction.world.soracloud_inrou_host_capabilities;
+    for validator_account_id in lapsed_watermarks {
+        adverts.remove(validator_account_id);
+    }
+    for validator_account_id in unbound_hosts {
+        if let Some(advert) = adverts.get_mut(&validator_account_id) {
+            advert.withdraw();
+        }
     }
     let current_height = state_transaction.block_height();
     let deployment_keys = state_transaction
@@ -7496,7 +7515,7 @@ fn reconcile_inrou_service_placements(
         if current_height >= lease.lease_expires_height {
             continue;
         }
-        // A temporarily exhausted or suspended lease still owns its disks.
+        // A temporarily exhausted lease still owns its disks.
         // It cannot acquire new slots or publish runtime health while inactive.
         let serving = deployment
             .hosted_service_lease_active_at(current_height)
@@ -7823,10 +7842,21 @@ fn ensure_hf_shared_lease_settlement_asset_matches(
     }
     Ok(())
 }
+/// Decimal places used to split a shared-lease fee.
+///
+/// A share keeps nine places, or the places of the fee if it has more, but never more than the
+/// settlement asset can move. Every share is then a payment that the ledger accepts.
+fn hf_shared_lease_fee_scale(base_fee: &Quantity, settlement_asset: NumericSpec) -> u32 {
+    let scale = base_fee.scale().max(9);
+    settlement_asset
+        .scale()
+        .map_or(scale, |limit| scale.min(limit))
+}
 fn prorated_window_fee(
     window_fee: &Quantity,
     remaining_ms: u64,
     lease_term_ms: u64,
+    scale: u32,
 ) -> Result<Quantity, InstructionExecutionError> {
     if lease_term_ms == 0 {
         return Err(invalid_parameter(
@@ -7837,7 +7867,7 @@ fn prorated_window_fee(
         .try_mul_div_decimal_round(
             &Numeric::from(remaining_ms),
             &Numeric::from(lease_term_ms),
-            window_fee.scale().max(9),
+            scale,
             RoundingMode::TowardZero,
         )
         .map_err(|error| {
@@ -7847,6 +7877,7 @@ fn prorated_window_fee(
 fn divide_quantity_by_member_count(
     amount: &Quantity,
     member_count: usize,
+    scale: u32,
     context: &str,
 ) -> Result<Quantity, InstructionExecutionError> {
     let member_count = u64::try_from(member_count)
@@ -7859,16 +7890,20 @@ fn divide_quantity_by_member_count(
     amount
         .try_div_decimal_round(
             &Numeric::from(member_count),
-            amount.scale().max(9),
+            scale,
             RoundingMode::TowardZero,
         )
         .map_err(|error| invalid_quantity_arithmetic(context, error))
 }
+/// Pay a join fee to the existing members in equal shares at `scale` decimal places.
+///
+/// `join_fee` must have no more places than `scale`. The first members receive one more unit of
+/// the last place until the whole fee is distributed.
 fn distribute_hf_join_refunds(
     authority: &AccountId,
     lease_asset_definition_id: &AssetDefinitionId,
     now_ms: u64,
-    join_fee: &Quantity,
+    (join_fee, scale): (&Quantity, u32),
     existing_members: &mut [SoraHfSharedLeaseMemberV1],
     state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<(), InstructionExecutionError> {
@@ -7881,6 +7916,7 @@ fn distribute_hf_join_refunds(
     let base_refund = divide_quantity_by_member_count(
         join_fee,
         existing_members.len(),
+        scale,
         "failed to divide an HF shared-lease join refund",
     )?;
     let distributed_base = base_refund
@@ -7897,8 +7933,8 @@ fn distribute_hf_join_refunds(
             error,
         )
     })?;
-    let refund_quantum = Quantity::try_from_numeric(Numeric::new(1_i128, join_fee.scale().max(9)))
-        .map_err(|error| {
+    let refund_quantum =
+        Quantity::try_from_numeric(Numeric::new(1_i128, scale)).map_err(|error| {
             invalid_quantity_arithmetic(
                 "failed to construct the HF shared-lease refund quantum",
                 error,
@@ -8410,14 +8446,16 @@ fn verify_inrou_host_advertise_provenance(
 fn verify_inrou_host_withdraw_provenance(
     authority: &AccountId,
     validator_account_id: &AccountId,
+    advertised_at_ms: u64,
     provenance: &ManifestProvenance,
 ) -> Result<(), InstructionExecutionError> {
     let payload =
-        encode_inrou_host_withdraw_provenance_payload(validator_account_id).map_err(|err| {
-            invalid_parameter(format!(
-                "failed to encode Inrou host withdraw provenance: {err}"
-            ))
-        })?;
+        encode_inrou_host_withdraw_provenance_payload(validator_account_id, advertised_at_ms)
+            .map_err(|err| {
+                invalid_parameter(format!(
+                    "failed to encode Inrou host withdraw provenance: {err}"
+                ))
+            })?;
     verify_provenance_payload(
         authority,
         provenance,
@@ -9911,97 +9949,202 @@ fn enforce_service_mutation_precondition(
     precondition: &SoraServiceMutationPreconditionV1,
     existing: Option<&SoraServiceDeploymentStateV1>,
 ) -> Result<(), InstructionExecutionError> {
-    match (action, precondition, existing) {
-        (
-            SoraServiceLifecycleActionV1::Deploy,
-            SoraServiceMutationPreconditionV1::ServiceAbsent,
-            None,
-        ) => Ok(()),
-        (
-            SoraServiceLifecycleActionV1::Deploy,
-            SoraServiceMutationPreconditionV1::ServiceAbsent,
-            Some(_),
-        ) => Err(InstructionExecutionError::InvariantViolation(
-            format!(
-                "service `{service_name}` deploy precondition failed: authoritative deployment state is present"
-            )
-            .into(),
-        )),
-        (
-            SoraServiceLifecycleActionV1::Deploy,
-            SoraServiceMutationPreconditionV1::ExactCurrentRevision(_),
-            _,
-        ) => Err(invalid_parameter(
-            "service deploy requires the signed `ServiceAbsent` precondition",
-        )),
-        (
-            SoraServiceLifecycleActionV1::Upgrade,
-            SoraServiceMutationPreconditionV1::ServiceAbsent,
-            _,
-        ) => Err(invalid_parameter(
-            "service upgrade requires a signed `ExactCurrentRevision` precondition",
-        )),
-        (
-            SoraServiceLifecycleActionV1::Upgrade,
-            SoraServiceMutationPreconditionV1::ExactCurrentRevision(
-                SoraServiceExactCurrentRevisionPreconditionV1 {
-                    service_version,
-                    process_generation,
-                    ..
-                },
-            ),
-            _,
-        ) if service_version.trim().is_empty() || *process_generation == 0 => {
-            Err(invalid_parameter(
-                "service upgrade exact-revision precondition requires a nonblank version and positive process generation",
-            ))
+    let operation = match action {
+        SoraServiceLifecycleActionV1::Deploy => {
+            return match (precondition, existing) {
+                (SoraServiceMutationPreconditionV1::ExactCurrentRevision(_), _) => {
+                    Err(invalid_parameter(
+                        "service deploy requires the signed `ServiceAbsent` precondition",
+                    ))
+                }
+                (SoraServiceMutationPreconditionV1::ServiceAbsent, None) => Ok(()),
+                (SoraServiceMutationPreconditionV1::ServiceAbsent, Some(_)) => {
+                    Err(InstructionExecutionError::InvariantViolation(
+                        format!(
+                            "service `{service_name}` deploy precondition failed: authoritative deployment state is present"
+                        )
+                        .into(),
+                    ))
+                }
+            };
         }
-        (
-            SoraServiceLifecycleActionV1::Upgrade,
-            SoraServiceMutationPreconditionV1::ExactCurrentRevision(_),
-            None,
-        ) => Err(InstructionExecutionError::InvariantViolation(
-            format!(
-                "service `{service_name}` upgrade precondition failed: authoritative deployment state is absent"
-            )
-            .into(),
-        )),
-        (
-            SoraServiceLifecycleActionV1::Upgrade,
-            SoraServiceMutationPreconditionV1::ExactCurrentRevision(
-                SoraServiceExactCurrentRevisionPreconditionV1 {
-                    service_version,
-                    service_manifest_hash,
-                    container_manifest_hash,
-                    process_generation,
-                    config_generation,
-                    secret_generation,
-                },
-            ),
-            Some(current),
-        ) if current.current_service_version.as_str() == service_version.as_str()
-            && &current.current_service_manifest_hash == service_manifest_hash
-            && &current.current_container_manifest_hash == container_manifest_hash
-            && current.process_generation == *process_generation
-            && current.config_generation == *config_generation
-            && current.secret_generation == *secret_generation =>
-        {
-            Ok(())
+        SoraServiceLifecycleActionV1::Upgrade => "upgrade",
+        SoraServiceLifecycleActionV1::Rollback => "rollback",
+        _ => {
+            return Err(invalid_parameter(
+                "service mutation precondition is only valid for deploy, upgrade or rollback",
+            ));
         }
-        (
-            SoraServiceLifecycleActionV1::Upgrade,
-            SoraServiceMutationPreconditionV1::ExactCurrentRevision(_),
-            Some(_),
-        ) => Err(InstructionExecutionError::InvariantViolation(
-            format!(
-                "service `{service_name}` upgrade precondition failed: authoritative active revision changed after preflight"
-            )
-            .into(),
-        )),
-        _ => Err(invalid_parameter(
-            "service mutation precondition is only valid for deploy or upgrade",
-        )),
+    };
+    let SoraServiceMutationPreconditionV1::ExactCurrentRevision(expected) = precondition else {
+        return Err(invalid_parameter(format!(
+            "service {operation} requires a signed `ExactCurrentRevision` precondition"
+        )));
+    };
+    if expected.service_version.trim().is_empty() || expected.process_generation == 0 {
+        return Err(invalid_parameter(format!(
+            "service {operation} exact-revision precondition requires a nonblank version and positive process generation"
+        )));
     }
+    let Some(current) = existing else {
+        return Err(InstructionExecutionError::InvariantViolation(
+            format!(
+                "service `{service_name}` {operation} precondition failed: authoritative deployment state is absent"
+            )
+            .into(),
+        ));
+    };
+    if current.current_service_version != expected.service_version
+        || current.current_service_manifest_hash != expected.service_manifest_hash
+        || current.current_container_manifest_hash != expected.container_manifest_hash
+        || current.process_generation != expected.process_generation
+        || current.config_generation != expected.config_generation
+        || current.secret_generation != expected.secret_generation
+    {
+        return Err(InstructionExecutionError::InvariantViolation(
+            format!(
+                "service `{service_name}` {operation} precondition failed: authoritative active revision changed after preflight"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+/// Refuse a public route that another service already serves.
+///
+/// Torii picks one service for a host and prefix, so a second claim would make that choice
+/// arbitrary. A service cannot change its route, so admission of a new service is the only place
+/// that can create a duplicate. A lapsed lease can never serve again and holds no route.
+fn require_unclaimed_public_route(
+    state_transaction: &StateTransaction<'_, '_>,
+    bundle: &SoraDeploymentBundleV1,
+) -> Result<(), InstructionExecutionError> {
+    let Some(route) = bundle
+        .service
+        .route
+        .as_ref()
+        .filter(|route| route.visibility == SoraRouteVisibilityV1::Public)
+    else {
+        return Ok(());
+    };
+    let height = state_transaction.block_height();
+    for (service_name, deployment) in state_transaction.world.soracloud_service_deployments.iter() {
+        if deployment
+            .service_lease
+            .as_ref()
+            .is_some_and(|lease| height >= lease.lease_expires_height)
+        {
+            continue;
+        }
+        let current = load_admitted_bundle(
+            state_transaction,
+            service_name,
+            &deployment.current_service_version,
+        )?;
+        if current.service.route.as_ref().is_some_and(|claimed| {
+            claimed.visibility == SoraRouteVisibilityV1::Public
+                && claimed.host == route.host
+                && claimed.path_prefix == route.path_prefix
+        }) {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!(
+                    "public route `{}{}` already belongs to service `{service_name}`",
+                    route.host, route.path_prefix
+                )
+                .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+/// Check the stored materials against the baseline of an active canary.
+///
+/// The baseline still takes traffic, and an automatic rollback activates it. Every change of the
+/// stored materials therefore has to satisfy it as well as the active revision.
+fn require_canary_baseline_materials(
+    state_transaction: &StateTransaction<'_, '_>,
+    deployment: &SoraServiceDeploymentStateV1,
+) -> Result<(), InstructionExecutionError> {
+    let Some(rollout) = deployment.active_rollout.as_ref() else {
+        return Ok(());
+    };
+    load_admitted_bundle(
+        state_transaction,
+        &deployment.service_name,
+        &rollout.baseline_version,
+    )?
+    .validate_required_service_materials(&deployment.service_configs, &deployment.service_secrets)
+    .map_err(|err| {
+        InstructionExecutionError::InvariantViolation(
+            format!(
+                "service `{}` canary baseline `{}` still needs its materials: {err}",
+                deployment.service_name, rollout.baseline_version
+            )
+            .into(),
+        )
+    })
+}
+/// Make an already admitted revision current again.
+///
+/// Explicit and automatic rollback both use this, so they apply the same scope, FHE support,
+/// identity, material, lease and capacity checks. The caller records the rollout disposition and
+/// the audit event.
+fn activate_retained_revision(
+    authority: &AccountId,
+    state_transaction: &StateTransaction<'_, '_>,
+    deployment: &mut SoraServiceDeploymentStateV1,
+    target_version: &str,
+    sequence: u64,
+) -> Result<(), InstructionExecutionError> {
+    let service_name = deployment.service_name.clone();
+    let current = load_admitted_bundle(
+        state_transaction,
+        &service_name,
+        &deployment.current_service_version,
+    )?;
+    let target = load_admitted_bundle(state_transaction, &service_name, target_version)?;
+    enforce_service_release_scope(
+        &current,
+        &target,
+        !soracloud_management_authority_is_authorized(&state_transaction.world, authority),
+    )?;
+    require_fhe_support(
+        state_transaction.chain_id(),
+        target.require_production_support(),
+    )
+    .map_err(|error| invalid_parameter(error.to_string()))?;
+    enforce_service_upgrade_identity(&current, &target)?;
+    target
+        .validate_required_service_materials(
+            &deployment.service_configs,
+            &deployment.service_secrets,
+        )
+        .map_err(|err| invalid_parameter(err.to_string()))?;
+    let process_generation =
+        next_service_process_generation(&service_name, deployment.process_generation)?;
+    let service_lease = build_http_service_lease_state(
+        &target,
+        Some(deployment),
+        state_transaction.block_height(),
+        false,
+    )?;
+    require_inrou_revision_capacity(
+        state_transaction,
+        deployment,
+        &target,
+        service_lease.as_ref(),
+    )?;
+    let lease_volume_states =
+        build_http_service_lease_volume_states(&target, service_lease.as_ref());
+    target_version.clone_into(&mut deployment.current_service_version);
+    deployment.current_service_manifest_hash = target.service_manifest_hash();
+    deployment.current_container_manifest_hash = target.container_manifest_hash();
+    deployment.process_generation = process_generation;
+    deployment.process_started_sequence = sequence;
+    deployment.active_rollout = None;
+    deployment.service_lease = service_lease;
+    deployment.lease_volume_states = lease_volume_states;
+    Ok(())
 }
 fn admit_bundle(
     authority: &AccountId,
@@ -10077,6 +10220,9 @@ fn admit_bundle(
         .get(&service_name)
         .cloned();
     enforce_service_mutation_precondition(action, &service_name, precondition, existing.as_ref())?;
+    if action == SoraServiceLifecycleActionV1::Deploy {
+        require_unclaimed_public_route(state_transaction, bundle)?;
+    }
     if action == SoraServiceLifecycleActionV1::Upgrade {
         let existing = existing.as_ref().ok_or_else(|| {
             InstructionExecutionError::InvariantViolation(
@@ -10228,7 +10374,7 @@ fn admit_bundle(
         )?;
     }
     let lease_volume_states =
-        build_http_service_lease_volume_states(bundle, service_lease.as_ref(), existing.as_ref())?;
+        build_http_service_lease_volume_states(bundle, service_lease.as_ref());
     let audit_service_lease = service_lease.clone();
     let config_snapshot_hash =
         iroha_data_model::soracloud::derive_soracloud_service_config_snapshot_hash_v1(
@@ -10250,32 +10396,31 @@ fn admit_bundle(
         .cloned()
         .map(SoraServiceSecretMutationV1::Upsert)
         .collect();
+    let deployment = SoraServiceDeploymentStateV1 {
+        schema_version: SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
+        service_name: service_name.clone(),
+        current_service_version: service_version.clone(),
+        current_service_manifest_hash,
+        current_container_manifest_hash,
+        revision_count,
+        process_generation,
+        process_started_sequence: sequence,
+        config_generation,
+        secret_generation,
+        service_configs,
+        service_secrets,
+        fhe_policy_records: existing
+            .as_ref()
+            .map(|deployment| deployment.fhe_policy_records.clone())
+            .unwrap_or_default(),
+        active_rollout,
+        last_rollout: last_rollout.clone(),
+        service_lease,
+        lease_volume_states,
+    };
+    require_canary_baseline_materials(state_transaction, &deployment)?;
     insert_admitted_bundle(state_transaction, bundle.clone());
-    record_deployment_state(
-        state_transaction,
-        SoraServiceDeploymentStateV1 {
-            schema_version: SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-            service_name: service_name.clone(),
-            current_service_version: service_version.clone(),
-            current_service_manifest_hash,
-            current_container_manifest_hash,
-            revision_count,
-            process_generation,
-            process_started_sequence: sequence,
-            config_generation,
-            secret_generation,
-            service_configs,
-            service_secrets,
-            fhe_policy_records: existing
-                .as_ref()
-                .map(|deployment| deployment.fhe_policy_records.clone())
-                .unwrap_or_default(),
-            active_rollout,
-            last_rollout: last_rollout.clone(),
-            service_lease,
-            lease_volume_states,
-        },
-    )?;
+    record_deployment_state(state_transaction, deployment)?;
     record_audit_event(
         state_transaction,
         SoraServiceAuditEventV1 {
@@ -10627,14 +10772,21 @@ impl Execute for isi::RollbackSoracloudService {
             authority,
             &self.service_name,
             &self.target_version,
+            &self.precondition,
             &self.provenance,
         )?;
-        let Some(existing) = state_transaction
+        let existing = state_transaction
             .world
             .soracloud_service_deployments
             .get(&self.service_name)
-            .cloned()
-        else {
+            .cloned();
+        enforce_service_mutation_precondition(
+            SoraServiceLifecycleActionV1::Rollback,
+            &self.service_name,
+            &self.precondition,
+            existing.as_ref(),
+        )?;
+        let Some(mut deployment) = existing else {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!("service `{}` is not deployed", self.service_name).into(),
             ));
@@ -10643,7 +10795,7 @@ impl Execute for isi::RollbackSoracloudService {
         if target_version.trim().is_empty() {
             return Err(invalid_parameter("target_version must not be empty"));
         }
-        if target_version == existing.current_service_version {
+        if target_version == deployment.current_service_version {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
                     "service `{}` is already at version `{target_version}`",
@@ -10652,81 +10804,18 @@ impl Execute for isi::RollbackSoracloudService {
                 .into(),
             ));
         }
-        let current_bundle = load_admitted_bundle(
-            state_transaction,
-            &self.service_name,
-            &existing.current_service_version,
-        )?;
-        let bundle = load_admitted_bundle(state_transaction, &self.service_name, &target_version)?;
-        enforce_service_release_scope(
-            &current_bundle,
-            &bundle,
-            !soracloud_management_authority_is_authorized(&state_transaction.world, authority),
-        )?;
-        require_fhe_support(
-            state_transaction.chain_id(),
-            bundle.require_production_support(),
-        )
-        .map_err(|error| invalid_parameter(error.to_string()))?;
-        crate::soracloud_runtime::validate_soracloud_service_revision_identity(
-            &current_bundle,
-            &bundle,
-        )
-        .map_err(|message| InstructionExecutionError::InvariantViolation(message.into()))?;
-        bundle
-            .validate_required_service_materials(
-                &existing.service_configs,
-                &existing.service_secrets,
-            )
-            .map_err(|err| invalid_parameter(err.to_string()))?;
-        let process_generation =
-            next_service_process_generation(&self.service_name, existing.process_generation)?;
+        let previous_version = deployment.current_service_version.clone();
         let sequence = next_soracloud_audit_sequence(state_transaction)?;
-        let block_height = state_transaction.block_height();
-        let service_lease =
-            build_http_service_lease_state(&bundle, Some(&existing), block_height, false)?;
-        require_inrou_revision_capacity(
+        activate_retained_revision(
+            authority,
             state_transaction,
-            &existing,
-            &bundle,
-            service_lease.as_ref(),
+            &mut deployment,
+            &target_version,
+            sequence,
         )?;
-        let lease_volume_states = build_http_service_lease_volume_states(
-            &bundle,
-            service_lease.as_ref(),
-            Some(&existing),
-        )?;
-        let audit_service_lease = service_lease.clone();
-        let config_snapshot_hash =
-            iroha_data_model::soracloud::derive_soracloud_service_config_snapshot_hash_v1(
-                &existing.service_configs,
-            );
-        let secret_snapshot_hash =
-            iroha_data_model::soracloud::derive_soracloud_service_secret_snapshot_hash_v1(
-                &existing.service_secrets,
-            );
-        record_deployment_state(
-            state_transaction,
-            SoraServiceDeploymentStateV1 {
-                schema_version: SORA_SERVICE_DEPLOYMENT_STATE_VERSION_V1,
-                service_name: self.service_name.clone(),
-                current_service_version: target_version.clone(),
-                current_service_manifest_hash: bundle.service_manifest_hash(),
-                current_container_manifest_hash: bundle.container_manifest_hash(),
-                revision_count: existing.revision_count,
-                process_generation,
-                process_started_sequence: sequence,
-                config_generation: existing.config_generation,
-                secret_generation: existing.secret_generation,
-                service_configs: existing.service_configs,
-                service_secrets: existing.service_secrets,
-                fhe_policy_records: existing.fhe_policy_records,
-                active_rollout: None,
-                last_rollout: None,
-                service_lease,
-                lease_volume_states,
-            },
-        )?;
+        deployment.last_rollout = None;
+        let recorded = deployment.clone();
+        record_deployment_state(state_transaction, deployment)?;
         record_audit_event(
             state_transaction,
             SoraServiceAuditEventV1 {
@@ -10736,15 +10825,21 @@ impl Execute for isi::RollbackSoracloudService {
                 block_timestamp_ms: state_transaction.block_unix_timestamp_ms().max(1),
                 action: SoraServiceLifecycleActionV1::Rollback,
                 service_name: self.service_name,
-                from_version: Some(existing.current_service_version),
+                from_version: Some(previous_version),
                 to_version: target_version,
-                service_manifest_hash: bundle.service_manifest_hash(),
-                container_manifest_hash: bundle.container_manifest_hash(),
-                process_generation,
-                config_generation: existing.config_generation,
-                secret_generation: existing.secret_generation,
-                config_snapshot_hash,
-                secret_snapshot_hash,
+                service_manifest_hash: recorded.current_service_manifest_hash,
+                container_manifest_hash: recorded.current_container_manifest_hash,
+                process_generation: recorded.process_generation,
+                config_generation: recorded.config_generation,
+                secret_generation: recorded.secret_generation,
+                config_snapshot_hash:
+                    iroha_data_model::soracloud::derive_soracloud_service_config_snapshot_hash_v1(
+                        &recorded.service_configs,
+                    ),
+                secret_snapshot_hash:
+                    iroha_data_model::soracloud::derive_soracloud_service_secret_snapshot_hash_v1(
+                        &recorded.service_secrets,
+                    ),
                 governance_tx_hash: None,
                 binding_name: None,
                 state_key: None,
@@ -10759,7 +10854,8 @@ impl Execute for isi::RollbackSoracloudService {
                 break_glass_reason: None,
                 lease_usage: None,
 
-                service_lease_commitment: audit_service_lease
+                service_lease_commitment: recorded
+                    .service_lease
                     .as_ref()
                     .map(derive_soracloud_service_lease_commitment_v1),
 
@@ -12183,17 +12279,24 @@ impl Execute for isi::JoinSoracloudHfSharedLease {
             let mut existing_members = canonical_hf_member_order(state_transaction, &pool_id);
             pool.active_member_count = u32::try_from(existing_members.len()).unwrap_or(u32::MAX);
             let remaining_ms = pool.window_expires_at_ms.saturating_sub(now_ms);
-            let remaining_fee = prorated_window_fee(&base_fee, remaining_ms, lease_term_ms)?;
+            let scale = hf_shared_lease_fee_scale(
+                &base_fee,
+                state_transaction
+                    .numeric_spec_for(&lease_asset_definition_id)
+                    .map_err(InstructionExecutionError::from)?,
+            );
+            let remaining_fee = prorated_window_fee(&base_fee, remaining_ms, lease_term_ms, scale)?;
             let join_fee = divide_quantity_by_member_count(
                 &remaining_fee,
                 existing_members.len().saturating_add(1),
+                scale,
                 "failed to calculate the per-member HF shared-lease storage join fee",
             )?;
             distribute_hf_join_refunds(
                 authority,
                 &lease_asset_definition_id,
                 now_ms,
-                &join_fee,
+                (&join_fee, scale),
                 &mut existing_members,
                 state_transaction,
             )?;
@@ -12766,10 +12869,12 @@ impl Execute for isi::AdvertiseSoracloudInrouHost {
         require_inrou_host_peer_binding(authority, &capability.peer_id, state_transaction)?;
         let now_ms = state_transaction.block_unix_timestamp_ms().max(1);
         verify_inrou_host_advertise_provenance(authority, &capability, &provenance)?;
-        let heartbeat_only = state_transaction
+        let previous = state_transaction
             .world
             .soracloud_inrou_host_capabilities
-            .get(authority)
+            .get(authority);
+        require_newer_live_inrou_host_advert(previous, &capability, now_ms)?;
+        let heartbeat_only = previous
             .is_some_and(|previous| inrou_host_heartbeat_only(previous, &capability, now_ms));
         record_inrou_host_capability(state_transaction, capability)?;
         if heartbeat_only {
@@ -12786,6 +12891,7 @@ impl Execute for isi::WithdrawSoracloudInrouHost {
     ) -> Result<(), InstructionExecutionError> {
         let isi::WithdrawSoracloudInrouHost {
             validator_account_id,
+            advertised_at_ms,
             provenance,
         } = self;
         require_soracloud_runtime_authority(authority, state_transaction)?;
@@ -12795,12 +12901,24 @@ impl Execute for isi::WithdrawSoracloudInrouHost {
                 "Inrou host withdraw validator_account_id must match the transaction authority",
             ));
         }
-        verify_inrou_host_withdraw_provenance(authority, &validator_account_id, &provenance)?;
+        verify_inrou_host_withdraw_provenance(
+            authority,
+            &validator_account_id,
+            advertised_at_ms,
+            &provenance,
+        )?;
         let now_ms = state_transaction.block_unix_timestamp_ms().max(1);
         state_transaction
             .world
             .soracloud_inrou_host_capabilities
-            .remove(validator_account_id);
+            .get_mut(&validator_account_id)
+            .filter(|advert| advert.advertised_at_ms == advertised_at_ms && !advert.is_withdrawn())
+            .ok_or_else(|| {
+                InstructionExecutionError::InvariantViolation(
+                    "Inrou host withdrawal must name the last accepted advert of this host".into(),
+                )
+            })?
+            .withdraw();
         reconcile_inrou_service_placements(state_transaction, now_ms)
     }
 }
@@ -15842,7 +15960,7 @@ impl Execute for isi::AdvanceSoracloudRollout {
         verify_rollout_provenance(
             authority,
             &self.service_name,
-            &self.rollout_handle,
+            (&self.rollout_handle, self.expected_updated_sequence),
             self.healthy,
             self.promote_to_percent,
             self.governance_tx_hash,
@@ -15908,12 +16026,34 @@ impl Execute for isi::AdvanceSoracloudRollout {
                 .into(),
             ));
         }
+        if rollout.updated_sequence != self.expected_updated_sequence {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!(
+                    "service `{}` rollout step continues sequence {} but the rollout is at sequence {}",
+                    self.service_name, self.expected_updated_sequence, rollout.updated_sequence
+                )
+                .into(),
+            ));
+        }
+        let previous_step_ms = state_transaction
+            .world
+            .soracloud_service_audit_events
+            .get(&rollout.updated_sequence)
+            .filter(|event| event.service_name == self.service_name)
+            .map(|event| event.block_timestamp_ms)
+            .ok_or_else(|| {
+                InstructionExecutionError::InvariantViolation(
+                    format!(
+                        "service `{}` rollout has no audit event at sequence {}",
+                        self.service_name, rollout.updated_sequence
+                    )
+                    .into(),
+                )
+            })?;
+        let now_ms = state_transaction.block_unix_timestamp_ms().max(1);
         let sequence = next_soracloud_audit_sequence(state_transaction)?;
         let current_version = deployment.current_service_version.clone();
         let mut action = SoraServiceLifecycleActionV1::Rollout;
-        let mut to_version = current_version.clone();
-        let mut service_manifest_hash = deployment.current_service_manifest_hash;
-        let mut container_manifest_hash = deployment.current_container_manifest_hash;
         if self.healthy {
             let promote_to = promotion_target.expect("healthy rollout target checked above");
             if promote_to < rollout.traffic_percent {
@@ -15949,57 +16089,28 @@ impl Execute for isi::AdvanceSoracloudRollout {
             };
             deployment.last_rollout = Some(rollout.clone());
         } else {
-            rollout.health_failures = rollout.health_failures.saturating_add(1);
+            rollout.health_failures = rollout.health_failures_after(previous_step_ms, now_ms);
             rollout.updated_sequence = sequence;
             if rollout.health_failures >= rollout.max_health_failures {
-                let baseline_version = rollout.baseline_version.clone();
-                let bundle =
-                    load_admitted_bundle(state_transaction, &self.service_name, &baseline_version)?;
-                enforce_service_release_scope(
-                    &current_bundle,
-                    &bundle,
-                    !soracloud_management_authority_is_authorized(
-                        &state_transaction.world,
-                        authority,
-                    ),
-                )?;
-                let service_lease = build_http_service_lease_state(
-                    &bundle,
-                    Some(&deployment),
-                    state_transaction.block_height(),
-                    false,
-                )?;
-                let lease_volume_states = build_http_service_lease_volume_states(
-                    &bundle,
-                    service_lease.as_ref(),
-                    Some(&deployment),
-                )?;
-                let process_generation = next_service_process_generation(
-                    &self.service_name,
-                    deployment.process_generation,
+                activate_retained_revision(
+                    authority,
+                    state_transaction,
+                    &mut deployment,
+                    &rollout.baseline_version,
+                    sequence,
                 )?;
                 rollout.stage = SoraRolloutStageV1::RolledBack;
                 rollout.traffic_percent = 0;
-                deployment
-                    .current_service_version
-                    .clone_from(&baseline_version);
-                deployment.current_service_manifest_hash = bundle.service_manifest_hash();
-                deployment.current_container_manifest_hash = bundle.container_manifest_hash();
-                deployment.process_generation = process_generation;
-                deployment.process_started_sequence = sequence;
-                deployment.active_rollout = None;
                 deployment.last_rollout = Some(rollout.clone());
-                deployment.service_lease = service_lease;
-                deployment.lease_volume_states = lease_volume_states;
                 action = SoraServiceLifecycleActionV1::Rollback;
-                to_version = baseline_version;
-                service_manifest_hash = bundle.service_manifest_hash();
-                container_manifest_hash = bundle.container_manifest_hash();
             } else {
                 deployment.active_rollout = Some(rollout.clone());
                 deployment.last_rollout = Some(rollout.clone());
             }
         }
+        let to_version = deployment.current_service_version.clone();
+        let service_manifest_hash = deployment.current_service_manifest_hash;
+        let container_manifest_hash = deployment.current_container_manifest_hash;
         let process_generation = deployment.process_generation;
         let config_generation = deployment.config_generation;
         let secret_generation = deployment.secret_generation;
@@ -16018,7 +16129,7 @@ impl Execute for isi::AdvanceSoracloudRollout {
                 schema_version: SORA_SERVICE_AUDIT_EVENT_VERSION_V1,
                 sequence,
                 block_height: state_transaction.block_height(),
-                block_timestamp_ms: state_transaction.block_unix_timestamp_ms().max(1),
+                block_timestamp_ms: now_ms,
                 action,
                 service_name: self.service_name,
                 from_version: Some(current_version),
@@ -16050,21 +16161,6 @@ impl Execute for isi::AdvanceSoracloudRollout {
                 signer: self.provenance.signer,
             },
         )
-    }
-}
-impl Execute for isi::SetSoracloudRuntimeState {
-    fn execute(
-        self,
-        authority: &AccountId,
-        state_transaction: &mut StateTransaction<'_, '_>,
-    ) -> Result<(), InstructionExecutionError> {
-        require_soracloud_service_runtime_authority(
-            authority,
-            &self.state.service_name,
-            &self.state.active_service_version,
-            state_transaction,
-        )?;
-        write_soracloud_runtime_state(state_transaction, self.state)
     }
 }
 impl Execute for isi::SetSoracloudInrouReplicaRuntimeState {
@@ -16156,6 +16252,40 @@ impl Execute for isi::SetSoracloudInrouReplicaRuntimeState {
                 state.reporting_epoch, lease.reporting_epoch
             )));
         }
+        if state.process_generation != deployment.process_generation {
+            return Err(invalid_parameter(format!(
+                "Inrou replica observation describes process generation {} but the service runs generation {}",
+                state.process_generation, deployment.process_generation
+            )));
+        }
+        if state.config_generation > deployment.config_generation {
+            return Err(invalid_parameter(format!(
+                "Inrou replica observation claims config generation {} but the service is at generation {}",
+                state.config_generation, deployment.config_generation
+            )));
+        }
+        if state.updated_at_ms > now_ms {
+            return Err(invalid_parameter(
+                "Inrou replica observation is later than the block time",
+            ));
+        }
+        if state_transaction
+            .world
+            .soracloud_inrou_replica_runtime
+            .get(&inrou_replica_runtime_key(
+                &state.service_name,
+                &state.service_version,
+                state.replica_slot,
+            ))
+            .is_some_and(|previous| {
+                state.updated_at_ms <= previous.updated_at_ms
+                    || state.config_generation < previous.config_generation
+            })
+        {
+            return Err(invalid_parameter(
+                "Inrou replica observation is not newer than the retained observation",
+            ));
+        }
         if assignment.lease_started_height != lease.lease_started_height {
             return Err(invalid_parameter(
                 "Inrou replica placement belongs to a different hosted-service lease incarnation",
@@ -16241,9 +16371,12 @@ impl Execute for isi::ClearSoracloudInrouReplicaRuntimeState {
                 .into(),
             ));
         }
-        if state.placement_incarnation != self.expected_placement_incarnation {
+        if state.placement_incarnation != self.expected_placement_incarnation
+            || state.process_generation != self.expected_process_generation
+            || state.updated_at_ms != self.expected_updated_at_ms
+        {
             return Err(invalid_parameter(
-                "Inrou replica runtime clear compare-and-swap incarnation is stale",
+                "Inrou replica runtime clear does not name the retained observation",
             ));
         }
         clear_soracloud_inrou_replica_runtime_state(

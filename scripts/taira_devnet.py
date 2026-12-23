@@ -99,6 +99,9 @@ DEFAULT_DIR = Path("/var/lib/iroha-taira-devnet")
 DEFAULT_API_PORT = 29_080
 DEFAULT_P2P_PORT = 33_337
 DEFAULT_OPERATION_TIMEOUT_SECONDS = 300
+# The generated stop script gives one hosting validator 90 s to stop its guest
+# and 5 s to die after SIGKILL. It stops the peers one after another.
+STOP_PEER_TIMEOUT_SECONDS = 100
 # A five-second signed block cadence gives four optimized daemons and the guest
 # workload qualification headroom over Kagami's one-second localnet default.
 DEFAULT_BLOCK_CADENCE_MS = 5_000
@@ -132,6 +135,8 @@ TAIRA_PROCESS_RECORD_RUNTIME_KEYS_V1 = TAIRA_PROCESS_RECORD_KEYS_V1 - {
     "schema_version",
     "peer_index",
 }
+# The generated start script adds this option on a peer's first start only.
+TAIRA_FIRST_START_ARGUMENT = "--sumeragi-assert-fresh-key"
 LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 LOWER_BOOT_ID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -175,8 +180,6 @@ TAIRA_INROU_MAX_STORAGE_BYTES = (1536 + 80) * 1024 * 1024
 TAIRA_INROU_GUEST_IMAGE_MAX_BYTES = 1600 * 1024 * 1024
 TAIRA_INROU_START_GRACE_MS = 30_000
 TAIRA_INROU_STOP_GRACE_MS = 10_000
-TAIRA_INROU_EGRESS_RATE_PER_MINUTE = 600
-TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE = 100 * 1024 * 1024
 INROU_CANARY_CONTAINER_FILE = "container_manifest.json"
 INROU_CANARY_SERVICE_FILE = "service_manifest.json"
 INROU_CANARY_BUNDLE_FILE = "bundle.tgz"
@@ -233,55 +236,20 @@ INROU_CANARY_SERVICE_VERSION_PREFIX_V1 = "artifact-"
 INROU_CANARY_ROUTE_HOST_V1 = "taira.sora.org"
 INROU_CANARY_ROUTE_PREFIX_V1 = "/api/v1/inrou-canary"
 INROU_CANARY_HEALTH_PATH_V1 = f"{INROU_CANARY_ROUTE_PREFIX_V1}/health"
-INROU_CANARY_REPORT_KEYS_V1 = frozenset(
-    {
-        "command",
-        "status",
-        "public_root",
-        "checks",
-        "warnings",
-        "failures",
-        "service_name",
-        "service_version",
-        "mutation_mode",
-        "route_host",
-        "route_path",
-        "active_host_adverts",
-        "hosted_replica_count",
-        "bundle_hash",
-        "bundle_content_cid",
-        "bundle_manifest_digest_hex",
-        "guest_content_cid",
-        "guest_manifest_digest_hex",
-        "discovery_payload_dir",
-        "discovery_document_hash",
-        "discovery_content_cid",
-        "discovery_manifest_digest_hex",
-        "public_discovery_url",
-        "public_discovery_cid_host_url",
-        "deployment_bundle_hash",
-        "container_manifest_hash",
-        "service_manifest_hash",
-        "observed_at_unix_ms",
-        "replica_identities",
-        "local_placement",
-        "authorization_sha256",
-        "authorization_nonce",
-        "mutation_kind",
-        "mutation_phase",
-        "idempotency_key",
-        "operation",
-        "transaction_hash_hex",
-        "prepared_envelope_sha256",
-        "prepared_envelope_size",
-        "recovery_outcome",
-        "applied_block_height",
-        "evidence",
-        "execution_expires_at_unix_ms",
-        "fee_payment",
-        "fee_quote",
-    }
-)
+# The exact fields that `iroha taira inrou-canary` and `inrou-check` print. A Rust test compares the
+# same file with the command's own output.
+INROU_OPERATOR_REPORT_FIELDS_V1 = {
+    name: frozenset(fields)
+    for name, fields in json.loads(
+        (REPO_ROOT / "fixtures/soracloud/taira_inrou_operator_reports_v1.json").read_text(
+            encoding="utf-8"
+        )
+    ).items()
+}
+INROU_CANARY_REPORT_KEYS_V1 = INROU_OPERATOR_REPORT_FIELDS_V1["applied_service_report"]
+INROU_CHECK_REPORT_KEYS_V1 = INROU_OPERATOR_REPORT_FIELDS_V1["check_report"]
+# The devnet's canary answers through the network's public route, not only as a local candidate.
+INROU_PROBE_SCOPE_V1 = "public"
 INROU_CANARY_CHECK_KEYS_V1 = frozenset({"name", "http_status", "ok", "detail"})
 INROU_CANARY_REPLICA_KEYS_V1 = frozenset(
     {
@@ -317,39 +285,6 @@ PREPARED_REPORT_MUTATION_KEYS_V1 = frozenset(
     }
 )
 PREPARED_REPORT_FEE_KEYS_V1 = frozenset({"fee_payment", "fee_quote"})
-INROU_CHECK_REPORT_KEYS_V1 = frozenset(
-    {
-        "command",
-        "status",
-        "public_root",
-        "checks",
-        "warnings",
-        "failures",
-        "service_name",
-        "service_version",
-        "route_host",
-        "route_path",
-        "active_host_adverts",
-        "hosted_replica_count",
-        "bundle_hash",
-        "bundle_content_cid",
-        "bundle_manifest_digest_hex",
-        "guest_content_cid",
-        "guest_manifest_digest_hex",
-        "discovery_payload_dir",
-        "discovery_document_hash",
-        "discovery_content_cid",
-        "discovery_manifest_digest_hex",
-        "public_discovery_url",
-        "public_discovery_cid_host_url",
-        "deployment_bundle_hash",
-        "container_manifest_hash",
-        "service_manifest_hash",
-        "observed_at_unix_ms",
-        "replica_identities",
-        "local_placement",
-    }
-)
 COMPILED_TOOL_EVIDENCE_KEYS_V1 = frozenset({"path", "sha256", "bytes"})
 COMPILED_TOOLCHAIN_NAMES_V1 = tuple(cargo_artifact.DEVNET_BINARIES)
 SOURCE_OBSERVATION_KEYS_V1 = frozenset(
@@ -515,6 +450,7 @@ CLI_SURFACES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "--base-api-port",
             "--base-p2p-port",
             "--block-cadence-ms",
+            "--runtime-foundation",
         ),
     ),
     (
@@ -1680,7 +1616,10 @@ def _canonical_taira_process_identity(
         "--config",
         str(target / f"peer{peer_index}.toml"),
     ]
-    if value.get("argv") != expected_argv:
+    if value.get("argv") not in (
+        expected_argv,
+        [*expected_argv, TAIRA_FIRST_START_ARGUMENT],
+    ):
         fail(f"{context} does not bind the exact Taira daemon argv/config identity")
     return {
         key: list(item) if key == "argv" else item
@@ -1777,7 +1716,8 @@ def _matching_taira_processes(target: Path, *, ops: Any = None) -> dict[int, lis
             argv = observed.get("argv")
             if (
                 not isinstance(argv, list)
-                or len(argv) != 4
+                or argv[4:] not in ([], [TAIRA_FIRST_START_ARGUMENT])
+                or len(argv) < 4
                 or Path(str(argv[0])).name != "iroha3d_taira"
                 or argv[1:3] != ["--sora", "--config"]
             ):
@@ -1956,7 +1896,7 @@ def stop_peer_for_restart(
     run(
         ["/bin/bash", str(stop), "--peer-index", str(peer_index)],
         cwd=target,
-        timeout=30,
+        timeout=STOP_PEER_TIMEOUT_SECONDS,
     )
     require_partial_restart_cohort(target, peer_index, expected_processes, run)
 
@@ -2074,7 +2014,11 @@ def stop_network(
         stop = target / "stop.sh"
         if stop.is_symlink() or not stop.is_file():
             fail(f"generated Taira network is incomplete: missing safe {stop.name}")
-        run(["/bin/bash", str(stop)], cwd=stop.parent, timeout=30)
+        run(
+            ["/bin/bash", str(stop)],
+            cwd=stop.parent,
+            timeout=STOP_PEER_TIMEOUT_SECONDS * PEER_COUNT,
+        )
         require_stopped_cohort(target, run)
         return True
     except (DevnetError, subprocess.TimeoutExpired) as error:
@@ -2671,6 +2615,9 @@ def generate_network(
             str(p2p_port),
             "--block-cadence-ms",
             str(block_cadence_ms),
+            # Without these rules every node keeps Inrou hosting fenced.
+            "--runtime-foundation",
+            "soracloud-hosting",
         ],
         cwd=REPO_ROOT,
         timeout=None,
@@ -4190,7 +4137,6 @@ _NEXUS_STORAGE_SECTION = "nexus.storage"
 _NEXUS_STORAGE_WEIGHTS_SECTION = "nexus.storage.disk_budget_weights"
 _SORAFS_STORAGE_SECTION = "sorafs.storage"
 _SORACLOUD_RUNTIME_SECTION = "soracloud_runtime"
-_SORACLOUD_RUNTIME_EGRESS_SECTION = "soracloud_runtime.egress"
 _SORACLOUD_RUNTIME_INROU_SECTION = "soracloud_runtime.inrou"
 
 
@@ -4495,32 +4441,6 @@ def _validated_trusted_inrou_guest_artifact(
     return artifact
 
 
-def _require_canonical_taira_egress(
-    config: Path,
-    lines: list[str],
-    sections: list[tuple[str, bool, int, int]],
-) -> None:
-    """Validate the one closed Taira runtime egress policy."""
-
-    _one_storage_section(config, sections, _SORACLOUD_RUNTIME_SECTION)
-    egress = _one_storage_section(config, sections, _SORACLOUD_RUNTIME_EGRESS_SECTION)
-    assignments = _storage_section_assignments(config, lines, egress)
-    _require_exact_keys(
-        config,
-        _SORACLOUD_RUNTIME_EGRESS_SECTION,
-        assignments,
-        {"default_allow", "allowed_hosts", "rate_per_minute", "max_bytes_per_minute"},
-    )
-    expected = {
-        "default_allow": "false",
-        "allowed_hosts": "[]",
-        "rate_per_minute": str(TAIRA_INROU_EGRESS_RATE_PER_MINUTE),
-        "max_bytes_per_minute": str(TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE),
-    }
-    if assignments != expected:
-        fail(f"generated Taira config has the wrong egress budgets: {config}")
-
-
 def _validated_generated_taira_profiles(target: Path) -> tuple[tuple[Path, str], ...]:
     """Read and validate Kagami's complete Taira base profiles once."""
 
@@ -4538,7 +4458,6 @@ def _validated_generated_taira_profiles(target: Path) -> tuple[tuple[Path, str],
             config, sections, _SORACLOUD_RUNTIME_SECTION
         )
         _require_canonical_taira_runtime_profile(config, lines, runtime)
-        _require_canonical_taira_egress(config, lines, sections)
         retained = [
             section[0]
             for section in sections
@@ -4580,7 +4499,6 @@ def require_canonical_taira_profiles(
             config, sections, _SORACLOUD_RUNTIME_SECTION
         )
         _require_canonical_taira_runtime_profile(config, lines, runtime)
-        _require_canonical_taira_egress(config, lines, sections)
         inrou = _one_storage_section(config, sections, _SORACLOUD_RUNTIME_INROU_SECTION)
         related = [
             section[0]
@@ -5634,6 +5552,7 @@ def require_canonical_inrou_canary_receipt(
         receipt.get("command") != "taira_inrou_canary"
         or receipt.get("status") != "ok"
         or receipt.get("public_root") != expected_public_root
+        or receipt.get("probe_scope") != INROU_PROBE_SCOPE_V1
         or receipt.get("mutation_mode") != "deploy"
         or receipt.get("service_name") != "taira_inrou_canary"
         or receipt.get("route_host") != INROU_CANARY_ROUTE_HOST_V1
@@ -5806,6 +5725,7 @@ def require_canonical_inrou_check_receipt(
         receipt.get("command") != "taira_inrou_check"
         or receipt.get("status") != "ok"
         or receipt.get("public_root") != expected_public_root
+        or receipt.get("probe_scope") != INROU_PROBE_SCOPE_V1
         or receipt.get("service_name") != "taira_inrou_canary"
         or receipt.get("route_host") != INROU_CANARY_ROUTE_HOST_V1
         or receipt.get("route_path") != INROU_CANARY_HEALTH_PATH_V1
@@ -7368,35 +7288,13 @@ def _validate_final_canary_v1(
 
 def _validate_inrou_stage_v1(value: Any, context: str) -> None:
     stage = _exact_v1_object(
-        value,
-        frozenset(
-            {
-                "service_name",
-                "service_version",
-                "route_host",
-                "route_path_prefix",
-                "healthcheck_path",
-                "stage_mode",
-                "bundle_hash",
-                "bundle_content_cid",
-                "bundle_manifest_digest_hex",
-                "guest_content_cid",
-                "guest_manifest_digest_hex",
-                "discovery_payload_dir",
-                "discovery_document_hash",
-                "discovery_content_cid",
-                "discovery_manifest_digest_hex",
-                "public_discovery_url",
-                "public_discovery_cid_host_url",
-                "deployment_bundle_hash",
-                "container_manifest_hash",
-                "service_manifest_hash",
-            }
-        ),
-        context,
+        value, INROU_OPERATOR_REPORT_FIELDS_V1["prepared_stage"], context
     )
     for field, field_value in stage.items():
-        _exact_v1_string(field_value, f"{context}.{field}")
+        if field == "placement_targets":
+            require_canonical_inrou_placement_targets(field_value, f"{context}.{field}")
+        else:
+            _exact_v1_string(field_value, f"{context}.{field}")
 
 
 def _validate_prepared_inrou_v1(
@@ -7407,20 +7305,7 @@ def _validate_prepared_inrou_v1(
     expected_authority: str,
 ) -> None:
     prepared = _exact_v1_object(
-        value,
-        frozenset(
-            {
-                "schema",
-                "binding",
-                "operation",
-                "transaction_hash_hex",
-                "signed_transaction_wire_hex",
-                "signed_transaction_wire_sha256",
-                "fee_payment",
-                "fee_quote",
-            }
-        ),
-        context,
+        value, INROU_OPERATOR_REPORT_FIELDS_V1["prepared_transaction"], context
     )
     if (
         prepared["schema"] != "iroha.taira.prepared-soracloud-transaction.v1"
@@ -7450,20 +7335,25 @@ def _validate_prepared_envelope_v1(
     expected_tags: set[str],
 ) -> dict[str, Any]:
     is_inrou = expected_kind.startswith("inrou_")
-    root_fields = {
-        "schema",
-        "binding",
-        "public_root",
-        "chain_id",
-        "network_id",
-        "authority",
-        "operation",
-    }
-    if is_inrou:
-        root_fields.add("stage")
-    root = _exact_v1_object(envelope, frozenset(root_fields), "prepared envelope")
+    root_fields = (
+        INROU_OPERATOR_REPORT_FIELDS_V1["prepared_envelope"]
+        if is_inrou
+        else frozenset(
+            {
+                "schema",
+                "binding",
+                "public_root",
+                "chain_id",
+                "network_id",
+                "authority",
+                "operation",
+            }
+        )
+    )
+    root = _exact_v1_object(envelope, root_fields, "prepared envelope")
     if (
         root["schema"] != "iroha.taira.prepared-mutation-envelope.v1"
+        or root.get("probe_scope", INROU_PROBE_SCOPE_V1) != INROU_PROBE_SCOPE_V1
         or root["public_root"] != expected_public_root
         or root["chain_id"] != DEFAULT_CHAIN_ID
     ):
@@ -7668,7 +7558,7 @@ def _prepared_report(
     if fee_fields:
         expected_keys |= PREPARED_REPORT_FEE_KEYS_V1
     if command_name == "taira_inrou_canary":
-        expected_keys |= {"mutation_mode"}
+        expected_keys = INROU_OPERATOR_REPORT_FIELDS_V1["pin_report"]
     if service_applied and outcome == "Applied":
         expected_keys = INROU_CANARY_REPORT_KEYS_V1
     if set(receipt) != expected_keys:
@@ -8768,7 +8658,9 @@ def up(
             expected_partial_processes=restart_cleanup_processes,
         )
         dump_logs(target)
-        if stopped and cleanup_target_was_validated:
+        if args.keep_failed_network:
+            print(f"The files of the failed network are kept in {target}", file=sys.stderr)
+        elif stopped and cleanup_target_was_validated:
             try:
                 destroy_network(root, target, cleanup_identity)
             except DevnetError as cleanup_error:
@@ -9089,6 +8981,11 @@ def parser() -> argparse.ArgumentParser:
             "service_manifest.json, bundle.tgz, and their referenced Inrou guest assets"
         ),
     )
+    up_parser.add_argument(
+        "--keep-failed-network",
+        action="store_true",
+        help="after a failure stop the peers but keep their files; `down` removes them",
+    )
     up_parser.set_defaults(handler=up)
 
     check_parser = commands.add_parser("check", help="read four-peer readiness and height")
@@ -9155,10 +9052,30 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def stop_peers_when_terminated() -> None:
+    """Let the first SIGTERM or SIGHUP unwind like Ctrl-C.
+
+    The peers and their guests run in sessions of their own, so they would otherwise outlive
+    this process. Later signals must not interrupt the teardown that the first one started.
+    """
+
+    seen = False
+
+    def interrupt(_number: int, _frame: object) -> None:
+        nonlocal seen
+        if not seen:
+            seen = True
+            raise KeyboardInterrupt
+
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, interrupt)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the selected disposable devnet operation."""
 
     args = parser().parse_args(argv)
+    stop_peers_when_terminated()
     lock_descriptor: int | None = None
     try:
         _PROCESS_OPS.require_supported()
@@ -9169,6 +9086,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DevnetError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("error: interrupted", file=sys.stderr)
+        return 130
     finally:
         if lock_descriptor is not None:
             os.close(lock_descriptor)

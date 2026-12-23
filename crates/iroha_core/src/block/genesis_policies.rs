@@ -66,9 +66,6 @@ impl AuthenticatedGenesisOutputSource {
 fn signs_policy(block: &SignedBlock) -> bool {
     let crypto = CryptoAdmissionPolicyV1::parameter_id();
     let staking = PublicLaneStakingPolicy::parameter_id();
-    let child =
-        iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id(
-        );
     block.external_transactions().any(|transaction| {
         let Executable::Instructions(instructions) = transaction.instructions() else {
             return false;
@@ -79,8 +76,8 @@ fn signs_policy(block: &SignedBlock) -> bool {
                 .downcast_ref::<SetParameter>()
                 .is_some_and(|set| {
                     matches!(set.inner(), Parameter::Custom(custom)
-                        if custom.id() == &crypto || custom.id() == &staking || custom.id() == child
-                            || custom.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                        if custom.id() == &crypto || custom.id() == &staking
+                            || crate::runtime::catalog::has_foundation_form(custom.id())
                             || custom.id().name().as_ref() == crate::runtime::keyed_state::genesis::PARAMETER)
                 })
         })

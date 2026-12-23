@@ -96,6 +96,18 @@ impl NativeExecutionTip {
     }
 }
 
+#[cfg(test)]
+impl NativeExecutionTip {
+    /// Alter one field of a genuine tip to exercise a consumer's refusal.
+    pub(in crate::state) fn altered_for_test(
+        mut self,
+        alter: impl FnOnce(&mut NativeExecutionTipRecord),
+    ) -> Self {
+        alter(&mut self.0);
+        self
+    }
+}
+
 /// Complete fixed current/undo snapshot projection, still unauthenticated.
 #[derive(norito::json::JsonSerialize, norito::json::JsonDeserialize)]
 #[norito(deny_unknown_fields)]

@@ -101,6 +101,11 @@ impl AuthenticatedOrigin {
         )
     }
 
+    /// Block time of the certified cut.
+    pub(crate) fn cut_time_ms(&self) -> u64 {
+        self.world.block_time_ms()
+    }
+
     pub(crate) fn source_verification_time_ms(&self, wall_time_ms: u64) -> u64 {
         self.world.block_time_ms().max(wall_time_ms)
     }

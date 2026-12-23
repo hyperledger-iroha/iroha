@@ -603,7 +603,7 @@ fn prove_stage(
     )
     .unwrap();
     opening.decide(&params, MemoryBudget::DEFAULT).unwrap();
-    assert_eq!(proof.proof.len(), 7744);
+    assert_eq!(proof.proof.len(), 8320);
     eprintln!(
         "REFRESH_A_PROOF variant={:?} stage={} bytes={} all_openings_decided=true",
         circuit.owner.source.fixture.variant,
@@ -1205,9 +1205,9 @@ impl NativeRefreshView<'_> {
         self,
     ) -> Result<
         iroha_kagemusha_proof::a_relation::native::artifact::KeyArtifact<C>,
-        iroha_kagemusha_proof::a_relation::native::refresh::Error,
+        iroha_kagemusha_proof::a_relation::native::Error,
     > {
-        use iroha_kagemusha_proof::a_relation::native::{artifact::KeyArtifact, refresh::Error};
+        use iroha_kagemusha_proof::a_relation::native::{Error, artifact::KeyArtifact};
         let binding = DescriptorBinding::decode_v2(self.descriptor).map_err(|_| Error::Artifact)?;
         let key = VerifyingKey::read(self.verifying_key, &binding).map_err(|_| Error::Artifact)?;
         KeyArtifact::new(binding, key).map_err(|_| Error::Artifact)
@@ -1228,7 +1228,7 @@ impl NativeRecord {
         source: &components::Sources,
         first: &Stage,
     ) {
-        use iroha_kagemusha_proof::a_relation::native::refresh as native;
+        use iroha_kagemusha_proof::a_relation::native::{Error as NativeError, refresh as native};
         let budget = MemoryBudget::DEFAULT;
         let plan = native::Plan::new(
             source.plan.context().operation().clone(),
@@ -1357,7 +1357,7 @@ impl NativeRecord {
         let check_originals = |plan: native::Plan,
                                a: &[NativeRefreshView<'_>],
                                w: &[NativeRefreshView<'_>]|
-         -> Result<(), native::Error> {
+         -> Result<(), NativeError> {
             let prover = install(plan, a, w)?;
             for (stage, source) in a.iter().enumerate() {
                 prover.import_a(stage, source.proving_key, read)?;
@@ -1432,7 +1432,7 @@ impl NativeRecord {
             .prepare(input.clone(), budget)
             .unwrap()
             .into_retained();
-        assert!(matches!(other.resume(detached), Err(native::Error::Input)));
+        assert!(matches!(other.resume(detached), Err(NativeError::Input)));
         drop(other);
         let mut session = prover.prepare(input, budget).unwrap();
         let fold = FoldConfig::default();
@@ -1446,7 +1446,7 @@ impl NativeRecord {
                 common::fresh_randomness(),
                 ProverConfig::default()
             ),
-            Err(native::Error::Artifact)
+            Err(NativeError::Artifact)
         ));
         let key_seal = prover.import_a(0, a[0].proving_key, read).unwrap();
         let key = prover.bind_a(0, &key_seal, None).unwrap();
@@ -1507,7 +1507,7 @@ impl NativeRecord {
                         common::fresh_randomness(),
                         ProverConfig::default()
                     ),
-                    Err(native::Error::Artifact)
+                    Err(NativeError::Artifact)
                 ));
             }
             let key_seal = prover
@@ -1558,7 +1558,7 @@ impl NativeRecord {
                         common::fresh_randomness(),
                         ProverConfig::default()
                     ),
-                    Err(native::Error::Artifact)
+                    Err(NativeError::Artifact)
                 ));
             }
             let key_seal = prover.import_a(stage, a[stage].proving_key, read).unwrap();

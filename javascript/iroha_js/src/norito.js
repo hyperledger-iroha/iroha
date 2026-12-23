@@ -113,7 +113,7 @@ import {
   parseStrictGovernanceInstructionJson,
 } from "./noritoGovernanceBoundary.js";
 import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
-import { createNoritoStakingCodecs } from "./noritoStakingCodecs.js";
+import { createNoritoStakingCodecs, exactStakingInstructionJson, parseStakingInstructionJson } from "./noritoStakingCodecs.js";
 import { createNoritoNftMarketCodecs, NFT_MARKET_INSTRUCTION_NAMES_V1, NFT_MARKET_INSTRUCTION_WIRE_IDS_V1 } from "./noritoNftMarketCodecs.js";
 import { accountIdBytes } from "./accountId.js";
 import {createNoritoGameCodecs} from './noritoGameCodecs.js';
@@ -614,7 +614,8 @@ function encodeNormalizedInstruction(normalized, networkPrefix, nativeRuntime, l
   validateGovernanceInstructionBoundary(normalized);
   const exactJson = exactFinalizeElectionTallyJson(normalized)
     ?? exactPublicPlainBallotJson(normalized)
-    ?? exactRegisterDataspaceAssetDefinitionJson(normalized);
+    ?? exactRegisterDataspaceAssetDefinitionJson(normalized)
+    ?? exactStakingInstructionJson(normalized);
   if (exactJson !== null) {
     const native = resolveNative("noritoEncodeInstruction", nativeRuntime);
     return toBuffer(native.noritoEncodeInstruction(exactJson, networkPrefix, layout));
@@ -1233,14 +1234,15 @@ function decodeInstructionBoxArchive(bytes, networkPrefix, nativeRuntime, option
   const json = native.noritoDecodeInstructionBoxArchive(toBuffer(bytes), networkPrefix, layout);
   const retail = RETAIL_INSTRUCTION_JSON_PREFIXES_V1.some((prefix) => json.startsWith(prefix));
   const directDataspace = json.startsWith(REGISTER_DATASPACE_ASSET_DEFINITION_JSON_PREFIX);
+  const staking = parseStakingInstructionJson(json, "staking instruction archive");
   const decoded = directDataspace
     ? parseRegisterDataspaceAssetDefinitionJson(json, "direct-dataspace instruction archive")
     : retail
       ? parseStrictLosslessIntegerJson(json, "retail instruction archive")
-      : parsePublicPlainBallotInstructionJson(json, "standalone public ballot InstructionBox");
+      : staking ?? parsePublicPlainBallotInstructionJson(json, "standalone public ballot InstructionBox");
   if (directDataspace) {
     exactRegisterDataspaceAssetDefinitionJson(decoded);
-  } else if (!retail && !isPublicPlainBallotInstruction(decoded)) {
+  } else if (!retail && staking === null && !isPublicPlainBallotInstruction(decoded)) {
     validateInstructionObjectNumbers(decoded);
   }
   validateDecodedInstructionProofAttachments(decoded);
@@ -1266,18 +1268,19 @@ function decodeInstruction(bytes, networkPrefix, options, nativeRuntime) {
   const json = native.noritoDecodeInstruction(buffer, networkPrefix, options.layout);
   const retail = RETAIL_INSTRUCTION_JSON_PREFIXES_V1.some((prefix) => json.startsWith(prefix));
   const directDataspace = json.startsWith(REGISTER_DATASPACE_ASSET_DEFINITION_JSON_PREFIX);
+  const staking = parseStakingInstructionJson(json, "staking instruction frame");
   const decoded = directDataspace
     ? parseRegisterDataspaceAssetDefinitionJson(json, "direct-dataspace instruction frame")
     : retail
       ? parseStrictLosslessIntegerJson(json, "retail instruction frame")
-      : parsePublicPlainBallotInstructionJson(json, "standalone public ballot instruction");
+      : staking ?? parsePublicPlainBallotInstructionJson(json, "standalone public ballot instruction");
   validateDecodedInstructionProofAttachments(decoded);
   // Raw mode preserves the owner's exact numeric tokens. Parsed mode must
   // never return a rounded integer or non-finite value to signing callers.
   if (options.parseJson !== false) {
     if (directDataspace) {
       exactRegisterDataspaceAssetDefinitionJson(decoded);
-    } else if (!retail && !isPublicPlainBallotInstruction(decoded)) {
+    } else if (!retail && staking === null && !isPublicPlainBallotInstruction(decoded)) {
       validateInstructionObjectNumbers(decoded);
     }
   }

@@ -264,13 +264,6 @@ prepared_runtime_cache_capacity = 1
 [policy.soracloud_runtime.submission]
 fee_payer = "authority"
 
-# Fail-closed egress.
-[policy.soracloud_runtime.egress]
-default_allow = false
-allowed_hosts = []
-rate_per_minute = 600
-max_bytes_per_minute = 104857600
-
 # Inrou ceilings (`defaults::taira`); the node file decides whether Inrou is enabled.
 [policy.soracloud_runtime.inrou]
 guest_image_max_bytes = 1677721600

@@ -9,7 +9,9 @@ publish = false
 [features]
 default = ["runtime"]
 dev-tools = []
-runtime = []
+# Lets the tests of other crates run a relay on 127.0.0.1. No binary uses it.
+loopback-testing = ["runtime", "sorafs_orchestrator/loopback-testing"]
+runtime = ["dep:sorafs_orchestrator"]
 
 [[bin]]
 name = "soranet-relay"
@@ -19,6 +21,7 @@ required-features = ["runtime"]
 [[bin]]
 name = "directory"
 path = "src/bin/directory.rs"
+required-features = ["runtime"]
 
 [[bin]]
 name = "soranet-popctl"
@@ -46,11 +49,13 @@ norito = { workspace = true, default-features = false, features = ["node-codec"]
 base64 = { workspace = true }
 quinn = { workspace = true, features = ["bloom", "log", "platform-verifier"] }
 rustls = { workspace = true }
+rustls-platform-verifier = "0.7.1"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "io-util", "sync"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 bytes = { workspace = true }
+futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
 iroha_crypto = { workspace = true, default-features = false, features = ["application"] }
 iroha_data_model = { workspace = true, features = ["application-model"], default-features = false }
 iroha_fs = { workspace = true }
@@ -59,16 +64,35 @@ blake3 = { workspace = true, features = ["zeroize"] }
 time = { workspace = true }
 iroha_primitives = { workspace = true }
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+tokio-rustls = { workspace = true }
 tokio-tungstenite = { workspace = true }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = [] }
+sorafs_orchestrator = { path = "../../crates/sorafs_orchestrator", default-features = false, features = ["private-read-quic"], optional = true }
 soranet_pq = { workspace = true }
 tempfile = "3.23.0"
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
 rcgen = "=0.14.10"
+sorafs_orchestrator = { path = "../../crates/sorafs_orchestrator", default-features = false, features = ["loopback-testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+sora-vpn-backend = { path = "../sora-vpn-backend" }
+sora-vpn-helper = { path = "../sora-vpn-helper", features = ["loopback-testing"] }
 
 [[test]]
 name = "soranet_relay_integration"
 path = "tests/soranet_relay_integration.rs"
 required-features = ["runtime"]
+
+[[test]]
+name = "private_read_end_to_end"
+path = "tests/private_read_end_to_end.rs"
+required-features = ["loopback-testing"]
+
+[[test]]
+name = "vpn_end_to_end"
+path = "tests/vpn_end_to_end/main.rs"
+required-features = ["dev-tools", "loopback-testing"]

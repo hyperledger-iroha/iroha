@@ -859,6 +859,7 @@ fn incentives_signing_requires_real_client_configuration() {
     );
     command.push("--submit-transfer");
     assert!(Args::try_parse_from(&command).is_err());
+    let mut exported = command.clone();
     command.extend([
         "--trusted-checkpoint",
         "current.nrt",
@@ -869,12 +870,91 @@ fn incentives_signing_requires_real_client_configuration() {
         "--finality-peer",
         "validator=https://validator.example/",
     ]);
+    let finality = command[command.len() - 8..].to_vec();
     assert!(
         !Args::try_parse_from(command)
             .unwrap()
             .command
             .allows_fallback_config()
     );
+    // A transfer is submitted or exported, never both.
+    exported.extend(finality);
+    assert!(Args::try_parse_from(&exported).is_ok());
+    exported.extend(["--transfer-out", "transfer.to"]);
+    assert!(Args::try_parse_from(exported).is_err());
+    let service = |arguments: &[&str]| {
+        Args::try_parse_from(
+            ["iroha", "app", "sorafs", "incentives", "service"]
+                .iter()
+                .chain(arguments),
+        )
+        .unwrap()
+        .command
+        .allows_fallback_config()
+    };
+    let pin = digest.as_str();
+    assert!(service(&[
+        "halt",
+        "--state",
+        "ledger.json",
+        "--reason",
+        "stop"
+    ]));
+    assert!(service(&[
+        "resume",
+        "--state",
+        "ledger.json",
+        "--approved-budget",
+        pin
+    ]));
+    // Signing and finality checks need the operator's own network and key.
+    assert!(!service(&[
+        "sign-report",
+        "--report",
+        "r.json",
+        "--signature-out",
+        "r.sig"
+    ]));
+    let owed = ["owed-transfers", "--approved-budget", pin];
+    for command in [&["reconcile"][..], &["resolve-submissions"], &owed] {
+        let verified = [
+            "--state",
+            "ledger.json",
+            "--trusted-checkpoint",
+            "checkpoint.nrt",
+            "--checkpoint-blake3",
+            pin,
+            "--finality-peer",
+            "validator=https://validator.example/",
+            "--through-height",
+            "9",
+        ];
+        assert!(!service(&[command, &verified].concat()));
+    }
+}
+#[test]
+fn incentives_daemon_requires_a_transfer_directory() {
+    let digest = "11".repeat(32);
+    let mut command = vec![
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "service",
+        "daemon",
+        "--approved-budget",
+        digest.as_str(),
+        "--state",
+        "ledger.json",
+        "--config",
+        "daemon.json",
+        "--metrics-dir",
+        "epochs",
+    ];
+    let error = Args::try_parse_from(&command).unwrap_err();
+    assert!(error.to_string().contains("--transfer-out-dir"), "{error}");
+    command.extend(["--transfer-out-dir", "transfers"]);
+    assert!(Args::try_parse_from(command).is_ok());
 }
 #[test]
 fn fallback_config_is_limited_to_local_commands() {
@@ -2066,16 +2146,23 @@ fn soracloud_offline_app_commands_allow_fallback_config() {
     ])
     .expect("app simulate should parse");
     assert!(simulate.command.allows_fallback_config());
-    let release = Args::try_parse_from([
-        "iroha",
-        "soracloud",
-        "app",
-        "release",
-        "--sorafs-retention-epoch",
-        "2000000000",
-    ])
-    .expect("app release should parse");
-    assert!(!release.command.allows_fallback_config());
+    for name in ["release", "upgrade"] {
+        let mut args = vec![
+            "iroha",
+            "soracloud",
+            "app",
+            name,
+            "--manifest",
+            "app_manifest.json",
+            "--sorafs-retention-epoch",
+            "2000000000",
+        ];
+        let submit = Args::try_parse_from(&args).expect("app mutation should parse");
+        assert!(!submit.command.allows_fallback_config());
+        args.push("--dry-run");
+        let preview = Args::try_parse_from(&args).expect("app dry run should parse");
+        assert!(preview.command.allows_fallback_config());
+    }
 }
 #[test]
 fn soracloud_service_model_hf_and_agent_parsers_are_namespaced() {
@@ -2128,27 +2215,27 @@ fn soracloud_service_model_hf_and_agent_parsers_are_namespaced() {
 }
 #[test]
 fn soracloud_workspace_mutation_requires_explicit_retention_identity() {
-    Args::try_parse_from([
-        "iroha",
-        "soracloud",
-        "service",
-        "deploy-workspace",
-        "--sorafs-retention-epoch",
-        "2000000000",
+    let manifests = [
+        "--container",
+        "container_manifest.json",
+        "--service",
+        "service_manifest.json",
+        "--bundle-file",
+        "service.tgz",
         "--torii-url",
         "http://127.0.0.1:8080",
-    ])
-    .expect("workspace deploy should parse one explicit retention identity");
-    let error = Args::try_parse_from([
-        "iroha",
-        "soracloud",
-        "service",
-        "upgrade-workspace",
-        "--torii-url",
-        "http://127.0.0.1:8080",
-    ])
-    .expect_err("workspace upgrade must not derive a retention identity from wall time");
-    assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    ];
+    for name in ["deploy-workspace", "upgrade-workspace"] {
+        let mut args = vec!["iroha", "soracloud", "service", name];
+        args.extend(manifests);
+        let error = Args::try_parse_from(&args)
+            .expect_err("a workspace mutation must not derive a retention identity from wall time");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--sorafs-retention-epoch"));
+        args.extend(["--sorafs-retention-epoch", "2000000000"]);
+        Args::try_parse_from(&args)
+            .expect("a workspace mutation should parse one explicit retention identity");
+    }
 }
 #[test]
 fn resolve_account_id_with_rejects_public_key_domain() {

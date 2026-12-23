@@ -555,6 +555,9 @@ function normalizeSccpLightClientParams(value, network, context) {
       throw new TypeError(`${context}.${field} must be zero for TON`);
     }
   }
+  if (result.set_retention_ms < result.ws_bound_ms) {
+    throw new TypeError(`${context}.set_retention_ms must be at least ws_bound_ms`);
+  }
   for (const field of uint32Fields) result[field] = sccpUint32(record[field], `${context}.${field}`);
   return result;
 }

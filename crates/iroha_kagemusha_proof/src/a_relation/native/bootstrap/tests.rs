@@ -1,5 +1,8 @@
 //! Source-frame encodings, original digests and bounds. No fixture is an admitted operation.
 use super::*;
+use iroha_pasta::PastaAffine;
+use iroha_plonk::transcript::decode_point;
+use iroha_plonk_recursion::{K, VESTA_TRIVIAL_GENERATOR};
 
 #[path = "tests/source_ownership.rs"]
 mod source_ownership;

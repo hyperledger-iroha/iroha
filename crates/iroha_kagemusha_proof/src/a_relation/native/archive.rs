@@ -9,22 +9,18 @@
 //! TODO: qualify both complete evidence chains and final Omega before installing
 //! terminal artifacts or admitting this producer to a monetary wallet provider.
 
-use core::fmt;
-
 mod circuit;
 pub use circuit::{PredicateInputs, StageCircuit};
 mod prepare;
 pub use prepare::Prepared;
 mod session;
-pub use session::{
-    ACheckpoint, CheckpointKind, CheckpointLayout, Prover, RetainedSession, Session, Terminal,
-    WCheckpoint,
-};
+pub use session::{ACheckpoint, Prover, RetainedSession, Session, Terminal, WCheckpoint};
 
 use iroha_pasta::{Ep, EpAffine, Eq, EqAffine, Fp, Fq};
 use iroha_plonk::{VerifyingKey, cs::InstanceType, pcs::ipa::PinnedParams};
 use iroha_plonk_recursion::{AccumulatorT, FoldInput, obligation::ledger::Variant};
 
+use super::Error;
 use crate::{
     a_relation::{
         AProofPlan,
@@ -50,68 +46,6 @@ pub const STATUS_A_STAGE_COUNT: usize = 8;
 pub const INTERNAL_RANGE_BUSES: usize = 4;
 /// Fixed terminal source profile shared with the common Omega catalog.
 pub const TERMINAL_RANGE_BUSES: usize = 3;
-
-/// Native Archive intake/proof failure; no failure changes a monetary head.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// Original local checkpoint read refusal; no invalid-input or proof verdict completed.
-    DecodeResource(norito::core::DecodeLocalRefusal),
-    /// Explicit cancellation; no proof failure or burn verdict is produced.
-    Cancelled,
-    /// The installed schema, key, source profile or parameters differ.
-    Artifact,
-    /// An exact original shape, envelope bound or canonical claim differs.
-    Input,
-    /// A hard proof or selected obligation fails verification.
-    Proof,
-    /// A compiled source cannot be assigned or proved.
-    Prover,
-}
-impl From<super::proving::Error> for Error {
-    fn from(error: super::proving::Error) -> Self {
-        match error {
-            super::proving::Error::Cancelled => Self::Cancelled,
-            super::proving::Error::Artifact => Self::Artifact,
-            super::proving::Error::Prover => Self::Prover,
-        }
-    }
-}
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "native Archive: {self:?}")
-    }
-}
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::DecodeResource(original) => Some(original),
-            _ => None,
-        }
-    }
-}
-impl From<norito::core::DecodeAttemptError> for Error {
-    fn from(error: norito::core::DecodeAttemptError) -> Self {
-        error
-            .into_local_refusal()
-            .map_or(Self::Input, Self::DecodeResource)
-    }
-}
-impl Error {
-    /// Whether the operation was cancelled instead of proving an invalid input.
-    pub fn is_cancelled(&self) -> bool {
-        matches!(self, Self::Cancelled)
-    }
-}
-
-impl From<super::support::Error> for Error {
-    fn from(error: super::support::Error) -> Self {
-        match error {
-            super::support::Error::Cancelled => Self::Cancelled,
-            super::support::Error::Input => Self::Input,
-            super::support::Error::Proof => Self::Proof,
-        }
-    }
-}
 
 /// Actual local Q proof and its exact exported columns.
 #[derive(Clone, Debug)]

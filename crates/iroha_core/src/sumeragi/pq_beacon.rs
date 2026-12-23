@@ -13,7 +13,7 @@ pub mod live;
 pub use handoff::{HandoffError, PulseProposalV1};
 pub(super) use inbox::ReplaySources;
 mod staging;
-pub(crate) use staging::BeaconStaging;
+pub(crate) use staging::{BeaconStaging, next_block_applies_election};
 mod transport;
 
 use iroha_data_model::sumeragi_finality::{

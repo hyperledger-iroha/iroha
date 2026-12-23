@@ -340,7 +340,12 @@ impl Case<'_> {
             Metadata::default(),
         ))?;
         let refused = account.sign_transaction(draft)?;
-        refuse_underfunded(peer, &refused).await?;
+        refuse_fee(
+            peer,
+            &refused,
+            &[FeeRejectionCode::AuthorityPayerInsufficient],
+        )
+        .await?;
         ensure!(
             self.observe(&admin, 2).await?.0 == poor,
             "fee admission changed a balance, reserve, supply or committed tip"
@@ -411,8 +416,12 @@ impl Case<'_> {
     }
 }
 
-/// Preserve the typed Torii refusal, which the SDK's submission report formats as text.
-async fn refuse_underfunded(peer: &NetworkPeer, signed: &SignedTransaction) -> Result<()> {
+/// Require one of the typed fee refusals, which the SDK's submission report formats as text.
+pub(super) async fn refuse_fee(
+    peer: &NetworkPeer,
+    signed: &SignedTransaction,
+    expected: &[FeeRejectionCode],
+) -> Result<()> {
     signed.verify_signature()?;
     let mut response = reqwest::Client::builder()
         .no_proxy()
@@ -427,7 +436,7 @@ async fn refuse_underfunded(peer: &NetworkPeer, signed: &SignedTransaction) -> R
         .await?;
     ensure!(
         response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-        "underfunded gas must fail before execution, received {}",
+        "an unpayable fee must fail before execution, received {}",
         response.status()
     );
     let mut body = Vec::new();
@@ -439,11 +448,12 @@ async fn refuse_underfunded(peer: &NetworkPeer, signed: &SignedTransaction) -> R
     ensure!(
         envelope.code == "queue_nexus_fee_rejected"
             && envelope.details.as_ref().is_some_and(|details| {
-                details.fee.as_ref().is_some_and(|fee| {
-                    fee.code == FeeRejectionCode::AuthorityPayerInsufficient.as_str()
-                })
+                details
+                    .fee
+                    .as_ref()
+                    .is_some_and(|fee| expected.iter().any(|code| fee.code == code.as_str()))
             }),
-        "expected an authority funding refusal, got {envelope:?}"
+        "expected one of {expected:?}, got {envelope:?}"
     );
     Ok(())
 }

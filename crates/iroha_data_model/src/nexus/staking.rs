@@ -503,6 +503,97 @@ mod tests {
             "a negative signed payload must not decode as durable bonded stake"
         );
     }
+
+    /// The unbonding request of the original baseline capture, before liability lots.
+    #[derive(Clone, Encode)]
+    struct PinnedUnbonding {
+        request_id: Hash,
+        amount: Quantity,
+        release_at_ms: u64,
+        slashable_through_height: u64,
+        liability_release_height: u64,
+    }
+    /// The stake share of the original baseline capture, before liability lots.
+    #[derive(Encode)]
+    struct PinnedStakeShare {
+        lane_id: LaneId,
+        validator: AccountId,
+        staker: AccountId,
+        bonded: Quantity,
+        pending_unbonds: BTreeMap<Hash, PinnedUnbonding>,
+        metadata: Metadata,
+    }
+
+    /// `specs/runtime_pq_genesis_storage_layouts.md`: a share stored under the original
+    /// layout states no liability start, so a reader must refuse it and never guess one.
+    #[test]
+    fn stake_stored_without_liability_lots_never_decodes() {
+        let request = Hash::new(b"pinned unbonding request");
+        let pinned = PinnedUnbonding {
+            request_id: request,
+            amount: 7_u64.into(),
+            release_at_ms: 1,
+            slashable_through_height: 2,
+            liability_release_height: 3,
+        };
+        assert!(PublicLaneUnbonding::decode(&mut pinned.encode().as_slice()).is_err());
+        let mut noted = Metadata::default();
+        noted.insert("note".parse().expect("metadata name"), "wallet hint");
+        for pending_unbonds in [BTreeMap::new(), BTreeMap::from([(request, pinned)])] {
+            for metadata in [Metadata::default(), noted.clone()] {
+                let encoded = PinnedStakeShare {
+                    lane_id: LaneId::SINGLE,
+                    validator: account(0x41),
+                    staker: account(0x42),
+                    bonded: 100_u64.into(),
+                    pending_unbonds: pending_unbonds.clone(),
+                    metadata,
+                }
+                .encode();
+                assert!(
+                    PublicLaneStakeShare::decode(&mut encoded.as_slice()).is_err(),
+                    "a share without liability lots must not decode"
+                );
+            }
+        }
+    }
+
+    /// The added status is appended: every status of the original capture keeps its bytes.
+    #[test]
+    fn validator_statuses_of_the_original_capture_keep_their_encoding() {
+        #[derive(Encode)]
+        enum PinnedStatus {
+            PendingActivation(u64),
+            Active,
+            Exiting(u64),
+            Exited,
+            Slashed(Hash),
+        }
+        let slash = Hash::new(b"slash");
+        for (pinned, current) in [
+            (
+                PinnedStatus::PendingActivation(5),
+                PublicLaneValidatorStatus::PendingActivation(5),
+            ),
+            (PinnedStatus::Active, PublicLaneValidatorStatus::Active),
+            (
+                PinnedStatus::Exiting(6),
+                PublicLaneValidatorStatus::Exiting(6),
+            ),
+            (PinnedStatus::Exited, PublicLaneValidatorStatus::Exited),
+            (
+                PinnedStatus::Slashed(slash),
+                PublicLaneValidatorStatus::Slashed(slash),
+            ),
+        ] {
+            let encoded = pinned.encode();
+            assert_eq!(encoded, current.encode());
+            assert_eq!(
+                PublicLaneValidatorStatus::decode(&mut encoded.as_slice()).expect("same bytes"),
+                current
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,13 +1,21 @@
 //! Independent local issuance of supplemental orders after certified repair failures.
 //!
-//! Poll a bounded task page and attempt at most one original copy per tick. An
-//! unavailable spare or policy grant leaves the ticket eligible for later scans.
-//! Once a transaction exists, no ticket rotation, timeout or restart can replace
-//! it under the same retained journal. Consensus still decides admission and execution.
+//! Poll a bounded task page and attempt at most one authorized copy per tick. An
+//! unavailable spare or policy grant is reported with its reason and leaves the ticket
+//! eligible for later scans.
+//!
+//! A signed attempt is handed to the queue at most once. No ticket rotation, local
+//! timeout or restart can replace one that might still execute. A fresh attempt needs
+//! proof that the previous one cannot issue its order any more: certified expiry
+//! without inclusion, a certified failed execution, or the certified expiry of the
+//! order it issued. An attempt this journal never dispatched may lapse on the local
+//! clock. Each copy has a bounded number of attempts with a doubling pause between them.
+//! An idle network certifies no later time, so a lost submission waits for its next
+//! block. Consensus still decides admission and execution.
 
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use eyre::{Result, ensure, eyre};
@@ -17,9 +25,12 @@ use iroha_core::{
     queue::Queue,
     smartcontracts::{
         ValidSingularQuery,
-        isi::sorafs::{plan_automatic_replication_recovery, routing_loss},
+        isi::sorafs::{lost_copy_is_covered, plan_automatic_replication_recovery, routing_loss},
     },
-    state::{State, StateView, WorldReadOnly},
+    state::{
+        State, StateReadOnlyWithTransactions as _, StateView, TransactionsReadOnly as _,
+        WorldReadOnly,
+    },
     sumeragi::certified_chain::CertifiedChain,
     tx::AcceptedTransaction,
 };
@@ -45,7 +56,8 @@ use sorafs_manifest::capacity::ReplicationOrderV1;
 use crate::runtime_credential::load_account_bound_software_key_v1;
 mod journal;
 mod transactions;
-use journal::Slot;
+use journal::{Attempts, Slot};
+use transactions::{End, Preparation, Standing, settled};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Scope {
@@ -64,7 +76,7 @@ struct Attempt {
     transaction: SignedTransaction,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
     Idle,
     Waiting,
@@ -72,13 +84,42 @@ enum Outcome {
     Applied,
     ReplicaCompleted([u8; 32]),
     ReplicaOverdue([u8; 32]),
+    /// The last attempt cannot take effect. A fresh one follows after a pause.
+    Ended(End),
+    /// Certified state or the configured window permits no order for this lost copy now.
+    Refused {
+        after: Option<End>,
+        reason: String,
+    },
+    /// Every permitted attempt ended without a replacement.
+    Exhausted,
 }
+
+/// How often the log repeats an outcome that may need an operator.
+const OPERATOR_NOTICE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Tickets of one copy can be refused for different reasons. Remember this many.
+const MAX_COPY_NOTICES: usize = 16;
+
+impl Outcome {
+    const fn may_need_operator(&self) -> bool {
+        matches!(
+            self,
+            Self::ReplicaOverdue(_) | Self::Refused { .. } | Self::Exhausted
+        )
+    }
+}
+
+/// A manifest digest and the provider that lost its copy.
+type Copy = ([u8; 32], [u8; 32]);
 
 struct Worker {
     policy: Policy,
     root: PrivateDirectory,
     cursor: Option<[u8; 32]>,
-    notices: std::collections::BTreeMap<([u8; 32], [u8; 32]), Outcome>,
+    /// Copy considered by the current tick.
+    copy: Option<Copy>,
+    /// Current outcomes of each copy that the log already has, and when it got them.
+    notices: std::collections::BTreeMap<Copy, Vec<(Outcome, Instant)>>,
     state: Arc<State>,
     queue: Arc<Queue>,
     shutdown: ShutdownSignal,
@@ -217,6 +258,7 @@ pub(super) fn start(
         root: PrivateDirectory::open(&policy.journal_dir)?,
         policy,
         cursor: None,
+        copy: None,
         notices: Default::default(),
         state,
         queue,
@@ -233,33 +275,20 @@ pub(super) fn start(
             }
             let result = tokio::task::spawn_blocking(move || {
                 let outcome = worker.tick();
-                (worker, outcome)
+                worker.report(&outcome);
+                worker
             })
             .await;
-            let Ok((next, outcome)) = result else {
-                iroha_logger::error!("SoraFS recovery issuer task failed");
-                shutdown.send();
+            let Ok(next) = result else {
+                crate::sorafs_service_supervision::stopped_until_shutdown(
+                    "recovery issuer",
+                    "the issuer task panicked",
+                    &shutdown,
+                )
+                .await;
                 return;
             };
             worker = next;
-            match outcome {
-                Ok(Outcome::Idle | Outcome::Waiting) => {}
-                Ok(Outcome::Submitted) => {
-                    iroha_logger::info!("SoraFS recovery order queued for consensus")
-                }
-                Ok(Outcome::Applied) => {
-                    iroha_logger::info!("SoraFS recovery order execution certified")
-                }
-                Ok(Outcome::ReplicaCompleted(id)) => {
-                    iroha_logger::info!(order = %hex::encode(id), "SoraFS replacement provider completion certified")
-                }
-                Ok(Outcome::ReplicaOverdue(id)) => {
-                    iroha_logger::warn!(order = %hex::encode(id), "SoraFS replacement lacks a certified completion past its deadline, inspect the provider and reconcile manually")
-                }
-                Err(_) => iroha_logger::warn!(
-                    "SoraFS recovery check failed closed, inspect the issuer journal and certified ledger"
-                ),
-            }
         }
     });
     Ok(Child::new(task, OnShutdown::Wait(Duration::from_secs(10))))
@@ -327,6 +356,7 @@ impl Worker {
     }
 
     fn tick(&mut self) -> Result<Outcome> {
+        self.copy = None;
         let Some(task) = self.discover()? else {
             return Ok(Outcome::Idle);
         };
@@ -336,34 +366,116 @@ impl Worker {
             manifest: task.manifest_digest,
             provider: task.provider_id,
         };
-        let slot = Slot::open_under(&self.root, &scope)?;
-        let attempt = match slot.read()? {
-            Some(attempt) => {
-                if attempt.ticket_id != task.ticket_id {
-                    return Ok(Outcome::Idle);
+        self.copy = Some((scope.manifest, scope.provider));
+        let mut attempts = Attempts::open(&self.root, &scope)?;
+        let mut ended = None;
+        if let Some(attempt) = attempts.current().read()? {
+            let slot = attempts.current();
+            let end = match self.standing(&scope, slot, &attempt)? {
+                Standing::Current(outcome) => return Ok(outcome),
+                Standing::Undispatched if attempt.ticket_id == task.ticket_id => {
+                    return self.dispatch(&scope, slot, &attempt);
                 }
-                if let Some(application) = slot.application(&attempt)? {
-                    return self.observe_replacement(
-                        &scope,
-                        &attempt,
-                        application,
-                        wall_ms()? / 1000,
-                    );
-                }
-                if slot.dispatched(&attempt)? {
-                    return self.reconcile(&scope, &slot, &attempt);
-                }
-                attempt
+                Standing::Undispatched => return Ok(Outcome::Idle),
+                Standing::Ended(end) => end,
+            };
+            if attempts.exhausted() {
+                return Ok(if settled(&self.state.view(), &scope)? {
+                    Outcome::Idle
+                } else {
+                    self.notify(&scope, Outcome::Exhausted)
+                });
             }
-            None => {
-                let Some(attempt) = self.prepare(&scope, task.ticket_id)? else {
-                    return Ok(Outcome::Waiting);
+            if !self.may_retry(&attempt, attempts.count())? {
+                return Ok(self.notify(&scope, Outcome::Ended(end)));
+            }
+            ended = Some(end);
+        }
+        let next = match self.prepare(&scope, task.ticket_id)? {
+            Preparation::Signed(next) => next,
+            Preparation::Refused(reason) => {
+                let refused = Outcome::Refused {
+                    after: ended,
+                    reason,
                 };
-                slot.store(&attempt)?;
-                attempt
+                return Ok(self.notify(&scope, refused));
             }
+            Preparation::Skipped => return Ok(Outcome::Waiting),
         };
-        self.dispatch(&scope, &slot, &attempt)
+        let slot = if ended.is_some() {
+            attempts.succeed(&self.root)?
+        } else {
+            attempts.current()
+        };
+        slot.store(&next)?;
+        // A fresh attempt reports its own end, also when it ends like the one before.
+        self.notices.remove(&(scope.manifest, scope.provider));
+        self.dispatch(&scope, slot, &next)
+    }
+
+    /// Log what a tick did, and for which copy.
+    fn report(&self, outcome: &Result<Outcome>) {
+        let (manifest, provider) = self
+            .copy
+            .map_or_else(Default::default, |(manifest, provider)| {
+                (hex::encode(manifest), hex::encode(provider))
+            });
+        match outcome {
+            Ok(Outcome::Idle | Outcome::Waiting) => {}
+            Ok(Outcome::Submitted) => {
+                iroha_logger::info!(%manifest, %provider, "SoraFS recovery order queued for consensus")
+            }
+            Ok(Outcome::Applied) => {
+                iroha_logger::info!(%manifest, %provider, "SoraFS recovery order execution certified")
+            }
+            Ok(Outcome::ReplicaCompleted(id)) => {
+                iroha_logger::info!(%manifest, %provider, order = %hex::encode(id), "SoraFS replacement provider completion certified")
+            }
+            Ok(Outcome::ReplicaOverdue(id)) => {
+                iroha_logger::warn!(%manifest, %provider, order = %hex::encode(id), "SoraFS replacement lacks a certified completion past its deadline, inspect the provider and reconcile manually")
+            }
+            Ok(Outcome::Ended(end)) => {
+                iroha_logger::warn!(
+                    %manifest,
+                    %provider,
+                    ?end,
+                    "SoraFS recovery attempt ended without a replacement, a fresh one follows after a pause"
+                )
+            }
+            Ok(Outcome::Refused {
+                after: Some(End::Expired),
+                reason,
+            }) => {
+                iroha_logger::warn!(
+                    %manifest,
+                    %provider,
+                    %reason,
+                    "SoraFS replacement order expired without a completion and no other order is possible yet, report a new repair failure of this copy to authorize one"
+                )
+            }
+            Ok(Outcome::Refused { after, reason }) => {
+                iroha_logger::warn!(
+                    %manifest,
+                    %provider,
+                    previous = ?after,
+                    %reason,
+                    "SoraFS cannot order a replacement for this lost copy, it is planned again on every scan"
+                )
+            }
+            Ok(Outcome::Exhausted) => {
+                iroha_logger::error!(
+                    %manifest,
+                    %provider,
+                    "SoraFS recovery exhausted its attempts for this copy, replace it manually"
+                )
+            }
+            Err(error) => iroha_logger::warn!(
+                %manifest,
+                %provider,
+                error = %format!("{error:#}"),
+                "SoraFS recovery check failed closed, inspect the issuer journal and certified ledger"
+            ),
+        }
     }
 }
 

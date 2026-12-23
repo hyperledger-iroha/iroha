@@ -2461,6 +2461,8 @@ pub mod isi {
         GameSession(Vec<u8>),
         /// Fund a VPN lease retained record.
         VpnLease(Vec<u8>),
+        /// Pay a member's Kaigi deposit into custody.
+        KaigiUsage(Vec<u8>),
         /// Fund one exact owner-funded native FX reserve.
         FxCorridorEscrowDeposit(Vec<u8>),
         /// Charge one exact SNS auto-renewal quote.
@@ -2507,6 +2509,8 @@ pub mod isi {
         GameSession(Vec<u8>),
         /// Move value according to an exact VPN lease record.
         VpnLease(Vec<u8>),
+        /// Pay a Kaigi host from a member's deposit, or return the rest of it.
+        KaigiUsage(Vec<u8>),
         /// Release one exact approved `SoraFS` reserve withdrawal.
         SorafsReserve(Vec<u8>),
         /// Move value from verified fee-sponsor custody.
@@ -2702,6 +2706,11 @@ pub mod isi {
                     "vpn-lease-funding",
                     binding,
                 ),
+                EmbeddedNumericAssetMovementPurpose::KaigiUsage(binding) => (
+                    NumericMovementDebitAuthorization::ExactUser(submitting_authority.clone()),
+                    "kaigi-usage-funding",
+                    binding,
+                ),
                 EmbeddedNumericAssetMovementPurpose::FxCorridorEscrowDeposit(binding) => (
                     NumericMovementDebitAuthorization::ExactUser(submitting_authority.clone()),
                     "fx-corridor-owner-funding",
@@ -2849,6 +2858,12 @@ pub mod isi {
                 ),
                 RetainedNumericAssetMovementPurpose::VpnLease(binding) => (
                     "vpn-lease-retained",
+                    binding,
+                    NumericAssetTransferSourcePolicy::NativeEscrowCustody,
+                    NumericAssetTransferControlPolicy::Enforce,
+                ),
+                RetainedNumericAssetMovementPurpose::KaigiUsage(binding) => (
+                    "kaigi-usage-retained",
                     binding,
                     NumericAssetTransferSourcePolicy::NativeEscrowCustody,
                     NumericAssetTransferControlPolicy::Enforce,
@@ -7559,6 +7574,61 @@ pub mod isi {
         let applied = PreparedNumericAssetMovementBatch::prepare_with_authorization(
             state_transaction,
             &legs,
+            movement_authorization,
+        )?
+        .apply(state_transaction)?;
+        for movement in applied {
+            #[allow(clippy::float_arithmetic)]
+            #[cfg(feature = "telemetry")]
+            state_transaction
+                .telemetry
+                .observe_tx_amount(movement.amount.as_numeric().clone().to_f64_lossy());
+            emit_numeric_asset_transfer_events(
+                state_transaction,
+                movement.source_id,
+                movement.destination_id,
+                movement.amount,
+            );
+        }
+        Ok(())
+    }
+    /// Consume the permission for one Kaigi deposit, claim or refund.
+    pub(in crate::smartcontracts::isi) fn execute_verified_kaigi_usage_transfer(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authorization: crate::smartcontracts::isi::kaigi::settlement::VerifiedKaigiUsageTransfer,
+    ) -> Result<(), Error> {
+        use crate::smartcontracts::isi::kaigi::settlement::KaigiUsagePurpose;
+        let movement = authorization.redeem(state_transaction)?;
+        let binding = canonical_numeric_movement_binding(&(
+            movement.deposit,
+            movement.submitter.clone(),
+            (movement.source.clone(), movement.destination.clone()),
+            movement.amount.clone(),
+        ))?;
+        let movement_authorization = match movement.purpose {
+            KaigiUsagePurpose::Fund => NumericAssetMovementAuthorization::embedded_user(
+                &movement.submitter,
+                EmbeddedNumericAssetMovementPurpose::KaigiUsage(binding),
+            ),
+            KaigiUsagePurpose::Claim => NumericAssetMovementAuthorization::retained(
+                &movement.submitter,
+                RetainedNumericAssetMovementPurpose::KaigiUsage(binding),
+            ),
+            KaigiUsagePurpose::Refund => {
+                // The payer gets back what it owned. Its own receiving limits cannot hold the
+                // deposit open, and with it the call and the domain.
+                let mut selected = NumericAssetMovementAuthorization::retained(
+                    &movement.submitter,
+                    RetainedNumericAssetMovementPurpose::KaigiUsage(binding),
+                );
+                selected.source_policy = NumericAssetTransferSourcePolicy::NativeEscrowReturn;
+                selected.control_policy = NumericAssetTransferControlPolicy::RetainedPayerReturn;
+                selected
+            }
+        };
+        let applied = PreparedNumericAssetMovementBatch::prepare_with_authorization(
+            state_transaction,
+            &[(movement.source, movement.destination, movement.amount)],
             movement_authorization,
         )?
         .apply(state_transaction)?;

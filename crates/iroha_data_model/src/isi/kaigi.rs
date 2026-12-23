@@ -183,38 +183,14 @@ impl crate::seal::Instruction for SetKaigiRelayManifest {}
 impl crate::seal::Instruction for RegisterKaigiRelay {}
 impl crate::seal::Instruction for UnregisterKaigiRelay {}
 impl crate::seal::Instruction for ReportKaigiRelayHealth {}
-fn kaigi_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_kaigi_decode_from_slice {
-    ($ty:ty { $($field:ident : $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = kaigi_decode_flags();
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_kaigi_decode_from_slice!(CreateKaigi {
+super::impl_aos_decode_from_slice!(CreateKaigi {
     call: NewKaigi,
     commitment: Option<KaigiParticipantCommitment>,
     nullifier: Option<KaigiParticipantNullifier>,
     roster_root: Option<Hash>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(JoinKaigi {
+super::impl_aos_decode_from_slice!(JoinKaigi {
     call_id: KaigiId,
     participant: AccountId,
     commitment: Option<KaigiParticipantCommitment>,
@@ -222,7 +198,7 @@ impl_kaigi_decode_from_slice!(JoinKaigi {
     roster_root: Option<Hash>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(LeaveKaigi {
+super::impl_aos_decode_from_slice!(LeaveKaigi {
     call_id: KaigiId,
     participant: AccountId,
     commitment: Option<KaigiParticipantCommitment>,
@@ -230,7 +206,7 @@ impl_kaigi_decode_from_slice!(LeaveKaigi {
     roster_root: Option<Hash>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(EndKaigi {
+super::impl_aos_decode_from_slice!(EndKaigi {
     call_id: KaigiId,
     ended_at_ms: Option<u64>,
     commitment: Option<KaigiParticipantCommitment>,
@@ -238,24 +214,24 @@ impl_kaigi_decode_from_slice!(EndKaigi {
     roster_root: Option<Hash>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(RecordKaigiUsage {
+super::impl_aos_decode_from_slice!(RecordKaigiUsage {
     call_id: KaigiId,
     duration_ms: u64,
     billed_gas: u64,
     usage_commitment: Option<KaigiAuthorizationScalarV1>,
     proof: Option<Vec<u8>>,
 });
-impl_kaigi_decode_from_slice!(SetKaigiRelayManifest {
+super::impl_aos_decode_from_slice!(SetKaigiRelayManifest {
     call_id: KaigiId,
     relay_manifest: Option<KaigiRelayManifest>,
 });
-impl_kaigi_decode_from_slice!(RegisterKaigiRelay {
+super::impl_aos_decode_from_slice!(RegisterKaigiRelay {
     relay: KaigiRelayRegistration,
 });
-impl_kaigi_decode_from_slice!(UnregisterKaigiRelay {
+super::impl_aos_decode_from_slice!(UnregisterKaigiRelay {
     relay_id: AccountId,
 });
-impl_kaigi_decode_from_slice!(ReportKaigiRelayHealth {
+super::impl_aos_decode_from_slice!(ReportKaigiRelayHealth {
     call_id: KaigiId,
     relay_id: AccountId,
     status: KaigiRelayHealthStatus,

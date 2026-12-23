@@ -194,8 +194,8 @@ structure AuthoredIn where
   otherResult : Bool
   /-- `fresh_build.admission.take()` is `Some`. -/
   admission : Bool
-  /-- The original owner reports that publication superseded the selection. -/
-  superseded : Bool
+  /-- The original owner requests a retry before reservation. -/
+  deferReservation : Bool
   /-- The local retry wake computed by `wait_for_work(req, false, false)`. -/
   retryWake : UInt64
   /-- The authored body. -/
@@ -217,7 +217,7 @@ def authoredCandidate (i : AuthoredIn) : Option (Nat × Option TcHead) :=
 
 /-- Only a current candidate reaches `propose_block` with its stored justification. -/
 def onPayloadAuthored (i : AuthoredIn) : Option (Nat × Option TcHead) :=
-  if i.superseded then none else authoredCandidate i
+  if i.deferReservation then none else authoredCandidate i
 
 /-- `RecordedProposal`. -/
 structure Recorded where

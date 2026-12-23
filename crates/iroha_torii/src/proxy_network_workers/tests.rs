@@ -319,6 +319,8 @@ async fn response_dispatch_ignores_full_admission_queues_and_separate_proxy_slot
         keypair.public_key().clone(),
     );
     let (requests, request_rx) = mpsc::channel(1);
+    let (hosted, _hosted_rx) = mpsc::channel(1);
+    let queues = WorkQueues { requests, hosted };
     let route = iroha_core::queue::RoutingDecision::new(
         iroha_model_base::topology::LaneId::SINGLE,
         iroha_model_base::topology::DataSpaceId::UNIVERSAL,
@@ -341,11 +343,11 @@ async fn response_dispatch_ignores_full_admission_queues_and_separate_proxy_slot
     dispatch(
         &app,
         &network,
-        &requests,
+        &queues,
         PeerMessage::new(peer.clone(), request_payload, bytes),
     )
     .await;
-    assert_eq!(requests.capacity(), 0);
+    assert_eq!(queues.requests.capacity(), 0);
     assert_eq!(app.torii_proxy_memory_inflight.available_permits(), 0);
     assert_eq!(
         app.torii_proxy_receiver_memory_inflight.available_permits(),
@@ -375,14 +377,14 @@ async fn response_dispatch_ignores_full_admission_queues_and_separate_proxy_slot
         dispatch(
             &app,
             &network,
-            &requests,
+            &queues,
             PeerMessage::new(peer, response, bytes),
         ),
     )
     .await
     .unwrap();
     assert_eq!(response_rx.await.unwrap(), expected);
-    assert_eq!(requests.capacity(), 0);
+    assert_eq!(queues.requests.capacity(), 0);
     assert_eq!(app.torii_proxy_memory_inflight.available_permits(), 0);
     assert_eq!(
         app.torii_proxy_receiver_memory_inflight.available_permits(),

@@ -198,7 +198,7 @@ def reproposeEffect (i : ReproposeIn) (b : Option Me) (s : St) : St :=
   | some _ => blockEffect b s
   | none => s
 
-/-- An exact but superseded authoring returns to the bounded build wait before
+/-- An exact but deferred authoring returns to the bounded build wait before
 reservation. A different request or a late completion leaves the build alone. -/
 def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
   match s.build with
@@ -207,7 +207,7 @@ def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
     match authoredCandidate { i with requested := some req.toNat } with
     | none => s
     | some _ =>
-      if i.superseded then { s with build := .idleWait req i.retryWake, fresh := false }
+      if i.deferReservation then { s with build := .idleWait req i.retryWake, fresh := false }
       else blockEffect b s
   | _ => s
 

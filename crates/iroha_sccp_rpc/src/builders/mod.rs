@@ -20,16 +20,15 @@
 //! [`LightClientReplayV1`] replays a light client locally, so a wallet verifies the evidence with
 //! the verifier Taira runs before it pays for a submission (§7.2 step 5).
 //!
-//! Every builder has a `rotate_endpoints` method that moves each of its clients to its next
-//! endpoint. A caller whose build failed on the data it was served (malformed, inconsistent or
-//! incomplete), or whose verification rejected what was built, calls it so the next build starts
-//! elsewhere; the transports already move on by themselves after failover errors and after
-//! answers that discredit an endpoint.
+//! Every builder names its source selections ([`SourceSelection`]): the endpoints its requests
+//! start from. A caller whose verification rejected what was built, or whose build failed on what
+//! it was served ([`BuildError::another_source_may_help`]), builds again from the next selection.
+//! [`build_verified`] does so until every selection had its turn.
 //!
 //! Builders and local replay require the profiles selected by committed Taira state.
 //! Callers resolve those identities against the compiled catalog before construction.
 
-use std::collections::BTreeSet;
+use std::{cell::RefCell, collections::BTreeSet};
 
 use iroha_data_model::{
     bridge::SccpNetworkV1,
@@ -37,7 +36,7 @@ use iroha_data_model::{
         inbound::SccpSourceProofBytesV1,
         light_client::{
             SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcCheckpointV1, SccpLcConsensusSetV1,
-            SccpLightClientParamsV1, SccpLightClientV1,
+            SccpLcHeadV1, SccpLightClientParamsV1, SccpLightClientV1,
         },
     },
 };
@@ -46,11 +45,12 @@ use iroha_sccp::light_client::{
     profile::SccpChainProfilesV1,
     proof::{SccpLcAdvanceV1, SccpLcSegmentV1, SccpVerifiedProofV1},
     state::{
-        SccpLcDeltaV1, SccpLcInitialStateV1, SccpLcMemoryStateV1, SccpLcStateView, is_set_fresh,
+        SccpLcConsensusSetRefV1, SccpLcDeltaV1, SccpLcInitialStateV1, SccpLcMemoryStateV1,
+        SccpLcStateView, is_set_fresh,
     },
 };
 
-use crate::RpcError;
+use crate::{RpcError, endpoints::SourceSelection, ton::LiteClientError};
 
 pub mod bsc;
 pub mod ethereum;
@@ -84,22 +84,70 @@ pub const MAX_BACKFILL_SEGMENTS: usize = 64;
 /// Why a build failed.
 #[derive(Debug)]
 pub enum BuildError {
-    /// An endpoint failed.
+    /// An HTTP endpoint failed.
     Rpc(RpcError),
+    /// A liteserver failed.
+    Lite(LiteClientError),
     /// A response is not the expected JSON.
     Json(String),
     /// A response contradicts itself (hash, root or linkage mismatch).
     Inconsistent(String),
-    /// The requested evidence cannot be built from the available data.
+    /// The endpoint does not have the needed data, or not yet, or what it has cannot be proven to
+    /// the light client Taira stores. That judgement rests on unauthenticated data, such as the
+    /// block or the finality the endpoint named, so another endpoint may lead to another one.
+    NotServed(String),
+    /// The endpoint has nothing beyond the light client's head. Either it lags, or the source
+    /// chain finalized nothing since that an advance could carry.
+    UpToDate(String),
+    /// Every endpoint was asked already, or Taira's own state rules the build out. Another source
+    /// selection cannot change that.
     Unavailable(String),
+}
+
+impl BuildError {
+    /// Whether building from another source selection can succeed.
+    #[must_use]
+    pub fn another_source_may_help(&self) -> bool {
+        match self {
+            Self::Json(_) | Self::Inconsistent(_) | Self::NotServed(_) | Self::UpToDate(_) => true,
+            Self::Rpc(error) => error.discredits_endpoint(),
+            Self::Lite(error) => error.discredits_server(),
+            Self::Unavailable(_) => false,
+        }
+    }
+}
+
+/// Why each way to anchor one event failed.
+#[derive(Default)]
+struct Failures(Vec<String>);
+
+impl Failures {
+    /// The stored light client rules this way out.
+    fn state(&mut self, reason: String) {
+        self.0.push(reason);
+    }
+
+    /// Building `what` failed.
+    fn build(&mut self, what: impl core::fmt::Display, error: &BuildError) {
+        self.0.push(format!("{what}: {error}"));
+    }
+
+    /// The stored light client was only compared with served data, so every reason depends on
+    /// the endpoint.
+    fn into_error(self) -> BuildError {
+        BuildError::NotServed(self.0.join("; "))
+    }
 }
 
 impl core::fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Rpc(error) => write!(formatter, "RPC: {error}"),
+            Self::Lite(error) => write!(formatter, "liteserver: {error}"),
             Self::Json(detail) => write!(formatter, "malformed JSON: {detail}"),
             Self::Inconsistent(detail) => write!(formatter, "inconsistent response: {detail}"),
+            Self::NotServed(detail) => write!(formatter, "not served: {detail}"),
+            Self::UpToDate(detail) => write!(formatter, "nothing to advance to: {detail}"),
             Self::Unavailable(detail) => write!(formatter, "unavailable: {detail}"),
         }
     }
@@ -109,7 +157,16 @@ impl std::error::Error for BuildError {}
 
 impl From<RpcError> for BuildError {
     fn from(error: RpcError) -> Self {
-        Self::Rpc(error)
+        match error {
+            RpcError::Inconsistent { detail } => Self::Inconsistent(detail),
+            error => Self::Rpc(error),
+        }
+    }
+}
+
+impl From<LiteClientError> for BuildError {
+    fn from(error: LiteClientError) -> Self {
+        Self::Lite(error)
     }
 }
 
@@ -120,12 +177,15 @@ pub struct AdvanceBudgetV1 {
     pub max_items: usize,
     /// Most canonical bytes of the advance frame.
     pub max_bytes: usize,
+    /// Accept the items that were finished before a source failed. A lane that submits advance
+    /// after advance gains ground with them. Otherwise the failure fails the build.
+    pub partial: bool,
 }
 
 impl AdvanceBudgetV1 {
     /// The budget of a light client with `params` (`max_updates_per_advance` and
     /// `max_advance_bytes`), with the byte bound lowered to `local_max_bytes` (the keeper's
-    /// `max_advance_bytes`, §4.13.4).
+    /// `max_advance_bytes`, §4.13.4). It accepts partial advances.
     #[must_use]
     pub fn for_params(params: &SccpLightClientParamsV1, local_max_bytes: usize) -> Self {
         Self {
@@ -133,6 +193,16 @@ impl AdvanceBudgetV1 {
             max_bytes: usize::try_from(params.max_advance_bytes)
                 .unwrap_or(usize::MAX)
                 .min(local_max_bytes),
+            partial: true,
+        }
+    }
+
+    /// The same bounds for an advance that no source failure cut short.
+    #[must_use]
+    pub const fn whole(self) -> Self {
+        Self {
+            partial: false,
+            ..self
         }
     }
 }
@@ -143,7 +213,8 @@ impl AdvanceBudgetV1 {
 ///
 /// # Errors
 ///
-/// [`BuildError::Unavailable`] when there is nothing to advance or not even the first item fits.
+/// [`BuildError::NotServed`] when there is nothing to advance, or when not even the first item
+/// fits: its size is what the endpoint served, and another one may serve a smaller item.
 pub fn fit_advance<T: Clone>(
     mut items: Vec<T>,
     budget: AdvanceBudgetV1,
@@ -159,15 +230,13 @@ pub fn fit_advance<T: Clone>(
         }
         items.pop();
     }
-    Err(BuildError::Unavailable(last_error.map_or_else(
-        || "nothing to advance".into(),
-        |detail| {
-            format!(
-                "not even one advance item fits {} bytes ({detail})",
-                budget.max_bytes
-            )
-        },
-    )))
+    Err(match last_error {
+        None => BuildError::NotServed("nothing to advance".into()),
+        Some(detail) => BuildError::NotServed(format!(
+            "an advance item within {} bytes ({detail})",
+            budget.max_bytes
+        )),
+    })
 }
 
 /// Whether a signing set superseded at source time `expiry_ms` (`None`: current) is still fresh
@@ -198,7 +267,7 @@ pub struct BackfillPlanV1 {
 /// # Errors
 ///
 /// [`BuildError::Inconsistent`] for a checkpoint below the event or segments shorter than two
-/// headers; [`BuildError::Unavailable`] when more than [`MAX_BACKFILL_SEGMENTS`] are needed.
+/// headers; [`BuildError::NotServed`] when more than [`MAX_BACKFILL_SEGMENTS`] are needed.
 pub fn plan_backfill(
     event: u64,
     checkpoint: u64,
@@ -219,7 +288,7 @@ pub fn plan_backfill(
     let needed = (checkpoint - event).saturating_sub(reach).div_ceil(step);
     if needed > MAX_BACKFILL_SEGMENTS as u64 {
         let first = checkpoint.saturating_sub(step).max(event);
-        return Err(BuildError::Unavailable(format!(
+        return Err(BuildError::NotServed(format!(
             "event block {event} lies {} blocks below the nearest stored checkpoint {checkpoint}: \
              {needed} backfill segments exceed {MAX_BACKFILL_SEGMENTS}; start with \
              iroha sccp light-client backfill --network <source> --first-height {first} \
@@ -313,15 +382,9 @@ pub struct SourceEvidenceV1 {
 }
 
 /// The chain-independent builder entry points shared by the irohad keeper, the CLI and wallets.
-pub trait SourceChainBuilder {
+pub trait SourceChainBuilder: SourceSelection {
     /// The source network.
     fn network(&self) -> SccpNetworkV1;
-
-    /// Finite source selections covering the configured endpoint lists.
-    fn source_attempts(&self) -> usize;
-
-    /// Move to the next source selection after completed invalid-data verification.
-    fn rotate_endpoints(&self);
 
     /// Build the `InitializeLightClient` bootstrap of the latest finalized source block.
     ///
@@ -330,14 +393,16 @@ pub trait SourceChainBuilder {
     /// Any endpoint failure or inconsistent response.
     fn bootstrap(&self) -> Result<SccpLcBootstrapV1, BuildError>;
 
-    /// Build the next advance from the newest stored set `latest_set_id`, stepped to `budget`.
+    /// Build the next advance of a light client at `head`, stepped to `budget`.
     ///
     /// # Errors
     ///
-    /// Any endpoint failure, an inconsistent response, or nothing to advance.
+    /// Any endpoint failure, an inconsistent response, or [`BuildError::UpToDate`] when the
+    /// source has nothing beyond `head`. A stale endpoint keeps serving data that verifies, so
+    /// only this comparison tells a caller to move on.
     fn advance(
         &self,
-        latest_set_id: u64,
+        head: &SccpLcHeadV1,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError>;
 
@@ -500,6 +565,89 @@ impl LightClientReplayV1 {
             taira_now_ms,
         )
     }
+
+    /// The stored sets that verifying `advances` in order and then `evidence` reads, all at
+    /// Taira time `taira_now_ms`. A record of the claim needs no others to be replayed, while
+    /// a light client can retain thousands.
+    ///
+    /// # Errors
+    ///
+    /// The verifier's first rejection.
+    pub fn sets_read_by<'a>(
+        &self,
+        advances: impl IntoIterator<Item = &'a SccpLcAdvanceBytesV1>,
+        evidence: &'a SourceEvidenceV1,
+        taira_now_ms: u64,
+    ) -> Result<Vec<SccpLcConsensusSetV1>, SccpLcError> {
+        let read = RefCell::new(BTreeSet::new());
+        let mut replay = self.clone();
+        for advance in advances.into_iter().chain(&evidence.backfills) {
+            let delta = light_client::apply_advance_with_profiles(
+                &self.profiles,
+                &SetReads {
+                    state: &replay.state,
+                    read: &read,
+                },
+                self.network,
+                advance,
+                taira_now_ms,
+            )?;
+            replay.apply(&delta);
+        }
+        light_client::verify_proof_with_profiles(
+            &self.profiles,
+            &SetReads {
+                state: &replay.state,
+                read: &read,
+            },
+            self.network,
+            &evidence.proof,
+            taira_now_ms,
+        )?;
+        // Sets learned on the way are part of `advances`, not of this stored light client.
+        Ok(read
+            .into_inner()
+            .into_iter()
+            .filter_map(|set_id| self.stored_set(set_id))
+            .collect())
+    }
+
+    /// An owned copy for a detached record. The verifier itself borrows the stored bytes.
+    fn stored_set(&self, set_id: u64) -> Option<SccpLcConsensusSetV1> {
+        self.state
+            .consensus_set(self.network, set_id)
+            .map(|set| SccpLcConsensusSetV1 {
+                set_id: set.set_id,
+                valid_from_source_height: set.valid_from_source_height,
+                superseded_at_source_ms: set.superseded_at_source_ms,
+                set_bytes: set.set_bytes.to_vec(),
+            })
+    }
+}
+
+/// A replayed light client that notes which sets a verification asks for.
+struct SetReads<'a> {
+    state: &'a SccpLcMemoryStateV1,
+    read: &'a RefCell<BTreeSet<u64>>,
+}
+
+impl SccpLcStateView for SetReads<'_> {
+    fn light_client(&self, network: SccpNetworkV1) -> Option<SccpLightClientV1> {
+        self.state.light_client(network)
+    }
+
+    fn consensus_set(
+        &self,
+        network: SccpNetworkV1,
+        set_id: u64,
+    ) -> Option<SccpLcConsensusSetRefV1<'_>> {
+        self.read.borrow_mut().insert(set_id);
+        self.state.consensus_set(network, set_id)
+    }
+
+    fn checkpoint(&self, network: SccpNetworkV1, source_height: u64) -> Option<SccpLcCheckpointV1> {
+        self.state.checkpoint(network, source_height)
+    }
 }
 
 impl TairaLightClientView for LightClientReplayV1 {
@@ -516,15 +664,7 @@ impl TairaLightClientView for LightClientReplayV1 {
         Ok(self
             .set_ids
             .iter()
-            .filter_map(|set_id| self.state.consensus_set(self.network, *set_id))
-            // This off-chain RPC builder returns detached response records;
-            // the consensus verifier itself keeps the original borrowed view.
-            .map(|set| SccpLcConsensusSetV1 {
-                set_id: set.set_id,
-                valid_from_source_height: set.valid_from_source_height,
-                superseded_at_source_ms: set.superseded_at_source_ms,
-                set_bytes: set.set_bytes.to_vec(),
-            })
+            .filter_map(|set_id| self.stored_set(*set_id))
             .collect())
     }
 
@@ -577,12 +717,14 @@ mod tests {
         let budget = AdvanceBudgetV1 {
             max_items: 16,
             max_bytes: frame_len(4),
+            partial: true,
         };
         let fitted = fit_advance(items.clone(), budget, segment_frame).expect("fits");
         assert_eq!(fitted.len(), frame_len(4));
         let capped = AdvanceBudgetV1 {
             max_items: 2,
             max_bytes: usize::MAX,
+            partial: true,
         };
         assert_eq!(
             fit_advance(items.clone(), capped, segment_frame).expect("fits"),
@@ -593,15 +735,70 @@ mod tests {
         let tiny = AdvanceBudgetV1 {
             max_items: 16,
             max_bytes: frame_len(1) - 1,
+            partial: true,
         };
         assert!(matches!(
             fit_advance(items, tiny, segment_frame),
-            Err(BuildError::Unavailable(_))
+            Err(BuildError::NotServed(_))
         ));
         assert!(matches!(
             fit_advance(Vec::<Vec<u8>>::new(), capped, segment_frame),
-            Err(BuildError::Unavailable(_))
+            Err(BuildError::NotServed(_))
         ));
+    }
+
+    #[test]
+    fn only_endpoint_failures_are_tried_at_another_source() {
+        let json_rpc = |code| {
+            BuildError::from(RpcError::JsonRpc {
+                endpoint: "e".into(),
+                code,
+                message: String::new(),
+                data: None,
+            })
+        };
+        let root = BuildError::from(RpcError::Inconsistent {
+            detail: "root".into(),
+        });
+        assert!(matches!(&root, BuildError::Inconsistent(detail) if detail == "root"));
+        for (error, retried) in [
+            (root, true),
+            (BuildError::Json("x".into()), true),
+            (BuildError::NotServed("x".into()), true),
+            (BuildError::UpToDate("x".into()), true),
+            (BuildError::Unavailable("x".into()), false),
+            // One endpoint answers with a refusal. A failover error ends a request only after
+            // every endpoint was asked.
+            (json_rpc(-32000), true),
+            (json_rpc(-32601), false),
+            (
+                BuildError::Rpc(RpcError::Exhausted {
+                    failures: Vec::new(),
+                }),
+                false,
+            ),
+            (
+                BuildError::Lite(LiteClientError::Exhausted {
+                    failures: Vec::new(),
+                }),
+                false,
+            ),
+        ] {
+            assert_eq!(error.another_source_may_help(), retried, "{error}");
+        }
+    }
+
+    #[test]
+    fn an_event_that_cannot_be_anchored_names_every_reason_and_is_asked_elsewhere() {
+        let mut failures = Failures::default();
+        failures.state("no checkpoint".into());
+        failures.build("history", &BuildError::Unavailable("window".into()));
+        let error = failures.into_error();
+        assert!(
+            matches!(&error, BuildError::NotServed(detail)
+                if detail == "no checkpoint; history: unavailable: window"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -649,8 +846,7 @@ mod tests {
             plan_backfill(0, 5, 0, 1),
             Err(BuildError::Inconsistent(_))
         ));
-        let Err(BuildError::Unavailable(reason)) = plan_backfill(0, 255 * 65 + 256, 256, 256)
-        else {
+        let Err(BuildError::NotServed(reason)) = plan_backfill(0, 255 * 65 + 256, 256, 256) else {
             panic!("an oversized plan must request an earlier verified backfill");
         };
         assert!(reason.contains("--first-height 16576 --checkpoint-height 16831"));

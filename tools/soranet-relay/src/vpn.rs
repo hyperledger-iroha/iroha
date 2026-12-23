@@ -1,46 +1,29 @@
-//! VPN overlay configuration, parsing, and accounting hooks.
+//! VPN cells: framing, sequence numbers, pacing, cover and traffic metrics.
 //!
-//! This module wires the relay metrics into the SoraNet VPN cell format so ingress/egress
-//! accounting works end-to-end while the tunnel runtime handles fixed-size framing,
-//! pacing, and cover injection.
+//! Nothing here is billed. `runtime::vpn_tunnel` owns metering, credit and receipts.
 use crate::{
     config::{ConfigError, VPN_MAX_COVER_BURST_CELLS_V1, VpnConfig},
     metrics::Metrics,
     vpn_adapter::{VpnAdapter, VpnBridge},
 };
-use iroha_crypto::{Algorithm, KeyPair, PublicKey};
+use iroha_crypto::PublicKey;
 use iroha_data_model::soranet::vpn::{
     VPN_CELL_LEN, VpnCellClassV1, VpnCellError, VpnCellFlagsV1, VpnCellHeaderV1, VpnCellV1,
-    VpnCellViewV1, VpnCoverPlanEntryV1, VpnCoverScheduleV1, VpnExitClassV1, VpnFlowLabelV1,
-    VpnHelperTicketV1, VpnPaddedCellV1, VpnRouteV1, VpnSessionReceiptV1, VpnSignedSessionReceiptV1,
-    VpnTariffV1, VpnUsageVoucherEnvelopeV1, VpnUsageVoucherV1, vpn_tariff_meter_hash_v1,
+    VpnCellViewV1, VpnCoverPlanEntryV1, VpnCoverScheduleV1, VpnFlowLabelV1, VpnPaddedCellV1,
 };
-#[cfg(test)]
-use iroha_data_model::soranet::{RelayId, vpn::VpnControlPlaneV1};
-use iroha_primitives::numeric::Quantity;
 use std::{
-    cmp::max,
     fmt,
     sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::{Instant as TokioInstant, sleep_until},
 };
-fn unix_time_ms(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
-}
-fn unix_now_ms() -> u64 {
-    unix_time_ms(SystemTime::now())
-}
 /// Padded cell with the computed payload length retained for accounting.
 pub struct PaddedCell {
     /// Fully padded fixed-length frame.
@@ -108,21 +91,6 @@ pub enum VpnSessionStateError {
     #[error("VPN session replay state is unavailable")]
     StateUnavailable,
 }
-/// Errors surfaced by prepaid VPN billing state.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum VpnBillingError {
-    /// Replay or billing state was poisoned and the session is permanently unavailable.
-    #[error("VPN session billing state is unavailable")]
-    StateUnavailable,
-    /// Settlement inputs could not produce a valid receipt.
-    #[error("{0}")]
-    Settlement(String),
-}
-impl VpnBillingError {
-    fn settlement(message: impl Into<String>) -> Self {
-        Self::Settlement(message.into())
-    }
-}
 /// Cover frame metadata that stays constant across scheduled cover cells.
 #[derive(Debug, Clone, Copy)]
 pub struct CoverFrameMeta {
@@ -137,10 +105,8 @@ pub struct CoverFrameMeta {
     /// Starting sequence number for scheduled cover frames.
     pub start_sequence: u64,
 }
-/// Frame scheduled for transmission at `deadline` relative to the start of the pump.
+/// Frame in transmission order. [`VpnPacer`] decides when it is sent.
 pub struct ScheduledFrame {
-    /// Deadline relative to the start of the schedule.
-    pub deadline: Duration,
     /// Padded frame to emit.
     pub frame: VpnPaddedCellV1,
     /// Payload length carried by the frame.
@@ -154,7 +120,6 @@ impl fmt::Debug for ScheduledFrame {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ScheduledFrame")
-            .field("deadline", &self.deadline)
             .field("frame", &"<redacted>")
             .field("payload_len", &self.payload_len)
             .field("sequence", &self.sequence)
@@ -162,15 +127,11 @@ impl fmt::Debug for ScheduledFrame {
             .finish()
     }
 }
-/// Overlay that handles VPN cell framing, validation, and billing metadata.
+/// Validated VPN settings and the framing rules that follow from them.
 pub struct VpnOverlay {
     config: VpnConfig,
     helper_ticket_issuer_public_key: Option<PublicKey>,
     backend_bootstrap_secret: Option<[u8; 32]>,
-    exit_class: VpnExitClassV1,
-    meter_hash: [u8; 32],
-    routes: Vec<VpnRouteV1>,
-    dns_overrides: Vec<String>,
 }
 impl std::fmt::Debug for VpnOverlay {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -179,10 +140,6 @@ impl std::fmt::Debug for VpnOverlay {
             .field("config", &"<redacted>")
             .field("helper_ticket_issuer_public_key", &"<pinned>")
             .field("backend_bootstrap_secret", &"<redacted>")
-            .field("exit_class", &self.exit_class)
-            .field("meter_hash", &"<redacted>")
-            .field("route_count", &self.routes.len())
-            .field("dns_override_count", &self.dns_overrides.len())
             .finish()
     }
 }
@@ -200,14 +157,6 @@ impl VpnOverlay {
     /// Build an overlay from VPN configuration without panicking on malformed fields.
     pub fn try_from_config(mut config: VpnConfig) -> Result<Self, ConfigError> {
         config.validate()?;
-        let exit_class = VpnExitClassV1::try_from_label(&config.exit_class).map_err(|error| {
-            ConfigError::Vpn(format!(
-                "vpn.exit_class must be standard|low-latency|high-security: {error}"
-            ))
-        })?;
-        let meter_hash = config.try_meter_hash_bytes()?;
-        let routes = config.parse_route_push()?;
-        let dns_overrides = config.parse_dns_overrides()?;
         let helper_ticket_issuer_public_key = config.try_helper_ticket_issuer_public_key()?;
         let _ = config.try_backend_endpoint()?;
         let backend_bootstrap_secret = config.try_backend_bootstrap_secret_bytes()?;
@@ -215,10 +164,6 @@ impl VpnOverlay {
             config,
             helper_ticket_issuer_public_key,
             backend_bootstrap_secret,
-            exit_class,
-            meter_hash,
-            routes,
-            dns_overrides,
         })
     }
     /// Build an overlay from validated VPN configuration.
@@ -237,36 +182,12 @@ impl VpnOverlay {
     pub fn backend_bootstrap_secret(&self) -> Option<&[u8; 32]> {
         self.backend_bootstrap_secret.as_ref()
     }
-    /// Return the exit-class label advertised by this overlay.
-    pub fn exit_class(&self) -> VpnExitClassV1 {
-        self.exit_class
-    }
-    /// Return the billing meter hash in raw bytes.
-    pub fn meter_hash(&self) -> [u8; 32] {
-        self.meter_hash
-    }
     /// Return the session and byte meter labels configured for billing.
     pub fn billing_labels(&self) -> (&str, &str) {
         (
             self.config.billing.session_meter_label.as_str(),
             self.config.billing.byte_meter_label.as_str(),
         )
-    }
-    /// Build a control-plane envelope for clients using the configured routes/DNS.
-    #[cfg(test)]
-    pub fn control_plane_envelope(
-        &self,
-        entry_guard: RelayId,
-        exit_guard: RelayId,
-    ) -> VpnControlPlaneV1 {
-        VpnControlPlaneV1 {
-            entry_guard,
-            exit_guard,
-            dns_servers: self.dns_overrides.clone(),
-            routes: self.routes.clone(),
-            exit_class: self.exit_class,
-            lease_seconds: self.config.lease_secs,
-        }
     }
     /// Parse and validate a padded VPN cell frame using the configured cell length.
     pub fn parse_frame(&self, frame: &[u8]) -> Result<VpnCellV1, VpnCellError> {
@@ -394,25 +315,6 @@ impl VpnOverlay {
         metrics.record_vpn_session();
         VpnSession::from_parts(metrics)
     }
-    /// Bind a started session to receipt metadata derived from the overlay configuration.
-    pub fn bind_session(&self, session: VpnSession, session_id: [u8; 16]) -> VpnSessionHandle {
-        VpnSessionHandle::new(session, session_id, self.exit_class, self.meter_hash)
-    }
-    /// Bind a started helper-authenticated VPN session to the ticket metadata.
-    pub fn bind_helper_session(
-        &self,
-        session: VpnSession,
-        helper_ticket: &VpnHelperTicketV1,
-        relay_identity_key: Arc<KeyPair>,
-    ) -> Result<VpnSessionHandle, String> {
-        VpnSessionHandle::from_helper_ticket(
-            session,
-            helper_ticket,
-            self.exit_class,
-            self.meter_hash,
-            relay_identity_key,
-        )
-    }
     /// Start a new VPN session and return an adapter for recording ingress/egress.
     pub fn start_adapter(&self, metrics: Arc<Metrics>) -> VpnAdapter {
         let session = self.start_session(metrics);
@@ -438,10 +340,6 @@ impl VpnOverlay {
             config: self.config.clone(),
             helper_ticket_issuer_public_key: None,
             backend_bootstrap_secret: None,
-            exit_class: self.exit_class,
-            meter_hash: self.meter_hash,
-            routes: self.routes.clone(),
-            dns_overrides: self.dns_overrides.clone(),
         }
     }
     fn ensure_cell_size(&self) -> Result<(), VpnFrameBuildError> {
@@ -535,8 +433,8 @@ fn cover_plan_from_config(
 ) -> Vec<VpnCoverPlanEntryV1> {
     if !config.cover.enabled {
         return (0..data_frames)
-            .map(|idx| VpnCoverPlanEntryV1 {
-                slot_ms: config.pacing_millis.saturating_mul(idx as u64),
+            .map(|_| VpnCoverPlanEntryV1 {
+                slot_ms: 0,
                 is_cover: false,
             })
             .collect();
@@ -553,7 +451,44 @@ fn cover_plan_from_config(
     }
     .plan_for_data(seed, data_frames)
 }
-/// Build a paced schedule that interleaves data frames with cover cells.
+/// Limits the rate of one direction of a circuit and allows short bursts.
+///
+/// The limit applies to the whole life of the pacer and not to each packet, so small packets do
+/// not raise the rate and an idle circuit cannot save up more than one burst.
+#[derive(Debug, Clone)]
+pub struct VpnPacer {
+    units_per_sec: u64,
+    burst: Duration,
+    /// Time at which everything admitted so far has been sent at the configured rate.
+    drained_at: TokioInstant,
+}
+impl VpnPacer {
+    /// Create a pacer that admits `burst` units at once and `units_per_sec` in the long run.
+    pub fn new(units_per_sec: u64, burst: u64) -> Self {
+        let units_per_sec = units_per_sec.max(1);
+        Self {
+            units_per_sec,
+            burst: Self::duration(units_per_sec, burst),
+            drained_at: TokioInstant::now(),
+        }
+    }
+    fn duration(units_per_sec: u64, units: u64) -> Duration {
+        let nanos = u128::from(units) * 1_000_000_000 / u128::from(units_per_sec);
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
+    /// Wait until `units` more may be sent.
+    pub async fn admit(&mut self, units: u64) {
+        let now = TokioInstant::now();
+        let drained_at = self.drained_at.max(now) + Self::duration(self.units_per_sec, units);
+        match drained_at.checked_sub(self.burst) {
+            Some(admitted_at) if admitted_at > now => sleep_until(admitted_at).await,
+            // A due cell needs no timer, but a run of due cells must still share the executor.
+            _ => tokio::task::coop::consume_budget().await,
+        }
+        self.drained_at = drained_at;
+    }
+}
+/// Build a schedule that interleaves data frames with cover cells.
 ///
 /// Every cell is assigned one contiguous, direction-wide sequence in transmission
 /// order, beginning at [`CoverFrameMeta::start_sequence`]. Incoming data-cell
@@ -579,18 +514,8 @@ pub fn schedule_frames(
     let mut data_iter = data_cells.into_iter();
     let mut schedule = Vec::with_capacity(total_frames);
     let mut sequence = cover_meta.start_sequence;
-    let mut last_deadline_ms: u64 = 0;
-    for (idx, entry) in plan.into_iter().enumerate() {
+    for entry in plan {
         let assigned_sequence = sequence;
-        let scheduled_ms = entry.slot_ms;
-        let deadline_ms = if idx == 0 {
-            scheduled_ms
-        } else {
-            max(
-                scheduled_ms,
-                last_deadline_ms.saturating_add(overlay.config.pacing_millis),
-            )
-        };
         let (prepared, is_cover) = if entry.is_cover {
             (overlay.cover_frame(&cover_meta, sequence)?, true)
         } else if let Some(mut data) = data_iter.next() {
@@ -602,9 +527,7 @@ pub fn schedule_frames(
         sequence = sequence
             .checked_add(1)
             .ok_or(VpnFrameBuildError::SequenceExhausted)?;
-        last_deadline_ms = deadline_ms;
         schedule.push(ScheduledFrame {
-            deadline: Duration::from_millis(deadline_ms),
             payload_len: prepared.payload_len,
             frame: prepared.frame,
             sequence: assigned_sequence,
@@ -613,53 +536,28 @@ pub fn schedule_frames(
     }
     Ok(schedule)
 }
-/// Emit the scheduled frames using the supplied writer and optional metrics session.
+/// Send the scheduled frames at the rate of `pacer` and account for each delivered frame.
 pub async fn send_scheduled_frames<W: AsyncWrite + Unpin>(
     schedule: &[ScheduledFrame],
     writer: &mut W,
-    session: Option<&VpnSession>,
+    session: &VpnSession,
+    pacer: &mut VpnPacer,
 ) -> Result<(), VpnFrameIoError> {
-    send_scheduled_frames_with_adapter(schedule, writer, None, session).await
-}
-/// Emit the scheduled frames using the supplied writer and optional accounting adapter.
-pub async fn send_scheduled_frames_with_adapter<W: AsyncWrite + Unpin>(
-    schedule: &[ScheduledFrame],
-    writer: &mut W,
-    adapter: Option<&VpnAdapter>,
-    session: Option<&VpnSession>,
-) -> Result<(), VpnFrameIoError> {
-    let start = TokioInstant::now();
     for scheduled in schedule {
-        let deadline = start + scheduled.deadline;
-        if !scheduled.deadline.is_zero() && deadline > TokioInstant::now() {
-            sleep_until(deadline).await;
-        } else {
-            // A due cell needs no timer, but a run of due cells must still share the executor.
-            tokio::task::coop::consume_budget().await;
-        }
+        pacer.admit(VPN_CELL_LEN as u64).await;
         // Burn the sequence before attempting I/O. Reusing it after an
         // ambiguous partial write would violate the direction-wide replay
         // invariant; accounting is still committed only after a full write.
-        if let Some(adapter) = adapter {
-            adapter
-                .session()
-                .record_egress_sequence(scheduled.sequence)?;
-        } else if let Some(session) = session {
-            session.record_egress_sequence(scheduled.sequence)?;
-        }
+        session.record_egress_sequence(scheduled.sequence)?;
         write_frame_bytes(writer, scheduled.frame.as_ref()).await?;
-        if let Some(adapter) = adapter {
-            adapter.record_egress_frame_count(u64::from(scheduled.payload_len), scheduled.is_cover);
-        } else if let Some(session) = session {
-            session
-                .metrics()
-                .record_vpn_frame_egress_count(1, scheduled.is_cover);
-            session.record_egress(u64::from(scheduled.payload_len), scheduled.is_cover);
-        }
+        session
+            .metrics()
+            .record_vpn_frame_egress_count(1, scheduled.is_cover);
+        session.record_egress(u64::from(scheduled.payload_len), scheduled.is_cover);
     }
     Ok(())
 }
-/// Tracks VPN session accounting for the tunnel runtime.
+/// Sequence numbers and traffic metrics of one circuit.
 #[derive(Debug, Clone)]
 pub struct VpnSession {
     metrics: Arc<Metrics>,
@@ -667,14 +565,9 @@ pub struct VpnSession {
 }
 #[derive(Debug)]
 struct VpnSessionState {
-    ingress_bytes: AtomicU64,
-    egress_bytes: AtomicU64,
-    cover_bytes: AtomicU64,
     last_ingress_sequence: Mutex<Option<u64>>,
     last_egress_sequence: Mutex<Option<u64>>,
     unavailable: AtomicBool,
-    started_at: Instant,
-    started_at_ms: u64,
 }
 impl VpnSession {
     /// Construct a session without incrementing the session counter. Intended for tests or
@@ -683,14 +576,9 @@ impl VpnSession {
         Self {
             metrics,
             state: Arc::new(VpnSessionState {
-                ingress_bytes: AtomicU64::new(0),
-                egress_bytes: AtomicU64::new(0),
-                cover_bytes: AtomicU64::new(0),
                 last_ingress_sequence: Mutex::new(None),
                 last_egress_sequence: Mutex::new(None),
                 unavailable: AtomicBool::new(false),
-                started_at: Instant::now(),
-                started_at_ms: unix_now_ms(),
             }),
         }
     }
@@ -704,17 +592,9 @@ impl VpnSession {
     }
     pub fn record_ingress(&self, bytes: u64, is_cover: bool) {
         self.metrics.record_vpn_ingress(bytes, is_cover);
-        atomic_saturating_add(&self.state.ingress_bytes, bytes);
-        if is_cover {
-            atomic_saturating_add(&self.state.cover_bytes, bytes);
-        }
     }
     pub fn record_egress(&self, bytes: u64, is_cover: bool) {
         self.metrics.record_vpn_egress(bytes, is_cover);
-        atomic_saturating_add(&self.state.egress_bytes, bytes);
-        if is_cover {
-            atomic_saturating_add(&self.state.cover_bytes, bytes);
-        }
     }
     pub(crate) fn record_classified_ingress(&self, class: VpnCellClassV1, payload_len: u64) {
         match class {
@@ -793,16 +673,6 @@ impl VpnSession {
             sequence,
         )
     }
-    pub(crate) fn ensure_state_available(&self) -> Result<(), VpnSessionStateError> {
-        if self.state.unavailable.load(Ordering::Acquire)
-            || self.state.last_ingress_sequence.is_poisoned()
-            || self.state.last_egress_sequence.is_poisoned()
-        {
-            self.state.unavailable.store(true, Ordering::Release);
-            return Err(VpnSessionStateError::StateUnavailable);
-        }
-        Ok(())
-    }
     /// Account for a parsed ingress cell without re-validating the frame.
     pub(crate) fn record_parsed_ingress(&self, cell: &VpnCellV1) {
         self.record_classified_ingress(cell.header.class, cell.payload.len() as u64);
@@ -811,44 +681,6 @@ impl VpnSession {
     pub(crate) fn record_parsed_egress(&self, cell: &VpnCellV1) {
         self.record_classified_egress(cell.header.class, cell.payload.len() as u64);
     }
-    /// Finalize the session into a telemetry/billing receipt.
-    pub fn finish_receipt(
-        &self,
-        session_id: [u8; 16],
-        exit_class: VpnExitClassV1,
-        meter_hash: [u8; 32],
-    ) -> VpnSessionReceiptV1 {
-        // Round the monotonic duration up so a sub-second client voucher can
-        // never exceed the receipt's coarse whole-second authorization bound.
-        let elapsed = self.state.started_at.elapsed();
-        let uptime_secs = elapsed
-            .as_secs()
-            .saturating_add(u64::from(elapsed.subsec_nanos() != 0))
-            .min(u64::from(u32::MAX)) as u32;
-        VpnSessionReceiptV1 {
-            session_id,
-            quote_id: [0u8; 32],
-            payment_tx_hash: [0u8; 32],
-            account_hash: [0u8; 32],
-            relay_id: [0u8; 32],
-            ingress_bytes: self.state.ingress_bytes.load(Ordering::Relaxed),
-            egress_bytes: self.state.egress_bytes.load(Ordering::Relaxed),
-            cover_bytes: self.state.cover_bytes.load(Ordering::Relaxed),
-            uptime_secs,
-            started_at_ms: self.state.started_at_ms,
-            ended_at_ms: unix_now_ms(),
-            exit_class,
-            meter_hash,
-            earned_fee: Quantity::zero(),
-            highest_voucher_sequence: 0,
-            client_voucher_hash: [0u8; 32],
-        }
-    }
-}
-fn atomic_saturating_add(counter: &AtomicU64, value: u64) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(value))
-    });
 }
 fn record_monotonic_sequence(
     last: &Mutex<Option<u64>>,
@@ -881,470 +713,17 @@ fn record_monotonic_sequence(
     *guard = Some(sequence);
     Ok(())
 }
-/// Session handle that carries receipt metadata alongside accounting.
-#[derive(Debug, Default)]
-struct VpnMeteredServiceWindow {
-    started_at_ms: Option<u64>,
-    started_at: Option<Instant>,
-    elapsed_ms: Option<u64>,
-}
-#[derive(Debug, Default)]
-struct VpnMeteredUsage {
-    ingress_bytes: AtomicU64,
-    egress_bytes: AtomicU64,
-    service_window: Mutex<VpnMeteredServiceWindow>,
-    unavailable: AtomicBool,
-}
-fn lock_billing_state<'a, T>(
-    state: &'a Mutex<T>,
-    unavailable: &AtomicBool,
-) -> Result<MutexGuard<'a, T>, VpnBillingError> {
-    if unavailable.load(Ordering::Acquire) {
-        return Err(VpnBillingError::StateUnavailable);
-    }
-    let guard = match state.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            unavailable.store(true, Ordering::Release);
-            return Err(VpnBillingError::StateUnavailable);
-        }
-    };
-    if unavailable.load(Ordering::Acquire) {
-        return Err(VpnBillingError::StateUnavailable);
-    }
-    Ok(guard)
-}
-#[derive(Clone)]
-pub struct VpnSessionHandle {
-    session: VpnSession,
-    session_id: [u8; 16],
-    quote_id: [u8; 32],
-    lease_id: [u8; 32],
-    account_hash: [u8; 32],
-    relay_id: [u8; 32],
-    payment_tx_hash: [u8; 32],
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
-    valid_after_ms: u64,
-    expires_at_ms: u64,
-    highest_voucher: Arc<Mutex<Option<VpnUsageVoucherEnvelopeV1>>>,
-    tariff: Option<VpnTariffV1>,
-    metered_usage: Arc<VpnMeteredUsage>,
-    exit_class: VpnExitClassV1,
-    meter_hash: [u8; 32],
-    relay_identity_key: Option<Arc<KeyPair>>,
-}
-impl fmt::Debug for VpnSessionHandle {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("VpnSessionHandle")
-            .field("session", &"<redacted>")
-            .field("session_id", &"<redacted>")
-            .field("quote_id", &"<redacted>")
-            .field("lease_id", &"<redacted>")
-            .field("account_hash", &"<redacted>")
-            .field("relay_id", &"<redacted>")
-            .field("payment_tx_hash", &"<redacted>")
-            .field("valid_after_ms", &"<redacted>")
-            .field("expires_at_ms", &"<redacted>")
-            .field("highest_voucher", &"<redacted>")
-            .field("tariff", &"<redacted>")
-            .field("metered_usage", &"<redacted>")
-            .field("exit_class", &self.exit_class)
-            .field("meter_hash", &"<redacted>")
-            .field("relay_identity_key", &"<redacted>")
-            .finish()
-    }
-}
-/// Operator settlement payload emitted when a VPN session has an accepted client voucher.
-#[derive(Clone)]
-pub struct VpnSettlementArtifact {
-    /// Consensus lease identifier authorized by the operator-signed helper ticket.
-    pub lease_id: [u8; 32],
-    /// Relay receipt committing to the highest accepted client voucher.
-    pub receipt: VpnSignedSessionReceiptV1,
-    /// Highest client-signed voucher accepted by the relay for this session.
-    pub voucher: VpnUsageVoucherV1,
-    /// Earned fee computed from actual receipt usage within the prepaid ceilings.
-    pub earned_fee: Quantity,
-}
-impl fmt::Debug for VpnSettlementArtifact {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("VpnSettlementArtifact")
-            .field("lease_id", &"<redacted>")
-            .field("receipt", &"<redacted>")
-            .field("voucher", &"<redacted>")
-            .field("earned_fee", &"<redacted>")
-            .finish()
-    }
-}
-impl VpnSessionHandle {
-    pub fn new(
-        session: VpnSession,
-        session_id: [u8; 16],
-        exit_class: VpnExitClassV1,
-        meter_hash: [u8; 32],
-    ) -> Self {
-        Self {
-            session,
-            session_id,
-            quote_id: [0u8; 32],
-            lease_id: [0u8; 32],
-            account_hash: [0u8; 32],
-            relay_id: [0u8; 32],
-            payment_tx_hash: [0u8; 32],
-            valid_after_ms: 0,
-            expires_at_ms: u64::MAX,
-            highest_voucher: Arc::new(Mutex::new(None)),
-            tariff: None,
-            metered_usage: Arc::new(VpnMeteredUsage::default()),
-            exit_class,
-            meter_hash,
-            relay_identity_key: None,
-        }
-    }
-    pub fn from_helper_ticket(
-        session: VpnSession,
-        helper_ticket: &VpnHelperTicketV1,
-        exit_class: VpnExitClassV1,
-        _meter_hash: [u8; 32],
-        relay_identity_key: Arc<KeyPair>,
-    ) -> Result<Self, String> {
-        let (relay_algorithm, relay_public_key) = relay_identity_key
-            .public_key()
-            .try_to_bytes()
-            .map_err(|error| format!("vpn relay identity key is malformed: {error}"))?;
-        if relay_algorithm != Algorithm::Ed25519 {
-            return Err("vpn relay identity key must use Ed25519".to_owned());
-        }
-        if relay_public_key != helper_ticket.relay_id {
-            return Err(
-                "vpn relay identity key does not match the helper-ticket relay id".to_owned(),
-            );
-        }
-        let meter_hash = vpn_tariff_meter_hash_v1(&helper_ticket.tariff);
-        let tariff = helper_ticket.tariff.clone();
-        Ok(Self {
-            session,
-            session_id: helper_ticket.session_id,
-            quote_id: helper_ticket.quote_id,
-            lease_id: helper_ticket.lease_id,
-            account_hash: helper_ticket.account_hash,
-            relay_id: helper_ticket.relay_id,
-            payment_tx_hash: helper_ticket.payment_tx_hash,
-            valid_after_ms: helper_ticket.valid_after_ms,
-            expires_at_ms: helper_ticket.expires_at_ms,
-            highest_voucher: Arc::new(Mutex::new(None)),
-            tariff: Some(tariff),
-            metered_usage: Arc::new(VpnMeteredUsage::default()),
-            exit_class,
-            meter_hash,
-            relay_identity_key: Some(relay_identity_key),
-        })
-    }
-    pub fn session(&self) -> &VpnSession {
-        &self.session
-    }
-    pub fn session_id(&self) -> [u8; 16] {
-        self.session_id
-    }
-    /// Return the signed lower timestamp bound retained for WAL recovery validation.
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
-    pub(crate) fn valid_after_ms(&self) -> u64 {
-        self.valid_after_ms
-    }
-    /// Return the signed exclusive session expiry retained for WAL recovery validation.
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
-    pub(crate) fn expires_at_ms(&self) -> u64 {
-        self.expires_at_ms
-    }
-    /// Return the signed tariff retained for durable settlement recovery.
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
-    pub(crate) fn tariff(&self) -> Option<&VpnTariffV1> {
-        self.tariff.as_ref()
-    }
-    /// Reject forwarding and settlement after any replay or billing lock is poisoned.
-    pub(crate) fn ensure_forwarding_available(&self) -> Result<(), VpnBillingError> {
-        if self.session.ensure_state_available().is_err()
-            || self.metered_usage.unavailable.load(Ordering::Acquire)
-            || self.highest_voucher.is_poisoned()
-            || self.metered_usage.service_window.is_poisoned()
-        {
-            self.metered_usage
-                .unavailable
-                .store(true, Ordering::Release);
-            return Err(VpnBillingError::StateUnavailable);
-        }
-        Ok(())
-    }
-    /// Start the billable service interval after prepaid admission and backend readiness.
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
-    pub(crate) fn begin_metered_service(&self, started_at_ms: u64) -> Result<(), VpnBillingError> {
-        self.ensure_forwarding_available()?;
-        let started_at_ms =
-            lock_billing_state(&self.highest_voucher, &self.metered_usage.unavailable)?
-                .as_ref()
-                .map_or(started_at_ms, |envelope| {
-                    started_at_ms.max(envelope.voucher.body.issued_at_ms)
-                });
-        let mut window = lock_billing_state(
-            &self.metered_usage.service_window,
-            &self.metered_usage.unavailable,
-        )?;
-        if window.started_at_ms.is_none() {
-            window.started_at_ms = Some(started_at_ms);
-            window.started_at = Some(Instant::now());
-        }
-        Ok(())
-    }
-    /// End the billable service interval as soon as forwarding stops.
-    ///
-    /// The wall-clock sample is intentionally ignored for billing duration;
-    /// only monotonic elapsed time can survive a clock rollback without
-    /// under-reporting service.
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
-    pub(crate) fn end_metered_service(&self, _ended_at_ms: u64) -> Result<(), VpnBillingError> {
-        self.ensure_forwarding_available()?;
-        let mut window = lock_billing_state(
-            &self.metered_usage.service_window,
-            &self.metered_usage.unavailable,
-        )?;
-        if window.elapsed_ms.is_none()
-            && let Some(started_at) = window.started_at
-        {
-            window.elapsed_ms =
-                Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-        }
-        Ok(())
-    }
-    /// Record one client-to-relay user packet after it was forwarded successfully.
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
-    pub(crate) fn record_metered_ingress(&self, bytes: u64) -> Result<(), VpnBillingError> {
-        self.ensure_forwarding_available()?;
-        atomic_saturating_add(&self.metered_usage.ingress_bytes, bytes);
-        Ok(())
-    }
-    /// Record one relay-to-client user packet after it was forwarded successfully.
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
-    pub(crate) fn record_metered_egress(&self, bytes: u64) -> Result<(), VpnBillingError> {
-        self.ensure_forwarding_available()?;
-        atomic_saturating_add(&self.metered_usage.egress_bytes, bytes);
-        Ok(())
-    }
-    /// Record the highest client-signed usage voucher accepted by the relay.
-    pub fn record_usage_voucher(
-        &self,
-        envelope: VpnUsageVoucherEnvelopeV1,
-    ) -> Result<(), VpnBillingError> {
-        self.ensure_forwarding_available()?;
-        let mut highest =
-            lock_billing_state(&self.highest_voucher, &self.metered_usage.unavailable)?;
-        let should_replace = highest
-            .as_ref()
-            .map(|current| envelope.voucher.body.sequence > current.voucher.body.sequence)
-            .unwrap_or(true);
-        if should_replace {
-            *highest = Some(envelope);
-        }
-        Ok(())
-    }
-    fn finalize_receipt(
-        &self,
-        voucher: Option<&VpnUsageVoucherEnvelopeV1>,
-    ) -> Result<VpnSessionReceiptV1, VpnBillingError> {
-        self.ensure_forwarding_available()?;
-        let mut receipt =
-            self.session
-                .finish_receipt(self.session_id, self.exit_class, self.meter_hash);
-        receipt.ended_at_ms = receipt.ended_at_ms.min(self.expires_at_ms);
-        receipt.uptime_secs = receipt
-            .ended_at_ms
-            .saturating_sub(receipt.started_at_ms)
-            .div_ceil(1_000)
-            .min(u64::from(u32::MAX)) as u32;
-        receipt.quote_id = self.quote_id;
-        receipt.account_hash = self.account_hash;
-        receipt.relay_id = self.relay_id;
-        receipt.payment_tx_hash = self.payment_tx_hash;
-        if let Some(envelope) = voucher {
-            let body = &envelope.voucher.body;
-            let service_window = lock_billing_state(
-                &self.metered_usage.service_window,
-                &self.metered_usage.unavailable,
-            )?;
-            let (started_at_ms, observed_active_ms) =
-                match (service_window.started_at_ms, service_window.started_at) {
-                    (Some(started_at_ms), Some(started_at)) => (
-                        started_at_ms,
-                        service_window.elapsed_ms.unwrap_or_else(|| {
-                            started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
-                        }),
-                    ),
-                    _ => (body.issued_at_ms, 0),
-                };
-            let active_ms = observed_active_ms
-                .min(body.active_ms)
-                .min(self.expires_at_ms.saturating_sub(started_at_ms));
-            let ended_at_ms = started_at_ms.saturating_add(active_ms);
-            let ingress_bytes = self.metered_usage.ingress_bytes.load(Ordering::Relaxed);
-            let egress_bytes = self.metered_usage.egress_bytes.load(Ordering::Relaxed);
-            if !body.authorizes(ingress_bytes, egress_bytes, active_ms) {
-                return Err(VpnBillingError::settlement(
-                    "relay-observed VPN usage exceeds the accepted prepaid voucher",
-                ));
-            }
-            // Settlement reports relay-observed payload and time, all bounded
-            // by the highest client-signed prepaid voucher. Cover accounting
-            // remains local telemetry and is not consensus evidence.
-            receipt.ingress_bytes = ingress_bytes;
-            receipt.egress_bytes = egress_bytes;
-            receipt.cover_bytes = 0;
-            receipt.started_at_ms = started_at_ms;
-            receipt.ended_at_ms = ended_at_ms;
-            receipt.uptime_secs = u32::try_from(active_ms.div_ceil(1_000).min(u64::from(u32::MAX)))
-                .map_err(|_| {
-                    VpnBillingError::settlement(
-                        "vpn settlement active time exceeds the receipt range",
-                    )
-                })?;
-            receipt.meter_hash = self.meter_hash;
-            receipt.earned_fee = match self.tariff.as_ref() {
-                Some(tariff) => tariff
-                    .fee_for_usage(ingress_bytes, egress_bytes, active_ms)
-                    .map_err(|error| {
-                        VpnBillingError::settlement(format!(
-                            "vpn settlement tariff arithmetic failed: {error}"
-                        ))
-                    })?,
-                None => Quantity::zero(),
-            };
-            receipt.highest_voucher_sequence = body.sequence;
-            receipt.client_voucher_hash = envelope.voucher.hash();
-        }
-        Ok(receipt)
-    }
-    fn sign_settlement_receipt(
-        &self,
-        receipt: VpnSessionReceiptV1,
-    ) -> Result<VpnSignedSessionReceiptV1, VpnBillingError> {
-        let relay_identity_key = self.relay_identity_key.as_ref().ok_or_else(|| {
-            VpnBillingError::settlement(
-                "vpn settlement receipt is missing the relay identity signer",
-            )
-        })?;
-        VpnSignedSessionReceiptV1::try_sign(receipt, relay_identity_key.private_key()).map_err(
-            |error| {
-                VpnBillingError::settlement(format!(
-                    "vpn settlement receipt signing failed: {error}"
-                ))
-            },
-        )
-    }
-    /// Finalize the handle into a billing/telemetry receipt.
-    pub fn receipt(&self) -> Result<VpnSessionReceiptV1, VpnBillingError> {
-        self.ensure_forwarding_available()?;
-        let voucher =
-            lock_billing_state(&self.highest_voucher, &self.metered_usage.unavailable)?.clone();
-        self.finalize_receipt(voucher.as_ref())
-    }
-    /// Build the zero-usage receipt retained in the crash-recovery WAL.
-    ///
-    /// The first release never reserves a client's prepaid ceilings as earned
-    /// service. A crash therefore recovers zero usage; only graceful
-    /// finalization may persist relay-observed bytes and elapsed service time.
-    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
-    pub(crate) fn pre_service_settlement_artifact(
-        &self,
-        envelope: &VpnUsageVoucherEnvelopeV1,
-    ) -> Result<VpnSettlementArtifact, VpnBillingError> {
-        self.ensure_forwarding_available()?;
-        let tariff = self.tariff.as_ref().ok_or_else(|| {
-            VpnBillingError::settlement("vpn settlement reservation is missing the signed tariff")
-        })?;
-        let body = &envelope.voucher.body;
-        let mut receipt = self.finalize_receipt(Some(envelope))?;
-        let (started_at_ms, ingress_bytes, egress_bytes, active_ms) = (body.issued_at_ms, 0, 0, 0);
-        let ended_at_ms = started_at_ms.checked_add(active_ms).ok_or_else(|| {
-            VpnBillingError::settlement("vpn settlement reservation timestamp overflowed")
-        })?;
-        if started_at_ms < self.valid_after_ms || ended_at_ms > self.expires_at_ms {
-            return Err(VpnBillingError::settlement(
-                "vpn settlement reservation falls outside the signed helper-ticket window",
-            ));
-        }
-        if body.issued_at_ms < self.valid_after_ms
-            || body.issued_at_ms >= self.expires_at_ms
-            || body.issued_at_ms > ended_at_ms
-        {
-            return Err(VpnBillingError::settlement(
-                "vpn settlement reservation cannot project a consensus-valid voucher timestamp",
-            ));
-        }
-        if !body.authorizes(ingress_bytes, egress_bytes, active_ms) {
-            return Err(VpnBillingError::settlement(
-                "vpn settlement reservation exceeds the signed prepaid ceilings",
-            ));
-        }
-        let earned_fee = tariff
-            .fee_for_usage(ingress_bytes, egress_bytes, active_ms)
-            .map_err(|error| {
-                VpnBillingError::settlement(format!(
-                    "vpn settlement reservation tariff arithmetic failed: {error}"
-                ))
-            })?;
-        receipt.ingress_bytes = ingress_bytes;
-        receipt.egress_bytes = egress_bytes;
-        receipt.cover_bytes = 0;
-        receipt.started_at_ms = started_at_ms;
-        receipt.ended_at_ms = ended_at_ms;
-        receipt.uptime_secs = u32::try_from(active_ms.div_ceil(1_000)).map_err(|_| {
-            VpnBillingError::settlement(
-                "vpn settlement reservation active time exceeds the receipt range",
-            )
-        })?;
-        receipt.meter_hash = self.meter_hash;
-        receipt.earned_fee = earned_fee.clone();
-        receipt.highest_voucher_sequence = body.sequence;
-        receipt.client_voucher_hash = envelope.voucher.hash();
-        let receipt = self.sign_settlement_receipt(receipt)?;
-        Ok(VpnSettlementArtifact {
-            lease_id: self.lease_id,
-            receipt,
-            voucher: envelope.voucher.clone(),
-            earned_fee,
-        })
-    }
-    /// Finalize the handle into an operator settlement artifact if a voucher was accepted.
-    pub fn settlement_artifact(&self) -> Result<Option<VpnSettlementArtifact>, VpnBillingError> {
-        self.ensure_forwarding_available()?;
-        let voucher =
-            lock_billing_state(&self.highest_voucher, &self.metered_usage.unavailable)?.clone();
-        let Some(voucher) = voucher else {
-            return Ok(None);
-        };
-        let receipt = self.finalize_receipt(Some(&voucher))?;
-        let earned_fee = receipt.earned_fee.clone();
-        let receipt = self.sign_settlement_receipt(receipt)?;
-        Ok(Some(VpnSettlementArtifact {
-            lease_id: self.lease_id,
-            earned_fee,
-            receipt,
-            voucher: voucher.voucher,
-        }))
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::metrics::Metrics;
     use iroha_crypto::{Algorithm, KeyPair};
-    use iroha_data_model::soranet::vpn::VpnUsageVoucherBodyV1;
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
         pin::Pin,
         sync::Arc,
         task::{Context, Poll},
-        time::{Duration, UNIX_EPOCH},
+        time::Duration,
     };
 
     struct FlushFailWriter;
@@ -1400,15 +779,16 @@ mod tests {
 
     #[tokio::test]
     async fn scheduled_frame_flush_failure_burns_sequence_without_accounting() {
-        let session = VpnSession::from_parts(Arc::new(Metrics::new()));
+        let metrics = Arc::new(Metrics::new());
+        let session = VpnSession::from_parts(Arc::clone(&metrics));
         let schedule = [ScheduledFrame {
-            deadline: Duration::ZERO,
             frame: VpnPaddedCellV1::zeroed(),
             payload_len: 17,
             sequence: 42,
             is_cover: false,
         }];
-        let error = send_scheduled_frames(&schedule, &mut FlushFailWriter, Some(&session))
+        let mut pacer = VpnPacer::new(1_000_000, 1_000_000);
+        let error = send_scheduled_frames(&schedule, &mut FlushFailWriter, &session, &mut pacer)
             .await
             .expect_err("a failed transport flush must abort the schedule");
         assert!(matches!(error, VpnFrameIoError::Io(_)));
@@ -1421,41 +801,43 @@ mod tests {
             Some(42),
             "an ambiguously written sequence must never be reused"
         );
-        assert_eq!(session.state.egress_bytes.load(Ordering::Relaxed), 0);
-        assert_eq!(session.state.cover_bytes.load(Ordering::Relaxed), 0);
+        let recorded = metrics.snapshot();
+        assert_eq!(
+            (recorded.vpn_egress_frames, recorded.vpn_egress_bytes),
+            (0, 0)
+        );
     }
 
-    #[test]
-    fn poisoned_billing_state_permanently_blocks_forwarding_and_settlement() {
-        let handle = VpnSessionHandle::new(
-            VpnSession::from_parts(Arc::new(Metrics::new())),
-            [0x11; 16],
-            VpnExitClassV1::Standard,
-            [0x22; 32],
-        );
-        poison(&handle.highest_voucher);
+    /// Milliseconds after which each of `count` calls returned.
+    async fn admission_times(pacer: &mut VpnPacer, units: u64, count: usize) -> Vec<u128> {
+        let start = TokioInstant::now();
+        let mut times = Vec::with_capacity(count);
+        for _ in 0..count {
+            pacer.admit(units).await;
+            times.push(start.elapsed().as_millis());
+        }
+        times
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_pacer_admits_one_burst_and_then_the_configured_rate() {
+        let mut pacer = VpnPacer::new(1_000, 300);
         assert_eq!(
-            handle.ensure_forwarding_available(),
-            Err(VpnBillingError::StateUnavailable)
+            admission_times(&mut pacer, 100, 6).await,
+            [0, 0, 0, 100, 200, 300]
         );
-        handle.highest_voucher.clear_poison();
-        assert!(
-            matches!(handle.receipt(), Err(VpnBillingError::StateUnavailable)),
-            "clearing the mutex poison must not reopen settlement"
+        // An hour of silence saves up one burst and no more.
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(
+            admission_times(&mut pacer, 100, 5).await,
+            [0, 0, 0, 100, 200]
         );
+    }
 
-        let window_handle = VpnSessionHandle::new(
-            VpnSession::from_parts(Arc::new(Metrics::new())),
-            [0x33; 16],
-            VpnExitClassV1::Standard,
-            [0x44; 32],
-        );
-        poison(&window_handle.metered_usage.service_window);
-        assert!(matches!(
-            window_handle.settlement_artifact(),
-            Err(VpnBillingError::StateUnavailable)
-        ));
+    #[tokio::test(start_paused = true)]
+    async fn a_unit_larger_than_the_burst_still_passes() {
+        let mut pacer = VpnPacer::new(1_000, 10);
+        assert_eq!(admission_times(&mut pacer, 110, 2).await, [100, 210]);
     }
 
     #[test]
@@ -1466,10 +848,6 @@ mod tests {
             config: VpnConfig::default(),
             helper_ticket_issuer_public_key: Some(issuer.public_key().clone()),
             backend_bootstrap_secret: Some([0x5A; 32]),
-            exit_class: VpnExitClassV1::Standard,
-            meter_hash: [0; 32],
-            routes: Vec::new(),
-            dns_overrides: Vec::new(),
         };
         let rendered = format!("{overlay:?}");
         assert!(rendered.contains("<redacted>"));
@@ -1478,14 +856,13 @@ mod tests {
         let framing = overlay.framing_only_overlay();
         assert!(framing.helper_ticket_issuer_public_key().is_none());
         assert!(framing.backend_bootstrap_secret().is_none());
-        assert_eq!(framing.meter_hash(), overlay.meter_hash());
 
         let mut backend = Some([0x5A; 32]);
         clear_vpn_overlay_secret(&mut backend);
         assert_eq!(backend, Some([0; 32]));
     }
     #[test]
-    fn vpn_frame_and_session_debug_output_redacts_traffic_identity() {
+    fn vpn_frame_debug_output_redacts_traffic_identity() {
         let overlay = VpnOverlay::from_config(VpnConfig::default());
         let flow_label = VpnFlowLabelV1::from_u32(1).expect("flow label");
         let padded = overlay
@@ -1504,32 +881,15 @@ mod tests {
             .expect("padded cell");
         let padded_rendered = format!("{padded:?}");
         let scheduled = ScheduledFrame {
-            deadline: Duration::ZERO,
             frame: padded.frame,
             payload_len: padded.payload_len,
             sequence: 1,
             is_cover: false,
         };
-        let metrics = Arc::new(Metrics::new());
-        let handle = VpnSessionHandle::new(
-            VpnSession::from_parts(metrics),
-            [0xA5; 16],
-            VpnExitClassV1::Standard,
-            [0xA5; 32],
-        );
-        for rendered in [
-            padded_rendered,
-            format!("{scheduled:?}"),
-            format!("{handle:?}"),
-        ] {
+        for rendered in [padded_rendered, format!("{scheduled:?}")] {
             assert!(rendered.contains("<redacted>"));
             assert!(!rendered.contains("165, 165"));
         }
-    }
-    #[test]
-    fn unix_time_ms_saturates_pre_epoch_clock() {
-        assert_eq!(unix_time_ms(UNIX_EPOCH - Duration::from_secs(1)), 0);
-        assert_eq!(unix_time_ms(UNIX_EPOCH + Duration::from_millis(42)), 42);
     }
     #[test]
     fn cover_plan_allows_full_ratio() {
@@ -1563,99 +923,5 @@ mod tests {
         assert!(!plan_full[frames].is_cover);
         assert!(plan_capped.len() < plan_full.len());
         assert!(!plan_capped.last().unwrap().is_cover);
-    }
-    #[test]
-    fn session_records_cover_bytes_from_manual_counts() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let session = VpnSession::from_parts(Arc::clone(&metrics));
-        session.record_ingress(5, true);
-        session.record_egress(7, true);
-        let receipt = session.finish_receipt([0xAA; 16], VpnExitClassV1::Standard, [0xBB; 32]);
-        assert_eq!(5, receipt.ingress_bytes);
-        assert_eq!(7, receipt.egress_bytes);
-        assert_eq!(12, receipt.cover_bytes);
-    }
-    #[test]
-    fn session_accounting_saturates_instead_of_wrapping() {
-        let metrics = Arc::new(Metrics::new());
-        let session = VpnSession::from_parts(metrics);
-        session
-            .state
-            .ingress_bytes
-            .store(u64::MAX - 1, Ordering::Relaxed);
-        session
-            .state
-            .egress_bytes
-            .store(u64::MAX - 1, Ordering::Relaxed);
-        session
-            .state
-            .cover_bytes
-            .store(u64::MAX - 1, Ordering::Relaxed);
-        session.record_ingress(2, true);
-        session.record_egress(2, true);
-        let receipt = session.finish_receipt([0; 16], VpnExitClassV1::Standard, [0; 32]);
-        assert_eq!(u64::MAX, receipt.ingress_bytes);
-        assert_eq!(u64::MAX, receipt.egress_bytes);
-        assert_eq!(u64::MAX, receipt.cover_bytes);
-    }
-    #[test]
-    fn metered_receipt_uses_monotonic_elapsed_time_across_wall_clock_rollback() {
-        let tariff = VpnTariffV1 {
-            lease_fee: Quantity::from(10_u64),
-            active_fee_per_minute: Quantity::from(1_u64),
-            ingress_fee_per_mib: Quantity::zero(),
-            egress_fee_per_mib: Quantity::zero(),
-        };
-        let metering_keys =
-            KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519).expect("metering keypair");
-        let body = VpnUsageVoucherBodyV1 {
-            session_id: [0x11; 16],
-            quote_id: [0x22; 32],
-            relay_id: [0x33; 32],
-            sequence: 1,
-            ingress_bytes: 1,
-            egress_bytes: 1,
-            active_ms: 1_000,
-            issued_at_ms: 10_000,
-        };
-        let voucher = VpnUsageVoucherV1::try_sign(body, metering_keys.private_key())
-            .expect("signed prepaid voucher");
-        let envelope = VpnUsageVoucherEnvelopeV1 {
-            fee_ceiling: tariff.fee_ceiling(&body).expect("voucher fee ceiling"),
-            voucher,
-        };
-        let metrics = Arc::new(Metrics::new());
-        let mut handle = VpnSessionHandle::new(
-            VpnSession::from_parts(metrics),
-            body.session_id,
-            VpnExitClassV1::Standard,
-            vpn_tariff_meter_hash_v1(&tariff),
-        );
-        handle.tariff = Some(tariff.clone());
-        handle
-            .record_usage_voucher(envelope)
-            .expect("voucher state available");
-        handle
-            .begin_metered_service(body.issued_at_ms)
-            .expect("billing state available");
-        std::thread::sleep(Duration::from_millis(5));
-        handle
-            .end_metered_service(body.issued_at_ms.saturating_sub(1_000))
-            .expect("billing state available");
-
-        let receipt = handle.receipt().expect("receipt state available");
-        let active_ms = receipt.ended_at_ms - receipt.started_at_ms;
-        assert!((1..=body.active_ms).contains(&active_ms));
-        assert_eq!(receipt.started_at_ms, body.issued_at_ms);
-        assert_eq!(receipt.ended_at_ms, body.issued_at_ms + active_ms);
-        assert_eq!(receipt.uptime_secs, 1);
-        assert_eq!(
-            receipt.earned_fee,
-            tariff
-                .fee_for_usage(0, 0, active_ms)
-                .expect("monotonic actual fee")
-        );
-        assert!(!receipt.earned_fee.is_zero());
     }
 }

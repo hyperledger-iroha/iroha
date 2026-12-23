@@ -12,6 +12,10 @@ use base64::Engine as _;
 #[cfg(any(target_os = "linux", test))]
 use sha2::{Digest as _, Sha256};
 #[cfg(target_os = "linux")]
+use iroha_inrou_owner::{
+    OwnerSlot, OwnerSlotLock, apply_stopped_owner, preflight_stopped_owner,
+};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt as _;
 
 #[cfg(any(target_os = "linux", test))]
@@ -691,7 +695,10 @@ fn run_maintenance(request: &MaintenanceRequest) -> Result<json::Value> {
     // Keep every slot lock alive. A later owner's failed preflight prevents any
     // earlier owner mutation, and no supervisor can claim a preflighted slot.
     let plans = (0..4)
-        .map(|slot| stopped_runtime::preflight_stopped_owner(slot, true, false, deadline, &vacant))
+        .map(|slot| {
+            let lock = OwnerSlotLock::acquire(OwnerSlot::new(slot)?, false)?;
+            preflight_stopped_owner(lock, true, deadline, &vacant)
+        })
         .collect::<Result<Vec<_>>>()?;
     let publish = |name: &str, value: &json::Value| {
         super::super::inputs::write_new_private(&directory.join(name), &json::to_vec(value)?)
@@ -704,7 +711,7 @@ fn run_maintenance(request: &MaintenanceRequest) -> Result<json::Value> {
         }),
     )?;
     for (slot, plan) in plans.iter().enumerate() {
-        stopped_runtime::apply_stopped_owner(plan, true, &vacant)?;
+        apply_stopped_owner(plan, &vacant)?;
         publish(
             &format!("stopped-owner-maintenance-slot-{slot}.json"),
             &norito::json!({

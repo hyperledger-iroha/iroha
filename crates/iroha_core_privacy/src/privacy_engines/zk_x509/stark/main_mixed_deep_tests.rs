@@ -570,3 +570,61 @@ fn production_lane_constructor_clears_partial_error_and_dirty_owners_on_drop_and
         }
     }
 }
+
+#[test]
+fn mixed_deep_checks_final_cells_before_false_claims_and_rechecks_new_borrows() {
+    let points = MainMixedDeepPointsV1::new_v1(3, extension(37), true, 310_494_720).unwrap();
+    for bad in 0..3 {
+        let (mut masks, mut coefficients) = originals(3, 2);
+        let mut rows = native(3, 0);
+        let mut weighted = MainMixedDeepQuotientV1::new_v1(&points).unwrap();
+        let expected = coefficients
+            .iter()
+            .map(|column| points.native.points.map(|p| horner(column, p)))
+            .collect::<Vec<_>>();
+        let short = &coefficients[1][..coefficients[1].len() - 1];
+        assert_eq!(
+            points.evaluate_v1(MainMixedInputV1::Retained(short)),
+            Err(ZkX509StarkErrorV1::ProfileMismatch)
+        );
+        for (index, input) in [
+            MainMixedInputV1::Native(&rows, &masks[0]),
+            MainMixedInputV1::Retained(&coefficients[1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(points.evaluate_v1(input).unwrap(), expected[index]);
+        }
+        let target = match bad {
+            0 => &mut rows,
+            1 => &mut masks[0],
+            _ => &mut coefficients[1],
+        };
+        *target.last_mut().unwrap() = F(u64::MAX);
+        let mut inputs = [
+            MainMixedInputV1::Native(&rows, &masks[0]),
+            MainMixedInputV1::Retained(&coefficients[1]),
+        ];
+        if bad != 2 {
+            inputs.swap(0, 1);
+        }
+        assert_eq!(
+            points.evaluate_v1(inputs[1]),
+            Err(ZkX509StarkErrorV1::ProfileMismatch)
+        );
+        let mut other = points.evaluate_v1(inputs[0]).unwrap();
+        other[1] = other[1].add(E::ONE);
+        assert_eq!(
+            weighted.add_batch_v1(
+                &points,
+                &[
+                    (inputs[0], other, [E::ONE; 2]),
+                    (inputs[1], [E::ZERO; 2], [E::ONE; 2])
+                ]
+            ),
+            Err(ZkX509StarkErrorV1::ProfileMismatch)
+        );
+        unchanged(&weighted);
+    }
+}

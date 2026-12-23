@@ -22,6 +22,7 @@ pub struct VerifiedTonWalletStateV1 {
     account: [u8; 32],
     wallet_id: u32,
     seqno: u32,
+    as_of_s: u32,
     masterchain: TonBlockIdExtV1,
 }
 impl VerifiedTonWalletStateV1 {
@@ -29,6 +30,14 @@ impl VerifiedTonWalletStateV1 {
     #[must_use]
     pub const fn seqno(&self) -> u32 {
         self.seqno
+    }
+
+    /// Generation time (seconds) of the shard block that holds this state. The wallet compares
+    /// a message's deadline with the time of the block that executes it, which is never lower
+    /// in a later block.
+    #[must_use]
+    pub const fn as_of_s(&self) -> u32 {
+        self.as_of_s
     }
 }
 
@@ -48,7 +57,7 @@ pub fn verify_wallet_state<V: SccpLcStateView + ?Sized>(
     let memory = LcMemory::detached();
     let (masterchain, registered) =
         account_anchor(profile, view, proof, account, taira_now_ms, &memory)?;
-    let seqno = native_result(
+    let sequence = native_result(
         &memory,
         crate::ton_native::wallet_state::open_wallet_state(
             profile.network(),
@@ -65,7 +74,8 @@ pub fn verify_wallet_state<V: SccpLcStateView + ?Sized>(
     Ok(VerifiedTonWalletStateV1 {
         account,
         wallet_id,
-        seqno,
+        seqno: sequence.seqno,
+        as_of_s: sequence.as_of_s,
         masterchain: masterchain.block_id,
     })
 }
@@ -152,9 +162,9 @@ pub fn verify_minter_state<V: SccpLcStateView + ?Sized>(
 ) -> Result<TonMinterStateV1, SccpLcError> {
     let memory = LcMemory::detached();
     let (_, registered) = account_anchor(profile, view, proof, account, taira_now_ms, &memory)?;
-    let account_hash = native_result(
+    let entry = native_result(
         &memory,
-        crate::ton_native::wallet_state::authenticated_account_hash(
+        crate::ton_native::wallet_state::authenticated_account(
             profile.network(),
             registered,
             &proof.shard.header_proof,
@@ -169,7 +179,7 @@ pub fn verify_minter_state<V: SccpLcStateView + ?Sized>(
         crate::ton_native::minter_state::parse_minter_state(
             profile.network(),
             &proof.account_state,
-            &account_hash,
+            &entry,
             &account,
             memory.native(),
         ),
@@ -199,7 +209,8 @@ mod tests {
         let verify = |proof: &TonAccountStateProofV1, account, wallet_id| {
             verify_wallet_state(&profiles().ton, &memory, proof, account, wallet_id, now)
         };
-        assert_eq!(verify(&proof, wallet, wallet_id).unwrap().seqno(), 8);
+        let verified = verify(&proof, wallet, wallet_id).unwrap();
+        assert_eq!((verified.seqno(), verified.as_of_s()), (8, T0));
         assert!(
             matches!(
                 verify_wallet_state(

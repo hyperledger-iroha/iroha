@@ -24,6 +24,7 @@ use std::{
 use eyre::WrapErr as _;
 use iroha_crypto::Hash;
 use iroha_data_model::soracloud::SoraResourceLimitsV1;
+use iroha_inrou_owner::OwnerSlot;
 
 #[path = "inrou_cgroup/io_device.rs"]
 mod io_device;
@@ -35,7 +36,6 @@ const INROU_CGROUP_WORKER_PREFIX: &str = "worker-";
 const INROU_CGROUP_REQUIRED_CONTROLLERS: [&str; 4] = ["cpu", "io", "memory", "pids"];
 const INROU_CGROUP_PROC_MAX_BYTES: u64 = 64 * 1024;
 const INROU_CGROUP_CONTROL_MAX_BYTES: u64 = 1024 * 1024;
-const INROU_CGROUP_ROOT_MAX_ENTRIES: usize = 1_024;
 const INROU_CGROUP_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const INROU_CGROUP_BARRIER_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const INROU_CGROUP_CPU_PERIOD_MICROS: u64 = 100_000;
@@ -55,25 +55,9 @@ const INROU_INTERNAL_LAUNCHER_MAX_ARGUMENT_BYTES: usize = 16 * 1024;
 const INROU_INTERNAL_LAUNCHER_MAX_BINDINGS: usize = 64;
 const INROU_INTERNAL_BWRAP_PATH: &str = "/usr/bin/bwrap";
 
-/// One canonical locked UID/GID pair that owns a validator's Inrou workers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct InrouCgroupOwnerSlot(u32);
-
-impl InrouCgroupOwnerSlot {
-    pub(super) fn from_identity(uid: u32, gid: u32) -> eyre::Result<Self> {
-        iroha_config::parameters::defaults::soracloud_runtime::inrou_portable_vm_identity_slot(
-            uid, gid,
-        )
-        .map(Self)
-        .ok_or_else(|| {
-            eyre::eyre!("Inrou cgroup owner requires one equal canonical UID/GID slot pair")
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct InrouCgroupWorkerKey<'a> {
-    pub owner_slot: InrouCgroupOwnerSlot,
+    pub owner_slot: OwnerSlot,
     pub service_name: &'a str,
     pub service_version: &'a str,
     pub replica_slot: u16,
@@ -567,7 +551,7 @@ fn validate_inrou_expected_cgroup_path(value: &str) -> eyre::Result<()> {
                     | std::path::Component::ParentDir
             )
         })
-        || !worker_name.is_some_and(|name| validate_inrou_cgroup_worker_name(name).is_ok())
+        || !worker_name.is_some_and(|name| OwnerSlot::from_worker_name(name).is_ok())
     {
         eyre::bail!("Inrou expected cgroup path is not canonical absolute V1 syntax");
     }
@@ -581,7 +565,7 @@ pub(super) fn validate_inrou_cgroup_owner_identity(
 ) -> eyre::Result<()> {
     validate_inrou_expected_cgroup_path(path)?;
     let name = path.rsplit_once('/').expect("canonical worker path").1;
-    if validate_inrou_cgroup_worker_name(name)? != InrouCgroupOwnerSlot::from_identity(uid, gid)? {
+    if OwnerSlot::from_worker_name(name)? != OwnerSlot::from_identity(uid, gid)? {
         eyre::bail!("Inrou cgroup worker owner does not bind the exact child UID/GID");
     }
     Ok(())
@@ -879,7 +863,7 @@ impl InrouWorkerCgroup {
     ) -> eyre::Result<Self> {
         let subtree = prepare_inrou_cgroup_root()?;
         let worker_name = inrou_cgroup_worker_name(key);
-        validate_inrou_cgroup_worker_name(&worker_name)?;
+        OwnerSlot::from_worker_name(&worker_name)?;
         let worker_path = subtree.join(&worker_name);
         fs::create_dir(&worker_path).wrap_err_with(|| {
             format!(
@@ -1150,8 +1134,9 @@ impl Drop for InrouWorkerCgroup {
             return;
         }
         // Killing and proving the subgroup empty is safe on drop, but removal
-        // still requires the owner's explicit direct-child exit proof. Keep
-        // the empty root-custodied directory as a fail-closed restart barrier.
+        // still requires the owner's explicit direct-child exit proof. Keep the empty
+        // root-custodied directory: this daemon then launches nothing else in the slot, and the
+        // next one reclaims it.
         match self.kill_and_attest_empty_bounded() {
             Ok(_) => iroha_logger::error!(
                 cgroup = %self.attestation.worker_path.display(),
@@ -1261,71 +1246,6 @@ impl Drop for InrouLaunchBarrier {
 
 pub(super) fn ensure_inrou_cgroup_v2_available() -> eyre::Result<()> {
     prepare_inrou_cgroup_root().map(|_| ())
-}
-
-/// Prove that this owner inherited no worker cgroup from an earlier supervisor.
-///
-/// Other canonical owners may retain live workers during a rolling restart.
-/// Their names and custody are checked, but they are never altered by this scan.
-/// An own-slot directory remains an orphan even when it is currently empty.
-pub(super) fn attest_inrou_worker_absence(owner: InrouCgroupOwnerSlot) -> eyre::Result<()> {
-    let subtree = prepare_inrou_cgroup_root()?;
-    attest_inrou_worker_absence_in(&subtree, owner, &|path| {
-        validate_root_custodied_directory(path, "Inrou owner-scoped cgroup")
-    })
-}
-
-fn attest_inrou_worker_absence_in(
-    subtree: &Path,
-    owner: InrouCgroupOwnerSlot,
-    validate_directory_custody: &impl Fn(&Path) -> eyre::Result<()>,
-) -> eyre::Result<()> {
-    validate_directory_custody(subtree)?;
-    let directory = fs::File::open(subtree)
-        .wrap_err_with(|| format!("open Inrou cgroup root {}", subtree.display()))?;
-    let opened = directory.metadata()?;
-    let named_before = fs::symlink_metadata(subtree)?;
-    if opened.dev() != named_before.dev() || opened.ino() != named_before.ino() {
-        eyre::bail!("Inrou cgroup root changed while it was opened");
-    }
-    let mut entry_count = 0_usize;
-    for entry in fs::read_dir(subtree)? {
-        if entry_count == INROU_CGROUP_ROOT_MAX_ENTRIES {
-            eyre::bail!(
-                "Inrou cgroup root exceeds its {INROU_CGROUP_ROOT_MAX_ENTRIES}-entry startup scan bound"
-            );
-        }
-        entry_count += 1;
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            eyre::bail!(
-                "Inrou cgroup root contains unexpected symlink {}",
-                entry.path().display()
-            );
-        }
-        if file_type.is_dir() {
-            validate_directory_custody(&entry.path())?;
-            let name = entry.file_name();
-            let name = name
-                .to_str()
-                .ok_or_else(|| eyre::eyre!("Inrou worker cgroup name must be canonical UTF-8"))?;
-            let worker_owner = validate_inrou_cgroup_worker_name(name)?;
-            if worker_owner == owner {
-                eyre::bail!(
-                    "Inrou startup found a pre-existing child cgroup {} for owner slot {}; worker absence is not attested",
-                    entry.path().display(),
-                    owner.0
-                );
-            }
-        }
-    }
-    let named_after = fs::symlink_metadata(subtree)?;
-    validate_directory_custody(subtree)?;
-    if opened.dev() != named_after.dev() || opened.ino() != named_after.ino() {
-        eyre::bail!("Inrou cgroup root changed during the bounded startup scan");
-    }
-    Ok(())
 }
 
 fn prepare_inrou_cgroup_root() -> eyre::Result<PathBuf> {
@@ -1462,7 +1382,7 @@ fn resolve_inrou_cgroup_io_devices(
 
 fn inrou_cgroup_worker_name(key: InrouCgroupWorkerKey<'_>) -> String {
     let mut preimage = b"iroha.inrou.cgroup.worker.v1".to_vec();
-    preimage.extend_from_slice(&key.owner_slot.0.to_be_bytes());
+    preimage.extend_from_slice(&key.owner_slot.index().to_be_bytes());
     for value in [
         key.service_name.as_bytes(),
         key.service_version.as_bytes(),
@@ -1475,32 +1395,9 @@ fn inrou_cgroup_worker_name(key: InrouCgroupWorkerKey<'_>) -> String {
     preimage.extend_from_slice(&key.process_generation.to_be_bytes());
     format!(
         "{INROU_CGROUP_WORKER_PREFIX}{}-{}",
-        key.owner_slot.0,
+        key.owner_slot.index(),
         hex::encode(Hash::new(&preimage).as_ref())
     )
-}
-
-fn validate_inrou_cgroup_worker_name(name: &str) -> eyre::Result<InrouCgroupOwnerSlot> {
-    let Some(owner_and_digest) = name.strip_prefix(INROU_CGROUP_WORKER_PREFIX) else {
-        eyre::bail!("Inrou cgroup worker name lacks the fixed worker prefix");
-    };
-    let (owner, digest) = owner_and_digest.split_once('-').ok_or_else(|| {
-        eyre::eyre!(
-            "Inrou cgroup worker name must contain one canonical owner slot and lowercase hash"
-        )
-    })?;
-    let owner = owner.parse::<u32>().ok().filter(|slot| {
-        *slot < iroha_config::parameters::defaults::soracloud_runtime::INROU_PORTABLE_VM_ID_SLOT_COUNT
-            && slot.to_string() == owner
-    }).ok_or_else(|| eyre::eyre!("Inrou cgroup worker owner slot is not canonical"))?;
-    if digest.len() != Hash::LENGTH * 2
-        || !digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        eyre::bail!("Inrou cgroup worker name must contain one lowercase hash");
-    }
-    Ok(InrouCgroupOwnerSlot(owner))
 }
 
 fn validate_inrou_proc_cgroup(contents: &str, expected_path: &str) -> eyre::Result<()> {
@@ -1789,61 +1686,10 @@ mod tests {
 
     use super::*;
 
-    fn owner_slot(slot: u32) -> InrouCgroupOwnerSlot {
+    fn owner_slot(slot: u32) -> OwnerSlot {
         let uid =
             iroha_config::parameters::defaults::soracloud_runtime::INROU_PORTABLE_VM_ID_BASE + slot;
-        InrouCgroupOwnerSlot::from_identity(uid, uid).expect("canonical owner slot")
-    }
-
-    fn fixture_directory_custody(path: &Path) -> eyre::Result<()> {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.file_type().is_symlink()
-            || !metadata.is_dir()
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-            || metadata.gid() != rustix::process::getegid().as_raw()
-            || metadata.mode() & 0o7777 != 0o700
-        {
-            eyre::bail!("private test directory has unsafe custody");
-        }
-        Ok(())
-    }
-
-    fn create_worker_fixture(root: &Path, slot: u32) -> eyre::Result<PathBuf> {
-        let name = inrou_cgroup_worker_name(InrouCgroupWorkerKey {
-            owner_slot: owner_slot(slot),
-            ..worker_key()
-        });
-        let path = root.join(name);
-        fs::create_dir(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-        fs::write(path.join("cgroup.procs"), "123\n")?;
-        Ok(path)
-    }
-
-    #[test]
-    fn canonical_cgroup_owner_slots_reject_overlapping_or_unknown_identities() {
-        let base = iroha_config::parameters::defaults::soracloud_runtime::INROU_PORTABLE_VM_ID_BASE;
-        for slot in 0..4 {
-            assert_eq!(
-                InrouCgroupOwnerSlot::from_identity(base + slot, base + slot)
-                    .expect("canonical owner")
-                    .0,
-                slot
-            );
-        }
-        for (uid, gid) in [
-            (0, 0),
-            (base - 1, base - 1),
-            (base + 4, base + 4),
-            (base, base + 1),
-            (base + 1, base),
-            (u32::MAX, u32::MAX),
-        ] {
-            assert!(
-                InrouCgroupOwnerSlot::from_identity(uid, gid).is_err(),
-                "uid={uid} gid={gid}"
-            );
-        }
+        OwnerSlot::from_identity(uid, uid).expect("canonical owner slot")
     }
 
     #[test]
@@ -1856,7 +1702,7 @@ mod tests {
                 owner_slot: owner_slot(slot),
                 ..original
             });
-            assert_eq!(validate_inrou_cgroup_worker_name(&name)?, owner_slot(slot));
+            assert_eq!(OwnerSlot::from_worker_name(&name)?, owner_slot(slot));
             validate_inrou_expected_cgroup_path(&format!("/{INROU_CGROUP_SUBTREE_NAME}/{name}"))?;
             digests.insert(name.rsplit_once('-').expect("worker digest").1.to_owned());
             assert!(names.insert(name));
@@ -1866,85 +1712,6 @@ mod tests {
             4,
             "the owner must also bind the worker digest"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn cohost_restart_waves_preserve_sibling_workers_and_reject_own_orphans() -> eyre::Result<()> {
-        let directory = tempfile::tempdir()?;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
-        let workers = (0..4)
-            .map(|slot| create_worker_fixture(directory.path(), slot))
-            .collect::<eyre::Result<Vec<_>>>()?;
-        for slot in 0..4 {
-            let owner = owner_slot(slot);
-            assert!(
-                attest_inrou_worker_absence_in(directory.path(), owner, &fixture_directory_custody)
-                    .is_err(),
-                "a live own worker must block restart wave {slot}"
-            );
-            let own = &workers[slot as usize];
-            fs::write(own.join("cgroup.procs"), "")?;
-            assert!(
-                attest_inrou_worker_absence_in(directory.path(), owner, &fixture_directory_custody)
-                    .is_err(),
-                "an empty retained own cgroup is still an unclosed orphan in wave {slot}"
-            );
-            fs::remove_file(own.join("cgroup.procs"))?;
-            fs::remove_dir(own)?;
-            attest_inrou_worker_absence_in(directory.path(), owner, &fixture_directory_custody)?;
-            for (sibling, path) in workers.iter().enumerate() {
-                if sibling != slot as usize {
-                    assert_eq!(
-                        fs::read_to_string(path.join("cgroup.procs"))?,
-                        "123\n",
-                        "restart wave {slot} must not touch sibling {sibling}"
-                    );
-                }
-            }
-            assert_eq!(create_worker_fixture(directory.path(), slot)?, *own);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn startup_owner_scan_rejects_ambiguous_siblings_and_unsafe_custody() -> eyre::Result<()> {
-        let directory = tempfile::tempdir()?;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
-        let owner = owner_slot(0);
-        for name in [
-            format!("worker-{}", "01".repeat(Hash::LENGTH)),
-            format!("worker-4-{}", "01".repeat(Hash::LENGTH)),
-            format!("worker-01-{}", "01".repeat(Hash::LENGTH)),
-            format!("worker--1-{}", "01".repeat(Hash::LENGTH)),
-            "worker-1-short".to_owned(),
-            "foreign-child".to_owned(),
-        ] {
-            let path = directory.path().join(&name);
-            fs::create_dir(&path)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            assert!(
-                attest_inrou_worker_absence_in(directory.path(), owner, &fixture_directory_custody)
-                    .is_err(),
-                "{name}"
-            );
-            fs::remove_dir(path)?;
-        }
-        let sibling = create_worker_fixture(directory.path(), 1)?;
-        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o777))?;
-        assert!(
-            attest_inrou_worker_absence_in(directory.path(), owner, &fixture_directory_custody)
-                .is_err()
-        );
-        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o700))?;
-        let link = directory.path().join("unexpected-link");
-        std::os::unix::fs::symlink(&sibling, &link)?;
-        assert!(
-            attest_inrou_worker_absence_in(directory.path(), owner, &fixture_directory_custody)
-                .is_err()
-        );
-        fs::remove_file(link)?;
-        attest_inrou_worker_absence_in(directory.path(), owner, &fixture_directory_custody)?;
         Ok(())
     }
 
@@ -2130,7 +1897,7 @@ mod tests {
     fn worker_name_is_canonical_and_binds_every_worker_dimension() -> eyre::Result<()> {
         let base = worker_key();
         let name = inrou_cgroup_worker_name(base);
-        validate_inrou_cgroup_worker_name(&name)?;
+        OwnerSlot::from_worker_name(&name)?;
         assert_eq!(
             name.len(),
             INROU_CGROUP_WORKER_PREFIX.len() + 2 + Hash::LENGTH * 2
@@ -2169,7 +1936,7 @@ mod tests {
                 "lacks the fixed worker prefix",
             ),
         ] {
-            let error = validate_inrou_cgroup_worker_name(rejected)
+            let error = OwnerSlot::from_worker_name(rejected)
                 .expect_err("non-canonical worker names must fail closed");
             assert!(
                 error.to_string().contains(expected_error),

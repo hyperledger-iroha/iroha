@@ -5,8 +5,9 @@ use crate::{q_sigma::SigmaClass, q_signature::QSignaturePlan};
 use core::marker::PhantomData;
 use iroha_pasta::PastaField;
 use iroha_plonk::{
+    Protocol,
     cs::ConstraintSystem,
-    frontend::{Error as CircuitError, Layouter, SimpleFloorPlanner, synthesize},
+    frontend::{Circuit, Error as CircuitError, Layouter, SimpleFloorPlanner, synthesize},
     keys::{KeygenConfigV2, keygen_pk_v2, keygen_vk_with_binding_v2},
 };
 use iroha_plonk_gadgets::p256::native::Affine;

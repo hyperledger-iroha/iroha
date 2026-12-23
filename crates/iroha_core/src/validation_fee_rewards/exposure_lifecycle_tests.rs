@@ -11,12 +11,14 @@ use crate::{
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
+    account::{Account, AccountController},
     block::{
         BlockHeader,
         consensus::{PublicLaneStakingPolicy, RootFeePolicy},
     },
     isi::{
-        Log, Mint,
+        Log, Mint, Register,
+        account_recovery::ReplaceAccountController,
         staking::{
             ActivatePublicLaneValidator, BondPublicLaneStake, ExitPublicLaneValidator,
             FinalizePublicLaneUnbond, RegisterPublicLaneValidator, SchedulePublicLaneUnbond,
@@ -710,6 +712,52 @@ fn run_historical_reward_lifecycle() {
         ),
         (0, 1, 2)
     );
+    reconciliation::validate(&stx.world, &binding).unwrap();
+
+    // A recovered identity can be registered again, but its new stake would earn
+    // for the successor. Only the successor may bond.
+    let successor_key = KeyPair::try_from_seed(vec![60; 32], Algorithm::Ed25519).unwrap();
+    let successor = iroha_test_samples::sample_account_of(successor_key.public_key());
+    let bond = |stx: &StateTransaction<'_, '_>, staker: &AccountId| BondPublicLaneStake {
+        monetary_plan: fixture_bond_plan(stx, lane, &validator, staker, Quantity::from(100_u32)),
+        lane_id: lane,
+        validator: validator.clone(),
+        staker: staker.clone(),
+        amount: Quantity::from(100_u32),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
+    };
+    let retired_bond = bond(&stx, &nominator);
+    ReplaceAccountController {
+        account: nominator.clone(),
+        new_controller: AccountController::single(successor_key.public_key().clone()),
+    }
+    .execute(&nominator, &mut stx)
+    .unwrap();
+    Register::account(Account::new(nominator.clone()))
+        .execute(&deployer, &mut stx)
+        .expect("the retired identity may open an unrelated account lifecycle");
+    Mint::asset_quantity(
+        Quantity::from(100_u32),
+        AssetId::new(binding.xor_asset_id.clone(), nominator.clone()),
+    )
+    .execute(&deployer, &mut stx)
+    .unwrap();
+    let refused = retired_bond
+        .execute(&nominator, &mut stx)
+        .expect_err("a recovered reward identity cannot accept new stake");
+    assert!(
+        refused.to_string().contains("was recovered by"),
+        "unexpected refusal: {refused}"
+    );
+    assert!(
+        stx.world
+            .public_lane_stake_shares
+            .get(&(lane, validator.clone(), nominator.clone()))
+            .is_none()
+    );
+    bond(&stx, &successor)
+        .execute(&successor, &mut stx)
+        .expect("the current reward owner keeps its ordinary staking rights");
     reconciliation::validate(&stx.world, &binding).unwrap();
     stx.apply();
     funding.commit_world_overlay_for_testing().unwrap();

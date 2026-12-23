@@ -30,7 +30,8 @@ SOURCE_PACKAGES = (
     "crates/iroha_allocation", "crates/iroha_audio", "crates/iroha_derive",
     "crates/iroha_derive_primitives", "crates/iroha_parliament_ballot_proof",
     "crates/iroha_schema", "crates/iroha_schema_derive", "crates/iroha_zkp_vole",
-    "crates/norito", "crates/norito_derive", "vendor/aes",
+    "crates/norito", "crates/norito_derive", "crates/norito_derive_syntax",
+    "vendor/aes",
 )
 
 

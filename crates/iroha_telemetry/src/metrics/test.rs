@@ -2165,3 +2165,59 @@ fn status_snapshot_reports_node_build_and_crypto_capabilities() {
     assert_eq!(status.crypto.sm_helpers_available, cfg!(feature = "sm"));
     assert!(status.crypto.sm_openssl_preview_enabled);
 }
+#[test]
+fn records_soracloud_runtime_metrics() {
+    let metrics = Metrics::default();
+    let hosting = SoracloudRuntimeMetricSnapshot {
+        hosting: "hosting",
+        failed_services: 2,
+        failed_apartments: 1,
+        local_replicas: [1, 0, 0, 0],
+        replicas_without_egress: 1,
+        lease_remaining_blocks: 86_400,
+    };
+    metrics.record_soracloud_runtime(hosting, Some((true, 1_700_000_000)));
+    assert_eq!(metrics.soracloud_local_lease_remaining_blocks.get(), 86_400);
+    let fenced = SoracloudRuntimeMetricSnapshot {
+        hosting: "fenced",
+        ..Default::default()
+    };
+    metrics.record_soracloud_runtime(fenced, Some((false, 1_700_000_005)));
+    metrics.record_soracloud_runtime(fenced, None);
+    metrics.inc_soracloud_guest_start(true);
+    metrics.inc_soracloud_guest_start(false);
+    metrics.inc_soracloud_guest_replacement("probes");
+    let states = SORACLOUD_HOSTING_STATES.map(|state| {
+        metrics
+            .soracloud_hosting_state
+            .with_label_values(&[state])
+            .get()
+    });
+    assert_eq!(states, [0, 1, 0, 0], "exactly one state holds");
+    let replicas = SORACLOUD_REPLICA_HEALTH.map(|health| {
+        metrics
+            .soracloud_local_replicas
+            .with_label_values(&[health])
+            .get()
+    });
+    assert_eq!(replicas, [0; 4], "a stopped replica does not linger");
+    assert_eq!(
+        metrics.soracloud_last_clean_pass_timestamp_seconds.get(),
+        1_700_000_000,
+        "a failed pass keeps the time of the last clean one"
+    );
+    let exposition = metrics.try_to_string().expect("exposition");
+    for series in [
+        r#"soracloud_runtime_passes_total{result="success"} 1"#,
+        r#"soracloud_runtime_passes_total{result="failure"} 1"#,
+        r#"soracloud_guest_starts_total{result="success"} 1"#,
+        r#"soracloud_guest_starts_total{result="failure"} 1"#,
+        r#"soracloud_guest_replacements_total{reason="probes"} 1"#,
+        r#"soracloud_failed_workloads{kind="service"} 0"#,
+        "soracloud_local_replicas_without_egress 0",
+        "soracloud_local_lease_remaining_blocks 0",
+        r#"soracloud_guest_replacements_total{reason="exit"} 0"#,
+    ] {
+        assert!(exposition.contains(series), "{series} is not exported");
+    }
+}

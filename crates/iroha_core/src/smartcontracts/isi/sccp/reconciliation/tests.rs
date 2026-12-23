@@ -553,10 +553,9 @@ fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() 
     }
     client.head.latest_finalized = window.source;
     client.head.latest_finalized.source_height += 1;
-    store::light_clients::insert(&mut stx, ETH, client).unwrap();
-    store::set_governance_revision(&mut stx, SccpGovernanceSubjectV1::LightClient(ETH), 2);
-    // The replacement has already moved to 121. Its retained block 120 still
-    // contradicts the original cut, even for a proof from 119.
+    store::light_clients::insert(&mut stx, ETH, client.clone()).unwrap();
+    // The client that pinned the cut has moved to 121 and retains another block 120. It
+    // cannot overrule its own cut, even for a proof from 119.
     use iroha_data_model::sccp::light_client::{
         SccpLcCheckpointDataV1, SccpLcCheckpointOriginV1, SccpLcCheckpointV1,
     };
@@ -578,9 +577,78 @@ fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() 
         records::put(&mut stx, key, record).unwrap();
         assert!(end_one(&mut stx, ETH, 1).unwrap());
         let stalled = risk::get(&*stx.world, key).proof_window.unwrap();
+        assert_eq!(stalled.source, window.source);
         assert_eq!(stalled.light_client_revision, window.light_client_revision);
         assert!(!is_reconciled(&*stx.world, ETH, 1));
     }
+    store::set_governance_revision(&mut stx, SccpGovernanceSubjectV1::LightClient(ETH), 2);
+    // A replacement that contradicts the cut could never prove an event under it. Its own head
+    // becomes the cut, whichever way it disagrees, and the whole grace starts again.
+    let advanced = client.head.latest_finalized;
+    let behind = SccpLcPointV1 {
+        source_height: 119,
+        block_hash: [6; 32],
+        ..window.source
+    };
+    for (head, retained) in [
+        (advanced, Some(conflict)),
+        (advanced, Some(late)),
+        (conflict, None),
+        (
+            SccpLcPointV1 {
+                source_time_ms: late.source_time_ms,
+                ..behind
+            },
+            None,
+        ),
+    ] {
+        let before = risk::get(&*stx.world, key);
+        let mut trial = before;
+        // The replacement's initialization forgets heights above its own head.
+        trial.latest_verified_height = trial.latest_verified_height.min(head.source_height);
+        risk::put(&mut stx, key, trial).unwrap();
+        let mut replacement = client.clone();
+        replacement.head.latest_finalized = head;
+        store::light_clients::insert(&mut stx, ETH, replacement).unwrap();
+        match retained {
+            Some(point) => {
+                store::light_client_checkpoints::insert(&mut stx, cut_key, checkpoint(point))
+                    .unwrap();
+            }
+            None => {
+                store::light_client_checkpoints::remove(&mut stx, cut_key);
+            }
+        }
+        records::put(&mut stx, key, record).unwrap();
+        assert!(end_one(&mut stx, ETH, 1).unwrap());
+        let moved = risk::get(&*stx.world, key).proof_window.unwrap();
+        assert_eq!(
+            moved,
+            SccpProofWindowV1 {
+                source: head,
+                light_client_revision: 2,
+                start_lc: deadline,
+                ..window
+            },
+            "a contradicting replacement supplies the cut"
+        );
+        assert!(!is_reconciled(&*stx.world, ETH, 1));
+        accept_proof(&mut stx, key, head).expect("the replacement's own cut");
+        risk::put(&mut stx, key, before).unwrap();
+    }
+    // A replacement that is only behind agrees with the cut, and has to catch up with it.
+    let mut replacement = client.clone();
+    replacement.head.latest_finalized = SccpLcPointV1 {
+        source_time_ms: window.source.source_time_ms - 1,
+        ..behind
+    };
+    store::light_clients::insert(&mut stx, ETH, replacement).unwrap();
+    records::put(&mut stx, key, record).unwrap();
+    assert!(end_one(&mut stx, ETH, 1).unwrap());
+    let waiting = risk::get(&*stx.world, key).proof_window.unwrap();
+    assert_eq!(waiting.source, window.source);
+    assert_eq!(waiting.light_client_revision, window.light_client_revision);
+    store::light_clients::insert(&mut stx, ETH, client).unwrap();
     store::light_client_checkpoints::insert(&mut stx, cut_key, checkpoint(window.source)).unwrap();
     let resumed = deadline + window.window_ms;
     store::liability_clock::set(&mut stx, resumed);

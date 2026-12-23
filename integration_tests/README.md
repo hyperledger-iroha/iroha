@@ -345,7 +345,7 @@ genesis before the fixture proceeds. No daemon has a fault control.
   certified replacement and liability expiry, followed by all-seat restarts and
   consumed-plan rejection.
 
-Run all six staking scenarios on Unix from the workspace root with
+Run all eight staking scenarios on Unix from the workspace root with
 
 ```bash
 python3 scripts/validator_staking_network.py
@@ -358,16 +358,18 @@ binary. Each scenario uses its own network seed. The runner disables tracing
 on the test process and uses libtest output capture so network warnings cannot
 split a test name from its verdict. It runs the two cases above, retention
 with five and eleven candidates, missing incumbent custody with eight candidates,
-and missing target custody after successful DKG. The runner requires each exact
-test to execute and pass, uses a private temporary directory under the user's
-home for broker sockets, and removes the disposable state on exit.
+and missing target custody after successful DKG, separate pipeline gas, and
+Parliament enactment of the payout lifecycle and the retail price. The runner
+requires each exact test to execute and pass, uses a private temporary directory
+under the user's home for broker sockets, and removes the disposable state on
+exit.
 
 For a candidate run, use a dedicated clean checkout and pass
 `--require-commit "$CANDIDATE_SHA"` with the full lowercase commit ID.
 Use `--target-dir` to select a private Cargo output directory. The runner
 checks HEAD and Git status before the first build, after each build and
 after the scenarios. It checks Cargo's source and output paths and reports
-the four executable SHA-256 digests only after all six scenarios pass.
+the four executable SHA-256 digests only after all eight scenarios pass.
 Keep the checkout isolated throughout the run. Boundary checks cannot detect
 an edit reverted between checks.
 
@@ -385,10 +387,24 @@ itself can stay a debug build.
 
 No staking reward can exist on these fresh networks; both cases assert that the
 node refuses to prepare a reward claim with its typed HTTP 409
-`staking_preparation_refused` and the absent-entitlement reason. Positive funded
-conversion and claims
-need an authentically aged network
-(`specs/staking_validator_completion.md`, "Real-network reward gate").
+`staking_preparation_refused` and the absent-entitlement reason. Retail charges,
+funded conversion and claims need an authentically aged network
+(`specs/staking_validator_completion.md`, "Real-network reward gate"). Found one
+in a new private directory and advance it when its status says so:
+
+```bash
+python3 scripts/validator_staking_ledger.py init "$HOME/staking-ledger"
+```
+
+```bash
+python3 scripts/validator_staking_ledger.py advance "$HOME/staking-ledger"
+```
+
+Each `advance` starts the four retained validators, does the work whose real
+time has come, proves it survives an all-peer restart and stops them again.
+`status` prints the next step and the earliest time to run `advance` again.
+`verify` checks the finished ledger's evidence. The workspace holds the private keys of a loopback network;
+never reuse them elsewhere.
 
 ## Fixtures
 
@@ -514,7 +530,24 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
     the fifth bundle and both refusal probes. For each shared pool the batch
     rate is `4 × 10^9 / final verified_ns` completed bundles per second.
     Count each bundle once per pool. This measures one batch with sequential
-    finalizations. Sustained throughput needs a separate workload.
+    finalizations.
+  - For sustained throughput, use the ordinary daemon and run
+    `nexus::atomic_private_settlement_localnet::atomic_private_settlement_padding_class_cases::pool_head::sustained::sustained_same_pool_spenders`.
+    Four spenders each settle four bundles in the same two pools, with one
+    outstanding payment per spender. Rounds spend the activation note, a received
+    note, change and a received note. Replace the last name with
+    `sustained_same_pool_single_spender` for the same rounds without concurrency.
+    The window runs from the first authenticated read to the last receipt verified
+    by its wallet. `APS_SUSTAINED_V1` gives completed bundles per second per pool,
+    `APS_SUSTAINED_BUNDLE_V1` the stages of each bundle, and
+    `APS_SUSTAINED_RESOURCES_V1` the CPU time and peak memory. Every voter must refuse
+    an audited payment of a spent note after each round of completions, and restored
+    wallets must refuse spent notes. After the window, every process must hold the
+    frontiers rebuilt from the ordered receipts, and replayed Finalize carriers must
+    change nothing.
+    `APS_ROUTE_TIME_V1` and `APS_ROUTE_REFUSAL_V1` total the requests, handler time and
+    refusal codes of each Torii route over all validators for the same run. Handler
+    times overlap, so do not add them to the wall time.
   - With the wallet recovery daemon and its authenticated observation route,
     run `nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_disjoint_wallet_times`.
     One `APS_N16_TIMING_V1` record pairs six finalization heights with SDK
@@ -801,6 +834,31 @@ Each provider explicitly declares and bounds two GiB for these two small pins;
 the test does not preallocate that disk space.
 The gateway uses a genuinely signed and acknowledged empty compliance catalog;
 its configured optional HTTPS feed is not fetched by this scenario.
+
+`core_api::sorafs_publication::replacement::four_peer_lost_copy_is_replaced_once_across_restarts`
+covers the other failure: a provider loses its disk for good. Signed genesis selects
+`iroha.sorafs.reliability.v1`, and the ledger places two copies on three providers. The
+publisher stages bytes with the provider that is lost later, so the surviving copy already
+came from a provider transfer. The fourth validator stores nothing and runs the recovery
+issuer with a finite authorization for that one copy. The scenario
+
+1. shows that an authorized issuer orders nothing while the repair is still open;
+2. revokes the issuer's permission, finalizes the failed repair while the surviving provider
+   is down, and shows that the issuer neither orders nor pays;
+3. grants the permission again, observes one paid order for the independent spare, and
+   restarts the issuer and the spare while that order is open;
+4. refuses a second order that another authorized account prepared for the same loss;
+5. brings the survivor back, which serves the open order to the spare and refuses the same
+   request from the lost provider, and requires completion by the spare's own signer before
+   any gateway routes to it;
+6. reads identical bytes from the spare without the survivor and after another restart; and
+7. compares every pin fee, publisher and reserve balance with the values before the loss.
+
+The ledger records the loss together with the replacement order. From then on the lost
+provider is not routed. The scenario does not stop the issuer between signing and submission,
+and it cannot read reserved capacity from a node. The daemon's certified recovery test covers
+the first, and the ledger's reliability tests cover the second. Set the same variables as for
+the publication scenario.
 
 The `core_api` target also contains
 `sorafs_publication::da_lifecycle::four_peer_multipart_da_publication_and_cold_parity_recovery`.

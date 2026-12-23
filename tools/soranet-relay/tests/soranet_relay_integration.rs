@@ -7,8 +7,6 @@ mod constant_rate_handshake;
 mod vpn_adapter;
 #[path = "vpn_config.rs"]
 mod vpn_config;
-#[path = "vpn_end_to_end.rs"]
-mod vpn_end_to_end;
 #[path = "vpn_overlay.rs"]
 mod vpn_overlay;
 #[path = "vpn_runtime.rs"]

@@ -87,6 +87,9 @@ use iroha_primitives::{
     json::Json,
     numeric::{NumericOperationError, Quantity},
 };
+use iroha_torii_shared::soracloud_status::{
+    ControlPlaneServiceError, InrouSlotReadiness, InrouSlotState,
+};
 use mv::storage::StorageReadOnly;
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
 use sorafs_car::{CarBuildPlan, CarWriter, FileEntry};
@@ -248,6 +251,7 @@ pub struct AppInfraStatusResponse {
 pub struct RollbackPayload {
     pub service_name: String,
     pub target_version: String,
+    pub precondition: SoraServiceMutationPreconditionV1,
 }
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::soracloud::SignedRollbackRequest")]
@@ -395,6 +399,7 @@ pub enum RolloutStage {
 pub struct RolloutAdvancePayload {
     pub service_name: String,
     pub rollout_handle: String,
+    pub expected_updated_sequence: u64,
     pub healthy: bool,
     #[norito(required)]
     pub promote_to_percent: Option<u8>,
@@ -1112,6 +1117,8 @@ pub struct ControlPlaneSnapshot {
     pub audit_event_count: u32,
     pub active_inrou_hosts: Vec<SoraInrouHostCapabilityRecordV1>,
     pub services: Vec<ControlPlaneServiceSnapshot>,
+    /// Services whose ledger state cannot be projected. The others are unaffected.
+    pub service_errors: Vec<ControlPlaneServiceError>,
     pub recent_audit_events: Vec<ControlPlaneAuditEvent>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1143,6 +1150,8 @@ pub enum PublicRouteMatch {
     LocalRead(LocalReadRouteMatch),
     HostedHttp(HostedHttpRouteMatch),
     OrderedMailbox(OrderedMailboxRouteMatch),
+    /// The named hosted service owns the path but has no active lease or usable volumes.
+    Inactive(String),
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -1283,6 +1292,8 @@ pub struct InrouReadiness {
     pub desired_replicas: u16,
     pub healthy_replicas: u16,
     pub ready: bool,
+    /// Every desired slot in order, with the reason why it does not serve.
+    pub slots: Vec<InrouSlotReadiness>,
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -1296,12 +1307,12 @@ pub struct InrouRequirements {
 #[norito(deny_unknown_fields)]
 pub struct ControlPlaneServiceSnapshot {
     /// Immutable scheduling constraints and lease inputs from this same committed view.
-    #[norito(default, skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub inrou_requirements: Option<InrouRequirements>,
-    #[norito(skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub inrou_readiness: Option<InrouReadiness>,
     /// Current lease reservations, including unavailable slots. This is not a health attestation.
-    #[norito(default, skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     pub inrou_placement: Option<SoraInrouServicePlacementRecordV1>,
     pub service_name: String,
     pub current_version: String,
@@ -1658,6 +1669,7 @@ pub struct AgentAutonomyRunRecord {
 enum SoracloudErrorKind {
     BadRequest,
     Unauthorized,
+    Forbidden,
     NotFound,
     Conflict,
     Internal,
@@ -1685,6 +1697,12 @@ impl SoracloudError {
             message: message.into(),
         }
     }
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            kind: SoracloudErrorKind::Forbidden,
+            message: message.into(),
+        }
+    }
     fn not_found(message: impl Into<String>) -> Self {
         Self {
             kind: SoracloudErrorKind::NotFound,
@@ -1707,6 +1725,7 @@ impl SoracloudError {
         match self.kind {
             SoracloudErrorKind::BadRequest => "bad_request",
             SoracloudErrorKind::Unauthorized => "invalid_signature",
+            SoracloudErrorKind::Forbidden => "forbidden",
             SoracloudErrorKind::NotFound => "not_found",
             SoracloudErrorKind::Conflict => "conflict",
             SoracloudErrorKind::Internal => "internal",
@@ -1716,6 +1735,7 @@ impl SoracloudError {
         match self.kind {
             SoracloudErrorKind::BadRequest => StatusCode::BAD_REQUEST,
             SoracloudErrorKind::Unauthorized => StatusCode::UNAUTHORIZED,
+            SoracloudErrorKind::Forbidden => StatusCode::FORBIDDEN,
             SoracloudErrorKind::NotFound => StatusCode::NOT_FOUND,
             SoracloudErrorKind::Conflict => StatusCode::CONFLICT,
             SoracloudErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -1940,26 +1960,8 @@ fn parse_service_material_name(
     field_name: &'static str,
     value: &str,
 ) -> Result<String, SoracloudError> {
-    if value.is_empty() {
-        return Err(SoracloudError::bad_request(format!(
-            "{field_name} must not be empty"
-        )));
-    }
-    if value.trim() != value {
-        return Err(SoracloudError::bad_request(format!(
-            "{field_name} must not contain surrounding whitespace"
-        )));
-    }
-    if value.len() > 256 {
-        return Err(SoracloudError::bad_request(format!(
-            "{field_name} exceeds max bytes (256)"
-        )));
-    }
-    if value.starts_with('/') || value.contains("..") || value.chars().any(char::is_control) {
-        return Err(SoracloudError::bad_request(format!(
-            "{field_name} must use one exact canonical V1 material name"
-        )));
-    }
+    iroha_data_model::soracloud::check_sora_service_material_name_v1(value)
+        .map_err(|reason| SoracloudError::bad_request(format!("{field_name} {reason}")))?;
     Ok(value.to_owned())
 }
 fn parse_exact_nonempty_text(
@@ -2643,6 +2645,7 @@ fn encode_rollback_signature_payload(payload: &RollbackPayload) -> Result<Vec<u8
     encode_rollback_provenance_payload(
         payload.service_name.as_str(),
         payload.target_version.as_str(),
+        &payload.precondition,
     )
     .map_err(|err| SoracloudError::internal(format!("failed to encode rollback payload: {err}")))
 }
@@ -2851,6 +2854,7 @@ fn encode_rollout_signature_payload(
     encode_rollout_provenance_payload(
         payload.service_name.as_str(),
         payload.rollout_handle.as_str(),
+        payload.expected_updated_sequence,
         payload.healthy,
         payload.promote_to_percent,
         payload.governance_tx_hash,
@@ -4499,12 +4503,18 @@ pub fn authoritative_public_discovery_document_for_content_cid(
     authoritative_public_service_discovery_artifact_for_content_cid(world, content_cid)
         .map(|artifact| artifact.map(|artifact| artifact.document_bytes))
 }
-fn bundle_base_url(bundle: &SoraDeploymentBundleV1) -> Option<String> {
-    let route = bundle.service.route.as_ref()?;
-    let scheme = match route.tls_mode {
+/// Scheme that clients use for a route, which the edge may terminate before Torii.
+pub(super) fn public_route_scheme(
+    route: &iroha_data_model::soracloud::SoraRouteTargetV1,
+) -> &'static str {
+    match route.tls_mode {
         SoraTlsModeV1::Disabled => "http",
         SoraTlsModeV1::Optional | SoraTlsModeV1::Required => "https",
-    };
+    }
+}
+fn bundle_base_url(bundle: &SoraDeploymentBundleV1) -> Option<String> {
+    let route = bundle.service.route.as_ref()?;
+    let scheme = public_route_scheme(route);
     let mut base_url = reqwest::Url::parse(&format!("{scheme}://{}", route.host)).ok()?;
     let route_root = if route.path_prefix.trim().is_empty() {
         "/".to_owned()
@@ -4521,10 +4531,7 @@ fn bundle_base_url(bundle: &SoraDeploymentBundleV1) -> Option<String> {
 fn bundle_healthcheck_url(bundle: &SoraDeploymentBundleV1) -> Option<String> {
     let route = bundle.service.route.as_ref()?;
     let healthcheck_path = bundle.container.lifecycle.healthcheck_path.as_ref()?;
-    let scheme = match route.tls_mode {
-        SoraTlsModeV1::Disabled => "http",
-        SoraTlsModeV1::Optional | SoraTlsModeV1::Required => "https",
-    };
+    let scheme = public_route_scheme(route);
     let mut url = reqwest::Url::parse(&format!("{scheme}://{}", route.host)).ok()?;
     url.set_path(&join_public_route_paths(
         route.path_prefix.as_str(),
@@ -5653,7 +5660,15 @@ pub fn resolve_public_route(
     let state_view = app.state.view();
     let world = state_view.world();
     let current_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
-    let mut best_match: Option<(usize, PublicRouteMatch, (String, String, String))> = None;
+    // The longest route wins. Between equal routes, one that can answer wins over an inactive
+    // one, and the names decide the rest so that every node chooses the same service.
+    type Rank = (std::cmp::Reverse<usize>, bool, (String, String, String));
+    let mut best_match: Option<(Rank, PublicRouteMatch)> = None;
+    let mut consider = |rank: Rank, route_match: PublicRouteMatch| {
+        if best_match.as_ref().is_none_or(|(best, _)| rank < *best) {
+            best_match = Some((rank, route_match));
+        }
+    };
     for (service_id, deployment) in world.soracloud_service_deployments().iter() {
         let service_name = service_id.to_string();
         let Some(bundle) = world.soracloud_service_revisions().get(&(
@@ -5672,23 +5687,6 @@ pub fn resolve_public_route(
             continue;
         }
         if bundle.service.execution_plane == SoraServiceExecutionPlaneV1::HttpService {
-            if iroha_core::soracloud_runtime::validate_soracloud_deployment_lease_volume_bindings(
-                deployment, bundle,
-            )
-            .is_err()
-            {
-                continue;
-            }
-            if !deployment
-                .hosted_service_lease_active_at(current_height)
-                .unwrap_or(false)
-                || deployment
-                    .lease_volume_states
-                    .iter()
-                    .any(|volume| !volume.is_active_at(current_height))
-            {
-                continue;
-            }
             if bundle.container.runtime
                 != iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou
             {
@@ -5700,25 +5698,40 @@ pub fn resolve_public_route(
                 continue;
             };
             let route_len = route.path_prefix.len();
-            let route_match = PublicRouteMatch::HostedHttp(HostedHttpRouteMatch {
-                service_name: service_name.clone(),
-                service_version: deployment.current_service_version.clone(),
-                process_generation: deployment.process_generation,
-                request_path,
-            });
+            // Match the path before the service state. Skipping an inactive service would give
+            // its paths to a shorter route of a different application, or answer 404 for a
+            // service that only needs its lease renewed.
+            let active =
+                iroha_core::soracloud_runtime::validate_soracloud_deployment_lease_volume_bindings(
+                    deployment, bundle,
+                )
+                .is_ok()
+                    && deployment
+                        .hosted_service_lease_active_at(current_height)
+                        .unwrap_or(false)
+                    && deployment
+                        .lease_volume_states
+                        .iter()
+                        .all(|volume| volume.is_active_at(current_height));
+            let route_match = if active {
+                PublicRouteMatch::HostedHttp(HostedHttpRouteMatch {
+                    service_name: service_name.clone(),
+                    service_version: deployment.current_service_version.clone(),
+                    process_generation: deployment.process_generation,
+                    request_path,
+                })
+            } else {
+                PublicRouteMatch::Inactive(service_name.clone())
+            };
             let sort_key = (
                 service_name.clone(),
                 deployment.current_service_version.clone(),
                 String::new(),
             );
-            let replace = best_match
-                .as_ref()
-                .is_none_or(|(best_len, _, best_sort_key)| {
-                    route_len > *best_len || (route_len == *best_len && sort_key < *best_sort_key)
-                });
-            if replace {
-                best_match = Some((route_len, route_match, sort_key));
-            }
+            consider(
+                (std::cmp::Reverse(route_len), !active, sort_key),
+                route_match,
+            );
             continue;
         }
         if !bundle.container.runtime.is_deterministic() {
@@ -5796,17 +5809,10 @@ pub fn resolve_public_route(
                 deployment.current_service_version.clone(),
                 handler.handler_name.to_string(),
             );
-            let replace = best_match
-                .as_ref()
-                .is_none_or(|(best_len, _, best_sort_key)| {
-                    route_len > *best_len || (route_len == *best_len && sort_key < *best_sort_key)
-                });
-            if replace {
-                best_match = Some((route_len, route_match, sort_key));
-            }
+            consider((std::cmp::Reverse(route_len), false, sort_key), route_match);
         }
     }
-    best_match.map(|(_route_len, route_match, _)| route_match)
+    best_match.map(|(_rank, route_match)| route_match)
 }
 fn normalize_public_route_host(host: &str) -> &str {
     host.trim()
@@ -5848,6 +5854,10 @@ fn split_public_handler_path(request_path: &str, full_route: &str) -> Option<Str
 }
 /// Project committed host health using the same assignment and lease checks as
 /// public ingress. An atomic revision selection can precede every healthy report.
+///
+/// A slot also has to run the current config entries and to be reachable from this node. A host
+/// does not repeat an unchanged report, so the age of the ledger row says nothing. The answer
+/// can therefore differ between nodes, as their ability to serve the application does.
 pub(super) fn inrou_readiness(
     app: &SharedAppState,
     view: &iroha_core::state::StateView<'_>,
@@ -5860,6 +5870,7 @@ pub(super) fn inrou_readiness(
     }
     let service = deployment.service_name.as_ref();
     let version = deployment.current_service_version.as_str();
+    let current_height = u64::try_from(view.height()).unwrap_or(u64::MAX);
     let placements = app
         .inrou_routes
         .resolve(view, service, version, now_ms)
@@ -5870,9 +5881,93 @@ pub(super) fn inrou_readiness(
         &bundle.container.bundle_hash,
         &placements,
     );
-    let healthy_replicas = u16::try_from(healthy.len())
-        .map_err(|_| SoracloudError::internal("Inrou replica count exceeds u16"))?;
+    let reserved = iroha_core::soracloud_runtime::resolve_reserved_inrou_placement_record(
+        view.world(),
+        service,
+        version,
+        current_height,
+    )
+    .map_err(SoracloudError::internal)?;
+    let accounted_storage_bytes = deployment.accounted_storage_bytes()?;
     let desired_replicas = bundle.service.replicas.get();
+    let mut slots = Vec::with_capacity(usize::from(desired_replicas));
+    for replica_slot in 1..=desired_replicas {
+        let remaining_egress_bytes = deployment
+            .service_lease
+            .as_ref()
+            .map(|lease| {
+                lease.egress_window_for_slot(replica_slot, accounted_storage_bytes, u64::MAX)
+            })
+            .transpose()?;
+        let assigned = reserved.as_ref().and_then(|record| {
+            record
+                .placements
+                .iter()
+                .find(|placement| placement.replica_slot == replica_slot)
+        });
+        let report = view.world().soracloud_inrou_replica_runtime().get(&(
+            service.to_owned(),
+            version.to_owned(),
+            replica_slot.to_string(),
+        ));
+        let (state, reason) = if let Some((placement, report)) = healthy
+            .iter()
+            .find(|(placement, _)| placement.replica_slot == replica_slot)
+        {
+            if report.config_generation != deployment.config_generation {
+                (
+                    InrouSlotState::ConfigOutdated,
+                    Some(format!(
+                        "the guest runs with config generation {}, and the service is at {}",
+                        report.config_generation, deployment.config_generation
+                    )),
+                )
+            } else if super::hosted_http_replica_is_reachable(
+                app,
+                (service, version),
+                placement,
+                &bundle.container.bundle_hash,
+                deployment.process_generation,
+            ) {
+                (InrouSlotState::Ready, None)
+            } else {
+                (
+                    InrouSlotState::Unreachable,
+                    Some("the queried node cannot reach the replica".to_owned()),
+                )
+            }
+        } else if let Some(assigned) = assigned {
+            unhealthy_slot_state(
+                placements.iter().any(|active| active == assigned),
+                remaining_egress_bytes,
+                report.filter(|report| {
+                    report.placement_incarnation == assigned.placement_incarnation
+                        && report.process_generation == deployment.process_generation
+                }),
+            )
+        } else {
+            (
+                InrouSlotState::Unassigned,
+                reserved
+                    .as_ref()
+                    .and_then(|record| record.last_error.clone()),
+            )
+        };
+        slots.push(InrouSlotReadiness {
+            replica_slot,
+            state,
+            reason,
+            validator_account_id: assigned.map(|slot| slot.validator_account_id.clone()),
+            peer_id: assigned.map(|slot| slot.peer_id.clone()),
+            remaining_egress_bytes,
+        });
+    }
+    let healthy_replicas = slots
+        .iter()
+        .filter(|slot| slot.state == InrouSlotState::Ready)
+        .count();
+    let healthy_replicas = u16::try_from(healthy_replicas)
+        .map_err(|_| SoracloudError::internal("Inrou replica count exceeds u16"))?;
     Ok(Some(InrouReadiness {
         service_version: version.to_owned(),
         service_manifest_hash: deployment.current_service_manifest_hash,
@@ -5881,7 +5976,44 @@ pub(super) fn inrou_readiness(
         desired_replicas,
         healthy_replicas,
         ready: healthy_replicas == desired_replicas,
+        slots,
     }))
+}
+/// Explain why an assigned slot is not healthy, from the most to the least decisive cause.
+fn unhealthy_slot_state(
+    host_is_eligible: bool,
+    remaining_egress_bytes: Option<u64>,
+    report: Option<&iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1>,
+) -> (InrouSlotState, Option<String>) {
+    use iroha_data_model::soracloud::SoraServiceHealthStatusV1 as Health;
+
+    if !host_is_eligible {
+        return (
+            InrouSlotState::HostUnavailable,
+            Some(
+                "the assigned host withdrew, let its advert lapse or lost its validator seat"
+                    .to_owned(),
+            ),
+        );
+    }
+    if remaining_egress_bytes == Some(0) {
+        return (
+            InrouSlotState::EgressExhausted,
+            Some("the slot has used its egress share of this reporting epoch".to_owned()),
+        );
+    }
+    match report {
+        None => (InrouSlotState::Unreported, None),
+        Some(report) => match report.health_status {
+            Health::Hydrating => (InrouSlotState::Hydrating, report.last_error.clone()),
+            Health::Degraded => (InrouSlotState::Degraded, report.last_error.clone()),
+            Health::Unavailable => (InrouSlotState::Unavailable, report.last_error.clone()),
+            Health::Healthy => (
+                InrouSlotState::Unreported,
+                Some("the last healthy report does not cover the current process or lease".into()),
+            ),
+        },
+    }
 }
 pub fn control_plane_snapshot(
     app: &SharedAppState,
@@ -5889,7 +6021,6 @@ pub fn control_plane_snapshot(
     audit_limit: usize,
 ) -> Result<ControlPlaneSnapshot, SoracloudError> {
     let limit = parse_exact_query_limit("audit_limit", audit_limit, MAX_AUDIT_LIMIT)?;
-    let validated_audit_log = authoritative_audit_log(app)?;
     let state_view = app.state.view();
     let world = state_view.world();
     let current_height = u64::try_from(state_view.height()).map_err(|_| {
@@ -5921,175 +6052,238 @@ pub fn control_plane_snapshot(
         .collect::<Vec<_>>();
 
     let mut services = Vec::new();
+    let mut service_errors = Vec::new();
+    let audit = audit_index(world, limit, service_name)?;
     for (service_id, deployment) in world.soracloud_service_deployments().iter() {
-        let service_label = service_id.to_string();
-        if service_name.is_some_and(|filter| filter != service_label) {
+        if service_name.is_some_and(|filter| filter != service_id.as_ref()) {
             continue;
         }
-        let revision_key = (
-            service_label.clone(),
-            deployment.current_service_version.clone(),
-        );
-        let current_bundle = world
-            .soracloud_service_revisions()
-            .get(&revision_key)
-            .cloned()
-            .ok_or_else(|| {
-                SoracloudError::internal(format!(
-                    "service `{service_label}` active revision `{}` is missing from authoritative state",
-                    deployment.current_service_version
-                ))
-            })?;
-        if &deployment.service_name != service_id
-            || deployment.current_service_manifest_hash != current_bundle.service_manifest_hash()
-            || deployment.current_container_manifest_hash
-                != current_bundle.container_manifest_hash()
-        {
-            return Err(SoracloudError::internal(format!(
-                "service `{service_label}` deployment state does not bind its active revision `{}`",
-                deployment.current_service_version
-            )));
-        }
-        iroha_core::soracloud_runtime::validate_soracloud_deployment_lease_volume_bindings(
-            deployment,
-            &current_bundle,
-        )
-        .map_err(|message| {
-            SoracloudError::internal(format!(
-                "service `{service_label}` has invalid authoritative lease-volume state: {message}"
-            ))
-        })?;
-        let current_public_discovery = authoritative_public_service_discovery_for_version(
-            deployment,
-            deployment.current_service_version.as_str(),
-        )?;
-        let latest_audit = world
-            .soracloud_service_audit_events()
-            .iter()
-            .filter(|(_sequence, event)| {
-                &event.service_name == service_id
-                    && matches!(
-                        event.action,
-                        SoraServiceLifecycleActionV1::Deploy
-                            | SoraServiceLifecycleActionV1::Upgrade
-                            | SoraServiceLifecycleActionV1::Rollout
-                            | SoraServiceLifecycleActionV1::Rollback
-                    )
-            })
-            .map(|(_sequence, event)| event)
-            .max_by_key(|event| event.sequence)
-            .ok_or_else(|| {
-                SoracloudError::internal(format!(
-                    "service `{service_label}` active revision `{}` has no authoritative lifecycle audit event",
-                    deployment.current_service_version
-                ))
-            })?;
-        let accounted_storage_bytes = deployment.accounted_storage_bytes()?;
-        let service_lease = deployment
-            .service_lease
-            .as_ref()
-            .map(|lease| -> Result<_, NumericOperationError> {
-                Ok(ControlPlaneServiceLeaseSnapshot {
-                    authoritative_state: lease.clone(),
-                    effective_status: lease.status_at(current_height, accounted_storage_bytes)?,
-                    remaining_runtime_balance: lease
-                        .remaining_balance(current_height, accounted_storage_bytes)?,
-                })
-            })
-            .transpose()?;
-
-        services.push(ControlPlaneServiceSnapshot {
-            inrou_requirements: current_bundle
-                .container
-                .inrou
-                .as_ref()
-                .map(|guest_platform| InrouRequirements {
-                    placement_targets: current_bundle.service.placement_targets.clone(),
-                    guest_platform: guest_platform.clone(),
-                    block_height: current_height,
-                    accounted_storage_bytes,
-                }),
-            inrou_placement: if current_bundle.container.runtime == SoraContainerRuntimeV1::Inrou {
-                iroha_core::soracloud_runtime::resolve_reserved_inrou_placement_record(
-                    world,
-                    &service_label,
-                    &deployment.current_service_version,
-                    current_height,
-                )
-                .map_err(SoracloudError::internal)?
-                .filter(|record| !record.placements.is_empty())
-            } else {
-                None
-            },
-            inrou_readiness: inrou_readiness(
+        // One inconsistent service must not hide the others, or the operator could not tell
+        // which one to repair.
+        let projected = match audit.invalid.get(service_id) {
+            Some(error) => Err(SoracloudError::internal(error.clone())),
+            None => control_plane_service_snapshot(
                 app,
                 &state_view,
+                service_id,
                 deployment,
-                &current_bundle,
+                audit.latest_lifecycle.get(service_id).copied(),
                 now_ms,
-            )?,
-            service_name: service_label.clone(),
-            current_version: deployment.current_service_version.clone(),
-            revision_count: deployment.revision_count,
-            config_generation: deployment.config_generation,
-            secret_generation: deployment.secret_generation,
-            config_entry_count: u32::try_from(deployment.service_configs.len()).map_err(|_| {
-                SoracloudError::internal(format!(
-                    "service `{service_label}` config count exceeds the V1 u32 response range"
-                ))
-            })?,
-            secret_entry_count: u32::try_from(deployment.service_secrets.len()).map_err(|_| {
-                SoracloudError::internal(format!(
-                    "service `{service_label}` secret count exceeds the V1 u32 response range"
-                ))
-            })?,
-            service_lease,
-            public_discovery_content_cid: current_public_discovery
-                .as_ref()
-                .map(|entry| entry.content_cid.clone()),
-            public_discovery_url: current_public_discovery
-                .as_ref()
-                .map(|entry| entry.public_discovery_url.clone()),
-            public_discovery_cid_host_url: current_public_discovery
-                .as_ref()
-                .map(|entry| entry.public_discovery_cid_host_url.clone()),
-            latest_revision: Some(deployment_bundle_to_control_plane_revision(
-                world,
-                deployment,
-                &current_bundle,
-                Some(latest_audit),
-                current_public_discovery.as_ref(),
-            )?),
-            active_rollout: deployment
-                .active_rollout
-                .as_ref()
-                .map(rollout_state_to_runtime_state),
-            last_rollout: deployment
-                .last_rollout
-                .as_ref()
-                .map(rollout_state_to_runtime_state),
-        });
+            ),
+        };
+        match projected {
+            Ok(service) => services.push(service),
+            Err(error) => service_errors.push(ControlPlaneServiceError {
+                service_name: service_id.to_string(),
+                error: error.message,
+            }),
+        }
     }
-    let validated_audit_event_count = validated_audit_log.len();
-    let mut recent_audit_events = validated_audit_log
-        .into_iter()
-        .filter(|event| service_name.is_none_or(|filter| filter == event.service_name))
-        .collect::<Vec<_>>();
-    recent_audit_events.sort_by_key(|event| std::cmp::Reverse(event.sequence));
-    recent_audit_events.truncate(limit);
     Ok(ControlPlaneSnapshot {
         schema_version: CONTROL_PLANE_SCHEMA_VERSION,
         service_count: u32::try_from(services.len()).map_err(|_| {
             SoracloudError::internal("Soracloud service count exceeds the V1 u32 response range")
         })?,
-        audit_event_count: u32::try_from(validated_audit_event_count).map_err(|_| {
+        audit_event_count: audit.event_count,
+        active_inrou_hosts,
+        services,
+        service_errors,
+        recent_audit_events: audit.recent,
+    })
+}
+/// What a status response needs from the audit log, collected in one pass.
+struct AuditIndex<'world> {
+    event_count: u32,
+    /// Newest events first.
+    recent: Vec<ControlPlaneAuditEvent>,
+    latest_lifecycle: BTreeMap<&'world Name, &'world SoraServiceAuditEventV1>,
+    /// First inconsistency per service.
+    invalid: BTreeMap<&'world Name, String>,
+}
+fn audit_index<'world>(
+    world: &'world impl WorldReadOnly,
+    limit: usize,
+    service_name: Option<&str>,
+) -> Result<AuditIndex<'world>, SoracloudError> {
+    let mut event_count = 0_usize;
+    let mut recent = std::collections::VecDeque::with_capacity(limit);
+    let mut latest_lifecycle = BTreeMap::new();
+    let mut invalid = BTreeMap::new();
+    // The key is the sequence, so events arrive in order.
+    for (sequence, event) in world.soracloud_service_audit_events().iter() {
+        event_count += 1;
+        let consistent = if *sequence == event.sequence {
+            event.validate().map_err(|error| {
+                format!("authoritative Soracloud audit event {sequence} is invalid: {error}")
+            })
+        } else {
+            Err(format!(
+                "authoritative Soracloud audit event key {sequence} does not bind event sequence {}",
+                event.sequence
+            ))
+        };
+        if let Err(error) = consistent {
+            invalid.entry(&event.service_name).or_insert(error);
+            continue;
+        }
+        if matches!(
+            event.action,
+            SoraServiceLifecycleActionV1::Deploy
+                | SoraServiceLifecycleActionV1::Upgrade
+                | SoraServiceLifecycleActionV1::Rollout
+                | SoraServiceLifecycleActionV1::Rollback
+        ) {
+            latest_lifecycle.insert(&event.service_name, event);
+        }
+        if limit > 0 && service_name.is_none_or(|filter| filter == event.service_name.as_ref()) {
+            if recent.len() == limit {
+                recent.pop_front();
+            }
+            recent.push_back(event);
+        }
+    }
+    Ok(AuditIndex {
+        event_count: u32::try_from(event_count).map_err(|_| {
             SoracloudError::internal(
                 "Soracloud audit event count exceeds the V1 u32 response range",
             )
         })?,
-        active_inrou_hosts,
-        services,
-        recent_audit_events,
+        recent: recent
+            .into_iter()
+            .rev()
+            .map(audit_event_to_control_plane_audit_event)
+            .collect(),
+        latest_lifecycle,
+        invalid,
+    })
+}
+/// Project one service, or explain why its ledger state is inconsistent.
+fn control_plane_service_snapshot(
+    app: &SharedAppState,
+    state_view: &iroha_core::state::StateView<'_>,
+    service_id: &Name,
+    deployment: &SoraServiceDeploymentStateV1,
+    latest_audit: Option<&SoraServiceAuditEventV1>,
+    now_ms: u64,
+) -> Result<ControlPlaneServiceSnapshot, SoracloudError> {
+    let world = state_view.world();
+    let current_height = u64::try_from(state_view.height()).map_err(|_| {
+        SoracloudError::internal("committed block height exceeds the V1 u64 domain")
+    })?;
+    let service_label = service_id.to_string();
+    let revision_key = (
+        service_label.clone(),
+        deployment.current_service_version.clone(),
+    );
+    let current_bundle = world
+        .soracloud_service_revisions()
+        .get(&revision_key)
+        .cloned()
+        .ok_or_else(|| {
+            SoracloudError::internal(format!(
+                "service `{service_label}` active revision `{}` is missing from authoritative state",
+                deployment.current_service_version
+            ))
+        })?;
+    if &deployment.service_name != service_id
+        || deployment.current_service_manifest_hash != current_bundle.service_manifest_hash()
+        || deployment.current_container_manifest_hash != current_bundle.container_manifest_hash()
+    {
+        return Err(SoracloudError::internal(format!(
+            "service `{service_label}` deployment state does not bind its active revision `{}`",
+            deployment.current_service_version
+        )));
+    }
+    iroha_core::soracloud_runtime::validate_soracloud_deployment_lease_volume_bindings(
+        deployment,
+        &current_bundle,
+    )
+    .map_err(|message| {
+        SoracloudError::internal(format!(
+            "service `{service_label}` has invalid authoritative lease-volume state: {message}"
+        ))
+    })?;
+    let current_public_discovery = authoritative_public_service_discovery_for_version(
+        deployment,
+        deployment.current_service_version.as_str(),
+    )?;
+    let accounted_storage_bytes = deployment.accounted_storage_bytes()?;
+    let service_lease = deployment
+        .service_lease
+        .as_ref()
+        .map(|lease| -> Result<_, NumericOperationError> {
+            Ok(ControlPlaneServiceLeaseSnapshot {
+                authoritative_state: lease.clone(),
+                effective_status: lease.status_at(current_height, accounted_storage_bytes)?,
+                remaining_runtime_balance: lease
+                    .remaining_balance(current_height, accounted_storage_bytes)?,
+            })
+        })
+        .transpose()?;
+
+    Ok(ControlPlaneServiceSnapshot {
+        inrou_requirements: current_bundle
+            .container
+            .inrou
+            .as_ref()
+            .map(|guest_platform| InrouRequirements {
+                placement_targets: current_bundle.service.placement_targets.clone(),
+                guest_platform: guest_platform.clone(),
+                block_height: current_height,
+                accounted_storage_bytes,
+            }),
+        inrou_placement: if current_bundle.container.runtime == SoraContainerRuntimeV1::Inrou {
+            iroha_core::soracloud_runtime::resolve_reserved_inrou_placement_record(
+                world,
+                &service_label,
+                &deployment.current_service_version,
+                current_height,
+            )
+            .map_err(SoracloudError::internal)?
+        } else {
+            None
+        },
+        inrou_readiness: inrou_readiness(app, state_view, deployment, &current_bundle, now_ms)?,
+        service_name: service_label.clone(),
+        current_version: deployment.current_service_version.clone(),
+        revision_count: deployment.revision_count,
+        config_generation: deployment.config_generation,
+        secret_generation: deployment.secret_generation,
+        config_entry_count: u32::try_from(deployment.service_configs.len()).map_err(|_| {
+            SoracloudError::internal(format!(
+                "service `{service_label}` config count exceeds the V1 u32 response range"
+            ))
+        })?,
+        secret_entry_count: u32::try_from(deployment.service_secrets.len()).map_err(|_| {
+            SoracloudError::internal(format!(
+                "service `{service_label}` secret count exceeds the V1 u32 response range"
+            ))
+        })?,
+        service_lease,
+        public_discovery_content_cid: current_public_discovery
+            .as_ref()
+            .map(|entry| entry.content_cid.clone()),
+        public_discovery_url: current_public_discovery
+            .as_ref()
+            .map(|entry| entry.public_discovery_url.clone()),
+        public_discovery_cid_host_url: current_public_discovery
+            .as_ref()
+            .map(|entry| entry.public_discovery_cid_host_url.clone()),
+        latest_revision: Some(deployment_bundle_to_control_plane_revision(
+            world,
+            deployment,
+            &current_bundle,
+            latest_audit,
+            current_public_discovery.as_ref(),
+        )?),
+        active_rollout: deployment
+            .active_rollout
+            .as_ref()
+            .map(rollout_state_to_runtime_state),
+        last_rollout: deployment
+            .last_rollout
+            .as_ref()
+            .map(rollout_state_to_runtime_state),
     })
 }
 fn authoritative_app_infra_status_response(
@@ -6392,6 +6586,7 @@ pub async fn handle_rollback(
             isi::soracloud::RollbackSoracloudService {
                 service_name,
                 target_version: request.payload.target_version,
+                precondition: request.payload.precondition,
                 provenance: request.provenance,
             },
         )],
@@ -6434,6 +6629,7 @@ pub async fn handle_rollout(
             isi::soracloud::AdvanceSoracloudRollout {
                 service_name,
                 rollout_handle: request.payload.rollout_handle,
+                expected_updated_sequence: request.payload.expected_updated_sequence,
                 healthy: request.payload.healthy,
                 promote_to_percent: request.payload.promote_to_percent,
                 governance_tx_hash: request.payload.governance_tx_hash,
@@ -6574,10 +6770,32 @@ pub async fn handle_service_config_delete(
         )],
     )
 }
+/// Report whether `account` may read the config values of `service`.
+///
+/// A release delegate can already run code with access to them.
+fn may_read_service_config(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+    service: &Name,
+) -> bool {
+    use iroha_core::{
+        runtime::soracloud_service_permission::{Operation, active},
+        smartcontracts::isi::soracloud::soracloud_management_authority_is_authorized,
+    };
+
+    soracloud_management_authority_is_authorized(world, account)
+        || (active(world.runtime_selection())
+            && [Operation::Config, Operation::Release]
+                .iter()
+                .any(|operation| {
+                    world.account_contains_inherent_permission(account, &operation.token(service))
+                }))
+}
 pub async fn handle_service_config_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Extension(caller): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     NoritoQuery(query): NoritoQuery<ServiceConfigStatusQuery>,
 ) -> Response {
     let remote_ip = remote.ip();
@@ -6604,6 +6822,12 @@ pub async fn handle_service_config_status(
         Ok(config_name) => config_name,
         Err(err) => return err.into_response(),
     };
+    if !may_read_service_config(app.state.view().world(), &caller.account, &service_name) {
+        return SoracloudError::forbidden(format!(
+            "reading the config of service `{service_name}` requires CanManageSoracloud, or a config or release grant for this service"
+        ))
+        .into_response();
+    }
     match authoritative_service_config_status_response(
         &app,
         service_name.as_ref(),
@@ -8736,6 +8960,18 @@ mod tests {
         rollback.payload.target_version.push_str("-tampered");
         assert!(verify_rollback_signature(&rollback).is_err());
     }
+    fn fixture_exact_current_revision() -> SoraServiceMutationPreconditionV1 {
+        SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+            iroha_data_model::soracloud::SoraServiceExactCurrentRevisionPreconditionV1 {
+                service_version: "2.0.0".to_owned(),
+                service_manifest_hash: Hash::new(b"current-service"),
+                container_manifest_hash: Hash::new(b"current-container"),
+                process_generation: 2,
+                config_generation: 1,
+                secret_generation: 1,
+            },
+        )
+    }
     fn signed_rollback_request(
         service_name: &str,
         target_version: &str,
@@ -8744,6 +8980,7 @@ mod tests {
         let payload = RollbackPayload {
             service_name: service_name.to_string(),
             target_version: target_version.to_owned(),
+            precondition: fixture_exact_current_revision(),
         };
         let encoded = encode_rollback_signature_payload(&payload).expect("encode rollback payload");
         let signature = checked_test_signature(key_pair.private_key(), &encoded);
@@ -8920,6 +9157,11 @@ mod tests {
             "target_version".to_owned(),
             norito::json::Value::from(request.payload.target_version),
         );
+        payload.insert(
+            "precondition".to_owned(),
+            norito::json::to_value(&request.payload.precondition)
+                .expect("serialize valid request precondition"),
+        );
         let mut fields = norito::json::Map::new();
         fields.insert("payload".to_owned(), norito::json::Value::Object(payload));
         fields.insert(
@@ -8948,6 +9190,14 @@ mod tests {
             norito::json::from_str::<RollbackPayload>(payload)
                 .expect_err("missing or null target_version must be rejected");
         }
+        let error = norito::json::from_str::<RollbackPayload>(
+            r#"{"service_name":"web_portal","target_version":"1.0.0"}"#,
+        )
+        .expect_err("a rollback without its signed precondition must be rejected");
+        assert!(
+            error.to_string().contains("precondition"),
+            "unexpected missing-precondition rejection: {error}"
+        );
     }
     #[test]
     fn rollback_payload_rejects_retired_history_fields() {
@@ -9902,12 +10152,18 @@ mod tests {
             audit_event_count: 1,
             active_inrou_hosts: Vec::new(),
             services: vec![service],
+            service_errors: Vec::new(),
             recent_audit_events: vec![audit],
         };
         assert_required_collection!(
             snapshot,
             ControlPlaneSnapshot,
-            ["active_inrou_hosts", "services", "recent_audit_events"],
+            [
+                "active_inrou_hosts",
+                "services",
+                "service_errors",
+                "recent_audit_events",
+            ],
             "control-plane snapshot"
         );
 
@@ -9950,6 +10206,10 @@ mod tests {
             "rollout_handle".to_owned(),
             norito::json::Value::from("web_portal:rollout:2"),
         );
+        fields.insert(
+            "expected_updated_sequence".to_owned(),
+            norito::json::Value::from(2_u64),
+        );
         fields.insert("healthy".to_owned(), norito::json::Value::from(true));
         fields.insert(
             "promote_to_percent".to_owned(),
@@ -9962,6 +10222,17 @@ mod tests {
         let canonical = norito::json::Value::Object(fields);
         norito::json::from_value::<RolloutAdvancePayload>(canonical.clone())
             .expect("canonical rollout advance payload must decode");
+
+        let mut unsequenced = canonical.clone();
+        assert!(
+            unsequenced
+                .as_object_mut()
+                .expect("rollout advance payload JSON object")
+                .remove("expected_updated_sequence")
+                .is_some()
+        );
+        norito::json::from_value::<RolloutAdvancePayload>(unsequenced)
+            .expect_err("a rollout step that names no sequence must be rejected");
 
         let mut missing = canonical.clone();
         assert!(
@@ -10429,25 +10700,25 @@ mod tests {
             .soracloud_service_deployments_mut_for_testing()
             .insert(service_name.clone(), fixture_service_deployment(&bundle));
         let app = mk_app_state_for_tests_with_world(world);
-        let assets = resolve_public_local_read_route(&app, "portal.sora:443", "/app/assets")
+        let assets = resolve_public_local_read_route(&app, "portal.sora:443", "/api/assets")
             .expect("asset route");
         assert_eq!(assets.service_name, "web_portal");
         assert_eq!(assets.service_version, "2026.02.0");
         assert_eq!(assets.handler_name, "assets");
         assert_eq!(assets.handler_class, SoracloudLocalReadKind::Asset);
         assert_eq!(assets.handler_path, "/");
-        let query = resolve_public_local_read_route(&app, "portal.sora", "/app/query/stats")
+        let query = resolve_public_local_read_route(&app, "portal.sora", "/api/query/stats")
             .expect("query route");
         assert_eq!(query.handler_name, "query");
         assert_eq!(query.handler_class, SoracloudLocalReadKind::Query);
         assert_eq!(query.handler_path, "/stats");
         assert!(
-            resolve_public_local_read_route(&app, "portal.sora", "/app/ciphertext/update")
+            resolve_public_local_read_route(&app, "portal.sora", "/api/ciphertext/update")
                 .is_none(),
             "replicated write handlers must not resolve through the local read fast path"
         );
         assert!(
-            resolve_public_local_read_route(&app, "wrong.sora", "/app/assets").is_none(),
+            resolve_public_local_read_route(&app, "wrong.sora", "/api/assets").is_none(),
             "host matching must stay authoritative"
         );
     }
@@ -10517,7 +10788,7 @@ mod tests {
             .insert(service_name.clone(), invalid_deployment);
 
         let app = mk_app_state_for_tests_with_world(world);
-        let route_match = resolve_public_route(&app, "portal.sora", "GET", "/app/v1/health")
+        let route_match = resolve_public_route(&app, "portal.sora", "GET", "/api/v1/health")
             .expect("http service route");
         match route_match {
             PublicRouteMatch::HostedHttp(route_match) => {
@@ -10528,13 +10799,13 @@ mod tests {
             other => panic!("expected hosted-http route, got {other:?}"),
         }
         assert!(
-            resolve_public_route(&app, "wrong.sora", "GET", "/app/v1/health").is_none(),
+            resolve_public_route(&app, "wrong.sora", "GET", "/api/v1/health").is_none(),
             "host matching must stay authoritative for hosted http services"
         );
         let invalid_volume_app = mk_app_state_for_tests_with_world(invalid_volume_world);
-        assert!(
-            resolve_public_route(&invalid_volume_app, "portal.sora", "GET", "/app/v1/health")
-                .is_none(),
+        assert_eq!(
+            resolve_public_route(&invalid_volume_app, "portal.sora", "GET", "/api/v1/health"),
+            Some(PublicRouteMatch::Inactive("web_portal".to_owned())),
             "public routing must fail closed when authoritative storage rows do not exactly match the admitted bundle"
         );
     }
@@ -10735,8 +11006,9 @@ mod tests {
             );
 
         let app = mk_app_state_for_tests_with_world(world);
-        assert!(
-            resolve_public_route(&app, "portal.sora", "GET", "/app/v1/health").is_none(),
+        assert_eq!(
+            resolve_public_route(&app, "portal.sora", "GET", "/api/v1/health"),
+            Some(PublicRouteMatch::Inactive("web_portal".to_owned())),
             "an expired hosted lease must fail closed before proxy routing"
         );
     }
@@ -10751,7 +11023,7 @@ mod tests {
             .soracloud_service_deployments_mut_for_testing()
             .insert(service_name, fixture_service_deployment(&bundle));
         let app = mk_app_state_for_tests_with_world(world);
-        let route_match = resolve_public_route(&app, "portal.sora", "POST", "/app/update/search")
+        let route_match = resolve_public_route(&app, "portal.sora", "POST", "/api/update/search")
             .expect("ordered mailbox route");
         match route_match {
             PublicRouteMatch::OrderedMailbox(route_match) => {
@@ -10764,7 +11036,7 @@ mod tests {
             other => panic!("expected ordered-mailbox route, got {other:?}"),
         }
         let ciphertext_route =
-            resolve_public_route(&app, "portal.sora", "POST", "/app/ciphertext/update/vault")
+            resolve_public_route(&app, "portal.sora", "POST", "/api/ciphertext/update/vault")
                 .expect("ciphertext ordered mailbox route");
         match ciphertext_route {
             PublicRouteMatch::OrderedMailbox(route_match) => {
@@ -10811,7 +11083,7 @@ mod tests {
             .insert(service_name, fixture_service_deployment(&bundle));
         let app = mk_app_state_for_tests_with_world(world);
         let get_route =
-            resolve_public_route(&app, "portal.sora", "GET", "/app/v1/user/preferences")
+            resolve_public_route(&app, "portal.sora", "GET", "/api/v1/user/preferences")
                 .expect("query route");
         match get_route {
             PublicRouteMatch::LocalRead(route_match) => {
@@ -10821,7 +11093,7 @@ mod tests {
             other => panic!("expected query route, got {other:?}"),
         }
         let put_route =
-            resolve_public_route(&app, "portal.sora", "PUT", "/app/v1/user/preferences")
+            resolve_public_route(&app, "portal.sora", "PUT", "/api/v1/user/preferences")
                 .expect("replicated update route");
         match put_route {
             PublicRouteMatch::OrderedMailbox(route_match) => {
@@ -12929,12 +13201,14 @@ mod tests {
         let payload = RollbackPayload {
             service_name: "web_portal".to_owned(),
             target_version: "1.0.0".to_owned(),
+            precondition: fixture_exact_current_revision(),
         };
         let encoded =
             encode_rollback_signature_payload(&payload).expect("encode signature payload");
         let expected = norito::to_bytes(&(
             payload.service_name.as_str(),
             payload.target_version.as_str(),
+            payload.precondition.clone(),
         ))
         .expect("encode canonical tuple");
         assert_eq!(encoded, expected);
@@ -12945,6 +13219,7 @@ mod tests {
         let payload = RolloutAdvancePayload {
             service_name: "web_portal".to_owned(),
             rollout_handle: "web_portal:rollout:2".to_owned(),
+            expected_updated_sequence: 2,
             healthy: true,
             promote_to_percent: Some(100),
             governance_tx_hash,
@@ -12953,6 +13228,7 @@ mod tests {
         let expected = norito::to_bytes(&(
             payload.service_name.as_str(),
             payload.rollout_handle.as_str(),
+            payload.expected_updated_sequence,
             payload.healthy,
             payload.promote_to_percent,
             governance_tx_hash,
@@ -13488,7 +13764,16 @@ mod tests {
             parse_model_weight_version(noncanonical)
                 .expect_err("noncanonical model weight version must be rejected");
         }
-        for noncanonical in [" config", "config ", "/config", "a/../config"] {
+        for noncanonical in [
+            " config",
+            "config ",
+            "/config",
+            "config/",
+            "a//config",
+            "a/./config",
+            "a/../config",
+            "a/b/c/d/config",
+        ] {
             parse_service_material_name("config_name", noncanonical)
                 .expect_err("noncanonical material name must be rejected");
         }

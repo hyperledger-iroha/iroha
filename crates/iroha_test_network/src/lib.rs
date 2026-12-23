@@ -22,6 +22,7 @@ pub use disposable_rotation_ceremony::{
     run_disposable_genesis_dkg_from_configs, run_disposable_rotation_dkg,
 };
 mod development_process;
+mod durable_network;
 pub mod fslock_ports;
 pub mod genesis_support;
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub use config::chain_id;
 pub use config::genesis_participant_committee_key_instructions;
 use core::{fmt, future::Future, time::Duration};
 pub use dedicated_read::read_on_dedicated_thread;
+pub use durable_network::DurableNetworkDirectory;
 use fslock_ports::AllocatedPort;
 use futures::{prelude::*, stream::FuturesUnordered};
 use iroha::data_model::sumeragi::SumeragiStatus;
@@ -2775,7 +2777,8 @@ impl Drop for Network {
         if let Some(relays) = &self.observer_slow_reader_relays {
             relays.abort();
         }
-        let keep_tempdir = std::env::var_os(KEEP_TEMPDIR_ENV).is_some();
+        let keep_tempdir = std::env::var_os(KEEP_TEMPDIR_ENV).is_some()
+            || durable_network::is_durable(&self.env.dir);
         if self
             .peers
             .iter()
@@ -5358,10 +5361,12 @@ pub struct NetworkBuilder {
     auto_populate_trusted_peer_pops: bool,
     genesis_committee_keys_for_global_peers: bool,
     npos_genesis_bootstrap_stake: Option<Quantity>,
+    npos_genesis_validator_metadata: Metadata,
     private_settlement_route_control: bool,
     parliament_test_signers: Option<ParliamentTestSignerSelection>,
     topology_genesis_isi: Vec<Arc<TopologyGenesisIsi>>,
     genesis_post_bootstrap_isi: Vec<Vec<InstructionBox>>,
+    durable_directory: Option<DurableNetworkDirectory>,
 }
 /// Post-topology genesis instructions derived from the signed voting topology (peer ids and
 /// proofs of possession, in topology order).
@@ -5789,6 +5794,7 @@ fn typed_sora_profile_requirements(merged: &Table) -> Result<bool> {
     let services = sorafs.storage.enabled
         || sorafs.discovery.discovery_enabled
         || sorafs.repair.enabled
+        || sorafs.repair.recovery.is_some()
         || sorafs.gc.enabled;
     let _account_address_scope = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
         chain_discriminant.unwrap(),
@@ -5816,7 +5822,10 @@ fn config_requires_sora_profile(config_layers: &[Table]) -> bool {
         || read_bool(&merged, &["sorafs", "discovery", "discovery_enabled"]).unwrap_or(false);
     let raw_sorafs_repair = read_bool(&merged, &["torii", "sorafs", "repair", "enabled"])
         .unwrap_or(false)
-        || read_bool(&merged, &["sorafs", "repair", "enabled"]).unwrap_or(false);
+        || read_bool(&merged, &["sorafs", "repair", "enabled"]).unwrap_or(false)
+        // The issuer of replacement orders has no switch. Its presence starts it.
+        || get_nested_value(&merged, &["torii", "sorafs", "repair", "recovery"]).is_some()
+        || get_nested_value(&merged, &["sorafs", "repair", "recovery"]).is_some();
     let raw_sorafs_gc = read_bool(&merged, &["torii", "sorafs", "gc", "enabled"]).unwrap_or(false)
         || read_bool(&merged, &["sorafs", "gc", "enabled"]).unwrap_or(false);
     match typed_sora_profile_requirements(&merged) {
@@ -6291,10 +6300,12 @@ impl NetworkBuilder {
             npos_genesis_bootstrap_stake: Some(
                 SumeragiNposParameters::default().min_self_bond().clone(),
             ),
+            npos_genesis_validator_metadata: Metadata::default(),
             private_settlement_route_control: false,
             parliament_test_signers: None,
             topology_genesis_isi: Vec::new(),
             genesis_post_bootstrap_isi: Vec::new(),
+            durable_directory: None,
         };
         let mut default_layer = Table::new();
         let mut writer = TomlWriter::new(&mut default_layer);
@@ -6752,6 +6763,14 @@ impl NetworkBuilder {
         self.npos_genesis_bootstrap_stake = Some(stake_amount);
         self
     }
+    /// Sign the same registration metadata into every bootstrapped NPoS validator.
+    ///
+    /// Delegation terms belong here: they are immutable for the tenure, so a genesis validator
+    /// registered without them never accepts nominations.
+    pub fn with_npos_genesis_validator_metadata(mut self, metadata: Metadata) -> Self {
+        self.npos_genesis_validator_metadata = metadata;
+        self
+    }
     /// Disable the NPoS bootstrap transaction injected into genesis.
     ///
     /// Use this when the caller already provides equivalent validator bootstrap instructions.
@@ -7043,6 +7062,8 @@ impl NetworkBuilder {
                 .build_retained_with_permit(retained, permit)
                 .expect("retained signed genesis network must validate without normalization");
         }
+        self.validate_durable_foundation();
+        let foundation = self.durable_directory.clone().zip(self.seed.clone());
         let (mut network, client_api_token, chain_discriminant) =
             self.assemble_generated_network(permit);
         let _profile =
@@ -7056,6 +7077,11 @@ impl NetworkBuilder {
             client_api_token,
             chain_discriminant,
         );
+        if let Some((directory, seed)) = foundation {
+            network
+                .retain_foundation(&directory, &seed)
+                .expect("durable network foundation must retain its exact originals");
+        }
         network
     }
     #[inline(never)]
@@ -7089,10 +7115,12 @@ impl NetworkBuilder {
             auto_populate_trusted_peer_pops,
             genesis_committee_keys_for_global_peers,
             npos_genesis_bootstrap_stake,
+            npos_genesis_validator_metadata,
             private_settlement_route_control,
             parliament_test_signers,
             topology_genesis_isi,
             genesis_post_bootstrap_isi,
+            durable_directory,
         } = self;
         let chain_discriminant = materialize_profile_account_defaults(&mut config_layers)
             .unwrap_or_else(|error| panic!("invalid test-network profile defaults: {error:#}"));
@@ -7144,7 +7172,9 @@ impl NetworkBuilder {
         // A builder is a reusable network recipe. Allocate the environment only
         // when the recipe is built so retrying a cloned recipe cannot inherit a
         // previous attempt's peer directories, Kura state, logs, or ports.
-        let env = Environment::new();
+        let env = durable_directory
+            .as_ref()
+            .map_or_else(Environment::new, DurableNetworkDirectory::environment);
         let parliament_beacon_signer_modes = parliament_test_signers
             .as_ref()
             .map(|selection| selection.resolve(n_peers));
@@ -7162,6 +7192,7 @@ impl NetworkBuilder {
                 let seed = seed.as_ref().map(|x| format!("{x}-peer-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .with_durable_seat(durable_directory.as_ref().map(|_| i))
                     .select_native_pq(native_pq)
                     .with_parliament_beacon_signer_mode(
                         parliament_beacon_signer_modes
@@ -7571,7 +7602,7 @@ impl NetworkBuilder {
                         peer_id: peer.id(),
                         stake_account: validator_id.clone(),
                         initial_stake: stake_amount.clone(),
-                        metadata: Metadata::default(),
+                        metadata: npos_genesis_validator_metadata.clone(),
                         monetary_plan:
                             iroha_data_model::nexus::PublicLaneMonetaryPlanV1::genesis_registration(
                                 AssetId::new(stake_asset_id.clone(), validator_id.clone()),
@@ -10081,6 +10112,13 @@ impl NetworkPeerBuilder {
         self.seed = seed.map(Into::into);
         self
     }
+    /// Use the fixed directory name of one retained seat instead of a random one.
+    fn with_durable_seat(mut self, seat: Option<usize>) -> Self {
+        if let Some(index) = seat {
+            self.mnemonic = durable_network::seat_name(index);
+        }
+        self
+    }
     fn select_native_pq(self, enabled: bool) -> Self {
         if !enabled {
             return self;
@@ -10160,6 +10198,13 @@ impl NetworkPeerBuilder {
         let port_api = AllocatedPort::new();
         let dir = env.dir.join(&mnemonic);
         std::fs::create_dir_all(&dir).unwrap();
+        // A retained seat continues its run sequence, so a later process restarts the
+        // original store instead of bootstrapping it from empty storage.
+        let previous_runs = if durable_network::is_durable(&env.dir) {
+            durable_network::last_run(&dir)
+        } else {
+            0
+        };
         let private_settlement_route_control =
             matches!(program, Program::IrohadPrivateSettlementRoutes)
                 .then(|| {
@@ -10193,7 +10238,7 @@ impl NetworkPeerBuilder {
             bls_pop,
             dir,
             run: Default::default(),
-            runs_count: Default::default(),
+            runs_count: Arc::new(AtomicUsize::new(previous_runs)),
             is_running: Default::default(),
             events,
             block_height,
@@ -15236,6 +15281,49 @@ mod tests {
             genesis_account_registration_count(&network, &peer_zero_account),
             1,
             "the SoraCloud fallback must not register the caller-owned validator account again",
+        );
+    }
+    #[test]
+    fn npos_bootstrap_signs_the_validators_own_delegation_terms() {
+        use iroha_data_model::nexus::DelegationTerms;
+        init_instruction_registry();
+        let mut metadata = Metadata::default();
+        metadata.insert(DelegationTerms::LIMIT.parse().unwrap(), 5_000_000_000_u64);
+        metadata.insert(DelegationTerms::COMMISSION.parse().unwrap(), 1_000_u32);
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_auto_populated_trusted_peers()
+                .with_npos_genesis_bootstrap(
+                    SumeragiNposParameters::default().min_self_bond().clone(),
+                )
+                .with_npos_genesis_validator_metadata(metadata),
+        );
+        let genesis = network.genesis();
+        let terms = genesis
+            .0
+            .external_transactions()
+            .filter_map(|transaction| match transaction.instructions() {
+                Executable::Instructions(instructions) => Some(instructions),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|instruction| {
+                instruction
+                    .as_any()
+                    .downcast_ref::<RegisterPublicLaneValidator>()
+            })
+            .map(|registration| DelegationTerms::read(&registration.metadata).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            terms,
+            vec![
+                Some(DelegationTerms {
+                    limit_xor_minor: 5_000_000_000,
+                    commission_bps: 1_000,
+                });
+                4
+            ]
         );
     }
     #[test]

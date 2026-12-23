@@ -13,9 +13,16 @@ pub mod artifact;
 
 pub mod archive;
 
+mod cells;
+mod checkpoint;
+mod error;
 mod identity;
 mod proving;
 mod support;
+
+pub use cells::StageConfig;
+pub use checkpoint::{CheckpointKind, CheckpointLayout, terminal::TerminalLayout};
+pub use error::Error;
 
 pub mod bootstrap;
 pub mod consuming;

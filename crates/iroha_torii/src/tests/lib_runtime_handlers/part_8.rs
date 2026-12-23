@@ -1844,10 +1844,12 @@ async fn torii_proxy_network_message_dispatch_resolves_pending_response() {
     let message =
         iroha_p2p::peer::message::PeerMessage::new(responder_peer, payload, payload_bytes);
     let (requests, _request_rx) = tokio::sync::mpsc::channel(1);
+    let (hosted, _hosted_rx) = tokio::sync::mpsc::channel(1);
+    let queues = super::proxy_network_workers::WorkQueues { requests, hosted };
     super::proxy_network_workers::dispatch(
         &app,
         &iroha_core::IrohaNetwork::closed_for_tests(),
-        &requests,
+        &queues,
         message,
     )
     .await;

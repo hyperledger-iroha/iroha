@@ -98,14 +98,16 @@ mod tests {
         let table: toml::Table = include_str!("../tests/fixtures/base.toml").parse().unwrap();
         let selection = SoraProfileSelection::from_table(&table);
         let mut config = actual::Root::from_toml_source(TomlSource::inline(table)).unwrap();
-        config.common.chain_discriminant = crate::base::WithOrigin::inline(TAIRA_CHAIN_DISCRIMINANT);
+        config.common.chain_discriminant =
+            crate::base::WithOrigin::inline(TAIRA_CHAIN_DISCRIMINANT);
         selection.apply(&mut config);
         assert_eq!(config.nts.enforcement_mode, Warn);
         config.common.chain = TAIRA_CHAIN_ID.into();
         config.common.chain_discriminant = crate::base::WithOrigin::inline(753);
         selection.apply(&mut config);
         assert_eq!(config.nts.enforcement_mode, Warn);
-        config.common.chain_discriminant = crate::base::WithOrigin::inline(TAIRA_CHAIN_DISCRIMINANT);
+        config.common.chain_discriminant =
+            crate::base::WithOrigin::inline(TAIRA_CHAIN_DISCRIMINANT);
 
         let inherited = "[nts]\nenforcement_mode = 'warn'".parse().unwrap();
         let reader = ConfigReader::new()

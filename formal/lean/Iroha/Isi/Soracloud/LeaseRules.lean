@@ -83,8 +83,7 @@ theorem Lease.aggregate_bound (l : Lease) (budget share : Nat) (totals : List Na
 
 /-- `status_at`. -/
 def Lease.statusAt (l : Lease) (height storage : Nat) : Option LeaseStatus :=
-  if l.status = .suspended then some .suspended
-  else if l.expires ≤ height then some .expired
+  if l.expires ≤ height then some .expired
   else match l.fixedCost storage with
     | none => none
     | some fixed =>
@@ -119,7 +118,7 @@ def Lease.valid (l : Lease) : Bool :=
 /-- `SoraServiceRolloutStateV1::validate` (numeric part). -/
 def Rollout.valid (r : Rollout) : Bool :=
   r.baseline != r.candidate && decide (r.canary ≤ 100) && decide (r.traffic ≤ 100) &&
-  decide (0 < r.maxFailures) && decide (r.created ≤ r.updated) &&
+  decide (0 < r.window) && decide (0 < r.maxFailures) && decide (r.created ≤ r.updated) &&
   match r.stage with
   | .canary => decide (0 < r.canary ∧ r.canary < 100 ∧ r.canary ≤ r.traffic ∧ r.traffic < 100 ∧
       r.failures < r.maxFailures)
@@ -227,27 +226,18 @@ def buildLease (b : Bundle) (old : Option Deployment) (height : Nat) (extend : B
     let target ← if extend then addMax maxU64 l.started e.duration else some l.expires
     let expires := max l.expires target
     let next := { l with
-      status := if l.status = .suspended then .suspended
-        else if expires ≤ height then .expired else .active
+      status := if expires ≤ height then .expired else .active
       quota := e.quota, replicas := b.replicas, deposit := max l.deposit e.deposit
       prepaid := prepaid, expires := expires }
     checkedExtension old l next height
 
-/-- One entry of `build_http_service_lease_volume_states`. -/
-def buildVolume (l : Lease) (old : Option Deployment) (v : Volume) : Option VolumeState :=
-  match old.bind (fun d => d.volumes.find? (fun s => s.spec.name == v.name)) with
-  | none => some ⟨v, l.started, l.expires, 1⟩
-  | some s =>
-    if s.spec = v then some ⟨v, l.started, l.expires, s.generation⟩
-    else (addMax maxU64 s.generation 1).map (fun g => ⟨v, l.started, l.expires, g⟩)
-
-/-- `build_http_service_lease_volume_states`. -/
-def buildVolumes (b : Bundle) (lease : Option Lease) (old : Option Deployment) :
-    Option (List VolumeState) :=
-  if b.plane ≠ .http then some [] else
+/-- `build_http_service_lease_volume_states`. Every revision of a service declares the same volumes,
+so one lease has one generation of each disk. -/
+def buildVolumes (b : Bundle) (lease : Option Lease) : List VolumeState :=
+  if b.plane ≠ .http then [] else
   match lease with
-  | none => some []
-  | some l => b.volumes.mapM (buildVolume l old)
+  | none => []
+  | some l => b.volumes.map fun v => ⟨v, l.started, l.expires, 1⟩
 
 /-- An existing lease never restarts: its incarnation, epoch, settled usage and checkpoints survive
 every rebuild, and its prepaid balance and expiry never shrink. -/

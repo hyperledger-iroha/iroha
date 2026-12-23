@@ -1,7 +1,7 @@
 //! Durable continuity for an owner-private client profile.
 use super::*;
 use iroha_fs::{CustodyEntryKind, FileIdentity, PrivateDirectory, PublishMode};
-use std::{fs::File, io, path::Path};
+use std::{fs::File, io, path::Path, sync::Arc};
 
 const LOCK: &str = "directory.lock";
 const STATE: &str = "directory.nrt";
@@ -15,7 +15,7 @@ struct StoredCheckpoint {
     checkpoint: Checkpoint,
 }
 
-struct Profile {
+pub(super) struct Profile {
     root: PrivateDirectory,
     lock: File,
     owner: [u8; 32],
@@ -51,11 +51,17 @@ impl Profile {
         Ok(profile)
     }
 
-    fn reopen(root: PrivateDirectory) -> Result<(Self, Checkpoint), DirectoryError> {
+    pub(super) fn reopen(root: PrivateDirectory) -> Result<(Self, Checkpoint), DirectoryError> {
         // An enrolling writer may have created the lock but not yet acquired it.
         // Never contend for an incomplete profile. Trust only the post-lock read.
-        if root.custody_entry_kind(STATE)? != CustodyEntryKind::File {
-            return Err(DirectoryError::Continuity);
+        match root.custody_entry_kind(STATE) {
+            Ok(CustodyEntryKind::File) => {}
+            Ok(_) => return Err(DirectoryError::Continuity),
+            // A lost checkpoint looks the same. Only the operator can tell them apart.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(DirectoryError::NotEnrolled);
+            }
+            Err(error) => return Err(error.into()),
         }
         let lock = root.open_existing_lock(LOCK)?;
         let profile = Self::acquire(root, lock)?;
@@ -126,7 +132,7 @@ impl Profile {
 /// actual snapshot. Independent tip freshness and trusted local custody remain required.
 pub struct DirectoryStore {
     profile: Profile,
-    current: DirectoryChain,
+    current: Arc<DirectoryChain>,
 }
 
 impl DirectoryStore {
@@ -144,7 +150,10 @@ impl DirectoryStore {
         let current = DirectoryChain::from_finalized(proof, head, bytes, now)?;
         let profile =
             Profile::enroll(PrivateDirectory::open_or_create(path)?, &current.checkpoint)?;
-        Ok(Self { profile, current })
+        Ok(Self {
+            profile,
+            current: Arc::new(current),
+        })
     }
 
     /// Reopen at the same publication or its immediate successor. The old snapshot
@@ -179,6 +188,18 @@ impl DirectoryStore {
         now: i64,
     ) -> Result<Self, DirectoryError> {
         let (profile, prior) = Profile::reopen(PrivateDirectory::open(path)?)?;
+        Self::follow(profile, prior, history, proof, head, bytes, now)
+    }
+
+    pub(super) fn follow<'a>(
+        profile: Profile,
+        prior: Checkpoint,
+        history: impl IntoIterator<Item = (DirectoryProof<'a>, DirectoryHead, &'a [u8])>,
+        proof: DirectoryProof<'_>,
+        head: DirectoryHead,
+        bytes: &[u8],
+        now: i64,
+    ) -> Result<Self, DirectoryError> {
         let previous = head.previous;
         let current = DirectoryChain::from_finalized(proof, head, bytes, now)?;
         let mut cursor = prior.clone();
@@ -198,7 +219,10 @@ impl DirectoryStore {
         }
         cursor.verify_next(&current.checkpoint, previous, true)?;
         profile.persist(Some(&prior), &current.checkpoint)?;
-        Ok(Self { profile, current })
+        Ok(Self {
+            profile,
+            current: Arc::new(current),
+        })
     }
 
     /// Install a fresh proof of the same head or the next finalized publication.
@@ -220,12 +244,17 @@ impl DirectoryStore {
             .verify_next(&next.checkpoint, previous, true)?;
         self.profile
             .persist(Some(&self.current.checkpoint), &next.checkpoint)?;
-        self.current = next;
+        self.current = Arc::new(next);
         Ok(self)
     }
 
-    /// Borrow the authenticated publication while retaining exclusive ownership.
-    pub fn chain(&self) -> &DirectoryChain {
+    pub(super) fn into_parts(self) -> (Profile, Checkpoint) {
+        (self.profile, self.current.checkpoint.clone())
+    }
+
+    /// The authenticated publication. Reads in progress may keep a clone while
+    /// this handle retains exclusive ownership of the checkpoint.
+    pub fn chain(&self) -> &Arc<DirectoryChain> {
         &self.current
     }
 }

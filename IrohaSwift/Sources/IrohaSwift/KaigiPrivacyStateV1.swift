@@ -49,7 +49,7 @@ public struct KaigiPrivacyStateV1: Equatable, Sendable {
   }
 }
 
-private struct KaigiJSONKeyV1: CodingKey {
+struct KaigiJSONKeyV1: CodingKey {
   let stringValue: String
   var intValue: Int? { nil }
   init(_ string: String) { stringValue = string }
@@ -57,7 +57,7 @@ private struct KaigiJSONKeyV1: CodingKey {
   init?(intValue: Int) { return nil }
 }
 
-private func kaigiJSONFieldsV1(
+func kaigiJSONFieldsV1(
   _ decoder: Decoder, _ expected: Set<String>
 ) throws -> KeyedDecodingContainer<KaigiJSONKeyV1> {
   let container = try decoder.container(keyedBy: KaigiJSONKeyV1.self)

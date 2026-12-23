@@ -208,11 +208,6 @@ impl SignedPlan {
         directory: &Path,
         artifacts: &[&PreparedSorafsArtifact],
     ) -> Result<PathBuf> {
-        if !directory.is_absolute() {
-            return Err(eyre!(
-                "portable Inrou plan requires an absolute output directory"
-            ));
-        }
         let signed = Self {
             publisher: signed_manifest_provenance(publisher, &signing_bytes(PLAN_DOMAIN, &plan)?)?,
             plan,
@@ -222,18 +217,18 @@ impl SignedPlan {
             publisher.public_key(),
             SORACLOUD_ARTIFACT_MIN_REPLICAS_V1,
         )?;
-        create_taira_owner_only_directory(directory, "portable Inrou plan")?;
-        for (index, artifact) in artifacts.iter().enumerate() {
-            write_taira_stage_file(
-                &directory.join(format!("{index}.norito")),
-                &artifact.built.bytes,
-            )?;
-            write_taira_stage_file(&directory.join(format!("{index}.bin")), &artifact.payload)?;
-        }
-        // Only a complete package contains the publication marker.
-        let path = directory.join("plan.json");
-        write_inrou_preseed_qualification_file(&path, &signed)?;
-        Ok(path)
+        publish_private_directory(directory, "portable Inrou plan", |stage| {
+            for (index, artifact) in artifacts.iter().enumerate() {
+                write_taira_stage_file(
+                    &stage.join(format!("{index}.norito")),
+                    &artifact.built.bytes,
+                )?;
+                write_taira_stage_file(&stage.join(format!("{index}.bin")), &artifact.payload)?;
+            }
+            write_inrou_preseed_qualification_file(&stage.join("plan.json"), &signed)?;
+            Ok(())
+        })?;
+        Ok(directory.join("plan.json"))
     }
 }
 
@@ -279,6 +274,21 @@ impl PreseedPreparation {
             placements,
             capacity,
         })
+    }
+
+    /// Reject an unusable output path before the images are packaged and imported.
+    pub(super) fn check_output(&self, output: &Path) -> Result<()> {
+        match self {
+            Self::Local(_) => inrou_preseed_qualification_output_directory(output).map(drop),
+            Self::Rolling { .. } if !output.is_absolute() => Err(eyre!(
+                "portable Inrou plan requires an absolute output directory"
+            )),
+            Self::Rolling { .. } if fs::symlink_metadata(output).is_ok() => Err(eyre!(
+                "portable Inrou plan output `{}` already exists. Name a new directory",
+                output.display()
+            )),
+            Self::Rolling { .. } => Ok(()),
+        }
     }
 
     pub(super) fn placement_targets(&self) -> BTreeSet<SoraInrouPlacementTargetV1> {
@@ -329,6 +339,8 @@ impl PreseedPreparation {
             status: status.to_owned(),
             receipt_path: path.to_string_lossy().into_owned(),
             receipt,
+            guests: Vec::new(),
+            notes: Vec::new(),
         })
     }
 }
@@ -413,6 +425,16 @@ impl InrouPreseedHostArgs {
             return Err(eyre!(
                 "Inrou host signer, placement or capacity differs from signed plan"
             ));
+        }
+        inrou_preseed_qualification_output_directory(&self.receipt_out)?;
+        if fs::symlink_metadata(&self.receipt_out).is_ok() {
+            let (existing, _) = read_canonical::<SignedIngest>(&self.receipt_out)?;
+            if existing.ingest.release != release || existing.ingest.target != target {
+                return Err(eyre!(
+                    "--receipt-out `{}` holds the receipt of another release or host",
+                    self.receipt_out.display()
+                ));
+            }
         }
         enum Transport {
             Offline(ValidatedInrouOperatorPreseed),
@@ -579,7 +601,7 @@ impl PublicationQualification {
                     .ne(artifacts.iter().map(|item| Artifact::describe(item)))
                 {
                     return Err(eyre!(
-                        "rolling Inrou plan differs from exact prepared artifacts"
+                        "rolling Inrou plan differs from exact prepared artifacts. {PRESEED_MISMATCH_HELP}"
                     ));
                 }
                 Ok(())

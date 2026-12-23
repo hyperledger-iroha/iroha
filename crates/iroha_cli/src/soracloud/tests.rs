@@ -17,8 +17,12 @@ include!("tests/part_06.rs");
 
 #[path = "tests/availability.rs"]
 mod availability_tests;
+#[path = "tests/publisher.rs"]
+mod publisher_tests;
 #[path = "tests/readiness.rs"]
 mod readiness_tests;
+#[path = "tests/revision.rs"]
+mod revision_tests;
 #[cfg(unix)]
 #[path = "tests/rolling_preseed.rs"]
 mod rolling_preseed_tests;
@@ -98,14 +102,14 @@ fn config_set_token_file_is_exclusive_and_command_local() {
 fn config_set_token_accepts_exactly_visible_ascii_and_one_optional_lf() {
     for byte in 0_u8..=255 {
         let wire = [b'!', byte, b'~'];
-        let actual = config_api_token(&wire);
+        let actual = parse_api_token(&wire);
         if (0x21..=0x7e).contains(&byte) {
             assert_eq!(actual.unwrap().as_bytes(), wire);
         } else {
             assert!(actual.is_err());
         }
     }
-    assert_eq!(config_api_token(b"abc+/-=\n").unwrap(), "abc+/-=");
+    assert_eq!(parse_api_token(b"abc+/-=\n").unwrap(), "abc+/-=");
     for bytes in [
         b"".as_slice(),
         b"\n",
@@ -117,7 +121,7 @@ fn config_set_token_accepts_exactly_visible_ascii_and_one_optional_lf() {
         "aé".as_bytes(),
     ] {
         assert_eq!(
-            config_api_token(bytes).unwrap_err().to_string(),
+            parse_api_token(bytes).unwrap_err().to_string(),
             "invalid --api-token-file contents"
         );
     }
@@ -159,7 +163,7 @@ fn config_set_token_file_bounds_and_failures_precede_submission() {
         format!("{error:#}"),
         "Soracloud service config-set submission failed"
     );
-    let mut bytes = vec![b'x'; MAX_CONFIG_API_TOKEN_FILE_BYTES];
+    let mut bytes = vec![b'x'; MAX_API_TOKEN_FILE_BYTES];
     dir.write_atomic("synthetic-token", &bytes, PublishMode::Replace)
         .unwrap();
     with_config_api_token(None, Some(&path), |token| {
@@ -175,6 +179,36 @@ fn config_set_token_file_bounds_and_failures_precede_submission() {
         .unwrap();
     let error = with_config_api_token(None, Some(&path), post).unwrap_err();
     assert_eq!(format!("{error:#}"), "invalid --api-token-file contents");
+}
+
+#[test]
+fn api_token_file_is_removed_from_errors_that_echo_it() {
+    use iroha_fs::{PrivateDirectory, PublishMode};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = PrivateDirectory::open_or_create(root.path().join("private")).unwrap();
+    let path = dir.path().join("synthetic-token");
+    let token = r#"quo"te\slash+X/9="#;
+    dir.write_atomic("synthetic-token", token.as_bytes(), PublishMode::CreateNew)
+        .unwrap();
+    let failure = |body: String| {
+        with_api_token::<()>(None, Some(&path), |_| {
+            Err(eyre!("inner {body}").wrap_err("Torii refused the request"))
+        })
+        .unwrap_err()
+    };
+    let json_echo = json::to_json(&Value::from(token)).unwrap();
+    assert!(json_echo.contains(r"\\"));
+    for echo in [token.to_owned(), json_echo] {
+        let rendered = format!("{:?}", failure(echo));
+        assert!(rendered.contains("Torii refused the request"));
+        assert!(rendered.contains("[redacted x-api-token]"));
+        assert!(!rendered.contains("slash+X/9="), "{rendered}");
+    }
+    // An unrelated error keeps its structured chain.
+    let unrelated = failure("route unavailable".to_owned());
+    assert_eq!(unrelated.to_string(), "Torii refused the request");
+    assert_eq!(unrelated.chain().count(), 2);
 }
 
 #[cfg(unix)]
@@ -335,12 +369,9 @@ fn inrou_lease_projection_checks_current_terms_and_replenishment() {
     lease.status = SoraServiceLeaseStatusV1::Exhausted;
     lease.prepaid_runtime_balance = "0.000000001".parse().unwrap();
     lease_projection::check_upgrade(&depleted, &bundle).expect("cumulative terms restore quota");
-    depleted
-        .service_lease
-        .as_mut()
-        .unwrap()
-        .authoritative_state
-        .status = SoraServiceLeaseStatusV1::Suspended;
+    let lease = &mut depleted.service_lease.as_mut().unwrap().authoritative_state;
+    lease.settled_egress_bytes = 1 << 80;
+    lease.accounted_egress_bytes = 1 << 80;
     let error = lease_projection::check_upgrade(&depleted, &bundle).unwrap_err();
     assert!(error.to_string().contains("active lease"), "{error}");
 }

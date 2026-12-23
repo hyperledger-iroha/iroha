@@ -6,8 +6,8 @@
 //! left pending for `SettleSccpV1::Refund`, and no single refusal aborts the range. A void
 //! releases escrow value inline for at most [`inline_refund_budget`] single-key senders
 //! ([`releases_inline`]), so a full frozen range stays within one transaction's FASTPQ source
-//! capacity. A frozen void also drains the revision to `InboundOnly`. No refund depends on
-//! Taira observing an absence.
+//! capacity. A frozen void also drains a `Bidirectional` revision to `InboundOnly`. No refund
+//! depends on Taira observing an absence.
 
 use super::{Error, light_clients, registry, settle, store};
 use crate::state::StateTransaction;

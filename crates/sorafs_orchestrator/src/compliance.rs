@@ -62,6 +62,20 @@ impl CompliancePolicy {
     pub fn set_blinded_cid_opt_outs(&mut self, entries: BTreeSet<[u8; Hash::LENGTH]>) {
         self.blinded_cid_opt_outs = entries;
     }
+    /// Extend an opt-out of an object's manifest to its payload digest, which is
+    /// all that later admission checks receive.
+    pub(crate) fn extend_manifest_opt_out(
+        &mut self,
+        manifest_id_hex: &str,
+        payload: &[u8; Hash::LENGTH],
+    ) {
+        let mut manifest = [0; Hash::LENGTH];
+        if hex::decode_to_slice(manifest_id_hex.trim(), &mut manifest).is_ok()
+            && self.blinded_cid_opt_outs.contains(&manifest)
+        {
+            self.blinded_cid_opt_outs.insert(*payload);
+        }
+    }
     /// Populate audit contact URIs associated with the policy.
     pub fn set_audit_contacts(&mut self, contacts: Vec<String>) {
         self.audit_contacts = contacts;

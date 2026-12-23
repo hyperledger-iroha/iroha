@@ -361,19 +361,48 @@ fn native_modes_claim_words_and_terminal_frames_preserve_exact_fields() {
     assert_eq!(columns.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 16]);
     assert_eq!(columns[0], [Fq::from(43)]);
     assert_eq!(columns[2], vec![Fq::ONE; 16]);
-    let internal = internal_public(&PinnedParams::derive(16).unwrap(), Fp::from(47), &v).unwrap();
+    let internal = internal_public(Fp::from(47), &v).unwrap();
     assert_eq!(internal.len(), 69);
     assert_eq!(internal[..2], [Fp::from(47), Fp::from(16)]);
     assert_eq!(internal[2..22], vesta_words(&v));
+    let trivial =
+        AccumulatorT::trivial(&PinnedParams::derive(16).unwrap(), MemoryBudget::DEFAULT).unwrap();
+    assert_eq!(internal[22..42], vesta_words(&trivial.as_input()));
     assert_eq!(internal[22..42], internal[42..62]);
     assert_eq!(internal[62..65], [Fp::ZERO, Fp::ONE, Fp::ZERO]);
     assert_eq!(internal[65..], internal[22..26]);
 }
 
 #[test]
+fn original_bounds_reject_missing_oversized_and_over_domain_tables() {
+    let config = ReadConfig {
+        maximum_bytes: 16,
+        maximum_rows: 1 << 16,
+        coset_cache: iroha_plonk::keys::CosetCachePolicy::OnDemand,
+        msm_budget: MemoryBudget::DEFAULT,
+    };
+    for byte in [0, 1] {
+        assert_eq!(original_bounds(&[byte; 16], 1 << 16, config), Ok(()));
+        for (bytes, rows) in [
+            (0, 1 << 16),
+            (17, 1 << 16),
+            (1, (1 << 16) + 1),
+            (16, (1 << 16) + 1),
+        ] {
+            assert_eq!(
+                original_bounds(&vec![byte; bytes], rows, config),
+                Err(Error::Artifact),
+                "{bytes} bytes, {rows} rows"
+            );
+        }
+    }
+    // Passing these bounds alone never parses or admits an original proving key.
+}
+
+#[test]
 fn both_original_proof_openings_decide_and_reject_mutation() {
     macro_rules! original {
-        ($curve:ty, $scalar:ty, $open:ident) => {{
+        ($curve:ty, $scalar:ty) => {{
             let params = PinnedParams::<$curve>::derive(8).unwrap();
             let circuit = Constant(<$scalar>::ONE);
             let key = keygen_pk_v2(
@@ -391,43 +420,46 @@ fn both_original_proof_openings_decide_and_reject_mutation() {
                 ProverConfig::default(),
             )
             .unwrap();
-            let opening = $open(
+            let opening = decided_opening(
                 &params,
                 key.binding(),
                 key.vk(),
                 &public,
                 &proof.proof,
                 MemoryBudget::DEFAULT,
+                None,
             )
             .unwrap();
             assert_eq!(opening.source_k(), 8);
             assert!(opening.decide(&params, MemoryBudget::DEFAULT).is_ok());
             assert_eq!(
-                $open(
+                decided_opening(
                     &params,
                     key.binding(),
                     key.vk(),
                     &[vec![<$scalar>::from(2)]],
                     &proof.proof,
-                    MemoryBudget::DEFAULT
+                    MemoryBudget::DEFAULT,
+                    None
                 ),
                 Err(Error::Proof)
             );
             assert_eq!(
-                $open(
+                decided_opening(
                     &params,
                     key.binding(),
                     key.vk(),
                     &public,
                     &proof.proof[..proof.proof.len() - 1],
-                    MemoryBudget::DEFAULT
+                    MemoryBudget::DEFAULT,
+                    None
                 ),
                 Err(Error::Proof)
             );
         }};
     }
-    original!(Ep, Fq, opening_pallas);
-    original!(Eq, Fp, opening_vesta);
+    original!(Ep, Fq);
+    original!(Eq, Fp);
 }
 
 // Constructor-only Q metadata. No source proof or installed artifact is admitted.

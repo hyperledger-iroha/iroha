@@ -77,7 +77,7 @@ pub struct SoraServiceExactCurrentRevisionPreconditionV1 {
     /// Active secret generation observed by the signer.
     pub secret_generation: u64,
 }
-/// Signed compare-and-set condition for a service deploy or upgrade.
+/// Signed compare-and-set condition for a service deploy, upgrade or rollback.
 ///
 /// The condition is evaluated against authoritative deployment state in the
 /// same ledger transaction that admits the new revision. This prevents a
@@ -184,11 +184,11 @@ pub struct SoraServiceRolloutStateV1 {
     pub traffic_percent: u8,
     /// Rollout phase.
     pub stage: SoraRolloutStageV1,
-    /// Consecutive health failures recorded for the rollout.
+    /// Consecutive unhealthy steps, each within the health window of the step before it.
     pub health_failures: u32,
     /// Threshold that triggers automatic rollback.
     pub max_health_failures: u32,
-    /// Health window applied to rollout progression.
+    /// Longest block time between two steps that still count as one run of failures.
     pub health_window_secs: u32,
     /// Audit sequence that created the rollout.
     pub created_sequence: u64,
@@ -238,6 +238,20 @@ impl SoraServiceRolloutStateV1 {
             ));
         }
         Ok(())
+    }
+
+    /// Count an unhealthy step at `now_ms` after the previous step at `previous_step_ms`.
+    ///
+    /// Both arguments are block times. A step later than the health window starts a new run of
+    /// failures, so isolated failures far apart never add up to an automatic rollback.
+    #[must_use]
+    pub fn health_failures_after(&self, previous_step_ms: u64, now_ms: u64) -> u32 {
+        let window_ms = u64::from(self.health_window_secs).saturating_mul(1_000);
+        if now_ms.saturating_sub(previous_step_ms) > window_ms {
+            1
+        } else {
+            self.health_failures.saturating_add(1)
+        }
     }
 
     fn validate_traffic(&self) -> Result<(), SoracloudManifestError> {
@@ -475,6 +489,19 @@ impl SoraServiceDeploymentStateV1 {
                     ),
                 });
             }
+        }
+        for (field, names) in [
+            (
+                "service_configs",
+                self.service_configs.keys().collect::<Vec<_>>(),
+            ),
+            ("service_secrets", self.service_secrets.keys().collect()),
+        ] {
+            validate_service_material_layout(
+                "sora service deployment state",
+                field,
+                names.into_iter().map(String::as_str),
+            )?;
         }
         for (policy_name, record) in &self.fhe_policy_records {
             record.validate()?;
@@ -794,42 +821,6 @@ impl SoraServiceDeploymentStateV1 {
         lease.is_active_at(current_height, self.accounted_storage_bytes()?)
     }
 }
-fn validate_service_material_name(
-    manifest: &'static str,
-    field: &'static str,
-    value: &str,
-) -> Result<(), SoracloudManifestError> {
-    let trimmed = value.trim();
-    validate_nonblank_field(manifest, field, trimmed)?;
-    if trimmed.len() != value.len() {
-        return Err(invalid_field(
-            manifest,
-            field,
-            "must not include leading or trailing whitespace",
-        ));
-    }
-    if value.starts_with('/') {
-        return Err(invalid_field(manifest, field, "must not start with '/'"));
-    }
-    if value.contains("..") {
-        return Err(invalid_field(
-            manifest,
-            field,
-            "must not contain '..' path traversal segments",
-        ));
-    }
-    if value.len() > 256 {
-        return Err(invalid_field(manifest, field, "must not exceed 256 bytes"));
-    }
-    if value.chars().any(char::is_control) {
-        return Err(invalid_field(
-            manifest,
-            field,
-            "must not contain control characters",
-        ));
-    }
-    Ok(())
-}
 fn validate_nonempty_no_control(
     manifest: &'static str,
     field: &'static str,
@@ -910,66 +901,6 @@ fn validate_environment_variable_name(
                 "environment variable name `{value}` must use only ASCII letters, digits, and '_'"
             ),
         });
-    }
-    Ok(())
-}
-fn validate_config_export_relative_path(value: &str) -> Result<(), SoracloudManifestError> {
-    let manifest = "sora container manifest";
-    let field = "config_exports";
-    let trimmed = value.trim();
-    validate_nonblank_field(manifest, field, trimmed)?;
-    if trimmed != value {
-        return Err(invalid_field(
-            manifest,
-            field,
-            "config export file path must not include surrounding whitespace",
-        ));
-    }
-    if value.starts_with('/') || value.ends_with('/') {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest,
-            field,
-            reason: format!(
-                "config export file path `{value}` must stay relative and must not end with '/'"
-            ),
-        });
-    }
-    if value.contains('\\') {
-        return Err(SoracloudManifestError::InvalidField {
-            manifest,
-            field,
-            reason: format!("config export file path `{value}` must use '/' separators only"),
-        });
-    }
-    if value.len() > 512 {
-        return Err(invalid_field(
-            manifest,
-            field,
-            "config export file path must not exceed 512 bytes",
-        ));
-    }
-    for segment in value.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest,
-                field,
-                reason: format!(
-                    "config export file path `{value}` must not contain empty, '.' or '..' segments"
-                ),
-            });
-        }
-        if !segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
-            return Err(SoracloudManifestError::InvalidField {
-                manifest,
-                field,
-                reason: format!(
-                    "config export file path `{value}` must use only ASCII letters, digits, '.', '_' or '-' in every segment"
-                ),
-            });
-        }
     }
     Ok(())
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check the ordinary 32-byte key expansion path in four retained ARM64 ballot workers.
+"""Check the ordinary 32-byte key constructors in four retained ARM64 ballot workers.
 
 Use the provider audit's --root. The source schedule, images and helper routines
-are rechecked before counting. The resulting subtotals exclude native callees,
-allocation, exceptions, and all other verifier work. No worker runs.
+are rechecked before counting. The subtotals exclude native and allocator
+bodies, exceptions and other verifier work. No worker runs.
 """
 
 from __future__ import annotations
@@ -34,6 +34,45 @@ CALLS = {"ctor": {14: "schedule"},
          "schedule": {14: "bzero", 22: "bits", 29: "bits", 34: "shift", 38: "sub", 54: "xor",
                       59: "shift", 62: "sub", 75: "xor", 364: "memcpy"}}
 CONSTANTS = (1, 2, 4, 8, 16, 32, 64, 128, 27, 54)
+
+# From publication of the data and vtable pointers to the ordinary return.
+# The portable path branches over the invalid-length result at index 63.
+RETURN_PATHS = {
+    "accel": (0xa900a674, 0x39006268, 0x52800028, 0x39006668, 0x92800008, 0xf9000268,
+              0x910f03ff, 0xa9437bfd, 0xa9424ff4, 0xa9416ffc, 0x6cc423e9, 0xd65f03c0),
+    "portable": (0xa900a674, 0x39006268, 0x3900667f, 0x92800008, 0xf9000268, 0x14000002,
+                 0x912703ff, 0xa9427bfd, 0xa9414ff4, 0xa8c36ffc, 0xd65f03c0),
+}
+
+
+def allocation_path(mode: str, ctor: bytes, addresses: dict, shim: bytes) -> dict:
+    """Check the successful allocation, copy and return around the reviewed provider table."""
+    require(mode in RETURN_PATHS and shim == struct.pack("<I", 0xd65f03c0),
+            "unknown constructor or changed allocator shim")
+    arm = mode == "accel"
+    begin, store, end = (206, 262, 274) if arm else (15, 57, 69)
+    require(len(ctor) >= end * 4, "truncated allocation path")
+    words = struct.unpack_from(f"<{end}I", ctor)
+    # The provider table audit separately checks ADRP, ADD and B to store.
+    # This checks the two calls, allocation arguments, null branch, saved
+    # pointer, memcpy from the expanded stack schedule and the 256-bit tag.
+    for i, key in ((begin, "shim"), (begin + 3, "alloc"), (begin + 8, "memcpy")):
+        delta = addresses[key] - (addresses["ctor"] + i * 4)
+        require(-(1 << 27) <= delta < 1 << 27 and delta % 4 == 0
+                and words[i] == 0x94000000 | ((delta // 4) & 0x3ffffff),
+                f"constructor call target differs: {key}")
+    alignment = 16 if arm else 8
+    require(words[begin + 1:begin + 3] == (0x52807800, 0x52800001 | (alignment << 5))
+            and words[begin + 4:begin + 8] == (0xb4000880 if arm else 0xb4000740, 0xaa0003f4,
+                                              0x910003e1 if arm else 0x911803e1, 0x52807802)
+            and words[begin + 9] == 0x52800048, "constructor allocation or copy changed")
+    returned = tuple(words[i] for i in range(store, end) if i != 63)
+    require(returned == RETURN_PATHS[mode], "provider return path changed")
+    # The expansion checks bind the 13-instruction key length prefix.
+    # Include it here along with the shim RET and the 13 instructions
+    # from the shim call through the branch to the provider store.
+    return {"constructor_overhead_instructions": 13 + 1 + 13 + len(returned),
+            "box_requests": 1, "box_requested_bytes": 960, "box_memcpy_bytes": 960}
 
 
 def arm_expansion(ctor: bytes, address: int, section: dict, binary: bytes) -> dict:
@@ -118,8 +157,20 @@ def inspect(binary: bytes, disassembly: str, stubs: str, record: dict, mode: str
         require(pc + size * 4 <= end and 0 <= offset <= len(binary) - size * 4, "expansion outside body")
         return binary[offset:offset + size * 4]
 
+    def constructor(expansion: dict) -> dict:
+        for key, name in (("shim", "__rust_no_alloc_shim_is_unstable_v2"), ("alloc", "__rust_alloc")):
+            hits = re.findall(r"^([0-9a-f]+) <__rustc::" + name + r">:$", disassembly, re.M)
+            require(len(hits) == 1 and int(hits[0], 16) in starts, "missing or ambiguous allocator entry")
+            addresses[key] = int(hits[0], 16)
+        require(len(set(addresses.values())) == len(addresses), "aliased constructor entries")
+        ctor = body("ctor", 274 if mode == "accel" else 69)
+        table = provider.provider_table(mode, binary, sections["__DATA_CONST", "__const"], ctor, addresses)
+        require(table == record["provider_table"], "constructor provider binding differs")
+        overhead = allocation_path(mode, ctor, addresses, body("shim", 1))
+        return {**expansion, **overhead}
+
     if mode == "accel":
-        return arm_expansion(body("ctor", 206), addresses["ctor"], sections["__TEXT", "__const"], binary)
+        return constructor(arm_expansion(body("ctor", 206), addresses["ctor"], sections["__TEXT", "__const"], binary))
     prefix = "aes::backends::soft::fixslice::"
     for key, suffix in (("schedule", "aes256::key_schedule"), ("shift", "utils::memshift32"),
                         ("xor", "utils::xor_columns")):
@@ -135,7 +186,7 @@ def inspect(binary: bytes, disassembly: str, stubs: str, record: dict, mode: str
     require(len(set(addresses.values())) == len(addresses), "aliased expansion entries")
     for key, (size, _) in PORTABLE.items():
         check_portable_body(key, body(key, size), addresses)
-    return portable_expansion()
+    return constructor(portable_expansion())
 
 
 def compose(mode: str, unit: dict, detail: dict) -> dict:
@@ -182,9 +233,11 @@ def report(root: Path) -> dict:
                       for c in provider.schedule.report()["cases"]}, "key schedule changed")
     return {"workers": workers, "tool_sha256": {p.name: h for p, h in inputs.items() if p.parent == tool.parent},
             "proof_and_provider_sha256": records["proof_and_provider_sha256"],
-            "boundary": "32-byte key, successful ARM64 paths after length dispatch and before allocation. "
-                        "Assumes the provider audit's entry labels, stub labels and valid ABI. Native calls "
-                        "include only their BL and byte count. No native body, allocation or unwind cost.",
+            "boundary": "Successful ARM64 constructors for 32-byte keys. instruction_visits covers expansion. "
+                        "constructor_overhead_instructions adds length dispatch through ordinary return outside "
+                        "expansion. The table identifies the selected implementation assuming ordinary relocation, "
+                        "trusted entry and stub labels and a valid ABI. Allocator and native bodies, dynamic "
+                        "reachability, later pointer use and unwind costs are excluded.",
             "worker_executed": False, "actual_dispatch_verified": False, "independent_review": False,
             "production_qualified": False, "complete_workspace_certificate": False,
             "complete_native_cost_certificate": False}

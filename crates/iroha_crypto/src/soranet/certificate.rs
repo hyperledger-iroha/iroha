@@ -39,6 +39,8 @@ pub const SRC_V2_MAX_ENDPOINT_TAGS: usize = 8;
 pub const SRC_V2_MAX_ENDPOINT_TAG_BYTES: usize = 64;
 /// Number of handshake suites defined by the v2 certificate schema.
 pub const SRC_V2_MAX_HANDSHAKE_SUITES: usize = 2;
+/// Tag of a relay endpoint that serves only SoraNet private reads.
+pub const PRIVATE_READ_ENDPOINT_TAG: &str = "private-read";
 const SRC_V2_CERTIFICATE_FIELDS: u64 = 17;
 const SRC_V2_BUNDLE_FIELDS: u64 = 2;
 const SRC_V2_SIGNATURE_FIELDS: u64 = 2;

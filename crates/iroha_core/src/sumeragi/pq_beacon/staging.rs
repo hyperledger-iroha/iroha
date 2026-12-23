@@ -12,6 +12,7 @@ use crate::{
     },
     sumeragi::epoch_election::FrozenEpochBoundary,
 };
+use iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -44,6 +45,27 @@ impl PublicCandidate {
     pub(crate) fn control(&self) -> ControlWitness {
         self.control
     }
+}
+
+/// Whether the next Global block is B, the last block of an epoch with an ML-DSA beacon.
+///
+/// B elects from the original rows of B−2 and checks them against B−1. A State restored from
+/// a snapshot of B−1 has only the second cut, so it could never apply B. The snapshot writer
+/// skips that height and restore continues with an older generation.
+pub(crate) fn next_block_applies_election(view: &impl StateReadOnly) -> bool {
+    u64::try_from(view.height())
+        .ok()
+        .and_then(|height| height.checked_add(1))
+        .is_some_and(|next| {
+            view.world()
+                .consensus_schedule()
+                .ready(next)
+                .is_ok_and(|ready| {
+                    let authorization = &ready.epoch.authorization;
+                    authorization.beacon == BeaconEpochBindingV1::PqV1
+                        && authorization.last_height == next
+                })
+        })
 }
 
 struct StagedElection {

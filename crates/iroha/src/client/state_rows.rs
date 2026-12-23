@@ -16,7 +16,8 @@ impl AccountClient {
     ///
     /// The canonical network signature covers the POST target, timestamp, nonce and
     /// complete JSON body. Torii requires a direct `CanReadStateRow` grant for each
-    /// position (or all-ledger read authority) and serves only its current certified
+    /// position or all-ledger read authority. Typed Kaigi rows also open to the members of
+    /// their call (`specs/kaigi_sessions.md`). Torii serves only its current certified
     /// Global keyed State. This performs one bounded asynchronous request.
     ///
     /// The result is transport data. Authenticate it with [`KeyedStateRowsV1::verify`]

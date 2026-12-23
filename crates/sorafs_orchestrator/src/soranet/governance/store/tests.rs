@@ -6,7 +6,6 @@ fn checkpoint() -> Checkpoint {
     Checkpoint {
         network: [1; 32],
         chain: [2; 32],
-        schema: [3; 32],
         height: 2,
         context: [5; 32],
         epoch: 1,
@@ -88,9 +87,12 @@ fn durable_directory_has_one_enrollment_winner_and_no_partial_reopen() {
     assert!(Profile::reopen(root.retain().unwrap()).is_err());
     drop(owner);
 
+    // Enrollment may stop after either step before the checkpoint.
     let incomplete = root.create_child("incomplete").unwrap();
+    let reopened = || Profile::reopen(incomplete.retain().unwrap());
+    assert!(matches!(reopened(), Err(DirectoryError::NotEnrolled)));
     let original = incomplete.create_lock(LOCK).unwrap();
-    assert!(Profile::reopen(incomplete.retain().unwrap()).is_err());
+    assert!(matches!(reopened(), Err(DirectoryError::NotEnrolled)));
     assert!(Profile::enroll(incomplete.retain().unwrap(), &initial).is_err());
     original.try_lock().unwrap();
     assert!(!incomplete.path().join(STATE).exists());

@@ -1,7 +1,10 @@
-//! Current authenticated wallet heads and immutable, descending receipt pages.
+//! Current authenticated wallet heads, descending receipt pages and the native finality of
+//! consecutive accounting windows.
 use super::*;
 use crate::{
     account::AccountId,
+    block::BlockHeader,
+    sumeragi_finality::{SumeragiFinalityProof, SumeragiFinalityVerifier, VerifiedSumeragiBlock},
     validation_fee::{
         RetailFeeReceiptHeadV1, retail_fee_receipt_chain_hash_v1,
         retail_fee_receipt_head_state_key_v1,
@@ -205,58 +208,129 @@ impl RetailFeeReceiptPageV1 {
 pub(super) const MAX_FEE_EVIDENCE_WINDOW_BLOCKS_V1: usize =
     crate::sumeragi::finality::NATIVE_FINALITY_MAX_BLOCK_COUNT;
 
-/// Authenticate a complete contiguous window forward from the anchor's opening checkpoint.
+/// Native finality of consecutive windows, walked forward from one independent checkpoint.
 ///
-/// Returns each block's authenticated ordinary-write root in window order.
-pub(super) fn verify_finality_window(
-    blocks: &[FeeEvidenceFinalizedBlockV1],
-    anchor: &FeeEvidenceTrustAnchorV1,
-) -> Result<Vec<Hash>, String> {
-    use crate::sumeragi_finality::SumeragiFinalityVerifier;
-    let proofs = blocks
-        .iter()
-        .map(|block| &block.finality)
-        .collect::<Vec<_>>();
-    let opening_height = anchor.opening_height();
-    if opening_height == 0
-        || anchor.closing_height <= opening_height
-        || proofs.len() > MAX_FEE_EVIDENCE_WINDOW_BLOCKS_V1
-        || u64::try_from(proofs.len()).ok()
-            != anchor
-                .closing_height
-                .checked_sub(opening_height)
-                .and_then(|span| span.checked_add(1))
-    {
-        return Err("native finality window is incomplete or unbounded".into());
-    }
-    let checkpoint = &anchor.opening_checkpoint;
-    let mut verifier = SumeragiFinalityVerifier::from_trusted_checkpoint(
-        checkpoint,
-        &anchor.network_id,
-        checkpoint.chain_id(),
-    )
-    .map_err(|e| format!("native finality checkpoint: {e}"))?;
-    let mut roots = Vec::with_capacity(proofs.len());
-    let mut closing_hash = None;
-    for (index, proof) in proofs.into_iter().enumerate() {
-        let decision = if index == 0 {
-            verifier.verify_same_decision(checkpoint.tip(), proof)
-        } else {
-            verifier.verify(proof)
+/// Neighbouring windows share their boundary block. Trust moves only forward: the first
+/// window opens on the anchor's checkpoint and every later one on the decision the previous
+/// window closed with. The verifier retains that decision's block, execution result,
+/// committee and schedule, so a boundary block with any other certified state is refused.
+#[derive(Debug)]
+pub(super) struct FinalityChain {
+    verifier: SumeragiFinalityVerifier,
+    /// Last authenticated block; the next window must open exactly here.
+    boundary: (u64, HashOf<BlockHeader>),
+    /// Independently pinned last block of the complete chain.
+    closing: (u64, HashOf<BlockHeader>),
+}
+impl FinalityChain {
+    /// Select the independent opening checkpoint and closing pin.
+    pub(super) fn new(anchor: &FeeEvidenceTrustAnchorV1) -> Result<Self, String> {
+        let checkpoint = &anchor.opening_checkpoint;
+        let boundary = (anchor.opening_height(), anchor.opening_block_hash());
+        if boundary.0 == 0 || anchor.closing_height <= boundary.0 {
+            return Err("native finality window is incomplete or unbounded".into());
         }
-        .map_err(|e| format!("native finality certificate: {e}"))?;
-        if decision.height() != opening_height + index as u64
+        let verifier = SumeragiFinalityVerifier::from_trusted_checkpoint(
+            checkpoint,
+            &anchor.network_id,
+            checkpoint.chain_id(),
+        )
+        .map_err(|e| format!("native finality checkpoint: {e}"))?;
+        Ok(Self {
+            verifier,
+            boundary,
+            closing: (anchor.closing_height, anchor.closing_block_hash),
+        })
+    }
+
+    /// Last authenticated height.
+    pub(super) fn height(&self) -> u64 {
+        self.boundary.0
+    }
+
+    /// Whether the independently pinned closing block has been authenticated.
+    pub(super) fn is_complete(&self) -> bool {
+        self.boundary == self.closing
+    }
+
+    /// Require a bounded window that opens on the current boundary and stays inside the pins.
+    ///
+    /// The header read here is authenticated only by [`Self::reopen`].
+    pub(super) fn begin_window(
+        &self,
+        blocks: &[FeeEvidenceFinalizedBlockV1],
+    ) -> Result<(), String> {
+        let (Some(opening), 2..=MAX_FEE_EVIDENCE_WINDOW_BLOCKS_V1) = (blocks.first(), blocks.len())
+        else {
+            return Err("native finality window is incomplete or unbounded".into());
+        };
+        let (boundary, hash) = self.boundary;
+        let height = opening.finality.height();
+        if height > boundary {
+            return Err(format!(
+                "native fee window opens at block {height} and leaves a gap after block {boundary}"
+            ));
+        }
+        if height < boundary {
+            return Err(format!(
+                "native fee window opens at block {height} and overlaps blocks up to {boundary}"
+            ));
+        }
+        if opening.header().hash() != hash {
+            return Err(format!(
+                "native fee window opens on a different block {boundary} than its boundary"
+            ));
+        }
+        if u64::try_from(blocks.len() - 1)
+            .ok()
+            .and_then(|span| boundary.checked_add(span))
+            .is_none_or(|last| last > self.closing.0)
+        {
+            return Err("native fee window extends past its independently pinned closing".into());
+        }
+        Ok(())
+    }
+
+    /// Authenticate the boundary block again as the opening of the next window.
+    pub(super) fn reopen(
+        &self,
+        proof: &SumeragiFinalityProof,
+    ) -> Result<VerifiedSumeragiBlock, String> {
+        let decision = self
+            .verifier
+            .verify_retained_decision(proof)
+            .map_err(|e| format!("native fee window differs from its opening state: {e}"))?;
+        if (decision.height(), decision.header().hash()) != self.boundary
             || decision.header() != proof.block_header
         {
             return Err("native finality network or height mismatch".into());
         }
-        roots.push(decision.execution().ordinary_writes_root);
-        closing_hash = Some(proof.block_header.hash());
+        Ok(decision)
     }
-    if closing_hash != Some(anchor.closing_block_hash) {
-        return Err("native finality checkpoints differ from independent trust".into());
+
+    /// Authenticate the immediate successor and make it the current boundary.
+    pub(super) fn extend(
+        &mut self,
+        proof: &SumeragiFinalityProof,
+    ) -> Result<VerifiedSumeragiBlock, String> {
+        let decision = self
+            .verifier
+            .verify(proof)
+            .map_err(|e| format!("native finality certificate: {e}"))?;
+        // Three decisions suffice for the next successor and for reopening the boundary.
+        self.verifier.retain_recent_decisions(3);
+        if self.boundary.0.checked_add(1) != Some(decision.height())
+            || decision.header() != proof.block_header
+        {
+            return Err("native finality network or height mismatch".into());
+        }
+        let boundary = (decision.height(), decision.header().hash());
+        if boundary.0 >= self.closing.0 && boundary != self.closing {
+            return Err("native finality checkpoints differ from independent trust".into());
+        }
+        self.boundary = boundary;
+        Ok(decision)
     }
-    Ok(roots)
 }
 
 #[cfg(test)]
@@ -295,8 +369,31 @@ mod tests {
             closing_height: 2,
             closing_block_hash: f.second.block_header.hash(),
         };
+        // Walk each window's certificates; its accounting evidence is checked separately.
+        let walk = |windows: &[&[FeeEvidenceFinalizedBlockV1]],
+                    anchor: &FeeEvidenceTrustAnchorV1|
+         -> Result<(bool, Vec<Hash>), String> {
+            let mut chain = FinalityChain::new(anchor)?;
+            let mut roots = Vec::new();
+            for window in windows {
+                chain.begin_window(window)?;
+                let (opening, successors) = window.split_first().unwrap();
+                let mut decisions = vec![chain.reopen(&opening.finality)?];
+                for block in successors {
+                    decisions.push(chain.extend(&block.finality)?);
+                    assert_eq!(chain.height(), block.finality.height());
+                }
+                roots.extend(
+                    decisions
+                        .iter()
+                        .map(|decision| decision.execution().ordinary_writes_root),
+                );
+            }
+            Ok((chain.is_complete(), roots))
+        };
         let blocks = vec![block(f.first.clone()), block(f.second.clone())];
-        let roots = verify_finality_window(&blocks, &anchor).unwrap();
+        let (complete, roots) = walk(&[&blocks], &anchor).unwrap();
+        assert!(complete);
         assert_eq!(roots.len(), 2);
         assert_eq!(
             roots[1],
@@ -307,25 +404,51 @@ mod tests {
                 .ordinary_writes_root
         );
         // A shorter window, a substituted closing pin, reordering and tampering fail.
-        assert!(verify_finality_window(&blocks[..1], &anchor).is_err());
+        assert!(!FinalityChain::new(&anchor).unwrap().is_complete());
+        assert!(walk(&[&blocks[..1]], &anchor).is_err());
+        assert!(walk(&[&[]], &anchor).is_err());
         let mut wrong_closing = anchor.clone();
         wrong_closing.closing_block_hash = f.first.block_header.hash();
-        assert!(verify_finality_window(&blocks, &wrong_closing).is_err());
-        let reordered = vec![block(f.second.clone()), block(f.first.clone())];
-        assert!(verify_finality_window(&reordered, &anchor).is_err());
+        assert_eq!(
+            walk(&[&blocks], &wrong_closing).unwrap_err(),
+            "native finality checkpoints differ from independent trust"
+        );
+        let mut no_span = anchor.clone();
+        no_span.closing_height = 1;
+        assert_eq!(
+            walk(&[&blocks], &no_span).unwrap_err(),
+            "native finality window is incomplete or unbounded"
+        );
+        // The first window cannot start elsewhere, and a second one cannot repeat it.
+        assert!(
+            walk(&[&[blocks[1].clone(), blocks[1].clone()]], &anchor)
+                .unwrap_err()
+                .contains("leaves a gap after block 1")
+        );
+        assert!(
+            walk(&[&blocks, &blocks], &anchor)
+                .unwrap_err()
+                .contains("overlaps blocks up to 2")
+        );
+        assert_eq!(
+            walk(&[&blocks, &[blocks[1].clone(), blocks[1].clone()]], &anchor).unwrap_err(),
+            "native fee window extends past its independently pinned closing"
+        );
         let mut tampered = f.second.clone();
         let last = tampered.block_wire.len() - 1;
         tampered.block_wire[last] ^= 1;
-        assert!(
-            verify_finality_window(&[block(f.first.clone()), block(tampered)], &anchor).is_err()
-        );
+        assert!(walk(&[&[block(f.first.clone()), block(tampered)]], &anchor).is_err());
         let foreign = FeeEvidenceTrustAnchorV1 {
             network_id: crate::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
                 Hash::new(b"foreign native fee network"),
             )),
             ..anchor
         };
-        assert!(verify_finality_window(&blocks, &foreign).is_err());
+        assert!(
+            walk(&[&blocks], &foreign)
+                .unwrap_err()
+                .starts_with("native finality checkpoint: ")
+        );
     }
     #[test]
     fn native_fee_private_pages_verify_descending_history_recovery_and_saved_cursors() {

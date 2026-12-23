@@ -736,6 +736,10 @@ fn register_route(
     let mut route = route.clone();
     route.revisions.insert(register.revision, revision);
     store::routes::insert(state_transaction, network, route)?;
+    super::generations::reopen_destinations(
+        state_transaction,
+        register.initial_committee.generation,
+    )?;
     store::destination_words::insert(
         state_transaction,
         destination_word,
@@ -956,31 +960,32 @@ fn release_stranded(
     Ok(())
 }
 
-/// Apply `SetTairaPaused` with "ensure" semantics: it never fails (§4.14.3).
+/// Apply `SetTairaPaused` with "ensure" semantics: it never fails (§4.14.3). Resuming a
+/// revision whose destination froze during the pause drains it, because nothing can be sent
+/// there any more (§4.14.2).
 fn set_taira_paused(
     state_transaction: &mut StateTransaction<'_, '_>,
     network: SccpNetworkV1,
     paused: bool,
 ) -> Result<(), Error> {
-    let (from, to) = if paused {
-        (
-            SccpRouteActivationV1::Bidirectional,
-            SccpRouteActivationV1::Paused,
-        )
+    let from = if paused {
+        SccpRouteActivationV1::Bidirectional
     } else {
-        (
-            SccpRouteActivationV1::Paused,
-            SccpRouteActivationV1::Bidirectional,
-        )
+        SccpRouteActivationV1::Paused
     };
     let revision = store::routes::get(&*state_transaction.world, &network).and_then(|route| {
         route
             .revisions
             .values()
             .find(|record| record.activation == from)
-            .map(|record| record.revision)
+            .map(|record| (record.revision, record.destination_frozen))
     });
-    if let Some(revision) = revision {
+    if let Some((revision, frozen)) = revision {
+        let to = match (paused, frozen) {
+            (true, _) => SccpRouteActivationV1::Paused,
+            (false, true) => SccpRouteActivationV1::InboundOnly,
+            (false, false) => SccpRouteActivationV1::Bidirectional,
+        };
         registry::set_activation(state_transaction, network, revision, to)?;
     }
     Ok(())
@@ -1302,6 +1307,23 @@ mod tests {
             activation(&stx, 1),
             Some(SccpRouteActivationV1::Bidirectional)
         );
+        // Anyone can prove a frozen void. It must not lift the pause, and once Parliament
+        // does, the frozen deployment only drains.
+        let mut frozen = store::routes::get(&*stx.world, &NETWORK).unwrap().clone();
+        frozen.revisions.get_mut(&1).unwrap().activation = SccpRouteActivationV1::Paused;
+        let open = store::routes::insert(&mut stx, NETWORK, frozen)
+            .expect("paused")
+            .expect("route");
+        registry::apply_frozen_void(&mut stx, NETWORK, 1).expect("frozen void");
+        assert_eq!(activation(&stx, 1), Some(SccpRouteActivationV1::Paused));
+        set_taira_paused(&mut stx, NETWORK, true).expect("ensure");
+        assert_eq!(activation(&stx, 1), Some(SccpRouteActivationV1::Paused));
+        set_taira_paused(&mut stx, NETWORK, false).expect("resume");
+        assert_eq!(
+            activation(&stx, 1),
+            Some(SccpRouteActivationV1::InboundOnly)
+        );
+        store::routes::insert(&mut stx, NETWORK, open).expect("undo the freeze");
 
         let error = enact(
             &mut stx,

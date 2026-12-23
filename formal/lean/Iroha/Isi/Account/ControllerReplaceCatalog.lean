@@ -140,6 +140,7 @@ isi "iroha.account.controller.replace" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for ReplaceAccountController {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn replace_account_controller(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_rekeyed_id_was_not_given_up(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(super) fn ensure_rekey_preserves_liability(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn reconcile_multisig_transition(",

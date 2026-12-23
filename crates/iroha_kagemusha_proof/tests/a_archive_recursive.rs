@@ -27,7 +27,9 @@ mod receive_objects;
 mod send_objects;
 
 use ff::{Field, PrimeField};
-use iroha_kagemusha_proof::a_relation::native::{archive as native, artifact::KeyArtifact};
+use iroha_kagemusha_proof::a_relation::native::{
+    Error as NativeError, archive as native, artifact::KeyArtifact,
+};
 use iroha_kagemusha_proof::{
     a_relation::{
         AProofPlan, LineagePublicCells, ProofMessageCells, SigmaBindingCells, VestaClaimCells,
@@ -1008,7 +1010,7 @@ fn replay_native_checkpoints(
         // any verification.
         assert!(matches!(
             session.terminal(foreign, budget),
-            Err(native::Error::Input)
+            Err(NativeError::Input)
         ));
         assert!(
             session.terminal(&current, budget).is_err(),
@@ -1282,7 +1284,7 @@ fn prove_chain(source: archive_q::ArchiveSource) {
         .prepare(input.clone(), MemoryBudget::DEFAULT)
         .unwrap()
         .into_retained();
-    assert!(matches!(other.resume(detached), Err(native::Error::Input)));
+    assert!(matches!(other.resume(detached), Err(NativeError::Input)));
     drop(other);
     let layouts = prover.checkpoint_layouts().unwrap();
     assert_eq!(layouts.len(), 2 * native::RECEIVE_A_STAGE_COUNT - 1);

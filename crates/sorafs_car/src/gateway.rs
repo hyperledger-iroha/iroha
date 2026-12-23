@@ -15,6 +15,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use ed25519_dalek::VerifyingKey;
+use futures::{StreamExt as _, stream::FuturesUnordered};
 use hex::FromHexError;
 use norito::json::{self, Value};
 use rand::{rand_core::TryRng as _, rngs::SysRng};
@@ -28,10 +29,10 @@ use sorafs_manifest::{
     StreamTokenV1, decode_manifest_v1_canonical, validate_manifest_root_cid,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fmt,
     future::Future,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::IpAddr,
     num::NonZeroUsize,
     pin::Pin,
     sync::{
@@ -55,6 +56,8 @@ pub use approval::{
     validate_manifest_approval_envelope, verify_council_submission,
     verify_manifest_approval_envelope,
 };
+mod availability;
+pub use availability::SkippedGatewayProvider;
 mod range;
 mod source;
 pub use source::{GatewaySourceErrorV1, GatewaySourceLimitsV1, GatewayVerifiedPayloadV1};
@@ -73,7 +76,8 @@ pub(crate) const GATEWAY_COMPLIANCE_DENIED_CODE: &str = "gateway_compliance_deni
 pub(crate) const GATEWAY_COMPLIANCE_SOURCE_BASELINE: &str = "baseline";
 /// Legal or safety hold decision source.
 pub(crate) const GATEWAY_COMPLIANCE_SOURCE_LEGAL_SAFETY_HOLD: &str = "legal_safety_hold";
-const MAX_GATEWAY_PROVIDERS: usize = 256;
+/// Most providers that one gateway fetch may name.
+pub const MAX_GATEWAY_PROVIDERS: usize = 256;
 const MAX_DNS_ADDRESSES_PER_HOST: usize = 16;
 const MAX_PROVIDER_NAME_BYTES: usize = 128;
 const MAX_CHUNKER_HANDLE_BYTES: usize = 128;
@@ -86,6 +90,10 @@ const MAX_STREAM_TOKEN_ID_BYTES: usize = 128;
 const STREAM_TOKEN_CLOCK_SKEW_SECS: u64 = 60;
 const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const GATEWAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for a manifest before one more provider is asked for it.
+const MANIFEST_ANSWER_PATIENCE: Duration = Duration::from_secs(2);
+/// Most providers asked for the manifest at once. Each answer may use the response limit.
+const MAX_MANIFEST_REQUESTS: usize = 4;
 /// HTTP request issued by the gateway fetcher.
 pub(crate) struct HttpRequest {
     pub url: Url,
@@ -361,12 +369,14 @@ impl GatewayFetchConfig {
 #[derive(Clone)]
 pub struct GatewayFetchContext {
     providers: Arc<[FetchProvider]>,
+    skipped: Arc<[SkippedGatewayProvider]>,
     fetcher: GatewayFetcher,
 }
 impl std::fmt::Debug for GatewayFetchContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayFetchContext")
             .field("providers_len", &self.providers.len())
+            .field("skipped_len", &self.skipped.len())
             .field("fetcher", &"<opaque>")
             .finish()
     }
@@ -374,10 +384,15 @@ impl std::fmt::Debug for GatewayFetchContext {
 impl GatewayFetchContext {
     /// Build a gateway fetch context from the supplied manifest and provider inputs.
     ///
+    /// This looks up the provider host names and can block for up to the connect timeout.
+    /// A provider without a usable address, or whose token is outside its lifetime, is left
+    /// out and reported by [`Self::skipped_providers`].
+    ///
     /// # Errors
     ///
     /// Returns [`GatewayBuildError`] when provider identifiers, stream tokens, or headers are
-    /// malformed, or when the stream token metadata is inconsistent with the manifest context.
+    /// malformed, when the stream token metadata is inconsistent with the manifest context, or
+    /// when no provider remains. The last case returns the reason of the first provider.
     pub fn new(
         config: GatewayFetchConfig,
         providers: impl IntoIterator<Item = GatewayProviderInput>,
@@ -444,6 +459,7 @@ impl GatewayFetchContext {
         Self::build_with_selected_engine(
             config,
             [provider],
+            Vec::new(),
             Arc::new(ReqwestEngine::new(client)),
             Some(selected),
         )
@@ -490,25 +506,7 @@ impl GatewayFetchContext {
         if inputs.is_empty() {
             return Err(GatewayBuildError::NoProviders);
         }
-        let mut resolved_hosts = BTreeMap::<String, Vec<SocketAddr>>::new();
-        for input in &inputs {
-            let base_url = parse_base_url(&input.base_url).map_err(|source| {
-                GatewayBuildError::InvalidBaseUrl {
-                    provider_id: input.provider_id_hex.clone(),
-                    source,
-                }
-            })?;
-            resolve_public_host(&base_url, &mut resolved_hosts)?;
-            if let Some(raw) = input.privacy_events_url.as_deref() {
-                let privacy_url = parse_privacy_url(raw).map_err(|source| {
-                    GatewayBuildError::InvalidPrivacyUrl {
-                        provider_id: input.provider_id_hex.clone(),
-                        source,
-                    }
-                })?;
-                resolve_public_host(&privacy_url, &mut resolved_hosts)?;
-            }
-        }
+        let reachable = availability::resolve_providers(inputs, connect_timeout)?;
         let mut client_builder = Client::builder()
             .no_proxy()
             .no_gzip()
@@ -522,24 +520,32 @@ impl GatewayFetchContext {
         if let Some(roots) = tls_roots {
             client_builder = client_builder.tls_certs_only(roots);
         }
-        for (host, addresses) in &resolved_hosts {
+        for (host, addresses) in &reachable.addresses {
             client_builder = client_builder.resolve_to_addrs(host, addresses);
         }
         let client = client_builder
             .build()
             .map_err(GatewayBuildError::ClientBuild)?;
-        Self::build_with_engine(config, inputs, Arc::new(ReqwestEngine::new(client)))
+        Self::build_with_selected_engine(
+            config,
+            reachable.inputs,
+            reachable.skipped,
+            Arc::new(ReqwestEngine::new(client)),
+            None,
+        )
     }
+    #[cfg(test)]
     pub(crate) fn build_with_engine(
         config: GatewayFetchConfig,
         providers: impl IntoIterator<Item = GatewayProviderInput>,
         engine: Arc<dyn HttpEngine>,
     ) -> Result<Self, GatewayBuildError> {
-        Self::build_with_selected_engine(config, providers, engine, None)
+        Self::build_with_selected_engine(config, providers, Vec::new(), engine, None)
     }
     fn build_with_selected_engine(
         config: GatewayFetchConfig,
         providers: impl IntoIterator<Item = GatewayProviderInput>,
+        mut skipped: Vec<SkippedGatewayProvider>,
         engine: Arc<dyn HttpEngine>,
         selected: Option<&AuthenticatedGeneratedLocalProviderTransportV1>,
     ) -> Result<Self, GatewayBuildError> {
@@ -553,17 +559,29 @@ impl GatewayFetchContext {
                     maximum: MAX_GATEWAY_PROVIDERS,
                 });
             }
-            let descriptor = ProviderDescriptor::from_input(
+            let name = input.name.clone();
+            if skipped.iter().any(|other| other.name == name) {
+                return Err(GatewayBuildError::DuplicateProvider { provider_id: name });
+            }
+            match ProviderDescriptor::from_input(
                 &config,
                 input,
                 &mut provider_map,
                 &mut provider_ids,
                 selected,
-            )?;
-            fetch_providers.push(descriptor.provider.clone());
+            ) {
+                Ok(descriptor) => fetch_providers.push(descriptor.provider),
+                Err(reason) if reason.leaves_other_providers_usable() => {
+                    skipped.push(SkippedGatewayProvider { name, reason });
+                }
+                Err(reason) => return Err(reason),
+            }
         }
         if fetch_providers.is_empty() {
-            return Err(GatewayBuildError::NoProviders);
+            return Err(skipped
+                .into_iter()
+                .next()
+                .map_or(GatewayBuildError::NoProviders, |first| first.reason));
         }
         let fetcher = GatewayFetcher {
             inner: Arc::new(GatewayFetcherInner {
@@ -580,8 +598,14 @@ impl GatewayFetchContext {
         };
         Ok(Self {
             providers: fetch_providers.into(),
+            skipped: skipped.into(),
             fetcher,
         })
+    }
+    /// Providers that were left out because they cannot serve now, each with the reason.
+    #[must_use]
+    pub fn skipped_providers(&self) -> &[SkippedGatewayProvider] {
+        &self.skipped
     }
     /// Clone all provider descriptors for orchestrator scheduling.
     #[must_use]
@@ -637,6 +661,11 @@ impl GatewayFetcher {
             let fetcher = fetcher.clone();
             Box::pin(async move { fetcher.fetch(request).await })
         }
+    }
+    /// Lowercase hexadecimal digest of the manifest this context reads.
+    #[must_use]
+    pub fn manifest_id_hex(&self) -> &str {
+        &self.inner.manifest_id_hex
     }
     /// Fetch the manifest payload associated with this context.
     pub async fn fetch_manifest(&self) -> Result<GatewayFetchedManifest, GatewayManifestError> {
@@ -807,118 +836,127 @@ impl GatewayFetcherInner {
         }
         Ok(ChunkResponse::new(response.body))
     }
+    /// Read the manifest from the first provider that has it.
+    ///
+    /// One provider is asked at a time. Another one joins when no answer arrives soon, so that
+    /// silent providers cannot use up the time of the whole retrieval.
     async fn fetch_manifest(&self) -> Result<GatewayFetchedManifest, GatewayManifestError> {
-        if self.providers.is_empty() {
-            return Err(GatewayManifestError::NoProviders);
+        let mut waiting = self.providers.iter();
+        let mut asked = FuturesUnordered::new();
+        let mut last_error = GatewayManifestError::NoProviders;
+        loop {
+            if asked.len() < MAX_MANIFEST_REQUESTS
+                && let Some((alias, runtime)) = waiting.next()
+            {
+                asked.push(self.fetch_manifest_from(alias, runtime));
+            }
+            let can_ask_another = asked.len() < MAX_MANIFEST_REQUESTS && waiting.len() > 0;
+            tokio::select! {
+                Some(answer) = asked.next() => match answer {
+                    Ok(manifest) => return Ok(manifest),
+                    Err(error) => last_error = error,
+                },
+                () = tokio::time::sleep(MANIFEST_ANSWER_PATIENCE), if can_ask_another => {}
+                else => return Err(last_error),
+            }
         }
+    }
+    async fn fetch_manifest_from(
+        &self,
+        alias: &str,
+        runtime: &ProviderRuntime,
+    ) -> Result<GatewayFetchedManifest, GatewayManifestError> {
         let manifest_path = format!("v1/sorafs/storage/manifest/{}", self.manifest_id_hex);
-        let mut last_error: Option<GatewayManifestError> = None;
-        for (alias, runtime) in &self.providers {
-            let url = match runtime.base_url.join(&manifest_path) {
-                Ok(url) => url,
-                Err(err) => {
-                    last_error = Some(GatewayManifestError::Request {
-                        provider: alias.clone(),
-                        error: format!("failed to join manifest URL: {err}"),
-                    });
-                    continue;
-                }
-            };
-            let mut headers = HeaderMap::new();
-            if let Some(envelope) = &self.manifest_envelope {
-                headers.insert(
-                    HeaderName::from_static(HEADER_SORA_MANIFEST_ENVELOPE),
-                    envelope.clone(),
-                );
-            }
-            if let Some(client) = &self.client_header {
-                headers.insert(HeaderName::from_static(HEADER_SORA_CLIENT), client.clone());
-            }
-            if let Some(blinded) = &self.blinded_header {
-                headers.insert(
-                    HeaderName::from_static(HEADER_SORA_REQ_BLINDED_CID),
-                    blinded.clone(),
-                );
-                if let Some(epoch) = &self.salt_epoch_header {
-                    headers.insert(
-                        HeaderName::from_static(HEADER_SORA_REQ_SALT_EPOCH),
-                        epoch.clone(),
-                    );
-                }
-            }
-            let response = match self
-                .engine
-                .get(HttpRequest {
-                    url,
-                    headers,
-                    max_response_bytes: MAX_GATEWAY_RESPONSE_BYTES,
-                })
-                .await
-            {
-                Ok(response) => response,
-                Err(err) => {
-                    let error = match err {
-                        HttpError::Transport(source) => format!("request failed: {source}"),
-                        HttpError::Body { source, .. } => format!("body read failed: {source}"),
-                        HttpError::ResponseTooLarge { limit, .. } => {
-                            format!("response exceeded {limit}-byte limit")
-                        }
-                        #[cfg(test)]
-                        HttpError::TestEngine(message) => message,
-                    };
-                    last_error = Some(GatewayManifestError::Request {
-                        provider: alias.clone(),
-                        error,
-                    });
-                    continue;
-                }
-            };
-            if !response.status.is_success() {
-                if let Some(evidence) = extract_failure_evidence(&response) {
-                    let detail = format!(
-                        "gateway blocked request (status={}, code={}, source={}, catalog_digest_hex={})",
-                        evidence.observed_status,
-                        evidence.code,
-                        evidence.source,
-                        evidence.catalog_digest_hex
-                    );
-                    last_error = Some(GatewayManifestError::Status {
-                        provider: alias.clone(),
-                        status: evidence.observed_status,
-                        body: Some(detail),
-                    });
-                    continue;
-                }
-                last_error = Some(GatewayManifestError::Status {
-                    provider: alias.clone(),
-                    status: response.status,
-                    body: None,
+        let url = match runtime.base_url.join(&manifest_path) {
+            Ok(url) => url,
+            Err(err) => {
+                return Err(GatewayManifestError::Request {
+                    provider: alias.to_owned(),
+                    error: format!("failed to join manifest URL: {err}"),
                 });
-                continue;
             }
-            let cache_version = observed_cache_version(&response.headers);
-            if let Some(expected) = &self.cache_version
-                && cache_version.as_deref() != Some(expected.as_str())
-            {
-                last_error = Some(GatewayManifestError::CacheVersionMismatch {
-                    provider: alias.clone(),
-                    expected: expected.clone(),
-                    observed: cache_version.clone(),
-                    status: response.status,
-                });
-                continue;
-            }
-            match parse_manifest_response(
-                alias,
-                &self.manifest_id_hex,
-                &response.body,
-                cache_version.clone(),
-            ) {
-                Ok(manifest) => return Ok(manifest),
-                Err(err) => last_error = Some(err),
+        };
+        let mut headers = HeaderMap::new();
+        if let Some(envelope) = &self.manifest_envelope {
+            headers.insert(
+                HeaderName::from_static(HEADER_SORA_MANIFEST_ENVELOPE),
+                envelope.clone(),
+            );
+        }
+        if let Some(client) = &self.client_header {
+            headers.insert(HeaderName::from_static(HEADER_SORA_CLIENT), client.clone());
+        }
+        if let Some(blinded) = &self.blinded_header {
+            headers.insert(
+                HeaderName::from_static(HEADER_SORA_REQ_BLINDED_CID),
+                blinded.clone(),
+            );
+            if let Some(epoch) = &self.salt_epoch_header {
+                headers.insert(
+                    HeaderName::from_static(HEADER_SORA_REQ_SALT_EPOCH),
+                    epoch.clone(),
+                );
             }
         }
-        Err(last_error.unwrap_or(GatewayManifestError::NoProviders))
+        let response = match self
+            .engine
+            .get(HttpRequest {
+                url,
+                headers,
+                max_response_bytes: MAX_GATEWAY_RESPONSE_BYTES,
+            })
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                let error = match err {
+                    HttpError::Transport(source) => format!("request failed: {source}"),
+                    HttpError::Body { source, .. } => format!("body read failed: {source}"),
+                    HttpError::ResponseTooLarge { limit, .. } => {
+                        format!("response exceeded {limit}-byte limit")
+                    }
+                    #[cfg(test)]
+                    HttpError::TestEngine(message) => message,
+                };
+                return Err(GatewayManifestError::Request {
+                    provider: alias.to_owned(),
+                    error,
+                });
+            }
+        };
+        if !response.status.is_success() {
+            if let Some(evidence) = extract_failure_evidence(&response) {
+                let detail = format!(
+                    "gateway blocked request (status={}, code={}, source={}, catalog_digest_hex={})",
+                    evidence.observed_status,
+                    evidence.code,
+                    evidence.source,
+                    evidence.catalog_digest_hex
+                );
+                return Err(GatewayManifestError::Status {
+                    provider: alias.to_owned(),
+                    status: evidence.observed_status,
+                    body: Some(detail),
+                });
+            }
+            return Err(GatewayManifestError::Status {
+                provider: alias.to_owned(),
+                status: response.status,
+                body: None,
+            });
+        }
+        let cache_version = observed_cache_version(&response.headers);
+        if let Some(expected) = &self.cache_version
+            && cache_version.as_deref() != Some(expected.as_str())
+        {
+            return Err(GatewayManifestError::CacheVersionMismatch {
+                provider: alias.to_owned(),
+                expected: expected.clone(),
+                observed: cache_version.clone(),
+                status: response.status,
+            });
+        }
+        parse_manifest_response(alias, &self.manifest_id_hex, &response.body, cache_version)
     }
 }
 fn header_value(value: impl AsRef<str>) -> Result<HeaderValue, InvalidHeaderValue> {
@@ -1222,9 +1260,6 @@ impl ProviderDescriptor {
         if provider_id.iter().all(|byte| *byte == 0) {
             return Err(GatewayBuildError::ZeroProviderId);
         }
-        if !provider_ids.insert(provider_id) {
-            return Err(GatewayBuildError::DuplicateProviderId { provider_id_hex });
-        }
         let gateway_public_key = decode_gateway_public_key(&input.gateway_public_key_hex)?;
         let base_url = match selected {
             Some(local) => local.validate_input(&input)?,
@@ -1279,6 +1314,11 @@ impl ProviderDescriptor {
             return Err(GatewayBuildError::FutureStreamToken {
                 provider_id: provider_id_hex.clone(),
             });
+        }
+        // Only an entry with a current token uses its provider. An outdated token beside a
+        // fresh one for the same provider is skipped, not a contradiction.
+        if !provider_ids.insert(provider_id) {
+            return Err(GatewayBuildError::DuplicateProviderId { provider_id_hex });
         }
         if token.body.token_id.is_empty()
             || token.body.token_id.len() > MAX_STREAM_TOKEN_ID_BYTES
@@ -1525,38 +1565,6 @@ fn is_public_ip(address: IpAddr) -> bool {
                 && !address.is_multicast()
         }
     }
-}
-fn resolve_public_host(
-    url: &Url,
-    resolved_hosts: &mut BTreeMap<String, Vec<SocketAddr>>,
-) -> Result<(), GatewayBuildError> {
-    let host = url
-        .host_str()
-        .ok_or(GatewayBuildError::GatewayDnsResolution)?;
-    if url
-        .host()
-        .is_some_and(|host| matches!(host, url::Host::Ipv4(_) | url::Host::Ipv6(_)))
-    {
-        return Ok(());
-    }
-    if resolved_hosts.contains_key(host) {
-        return Ok(());
-    }
-    let port = url.port_or_known_default().unwrap_or(443);
-    let mut addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| GatewayBuildError::GatewayDnsResolution)?
-        .collect::<Vec<_>>();
-    addresses.sort_unstable();
-    addresses.dedup();
-    if addresses.is_empty()
-        || addresses.len() > MAX_DNS_ADDRESSES_PER_HOST
-        || addresses.iter().any(|address| !is_public_ip(address.ip()))
-    {
-        return Err(GatewayBuildError::GatewayDnsResolution);
-    }
-    resolved_hosts.insert(host.to_owned(), addresses);
-    Ok(())
 }
 #[derive(Debug, Error)]
 pub enum GatewayUrlError {
@@ -2292,6 +2300,111 @@ mod tests {
         object.insert("chunk_profile_handle".to_owned(), Value::String(profile));
         Value::Object(object)
     }
+    /// Answers a manifest request by host name: `silent*` never, `good*` with the manifest
+    /// after 100 ms, and every other host with an error at once.
+    struct ManifestEngine {
+        body: Vec<u8>,
+        asked: Mutex<Vec<(String, Duration)>>,
+        started: tokio::time::Instant,
+    }
+    impl HttpEngine for ManifestEngine {
+        fn get(&self, request: HttpRequest) -> HttpFuture {
+            let host = request.url.host_str().unwrap().to_owned();
+            self.asked
+                .lock()
+                .unwrap()
+                .push((host.clone(), self.started.elapsed()));
+            let body = self.body.clone();
+            Box::pin(async move {
+                if host.starts_with("silent") {
+                    // The real client gives up after its request time limit.
+                    tokio::time::sleep(GATEWAY_REQUEST_TIMEOUT).await;
+                    return Err(HttpError::TestEngine("timed out".to_owned()));
+                }
+                if !host.starts_with("good") {
+                    return Err(HttpError::TestEngine("no manifest here".to_owned()));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(HttpResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body,
+                })
+            })
+        }
+    }
+    async fn fetch_manifest_from_hosts(
+        hosts: impl IntoIterator<Item = String>,
+    ) -> (
+        Result<GatewayFetchedManifest, GatewayManifestError>,
+        Arc<ManifestEngine>,
+    ) {
+        let response = fixture_manifest_response();
+        let text = |name: &str| {
+            response
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned()
+        };
+        let profile = text("chunk_profile_handle");
+        let engine = Arc::new(ManifestEngine {
+            body: json::to_vec(&response).unwrap(),
+            asked: Mutex::default(),
+            started: tokio::time::Instant::now(),
+        });
+        let inputs = hosts.into_iter().enumerate().map(|(index, host)| {
+            let id = hex::encode([u8::try_from(index + 1).unwrap(); 32]);
+            let token = sample_stream_token(&sample_manifest_cid_hex(), &id, &profile, 2);
+            GatewayProviderInput {
+                name: host.clone(),
+                base_url: format!("https://{host}.example/"),
+                ..gateway_provider_input(&token)
+            }
+        });
+        let context = GatewayFetchContext::build_with_engine(
+            gateway_config(&text("manifest_digest_hex"), &profile),
+            inputs,
+            engine.clone(),
+        )
+        .unwrap();
+        (context.fetch_manifest().await, engine)
+    }
+    #[tokio::test(start_paused = true)]
+    async fn silent_providers_do_not_use_up_the_time_for_the_manifest() {
+        let hosts = (0..30)
+            .map(|index| format!("silent{index}"))
+            .chain(["good".to_owned()]);
+        let (manifest, engine) = fetch_manifest_from_hosts(hosts).await;
+        manifest.expect("one provider has the manifest");
+        // Asked one after another, thirty silent providers would take fifteen minutes.
+        let elapsed = engine.started.elapsed();
+        assert!(elapsed < Duration::from_secs(300), "{elapsed:?}");
+        let asked = engine.asked.lock().unwrap();
+        // No more than the limit may wait for an answer at the same time.
+        for (index, (_, at)) in asked.iter().enumerate().skip(MAX_MANIFEST_REQUESTS) {
+            let earlier = asked[index - MAX_MANIFEST_REQUESTS].1;
+            assert!(*at >= earlier + GATEWAY_REQUEST_TIMEOUT, "{asked:?}");
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_manifest_answer_asks_no_second_provider() {
+        let (manifest, engine) =
+            fetch_manifest_from_hosts(["good1", "good2", "good3"].map(str::to_owned)).await;
+        manifest.expect("every provider has the manifest");
+        assert_eq!(engine.asked.lock().unwrap().len(), 1);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_manifest_answer_asks_the_next_provider_at_once() {
+        let (manifest, engine) =
+            fetch_manifest_from_hosts((0..9).map(|index| format!("bad{index}"))).await;
+        assert!(matches!(
+            manifest,
+            Err(GatewayManifestError::Request { .. })
+        ));
+        assert_eq!(engine.asked.lock().unwrap().len(), 9);
+        assert_eq!(engine.started.elapsed(), Duration::ZERO);
+    }
     #[test]
     fn manifest_response_requires_canonical_manifest_bound_metadata() {
         let canonical = fixture_manifest_response();
@@ -2682,6 +2795,69 @@ mod tests {
                 [gateway_provider_input(&oversized_lifetime)]
             ),
             Err(GatewayBuildError::InvalidStreamTokenLifetime { .. })
+        ));
+    }
+    #[test]
+    fn an_expired_token_leaves_the_other_providers_usable() {
+        let manifest_id = "11".repeat(32);
+        let profile = chunker_handle();
+        let config = || gateway_config(&manifest_id, &profile);
+        let token = |provider: &str, age: u64| {
+            let mut body =
+                sample_stream_token(&sample_manifest_cid_hex(), provider, &profile, 2).body;
+            body.issued_at -= age;
+            body.ttl_epoch = body.issued_at + 60;
+            StreamTokenV1::sign(body, &gateway_signing_key()).expect("sign")
+        };
+        let named = |name: &str, token: &StreamTokenV1| GatewayProviderInput {
+            name: name.to_owned(),
+            ..gateway_provider_input(token)
+        };
+        let live = named("live", &token(&provider_id_hex(), 0));
+        let expired = named("expired", &token(&"cd".repeat(32), 120));
+
+        let context = build_test_context(config(), [expired.clone(), live.clone()]).unwrap();
+        assert_eq!(context.providers().len(), 1);
+        assert_eq!(context.providers()[0].id().as_str(), "live");
+        let [skipped] = context.skipped_providers() else {
+            panic!("one provider must be left out");
+        };
+        assert_eq!(skipped.name, "expired");
+        assert!(matches!(
+            skipped.reason,
+            GatewayBuildError::ExpiredStreamToken { .. }
+        ));
+
+        // An outdated token beside a fresh one for the same provider is left out as well.
+        let outdated = named("outdated", &token(&provider_id_hex(), 120));
+        for inputs in [
+            [outdated.clone(), live.clone()],
+            [live.clone(), outdated.clone()],
+        ] {
+            let context = build_test_context(config(), inputs).unwrap();
+            assert_eq!(context.providers().len(), 1);
+            assert_eq!(context.providers()[0].id().as_str(), "live");
+            assert_eq!(context.skipped_providers()[0].name, "outdated");
+        }
+
+        // A wrong input is still refused, also next to a provider that is left out.
+        let mut forged = named("forged", &token(&"ef".repeat(32), 0));
+        forged.gateway_public_key_hex = hex::encode(
+            SigningKey::from_bytes(&[0x43; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        assert!(matches!(
+            build_test_context(config(), [expired.clone(), live.clone(), forged]),
+            Err(GatewayBuildError::InvalidStreamTokenSignature { .. })
+        ));
+        let same_name = GatewayProviderInput {
+            name: expired.name.clone(),
+            ..live
+        };
+        assert!(matches!(
+            build_test_context(config(), [expired, same_name]),
+            Err(GatewayBuildError::DuplicateProvider { .. })
         ));
     }
     #[test]

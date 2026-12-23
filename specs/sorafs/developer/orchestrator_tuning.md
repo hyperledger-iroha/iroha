@@ -163,7 +163,8 @@ represent the privacy posture:
 
 Two orchestrator subsystems help enforce policy without manual intervention:
 
-- **Downgrade remediation** (`downgrade_remediation`): monitors
+- **Downgrade remediation** (`downgrade_remediation`, off unless the block is
+  present, because any client of a watched relay can trigger it): monitors
   `handshake_downgrade_total` events and, after the configured `threshold` is
   exceeded within `window_secs`, forces the local proxy into the `target_mode`
   (metadata-only by default). Keep the defaults (`threshold=3`, `window=300`,

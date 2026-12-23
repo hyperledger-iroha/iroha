@@ -94,7 +94,7 @@ import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
 
 public final class HttpClientTransportTests {
-  private static final String VPN_HELPER_TICKET_HEX = "5356504e48543100" + "00".repeat(780);
+  private static final String VPN_HELPER_TICKET_HEX = "5356504e48543100" + "00".repeat(781);
   private static final String VALID_ED25519_PUBLIC_KEY_HEX = TestEd25519Keys.publicKeyHex(0x22);
   private static final String VALID_MLDSA65_PUBLIC_KEY_HEX = "ab".repeat(1_952);
   private static final String ED25519_IDENTITY_KEY_HEX = "01" + "00".repeat(31);
@@ -876,7 +876,7 @@ public final class HttpClientTransportTests {
                     .setTelemetryRegion("us-east-1")
                     .setTransportPolicy(TransportPolicy.DIRECT_ONLY)
                     .setAnonymityPolicy(AnonymityPolicy.ANON_STRICT_PQ)
-                    .setWriteModeHint(WriteModeHint.UPLOAD_PQ_ONLY)
+                    .setWriteModeHint(WriteModeHint.READ_ONLY)
                     .build())
             .addProvider(provider)
             .build();
@@ -3207,7 +3207,7 @@ public final class HttpClientTransportTests {
 
     assert sessionId.equals(session.sessionId()) : "VPN session id mismatch";
     assert VPN_HELPER_TICKET_HEX.equals(session.helperTicketHex()) : "VPN helper ticket length mismatch";
-    assert session.helperTicketHex().length() == 1576 : "VPN helper ticket must be 788 bytes";
+    assert session.helperTicketHex().length() == 1578 : "VPN helper ticket must be 789 bytes";
     assert fetched.isPresent() : "VPN session lookup should be present";
     assert "settlement_pending".equals(submitted.status())
         : "VPN pending settlement receipt status mismatch";

@@ -712,30 +712,37 @@ fn global_custom_foundation_marker_remains_inert_but_child_authority_cannot_use_
 }
 
 #[test]
-fn private_swap_custom_value_never_substitutes_for_governed_provenance() {
+fn foundation_custom_value_never_substitutes_for_governed_provenance() {
     use iroha_data_model::{
         block::consensus::SumeragiRootScope,
         parameter::{CustomParameter, Parameter},
     };
     let catalog = release_catalog().unwrap();
-    let recipe = catalog.private_swap_foundation().unwrap();
+    assert_eq!(catalog.global_foundations().len(), 2);
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::new(b"ordinary global custom parameter"),
     ));
-    for marker in [
-        recipe.parameter.clone(),
-        CustomParameter::new(
+    let markers = catalog.global_foundations().iter().flat_map(|recipe| {
+        let ordinary = CustomParameter::new(
             recipe.parameter.id().clone(),
             iroha_primitives::json::Json::new("ordinary value"),
-        ),
-    ] {
+        );
+        [recipe.parameter.clone(), ordinary].map(|marker| (recipe, marker))
+    });
+    for (recipe, marker) in markers {
+        let module = catalog
+            .native_module(&recipe.implementation)
+            .expect("a foundation publishes one native module");
         let world = crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
         let mut block = world.block();
         block
             .set_parameter_for_testing(Parameter::Custom(marker))
             .unwrap();
         block.commit();
-        assert!(!private_swap_founded(&world.view()));
+        assert!(!owns_global_foundation(
+            &world.view(),
+            recipe.parameter.id()
+        ));
         assert_eq!(
             committed_policy(&world.view(), network, 1)
                 .unwrap()
@@ -749,7 +756,7 @@ fn private_swap_custom_value_never_substitutes_for_governed_provenance() {
         let published = super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
         let change = catalog
             .activation(
-                super::super::catalog::additions::PRIVATE_SWAP.module,
+                module,
                 &catalog.baseline,
                 &published,
                 network,
@@ -782,7 +789,10 @@ fn private_swap_custom_value_never_substitutes_for_governed_provenance() {
         );
         *block.runtime_selection.get_mut() = applied.selection;
         block.commit();
-        assert!(!private_swap_founded(&world.view()));
+        assert!(!owns_global_foundation(
+            &world.view(),
+            recipe.parameter.id()
+        ));
         assert_eq!(
             committed_policy(&world.view(), network, 3)
                 .unwrap()

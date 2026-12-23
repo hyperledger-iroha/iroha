@@ -237,6 +237,8 @@ export {
   buildKaigiAuthorizationProofV1,
   buildKaigiUsageProofV1,
   generateKaigiBlindingV1,
+  kaigiStaleStateV1,
+  verifyKaigiProofV1,
   KAIGI_EMPTY_ROSTER_ROOT_HEX_V1,
   PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES,
   PRIVACY_COMPILED_PROFILE_CATALOG_VALIDATION_STATUS_V1,
@@ -294,6 +296,32 @@ export {
   buildHandleRefreshRequest,
   computeAxtBinding,
 } from "./axt.js";
+export {
+  KAIGI_CLAIM_WINDOW_MAX_MS_V1,
+  KAIGI_CLAIM_WINDOW_MIN_MS_V1,
+  buildClaimKaigiUsageInstruction,
+  buildFundKaigiUsageInstruction,
+  buildPruneKaigiInstruction,
+  buildRefundKaigiUsageInstruction,
+  buildSetKaigiMediaKeyInstruction,
+  buildSetKaigiTariffInstruction,
+  buildTopUpKaigiUsageInstruction,
+  buildWithdrawKaigiMediaKeyInstruction,
+  decodeKaigiUsageVoucherV1,
+  generateKaigiVoucherKeyV1,
+  kaigiCallInstanceV1,
+  kaigiMediaKeyIdV1,
+  kaigiUsageVoucherDigestV1,
+  kaigiVoucherPublicKeyV1,
+  signKaigiUsageVoucherV1,
+  verifyKaigiUsageVoucherV1,
+} from "./kaigiSessionCallsV1.js";
+export {
+  buildRegisterPublicLaneValidatorInstruction,
+  buildBondPublicLaneStakeInstruction,
+  buildFinalizePublicLaneUnbondInstruction,
+  buildClaimPublicLaneRewardsInstruction,
+} from "./stakingInstructions.js";
 export {
   encodeValidatorStakingPreparationFrameV1,
   decodeValidatorStakingPreparationFrameV1,

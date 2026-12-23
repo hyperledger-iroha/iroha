@@ -324,9 +324,11 @@ scripts/cargo_fast.sh --stable-local-metadata --incremental -- test --locked \
 
 ### Four-validator governance rehearsal
 
-The integration example proposes the adoption kernel on four disposable Global validators. The founded selection requires a binding Policy Jury decision that the baseline producer cannot supply. In this case the fixture records all four support refusals for the exact proposed change set, verifies that the selection stays unchanged past the effective height and checks cold replay from signed genesis. The positive keyed-row HTTP test above uses a separate chain with the profile already installed.
+The integration example takes keyed State on four disposable Global validators through one of two authorities. By default it proposes the adoption kernel to Parliament. The founded selection requires a binding Policy Jury decision that the baseline producer cannot supply. In this case the fixture records all four support refusals for the exact proposed change set, verifies that the selection stays unchanged past the effective height and checks cold replay from signed genesis. The positive keyed-row HTTP test above uses a separate chain with the profile already installed.
 
 Only a Parliament schedule permits the fixture to collect support attestations, activate the kernel and propose the keyed profile through the same process. After a governed cutover the fixture saves each validator’s five signed generation artifacts and canonical pointer in `keyed-seat-N/` before submitting a successor transaction. The stopped validator checks that exact copy with its own verification key and resource limits. For each seat, `storage-seat-N.json` must match the independently verified certified tip height and hash. Each `cold-seat-N.json` must reproduce that tip from genesis. The additional `snapshot-seat-N.json` reports must start at a positive keyed height below the tip with `source = snapshot`, `outcome = matched` and `replayed_to` equal to the tip. A successful refusal rehearsal provides no accelerated restoration evidence.
+
+With the third argument `signed-genesis` the fixture founds a new root instead. Its ML-DSA founding key signs [both future change sets](../../../specs/runtime_upgrades.md#founding-a-global-root-with-scheduled-keyed-state) into genesis, which keeps the World baseline at height one and records the two schedules without support. Each of the four fixed ML-DSA validators must report the same two schedules and then sign support for each step. The fixture retains every validator’s runtime view before and after each activation and the same snapshot evidence as above. This establishes snapshot restart of a founded root. It is no Parliament decision and authorizes nothing on an existing network, and `receipt.json` records both facts.
 
 If the exercise cannot establish a common certified tip, the fixture retains available stopped-store diagnostics with an `unverified-` prefix. These files cannot qualify a replay.
 
@@ -337,6 +339,8 @@ scripts/cargo_fast.sh --stable-local-metadata --incremental -- run --locked \
     -p integration_tests --example makoto_keyed_governance -- \
     dist/makoto-governed-rehearsal qualification-evidence.bin
 ```
+
+Append `signed-genesis` to found the keyed root from its own genesis.
 
 
 The offline rotation comparison also derives later checkpoints with the Makoto peer. It starts with the original genesis trust anchor, verifies archived successor evidence and compares every exported field with the Rust Kura exporter at heights 127, 128, 191 and 192. It checks the original BLS proofs after both committee changes and refuses a mismatched chain label, a missing boundary handoff and an existing destination file. Run `check_late_rotation.py` with the native peer executable, the Rust checkpoint example and the retained four-to-seven-to-four network capture.

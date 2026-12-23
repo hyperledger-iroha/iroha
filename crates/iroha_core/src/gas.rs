@@ -82,6 +82,15 @@ const BASE_KAIGI_RELAY_REGISTER: u64 = BASE_REGISTER
         * PER_KAIGI_RELAY_REGISTRY_ENTRY_SCAN;
 const BASE_KAIGI_RELAY_UNREGISTER: u64 = BASE_UNREGISTER;
 const BASE_KAIGI_RELAY_HEALTH: u64 = 180;
+/// Loading, checking and replacing the header of a typed Kaigi call, one roster page of at most
+/// 256 members and the few seat rows of one member.
+const KAIGI_SESSION_ESCROW: u64 = 4 * 1024;
+/// Removing one seat row of a closed typed Kaigi call.
+const PER_KAIGI_SEAT_REMOVAL: u64 = 32;
+/// One pass over the retained rekey history to find the present account of a member or host.
+const KAIGI_LINEAGE_ESCROW: u64 = 4 * 1024;
+/// Checking the Ed25519 signature of one usage voucher.
+const KAIGI_VOUCHER_SIGNATURE: u64 = 2_000;
 const BASE_KAIGI_JOIN_ZK: u64 = 1_520;
 const BASE_KAIGI_LEAVE_ZK: u64 = 1_520;
 const BASE_KAIGI_USAGE_ZK: u64 = 1_180;
@@ -807,6 +816,30 @@ fn meter_instruction_without_proof_attachment(
         return BASE_KAIGI_RELAY_HEALTH
             .saturating_add(KAIGI_RELAY_STATE_READ_ESCROW)
             .saturating_add(PER_BYTE_JSON.saturating_mul(notes_bytes));
+    }
+    if any.is::<dm_isi::kaigi_session::PruneKaigiV1>() {
+        return KAIGI_SESSION_ESCROW.saturating_add(
+            PER_KAIGI_SEAT_REMOVAL
+                .saturating_mul(iroha_data_model::kaigi::session::KAIGI_PRUNE_SEATS_V1 as u64),
+        );
+    }
+    if any.is::<dm_isi::kaigi_session::SetKaigiMediaKeyV1>()
+        || any.is::<dm_isi::kaigi_session::SetKaigiTariffV1>()
+    {
+        return KAIGI_SESSION_ESCROW.saturating_add(KAIGI_LINEAGE_ESCROW);
+    }
+    if any.is::<dm_isi::kaigi_session::FundKaigiUsageV1>()
+        || any.is::<dm_isi::kaigi_session::RefundKaigiUsageV1>()
+    {
+        return BASE_TRANSFER
+            .saturating_add(KAIGI_SESSION_ESCROW)
+            .saturating_add(KAIGI_LINEAGE_ESCROW);
+    }
+    if any.is::<dm_isi::kaigi_session::ClaimKaigiUsageV1>() {
+        return BASE_TRANSFER
+            .saturating_add(KAIGI_SESSION_ESCROW)
+            .saturating_add(KAIGI_LINEAGE_ESCROW)
+            .saturating_add(KAIGI_VOUCHER_SIGNATURE);
     }
     if any
         .downcast_ref::<dm_isi::smart_contract_code::RegisterSmartContractCode>()

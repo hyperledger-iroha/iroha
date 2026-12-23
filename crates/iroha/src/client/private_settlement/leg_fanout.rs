@@ -159,10 +159,13 @@ fn read_window<T>(
             }
             Ok(Ok(Ok(_))) => false,
         });
-        if let Some(index) = fatal {
+        // Return the refused leg's own error. It carries the causes of its other members.
+        let refused = joined.iter().position(|outcome| {
+            matches!(outcome, Ok(Ok(Err(error)))
+                if error.downcast_ref::<PrivateSettlementAdmissionError>() == Some(&cause))
+        });
+        if let Some(index) = fatal.or(refused) {
             joined.swap(0, index);
-        } else {
-            return Err(cause.into());
         }
     }
     for outcome in joined {
@@ -374,6 +377,17 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.downcast_ref(), Some(&UploadNotAdmissible));
+        // The refused leg's error keeps the causes below its refusal.
+        let error = collect_private_settlement_leg_results_v1(2, |leg| match leg {
+            0 => Ok(None::<usize>),
+            _ => Err(eyre!("other members").wrap_err(busy)),
+        })
+        .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&busy));
+        assert_eq!(
+            format!("{error:#}"),
+            "private_settlement_overloaded: other members"
+        );
         let error = collect_private_settlement_leg_results_v1(2, |leg| match leg {
             0 => Ok(None::<usize>),
             _ => Err(busy.into()),

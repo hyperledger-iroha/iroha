@@ -71,7 +71,7 @@ fn canonical_order_all_four_consumers_accept_every_valid_caller_layout() {
         )
         .expect("completed-claim consumer accepts canonical order");
         let row = &sealed.rows[0];
-        let validated = validate_assignment(row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+        let validated = validate_assignment(row, cursor(8), LOCAL_PROVIDER)
             .expect("assignment consumer accepts canonical order");
         assert_eq!(
             validated.source_provider_ids,
@@ -130,7 +130,7 @@ fn assert_order_consumers_reject(order: ReplicationOrderRecord) {
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedPage)
     ));
     let mut row = canonical_capture_assignment_fixture();
-    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER)
         .expect("positive baseline")
         .authorization;
     let outbox = ProviderIngestOutbox::in_memory(outbox_policy()).expect("outbox");
@@ -142,7 +142,7 @@ fn assert_order_consumers_reject(order: ReplicationOrderRecord) {
         .expect("baseline status");
     row.order = order;
     assert!(matches!(
-        validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()),
+        validate_assignment(&row, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
     assert!(matches!(
@@ -261,7 +261,7 @@ fn canonical_order_rebinds_body_and_record_timestamps_and_rejects_preapproval_is
         norito::encode_canonical(&changed_body).expect("coherent preapproval order");
     decode_bound_replication_order(&row.order).expect("body/record agree so lifecycle must reject");
     assert!(matches!(
-        validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy()),
+        validate_assignment(&row, cursor(8), LOCAL_PROVIDER),
         Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding)
     ));
 }
@@ -320,14 +320,14 @@ fn canonical_capture_reconciliation_fixture_is_native_lifecycle_coherent() {
         ProviderId::new(LOCAL_PROVIDER)
     );
     assert_eq!(row.order.status, ReplicationOrderStatus::Pending);
-    validate_assignment(row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    validate_assignment(row, cursor(8), LOCAL_PROVIDER)
         .expect("reconciliation must reach storage and inventory assertions");
 }
 
 #[test]
 fn canonical_stored_receipt_bound_measures_the_actual_frame_in_every_layout() {
     let row = fixture_musubi_row(0x38, 0x85);
-    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER)
         .expect("canonical Musubi assignment")
         .authorization;
     let receipt =
@@ -384,7 +384,7 @@ fn canonical_stored_receipt_bound_measures_the_actual_frame_in_every_layout() {
 #[test]
 fn verified_receipt_frame_replays_owned_fields_and_rejects_a_vector_root() {
     let row = fixture_musubi_row(0x38, 0x85);
-    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER)
         .unwrap()
         .authorization;
     let receipt =

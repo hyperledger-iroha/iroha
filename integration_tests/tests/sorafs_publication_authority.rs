@@ -153,6 +153,14 @@ impl PublicationAuthorityFixture {
             .into(),
         ])
     }
+    /// The Ed25519 key that signs a provider's adverts and names its routing peer.
+    pub fn advert_public_key(&self, index: usize) -> Result<Vec<u8>> {
+        Ok(self.advert_keys[index]
+            .public_key()
+            .try_to_bytes()?
+            .1
+            .to_vec())
+    }
     /// Derive the council installed by this exact signed genesis after its hash exists.
     pub fn policy(&self, network: NetworkId) -> Result<ProviderAdmissionCouncilPolicyV1> {
         Ok(self.council.bind(*network.as_bytes())?)

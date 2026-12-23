@@ -6,7 +6,11 @@
 //! how to talk to their networking stack or storage adapters, while the scheduler handles
 //! determinism, retry policy, and basic fairness.
 use crate::{CarBuildPlan, CarPlanError, ChunkFetchSpec};
-use futures::{Future, FutureExt, StreamExt, stream::FuturesUnordered};
+use futures::{
+    Future, FutureExt, StreamExt,
+    future::{AbortHandle, abortable},
+    stream::FuturesUnordered,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
@@ -14,6 +18,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::time::Instant;
 mod ranges;
 mod runtime;
 pub use ranges::CarRangeRequest;
@@ -21,6 +26,15 @@ use runtime::{ProviderRateWindow, classify_provider_error};
 
 /// Maximum retained payload for the eager convenience API. Larger objects require a sink.
 pub const MAX_EAGER_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// A provider whose request was taken over gets no new one for this long. It stays usable
+/// afterwards, because it may be the only one that has some chunk.
+const SLOW_PROVIDER_PAUSE: Duration = Duration::from_secs(30);
+/// A request may take this many times as long as an idle provider needed, plus the margin,
+/// before that provider takes it over. Providers of similar speed never reach it.
+const TAKEOVER_FACTOR: u32 = 3;
+const TAKEOVER_MARGIN: Duration = Duration::from_secs(1);
+/// How long a request may take before a provider that has served nothing yet takes it over.
+const TAKEOVER_BY_UNMEASURED: Duration = Duration::from_secs(10);
 /// Identifier used to reference providers that can serve SoraFS chunks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProviderId(String);
@@ -305,9 +319,18 @@ pub struct FetchOptions {
     pub verify_lengths: bool,
     /// Verify returned chunk digest against the plan (BLAKE3-256).
     pub verify_digests: bool,
-    /// Maximum number of attempts per chunk; `None` means unlimited retries.
+    /// Attempts a chunk gets before the fetch gives up; `None` means unlimited retries.
+    ///
+    /// A chunk goes first to providers that have not failed it. One that failed it is asked
+    /// again only within this limit, while no other can take the chunk. The fetch gives up only
+    /// once the limit is reached and every live, compatible, allowed provider has failed the
+    /// chunk, so a few bad providers cannot hide one that has it.
     pub per_chunk_retry_limit: Option<usize>,
     /// Consecutive failures before a provider is marked disabled. `0` disables the guard.
+    ///
+    /// Requests that were already running when one failed belong to the same failure, so one
+    /// lost connection counts once. A chunk that the provider fails again within the retry
+    /// limit also counts once, so a single damaged chunk cannot disable its provider.
     pub provider_failure_threshold: usize,
     /// Hard cap on total in-flight requests across all providers; `None` uses the
     /// sum of provider capacities.
@@ -662,7 +685,7 @@ pub enum MultiSourceError {
         /// Available compatible providers rejected by the policy.
         providers: Vec<ProviderId>,
     },
-    /// Reached the retry limit for a chunk.
+    /// Reached the retry limit for a chunk that every usable provider has failed.
     ExhaustedRetries {
         chunk_index: usize,
         attempts: usize,
@@ -742,6 +765,19 @@ struct ChunkAttempt {
     spec: ChunkFetchSpec,
     attempts: usize,
 }
+/// What went wrong so far for one chunk that has no verified response yet.
+struct ChunkFailures {
+    last_error: AttemptError,
+    /// Providers that failed a request for this chunk alone, by position. A failed range says
+    /// nothing about any single chunk in it.
+    providers: Vec<usize>,
+}
+/// Providers that already failed `chunk_index`.
+fn failed_providers(failures: &BTreeMap<usize, ChunkFailures>, chunk_index: usize) -> &[usize] {
+    failures
+        .get(&chunk_index)
+        .map_or(&[], |failures| failures.providers.as_slice())
+}
 type BoxedObserver = Box<dyn ChunkObserver + 'static>;
 pub async fn fetch_plan_parallel<F, Fut, E>(
     plan: &CarBuildPlan,
@@ -797,6 +833,10 @@ struct ProviderState {
     successes: usize,
     disabled: bool,
     rate_window: ProviderRateWindow,
+    /// Requests from this number on started after the last counted failure.
+    failures_counted_before: u64,
+    /// Duration and payload length of the latest verified response.
+    pace: Option<(Duration, u64)>,
 }
 impl std::fmt::Debug for ProviderState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -836,6 +876,8 @@ impl ProviderState {
             consecutive_failures: 0,
             successes: 0,
             disabled: false,
+            failures_counted_before: 0,
+            pace: None,
         }
     }
     fn capacity(&self) -> usize {
@@ -844,12 +886,32 @@ impl ProviderState {
     fn is_available(&self) -> bool {
         !self.disabled && self.inflight < self.capacity()
     }
+    /// Whether a request of this length could start now.
+    fn can_take(&self, length: u32, now: Instant) -> bool {
+        let length = u64::from(length);
+        self.is_available()
+            && self.rate_window.ready_at(length, now) <= now
+            && self
+                .burst_limit
+                .is_none_or(|limit| self.bytes_inflight.saturating_add(length) <= limit)
+    }
+    /// How long this provider should need for `length` bytes, once it has served any. A longer
+    /// request is assumed to take proportionally longer, a shorter one just as long.
+    fn expected_duration(&self, length: usize) -> Option<Duration> {
+        let (duration, served) = self.pace?;
+        let ratio = (length as u64).div_ceil(served.max(1)).max(1);
+        Some(duration.saturating_mul(u32::try_from(ratio).unwrap_or(u32::MAX)))
+    }
     fn record_success(&mut self) {
         self.successes += 1;
         self.consecutive_failures = 0;
     }
-    fn record_failure(&mut self, threshold: usize) {
+    /// Record a failed request. Only a `separate` failure is new evidence about the provider.
+    fn record_failure(&mut self, threshold: usize, separate: bool) {
         self.failures += 1;
+        if !separate {
+            return;
+        }
         self.consecutive_failures += 1;
         if threshold != 0 && self.consecutive_failures >= threshold {
             self.disabled = true;
@@ -874,15 +936,59 @@ impl ProviderState {
         }
     }
 }
-struct JobOutcome<E> {
+/// A request that has not ended yet. Its capacity and buffer reservations last until its
+/// future is gone, also after a takeover cancelled it.
+struct RunningRequest {
+    provider_idx: usize,
+    /// First chunk of the request.
+    spec: ChunkFetchSpec,
     chunk_count: usize,
     length: usize,
-    provider_idx: usize,
-    provider: Arc<FetchProvider>,
-    spec: ChunkFetchSpec,
     attempt: usize,
-    result: Result<ChunkResponse, E>,
-    latency: std::time::Duration,
+    started: Instant,
+    cancel: AbortHandle,
+}
+/// Find the time at which an idle provider should take over the earliest running request, and
+/// that request's number.
+///
+/// Delivery is in order, so one provider that answers just before its time limit can hold back
+/// the complete object while every other provider waits for buffer space. Its request goes to
+/// an idle provider that has not failed the chunk: soon to one that is known to be much
+/// faster, later to one that has served nothing yet.
+fn earliest_takeover(
+    running: &BTreeMap<u64, RunningRequest>,
+    states: &[ProviderState],
+    failures: &BTreeMap<usize, ChunkFailures>,
+    score_policy: Option<&dyn ScorePolicy>,
+    now: Instant,
+) -> Option<(Instant, u64)> {
+    let (sequence, request) = running
+        .iter()
+        .min_by_key(|(_, request)| request.spec.chunk_index)?;
+    if request.cancel.is_aborted() {
+        return None;
+    }
+    let failed = failed_providers(failures, request.spec.chunk_index);
+    let patience = states
+        .iter()
+        .enumerate()
+        .filter(|(index, state)| {
+            *index != request.provider_idx
+                && !failed.contains(index)
+                && state.can_take(request.spec.length, now)
+                && matches!(
+                    provider_standing(state, &request.spec, score_policy),
+                    ProviderStanding::Eligible(_)
+                )
+        })
+        .map(|(_, state)| match state.expected_duration(request.length) {
+            Some(expected) => expected
+                .saturating_mul(TAKEOVER_FACTOR)
+                .saturating_add(TAKEOVER_MARGIN),
+            None => TAKEOVER_BY_UNMEASURED,
+        })
+        .min()?;
+    Some((request.started.checked_add(patience)?, *sequence))
 }
 enum ProviderSelectionOutcome {
     Selected(usize),
@@ -933,12 +1039,53 @@ impl Default for ProviderScoreDecision {
 pub trait ScorePolicy: Send + Sync {
     fn score(&self, ctx: ProviderScoreContext<'_>) -> ProviderScoreDecision;
 }
+/// Whether a provider may be asked for a chunk once it has free capacity and quota.
+enum ProviderStanding {
+    /// Disabled, or unable to serve this chunk at all.
+    Unfit,
+    /// Refused by the score policy.
+    Denied,
+    /// Usable, with this priority adjustment.
+    Eligible(i64),
+}
+fn provider_standing(
+    state: &ProviderState,
+    spec: &ChunkFetchSpec,
+    score_policy: Option<&dyn ScorePolicy>,
+) -> ProviderStanding {
+    if state.disabled || provider_can_serve_chunk(&state.config, spec).is_err() {
+        return ProviderStanding::Unfit;
+    }
+    let Some(policy) = score_policy else {
+        return ProviderStanding::Eligible(0);
+    };
+    let decision = policy.score(ProviderScoreContext {
+        provider: &state.config,
+        stats: &state.runtime_stats(),
+        spec,
+    });
+    if decision.allow {
+        ProviderStanding::Eligible(decision.priority_delta)
+    } else {
+        ProviderStanding::Denied
+    }
+}
+/// Pick a provider for `spec`, preferring those that have not failed this chunk.
+///
+/// A provider in `failed` is asked again if no other usable provider exists, or if none of the
+/// others can take the chunk now and it still has `retries_left`. Without that, one failed
+/// request of a healthy provider would hand all its chunks to a provider that is busy because
+/// it is slow. The last attempts always wait for the providers that were not asked yet.
+#[allow(clippy::too_many_arguments)]
 fn select_weighted_provider(
     states: &[ProviderState],
     credits: &mut [i64],
     total_weight: i64,
     spec: &ChunkFetchSpec,
+    failed: &[usize],
+    retries_left: bool,
     score_policy: Option<&dyn ScorePolicy>,
+    now: Instant,
 ) -> ProviderSelectionOutcome {
     if states.is_empty() || states.len() != credits.len() {
         return ProviderSelectionOutcome::Unavailable;
@@ -949,38 +1096,28 @@ fn select_weighted_provider(
     let mut choice: Option<usize> = None;
     let mut max_credit = i64::MIN;
     let mut policy_denied = Vec::new();
-    let mut policy_eligible_exists = false;
-    let now = tokio::time::Instant::now();
+    // A compatible provider remains policy-eligible while its quota or capacity recovers.
+    // Only a policy rejection by every compatible live provider is terminal.
+    let mut eligible = Vec::new();
     for (idx, state) in states.iter().enumerate() {
-        if state.disabled || provider_can_serve_chunk(&state.config, spec).is_err() {
-            continue;
+        match provider_standing(state, spec, score_policy) {
+            ProviderStanding::Unfit => {}
+            ProviderStanding::Denied => policy_denied.push(idx),
+            ProviderStanding::Eligible(priority_delta) => eligible.push((idx, priority_delta)),
         }
-        let priority_delta = if let Some(policy) = score_policy {
-            let stats = state.runtime_stats();
-            let decision = policy.score(ProviderScoreContext {
-                provider: &state.config,
-                stats: &stats,
-                spec,
-            });
-            if !decision.allow {
-                policy_denied.push(idx);
-                continue;
-            }
-            decision.priority_delta
-        } else {
-            0
-        };
-        // A compatible provider remains policy-eligible while its quota or capacity recovers.
-        // Only a policy rejection by every compatible live provider is terminal.
-        policy_eligible_exists = true;
-        if !state.is_available() || state.rate_window.ready_at(u64::from(spec.length), now) > now {
+    }
+    let policy_eligible_exists = !eligible.is_empty();
+    let can_take = |idx: usize| states[idx].can_take(spec.length, now);
+    if eligible
+        .iter()
+        .any(|&(idx, _)| !failed.contains(&idx) && (!retries_left || can_take(idx)))
+    {
+        eligible.retain(|(idx, _)| !failed.contains(idx));
+    }
+    for (idx, priority_delta) in eligible {
+        let state = &states[idx];
+        if !can_take(idx) {
             continue;
-        }
-        if let Some(limit) = state.burst_limit {
-            let projected = state.bytes_inflight.saturating_add(u64::from(spec.length));
-            if projected > limit {
-                continue;
-            }
         }
         credits[idx] = credits[idx]
             .saturating_add(state.config.weight().get() as i64)
@@ -1035,26 +1172,54 @@ fn verify_chunk(
     }
     Ok(())
 }
+/// Record the failed request number `sequence` for `specs` and queue its first chunk again.
+/// `next_sequence` is the number that the next request will get.
 #[allow(clippy::too_many_arguments)]
 fn handle_attempt_failure(
     provider_states: &mut [ProviderState],
     provider_idx: usize,
-    spec: ChunkFetchSpec,
+    (sequence, next_sequence): (u64, u64),
+    specs: &[ChunkFetchSpec],
     attempt: usize,
     attempt_error: AttemptError,
-    failure_threshold: usize,
-    retry_limit: Option<usize>,
-    chunk_last_error: &mut BTreeMap<usize, AttemptError>,
+    options: &FetchOptions,
+    failures: &mut BTreeMap<usize, ChunkFailures>,
     pending: &mut VecDeque<ChunkAttempt>,
     pending_front: &mut Option<ChunkAttempt>,
 ) -> Result<(), MultiSourceError> {
-    {
-        let state = &mut provider_states[provider_idx];
-        state.record_failure(failure_threshold);
+    let repeated = options.per_chunk_retry_limit.is_some()
+        && failed_providers(failures, specs[0].chunk_index).contains(&provider_idx);
+    let state = &mut provider_states[provider_idx];
+    let separate = !repeated && sequence >= state.failures_counted_before;
+    if separate {
+        state.failures_counted_before = next_sequence;
     }
-    chunk_last_error.insert(spec.chunk_index, attempt_error.clone());
-    if let Some(limit) = retry_limit
+    state.record_failure(options.provider_failure_threshold, separate);
+    for spec in specs {
+        let failures = failures
+            .entry(spec.chunk_index)
+            .or_insert_with(|| ChunkFailures {
+                last_error: attempt_error.clone(),
+                providers: Vec::new(),
+            });
+        failures.last_error = attempt_error.clone();
+        if specs.len() == 1 && !failures.providers.contains(&provider_idx) {
+            failures.providers.push(provider_idx);
+        }
+    }
+    let spec = specs[0].clone();
+    let failed = failed_providers(failures, spec.chunk_index);
+    let another_provider = provider_states.iter().enumerate().any(|(index, state)| {
+        index != provider_idx
+            && !failed.contains(&index)
+            && matches!(
+                provider_standing(state, &spec, options.score_policy.as_deref()),
+                ProviderStanding::Eligible(_)
+            )
+    });
+    if let Some(limit) = options.per_chunk_retry_limit
         && attempt >= limit
+        && !another_provider
     {
         return Err(MultiSourceError::ExhaustedRetries {
             chunk_index: spec.chunk_index,
@@ -1107,7 +1272,7 @@ where
             "session timeout must be between zero and 24 hours",
         ));
     }
-    let deadline = tokio::time::Instant::now() + options.session_timeout;
+    let deadline = Instant::now() + options.session_timeout;
     options.validate_plan_limits(plan)?;
     let consuming = observer.is_some();
     if !consuming && plan.content_length > MAX_EAGER_PAYLOAD_BYTES {
@@ -1172,12 +1337,14 @@ where
     let mut pending_front: Option<ChunkAttempt> = None;
     let mut chunk_results = BTreeMap::<usize, Vec<u8>>::new();
     let mut chunk_receipts: Vec<Option<ChunkReceipt>> = vec![None; total_chunks];
-    let mut chunk_last_error = BTreeMap::<usize, AttemptError>::new();
+    let mut chunk_failures = BTreeMap::<usize, ChunkFailures>::new();
     let mut next_delivery = 0usize;
     let mut buffered_bytes = 0usize;
     let mut peak_buffered_bytes = 0usize;
     let mut payload_hasher = blake3::Hasher::new();
     let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut running = BTreeMap::<u64, RunningRequest>::new();
+    let mut next_sequence = 0u64;
     let fetcher = Arc::new(fetcher);
     let total_weight = provider_states
         .iter()
@@ -1186,7 +1353,10 @@ where
     let mut provider_credits = vec![0i64; provider_states.len()];
     let mut completed = 0usize;
     while completed < total_chunks {
-        if tokio::time::Instant::now() >= deadline {
+        // One reading per round: a pause that ends between two readings would otherwise look
+        // over to one check and still running to the other, and the fetch would give up.
+        let now = Instant::now();
+        if now >= deadline {
             return Err(MultiSourceError::DeadlineExceeded);
         }
         while in_flight.len() < global_limit {
@@ -1213,7 +1383,12 @@ where
                 &mut provider_credits,
                 total_weight,
                 &task.spec,
+                failed_providers(&chunk_failures, task.spec.chunk_index),
+                options
+                    .per_chunk_retry_limit
+                    .is_none_or(|limit| task.attempts < limit),
                 options.score_policy.as_deref(),
+                now,
             );
             let provider_idx = match selection {
                 ProviderSelectionOutcome::Selected(index) => index,
@@ -1262,6 +1437,7 @@ where
                         &spec,
                         state,
                         options.max_buffered_bytes - buffered_bytes,
+                        now,
                     )
                 })
                 .flatten();
@@ -1274,38 +1450,38 @@ where
             undispatched += chunk_count - 1;
             state.inflight += 1;
             state.bytes_inflight += length as u64;
-            state
-                .rate_window
-                .reserve(length as u64, tokio::time::Instant::now());
+            state.rate_window.reserve(length as u64, now);
             buffered_bytes += length;
             peak_buffered_bytes = peak_buffered_bytes.max(buffered_bytes);
             let provider = state.config.clone();
             let fetcher = Arc::clone(&fetcher);
-            in_flight.push(
-                async move {
-                    let start = tokio::time::Instant::now();
-                    let result = fetcher(FetchRequest {
-                        car_range,
-                        provider: Arc::clone(&provider),
-                        spec: spec.clone(),
-                        attempt: attempt_number,
-                    })
-                    .await;
-                    JobOutcome {
-                        chunk_count,
-                        length,
-                        provider_idx,
-                        provider,
-                        spec,
-                        attempt: attempt_number,
-                        result,
-                        latency: start.elapsed(),
-                    }
-                }
-                .boxed(),
+            let sequence = next_sequence;
+            next_sequence += 1;
+            let request = FetchRequest {
+                car_range,
+                provider,
+                spec: spec.clone(),
+                attempt: attempt_number,
+            };
+            let (answer, cancel) = abortable(async move {
+                let start = Instant::now();
+                let result = fetcher(request).await;
+                (result, start.elapsed())
+            });
+            running.insert(
+                sequence,
+                RunningRequest {
+                    provider_idx,
+                    spec,
+                    chunk_count,
+                    length,
+                    attempt: attempt_number,
+                    started: Instant::now(),
+                    cancel,
+                },
             );
+            in_flight.push(async move { (sequence, answer.await) }.boxed());
         }
-        let now = tokio::time::Instant::now();
         let next_wake = pending_front.as_ref().and_then(|task| {
             provider_states
                 .iter()
@@ -1327,25 +1503,43 @@ where
             return Err(MultiSourceError::NoHealthyProviders {
                 chunk_index: task.spec.chunk_index,
                 attempts: task.attempts,
-                last_error: chunk_last_error
+                last_error: chunk_failures
                     .get(&task.spec.chunk_index)
-                    .cloned()
-                    .map(Box::new),
+                    .map(|failures| Box::new(failures.last_error.clone())),
             });
         }
-        let wake = next_wake.unwrap_or(deadline).min(deadline);
-        let outcome = tokio::select! {
+        let mut wake = next_wake.unwrap_or(deadline).min(deadline);
+        if let Some((due, sequence)) = earliest_takeover(
+            &running,
+            &provider_states,
+            &chunk_failures,
+            options.score_policy.as_deref(),
+            now,
+        ) {
+            if due <= now {
+                // The cancelled request ends below like any other, and only then frees its slot.
+                running[&sequence].cancel.abort();
+            } else {
+                wake = wake.min(due);
+            }
+        }
+        let ended = tokio::select! {
             result = in_flight.next(), if !in_flight.is_empty() => result,
             _ = runtime::sleep_until(wake) => None,
         };
-        let Some(outcome) = outcome else { continue };
-        let provider_idx = outcome.provider_idx;
-        let chunk_index = outcome.spec.chunk_index;
-        let provider_id = outcome.provider.id().clone();
+        let Some((sequence, answer)) = ended else {
+            continue;
+        };
+        let request = running.remove(&sequence).ok_or_else(|| {
+            MultiSourceError::InternalInvariant(format!("request {sequence} ended twice"))
+        })?;
+        let provider_idx = request.provider_idx;
+        let chunk_index = request.spec.chunk_index;
         let state = &mut provider_states[provider_idx];
+        let provider_id = state.config.id().clone();
         state.inflight -= 1;
-        state.bytes_inflight -= outcome.length as u64;
-        let specs = &chunk_specs[chunk_index..chunk_index + outcome.chunk_count];
+        state.bytes_inflight -= request.length as u64;
+        let specs = &chunk_specs[chunk_index..chunk_index + request.chunk_count];
         let retry_tail = |pending: &mut VecDeque<ChunkAttempt>, attempts: usize| {
             for spec in specs[1..].iter().rev() {
                 pending.push_front(ChunkAttempt {
@@ -1367,9 +1561,32 @@ where
                     .sort_unstable_by_key(|task| task.spec.chunk_index);
             }
         };
-        match outcome.result {
+        // A quota denial and a takeover end a request without a verdict on the chunk: they spend
+        // none of its retries. The session deadline bounds how often either can happen.
+        let postpone = |state: &mut ProviderState,
+                        pending: &mut VecDeque<ChunkAttempt>,
+                        front: &mut Option<ChunkAttempt>,
+                        pause: Duration| {
+            state.rate_window.throttle(pause);
+            retry_tail(pending, request.attempt - 1);
+            pending.push_front(ChunkAttempt {
+                spec: request.spec.clone(),
+                attempts: request.attempt - 1,
+            });
+            if let Some(waiting) = front.take() {
+                pending.push_back(waiting);
+            }
+            order_retries(pending, front);
+        };
+        let Ok((result, latency)) = answer else {
+            buffered_bytes -= request.length;
+            postpone(state, &mut pending, &mut pending_front, SLOW_PROVIDER_PAUSE);
+            continue;
+        };
+        match result {
             Ok(response) => match ranges::verify(specs, response, &options) {
                 Ok(verified) => {
+                    state.pace = Some((latency, request.length as u64));
                     for (spec, bytes) in specs.iter().zip(verified) {
                         state.record_success();
                         let chunk_index = spec.chunk_index;
@@ -1382,11 +1599,11 @@ where
                         chunk_receipts[chunk_index] = Some(ChunkReceipt {
                             chunk_index,
                             provider: provider_id.clone(),
-                            attempts: outcome.attempt,
-                            latency_ms: outcome.latency.as_secs_f64() * 1_000.0,
+                            attempts: request.attempt,
+                            latency_ms: latency.as_secs_f64() * 1_000.0,
                             bytes: spec.length,
                         });
-                        chunk_last_error.remove(&chunk_index);
+                        chunk_failures.remove(&chunk_index);
                         completed += 1;
                     }
                     if let Some(sink) = observer.as_mut() {
@@ -1411,17 +1628,17 @@ where
                             })?;
                             buffered_bytes -= bytes.len();
                             next_delivery += 1;
-                            if tokio::time::Instant::now() >= deadline {
+                            if Instant::now() >= deadline {
                                 return Err(MultiSourceError::DeadlineExceeded);
                             }
                         }
                     } else {
-                        buffered_bytes -= outcome.length;
+                        buffered_bytes -= request.length;
                     }
                 }
                 Err(reason) => {
-                    buffered_bytes -= outcome.length;
-                    retry_tail(&mut pending, outcome.attempt);
+                    buffered_bytes -= request.length;
+                    retry_tail(&mut pending, request.attempt);
                     let error = AttemptError {
                         provider: provider_id,
                         failure: AttemptFailure::InvalidChunk(reason),
@@ -1429,12 +1646,12 @@ where
                     handle_attempt_failure(
                         &mut provider_states,
                         provider_idx,
-                        outcome.spec,
-                        outcome.attempt,
+                        (sequence, next_sequence),
+                        specs,
+                        request.attempt,
                         error,
-                        options.provider_failure_threshold,
-                        options.per_chunk_retry_limit,
-                        &mut chunk_last_error,
+                        &options,
+                        &mut chunk_failures,
                         &mut pending,
                         &mut pending_front,
                     )?;
@@ -1442,26 +1659,13 @@ where
                 }
             },
             Err(error) => {
-                buffered_bytes -= outcome.length;
+                buffered_bytes -= request.length;
                 let (failure, retry_after) = classify_provider_error(&error);
-                retry_tail(
-                    &mut pending,
-                    outcome.attempt - usize::from(retry_after.is_some()),
-                );
                 if let Some(delay) = retry_after {
-                    state.rate_window.throttle(delay);
-                    // Quota denial did not attempt a payload read and does not spend the failure
-                    // retry budget. The absolute session deadline bounds repeated denials.
-                    pending.push_front(ChunkAttempt {
-                        spec: outcome.spec,
-                        attempts: outcome.attempt - 1,
-                    });
-                    if let Some(front) = pending_front.take() {
-                        pending.push_back(front);
-                    }
-                    order_retries(&mut pending, &mut pending_front);
+                    postpone(state, &mut pending, &mut pending_front, delay);
                     continue;
                 }
+                retry_tail(&mut pending, request.attempt);
                 let error = AttemptError {
                     provider: provider_id,
                     failure,
@@ -1469,12 +1673,12 @@ where
                 handle_attempt_failure(
                     &mut provider_states,
                     provider_idx,
-                    outcome.spec,
-                    outcome.attempt,
+                    (sequence, next_sequence),
+                    specs,
+                    request.attempt,
                     error,
-                    options.provider_failure_threshold,
-                    options.per_chunk_retry_limit,
-                    &mut chunk_last_error,
+                    &options,
+                    &mut chunk_failures,
                     &mut pending,
                     &mut pending_front,
                 )?;
@@ -1495,7 +1699,7 @@ where
             CarPlanError::PayloadDigestMismatch,
         ));
     }
-    if tokio::time::Instant::now() >= deadline {
+    if Instant::now() >= deadline {
         return Err(MultiSourceError::DeadlineExceeded);
     }
     let receipts = chunk_receipts
@@ -2273,6 +2477,134 @@ mod tests {
             .find(|report| report.provider.id().as_str() == "primary")
             .expect("primary present");
         assert!(primary_report.failures > 0);
+    }
+    /// Fetch with `providers`, where the listed ones fail every chunk in `missing`.
+    fn fetch_with_missing_chunks(
+        providers: Vec<FetchProvider>,
+        failing: &'static [&'static str],
+        missing: &'static [usize],
+        options: FetchOptions,
+    ) -> (Result<FetchOutcome, MultiSourceError>, Vec<(String, usize)>) {
+        let payload: Vec<u8> = (0..=255u8).cycle().take(2 * 1024 * 1024).collect();
+        let plan = plan_for_payload(&payload);
+        assert!(plan.chunks.len() >= 3, "the fixture needs several chunks");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let result = block_on(fetch_plan_parallel(
+            &plan,
+            providers,
+            move |request: FetchRequest| {
+                let provider = request.provider.id().as_str().to_owned();
+                let index = request.spec.chunk_index;
+                let start = request.spec.offset as usize;
+                let bytes = payload[start..start + request.spec.length as usize].to_vec();
+                let fails = failing.contains(&provider.as_str()) && missing.contains(&index);
+                observed.lock().unwrap().push((provider, index));
+                async move {
+                    if fails {
+                        Err(TestError("chunk missing"))
+                    } else {
+                        Ok(ChunkResponse::new(bytes))
+                    }
+                }
+            },
+            options,
+        ));
+        let calls = calls.lock().unwrap().clone();
+        (result, calls)
+    }
+    #[test]
+    fn a_chunk_reaches_the_provider_that_has_it_before_its_retries_run_out() {
+        let weighted =
+            |name, weight| FetchProvider::new(name).with_weight(NonZeroU32::new(weight).unwrap());
+        // The preferred provider misses one chunk and has the others. It may be asked again
+        // while the light one is busy, but not beyond the limit, and it stays in rotation.
+        let (result, calls) = fetch_with_missing_chunks(
+            vec![weighted("heavy", 6), weighted("light", 1)],
+            &["heavy"],
+            &[1],
+            FetchOptions::default(),
+        );
+        let outcome = result.expect("the light provider has the chunk");
+        assert_eq!(outcome.chunk_receipts[1].provider.as_str(), "light");
+        assert!(!outcome.provider_reports[0].disabled);
+        let asked = |name: &str| {
+            calls
+                .iter()
+                .filter(|(provider, index)| provider == name && *index == 1)
+                .count()
+        };
+        assert!((1..=3).contains(&asked("heavy")), "{calls:?}");
+        assert_eq!(asked("light"), 1);
+        assert_eq!(outcome.chunk_receipts[1].attempts, asked("heavy") + 1);
+    }
+    #[test]
+    fn the_retry_limit_never_hides_an_untried_provider() {
+        let (result, _) = fetch_with_missing_chunks(
+            ["a", "b", "c", "d", "last"].map(FetchProvider::new).into(),
+            &["a", "b", "c", "d"],
+            &[0],
+            FetchOptions {
+                per_chunk_retry_limit: Some(2),
+                ..FetchOptions::default()
+            },
+        );
+        let outcome = result.expect("the fifth provider has the chunk");
+        assert_eq!(outcome.chunk_receipts[0].provider.as_str(), "last");
+        // Two attempts within the limit, then one for each provider that was not asked yet.
+        assert!(outcome.chunk_receipts[0].attempts <= 2 + 4);
+    }
+    #[test]
+    fn a_chunk_no_provider_has_fails_after_each_was_asked() {
+        let (result, calls) = fetch_with_missing_chunks(
+            ["a", "b", "c"].map(FetchProvider::new).into(),
+            &["a", "b", "c"],
+            &[0],
+            FetchOptions {
+                per_chunk_retry_limit: Some(1),
+                provider_failure_threshold: 0,
+                ..FetchOptions::default()
+            },
+        );
+        let Err(MultiSourceError::ExhaustedRetries {
+            chunk_index: 0,
+            attempts: 3,
+            ..
+        }) = result
+        else {
+            panic!("unexpected result {result:?}")
+        };
+        let mut asked = calls
+            .iter()
+            .filter(|(_, index)| *index == 0)
+            .map(|(provider, _)| provider.as_str())
+            .collect::<Vec<_>>();
+        asked.sort_unstable();
+        assert_eq!(asked, ["a", "b", "c"]);
+    }
+    #[test]
+    fn a_provider_the_policy_refuses_does_not_extend_the_retries() {
+        let (result, calls) = fetch_with_missing_chunks(
+            vec![FetchProvider::new("alpha"), FetchProvider::new("beta")],
+            &["beta"],
+            &[0],
+            FetchOptions {
+                per_chunk_retry_limit: Some(2),
+                provider_failure_threshold: 0,
+                score_policy: Some(Arc::new(DenyAlphaPolicy)),
+                // Without the rule, the request would repeat until this deadline.
+                session_timeout: Duration::from_secs(5),
+                ..FetchOptions::default()
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(MultiSourceError::ExhaustedRetries { attempts: 2, .. })
+            ),
+            "{result:?}"
+        );
+        assert!(calls.iter().all(|(provider, _)| provider == "beta"));
     }
     #[test]
     fn digest_mismatch_triggers_error_after_retries() {

@@ -1197,27 +1197,6 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             taira_defaults::SORAFS_STORAGE_CAP_BYTES,
             "Nexus parsing must preserve the capacity needed by the complete preseed"
         );
-        let egress = config
-            .get("soracloud_runtime")
-            .and_then(toml::Value::as_table)
-            .and_then(|runtime| runtime.get("egress"))
-            .and_then(toml::Value::as_table)
-            .expect("canonical Taira runtime egress profile");
-        assert_eq!(
-            egress
-                .get("rate_per_minute")
-                .and_then(toml::Value::as_integer),
-            Some(i64::from(taira_defaults::INROU_EGRESS_RATE_PER_MINUTE))
-        );
-        assert_eq!(
-            egress
-                .get("max_bytes_per_minute")
-                .and_then(toml::Value::as_integer),
-            Some(
-                i64::try_from(taira_defaults::INROU_EGRESS_MAX_BYTES_PER_MINUTE)
-                    .expect("Taira Inrou egress byte budget fits i64")
-            )
-        );
         assert!(
             config
                 .get("soracloud_runtime")

@@ -68,82 +68,22 @@ impl crate::seal::Instruction for ActivateRetailDailyLimitV1 {}
 impl crate::seal::Instruction for BindRetailIdentityV1 {}
 impl crate::seal::Instruction for RetailMonetaryMovementV1 {}
 
-impl<'a> norito::core::DecodeFromSlice<'a> for ActivateRetailDailyLimitV1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let definition = super::decode_aos_canonical_field::<NewAssetDefinition>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let policy = super::decode_aos_canonical_field::<RetailDailyLimitPolicyV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { definition, policy }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(ActivateRetailDailyLimitV1 {
+    definition: NewAssetDefinition,
+    policy: RetailDailyLimitPolicyV1,
+});
 
-impl<'a> norito::core::DecodeFromSlice<'a> for BindRetailIdentityV1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let attestation = super::decode_aos_canonical_field::<RetailIdentityAttestationV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { attestation }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(BindRetailIdentityV1 {
+    attestation: RetailIdentityAttestationV1,
+});
 
-impl<'a> norito::core::DecodeFromSlice<'a> for RetailMonetaryMovementV1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let asset_definition_id = super::decode_aos_canonical_field::<AssetDefinitionId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let purpose = super::decode_aos_canonical_field::<RetailMonetaryPurposeV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let retail_account = super::decode_aos_canonical_field::<Option<AccountId>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let amount = super::decode_aos_canonical_field::<Quantity>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let operation_digest = super::decode_aos_byte_array_field::<32>(bytes, &mut offset, flags)?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                asset_definition_id,
-                purpose,
-                retail_account,
-                amount,
-                operation_digest,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(RetailMonetaryMovementV1 {
+    asset_definition_id: AssetDefinitionId,
+    purpose: RetailMonetaryPurposeV1,
+    retail_account: Option<AccountId>,
+    amount: Quantity,
+    operation_digest: [u8; 32],
+});
 
 #[cfg(test)]
 mod tests {

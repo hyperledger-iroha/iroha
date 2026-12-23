@@ -189,27 +189,38 @@ selection_id = H(canonical RootSelection)
   live obligation keeps its completion closure (7.2). A change set that would break closure is
   rejected.
 
-### 3.4 Optional signed global foundation for private swaps
+### 3.4 Optional signed global foundations
 
-An original global genesis may sign one `SetParameter` with the reserved identity
-`runtime_private_swap_foundation_v1`. Its canonical JSON payload is the lowercase
-hexadecimal selection ID from `runtime::catalog::private_swap_genesis_parameter_v1`.
-The release compiles this fixed closure from the baseline and `iroha.private_swap.v1`
-alone. It installs five additional bindings and four empty tables. It grants no
-child administrator authority and changes no service profile. Omitting the recipe
-preserves ordinary global genesis.
+An original global genesis may sign one `SetParameter` with a reserved foundation
+identity. Its canonical JSON payload is the lowercase hexadecimal ID of the one
+selection this release compiles for that identity:
+
+| Parameter | Selection | `runtime::catalog` constructor |
+| --- | --- | --- |
+| `runtime_private_swap_foundation_v1` | Baseline and `iroha.private_swap.v1`: five additional bindings and four empty tables | `private_swap_genesis_parameter_v1` |
+| `runtime_sorafs_reliability_foundation_v1` | Baseline and `iroha.sorafs.reliability.v1`: seventeen existing SoraFS bindings move to its implementation, and no interface or table is added | `sorafs_reliability_genesis_parameter_v1` |
+
+The set is closed (`runtime/catalog/global_foundation.rs`). A foundation publishes
+exactly one implementation, grants no child administrator authority and changes no
+service profile. Omitting the recipe preserves ordinary global genesis.
+
+Names of the form `runtime_<name>_foundation_v<number>` are reserved in an original
+genesis. A genesis that signs one this release does not publish is invalid. It never
+starts on the baseline selection instead, so a misspelled recipe or one from another
+release cannot go unnoticed.
 
 The original authenticated source, global scope, exact selection and transaction
-coordinate must agree on a pristine overlay. Repetition, a child recipe alongside
-this one, another scope or any other payload is invalid. The executed genesis must
-retain the marker and the same selection. Only original publication of the
-swap implementation gives the marker meaning. The same custom value on a baseline
-root or one that published the implementation by change set is inert. On a root
-founded with this selection, executor defaults and later parameter writes cannot
-replace or retire the marker. The committed lineage starts
+coordinate must agree on a pristine overlay. Repetition, a second foundation, a
+child recipe alongside this one, another scope or any other payload is invalid. The
+executed genesis must retain the marker and the same selection. Only original
+publication of the foundation's implementation gives its marker meaning. The same
+custom value on a baseline root or one that published the implementation by change
+set is inert. On a root founded with a selection, executor defaults and later
+parameter writes cannot replace or retire its marker. The committed lineage starts
 at the signed selection and requires its published definitions. Subsequent changes
 use the normal governed transition rules. A running root cannot opt in by reset,
-replay of the parameter, or local configuration.
+replay of the parameter, or local configuration. It adopts the same addition by an
+ordinary governed change set.
 
 ## 4. Change rules
 

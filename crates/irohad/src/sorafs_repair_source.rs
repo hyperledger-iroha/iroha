@@ -101,6 +101,44 @@ fn origin(text: &str) -> Result<Url, RepairOrchestratorError> {
     Ok(url)
 }
 
+/// Ask the sources for one chunk, starting with the one at `first`, which last answered.
+///
+/// The time left is divided among the sources not asked yet, so one that accepts a request
+/// and then stalls cannot keep the others from being asked. When no source answered, the ones
+/// that ran out of their share are asked again with the time the others left unused. A source
+/// that answers becomes the first one for the next chunk.
+fn fetch_from_any<S, T>(
+    sources: &[S],
+    first: &mut usize,
+    deadline: Instant,
+    mut fetch: impl FnMut(&S, Instant) -> Result<T, RepairOrchestratorError>,
+) -> Option<T> {
+    let mut waiting: Vec<_> = (0..sources.len())
+        .map(|asked| (*first + asked) % sources.len())
+        .collect();
+    while !waiting.is_empty() {
+        let mut out_of_time = Vec::new();
+        for (asked, index) in waiting.iter().copied().enumerate() {
+            let now = Instant::now();
+            let unasked = u32::try_from(waiting.len() - asked).ok()?;
+            let share = deadline.checked_duration_since(now)? / unasked;
+            if share.is_zero() {
+                return None;
+            }
+            let until = now + share;
+            if let Ok(value) = fetch(&sources[index], until) {
+                *first = index;
+                return Some(value);
+            }
+            if Instant::now() >= until {
+                out_of_time.push(index);
+            }
+        }
+        waiting = out_of_time;
+    }
+    None
+}
+
 fn distinct_chunks<'a>(
     chunks: &[&'a ChunkFileRecord],
 ) -> Result<BTreeMap<[u8; 32], &'a ChunkFileRecord>, RepairOrchestratorError> {
@@ -190,7 +228,16 @@ impl NativeRepairSourceV1 {
         let now = now_ms()?;
         authorize_repair_source_v1(&self.state.view(), &self.authority, request, now)
             .map_err(repair_authority_failure)?;
-        let mut cache = self.cache.try_write().map_err(|_| unavailable())?;
+        // A reader holds this lock only briefly; that is no reason to skip a source.
+        let mut cache = loop {
+            if let Ok(cache) = self.cache.try_write() {
+                break cache;
+            }
+            if Instant::now() >= deadline {
+                return Err(unavailable());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         cache.prune_stale(now / 1000).map_err(|_| unavailable())?;
         let record = cache
             .record_by_provider(&request.source_provider)
@@ -313,12 +360,16 @@ impl RepairOrchestrator for NativeRepairSourceV1 {
             .map_err(|_| rejected())?;
         // A manifest may repeat the same content at multiple offsets. The worker's sink
         // repairs every occurrence together and requires exactly one response per digest.
+        // Restored chunks stay restored, so a pass that runs out of time continues in the next.
+        let sources: Vec<_> = self
+            .origins
+            .iter()
+            .filter(|(source, _)| **source != context.provider_id)
+            .collect();
+        let mut first = 0;
         for chunk in distinct_chunks(chunks)?.into_values() {
-            let mut fetched = None;
-            for (source, endpoint) in &self.origins {
-                if *source == context.provider_id {
-                    continue;
-                }
+            let fetched = fetch_from_any(&sources, &mut first, deadline, |source, until| {
+                let (source, endpoint) = *source;
                 let request = RepairSourceRequestV1 {
                     floor: context.finalized_cursor,
                     task_id: context.task_id,
@@ -331,15 +382,8 @@ impl RepairOrchestrator for NativeRepairSourceV1 {
                     chunk_digest: chunk.digest,
                     chunk_length: chunk.length,
                 };
-                match self.fetch(&client, &request, endpoint, deadline) {
-                    Ok(payload) => {
-                        fetched = Some(payload);
-                        break;
-                    }
-                    Err(_) if Instant::now() < deadline => {}
-                    Err(error) => return Err(error),
-                }
-            }
+                self.fetch(&client, &request, endpoint, until)
+            });
             // Exhaustion of the available sources cannot establish revocation.
             sink(fetched.ok_or_else(unavailable)?)?;
         }
@@ -374,6 +418,77 @@ pub(crate) fn canonical_node_request_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_stalled_source_leaves_time_for_the_others_and_loses_its_place() {
+        let sources = ["stalled", "missing", "healthy"];
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(4_500);
+        let mut first = 0;
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let answer = fetch_from_any(&sources, &mut first, deadline, |source, until| {
+                asked.push(*source);
+                assert!(until <= deadline);
+                match *source {
+                    // It accepts the request and never answers.
+                    "stalled" => {
+                        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                        Err(unavailable())
+                    }
+                    "missing" => Err(rejected()),
+                    _ => Ok(*source),
+                }
+            });
+            assert_eq!(answer, Some("healthy"));
+        }
+        assert_eq!(asked, ["stalled", "missing", "healthy", "healthy"]);
+        assert_eq!(first, 2);
+
+        // Every source is asked once, and an elapsed deadline asks none.
+        let mut asked = 0;
+        let mut refuse = |_: &&str, _: Instant| {
+            asked += 1;
+            Err::<(), _>(rejected())
+        };
+        let soon = Instant::now() + Duration::from_secs(30);
+        assert!(fetch_from_any(&sources, &mut first, soon, &mut refuse).is_none());
+        assert!(fetch_from_any(&sources, &mut first, started, &mut refuse).is_none());
+        assert!(fetch_from_any(&[], &mut first, soon, &mut refuse).is_none());
+        assert_eq!(asked, 3);
+    }
+    #[test]
+    fn a_slow_healthy_source_gets_the_time_that_the_others_left() {
+        let sources = ["slow", "missing", "refusing"];
+        let mut first = 0;
+        let mut asked = Vec::new();
+        // The slow source needs 2 s, and its first share is 1.5 s.
+        let deadline = Instant::now() + Duration::from_millis(4_500);
+        let answer = fetch_from_any(&sources, &mut first, deadline, |source, until| {
+            asked.push(*source);
+            if *source != "slow" {
+                return Err(rejected());
+            }
+            let share = until.saturating_duration_since(Instant::now());
+            let needed = Duration::from_secs(2);
+            std::thread::sleep(share.min(needed));
+            if share < needed {
+                Err(unavailable())
+            } else {
+                Ok(*source)
+            }
+        });
+        assert_eq!(answer, Some("slow"));
+        assert_eq!(asked, ["slow", "missing", "refusing", "slow"]);
+
+        // Sources that never answer end at the deadline.
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let answer = fetch_from_any(&sources, &mut first, deadline, |_, until| {
+            assert!(until <= deadline);
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            Err::<(), _>(unavailable())
+        });
+        assert_eq!(answer, None);
+    }
     #[test]
     fn node_request_headers_name_the_bound_signing_key() {
         for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa] {

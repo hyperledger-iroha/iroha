@@ -192,6 +192,237 @@ fn publisher_source_quota_and_revision_changes_discard_unadmitted_old_chunks() {
     assert_eq!(backend.manifest_count(), 0);
 }
 
+#[test]
+fn a_damaged_session_or_stray_file_does_not_block_other_publishers() {
+    let payload = b"one bad session must not stop the others";
+    let (_temp, backend, header, _) = publisher_source_fixture(payload);
+    let now = crate::unix_now_secs();
+    backend
+        .stage_publisher_source(&header, now + 900, now)
+        .unwrap();
+    let root = backend.root_dir.join(PUBLISHER_SOURCE_DIR_V1);
+    let damaged = root.join(hex::encode(header.order_id));
+    fs::write(damaged.join(PUBLISHER_SOURCE_METADATA_V1), b"not Norito").unwrap();
+    let stray = root.join(".DS_Store");
+    fs::write(&stray, b"desktop metadata").unwrap();
+
+    let other = PublisherSourceHeaderV1 {
+        order_id: [0x43; 32],
+        ..header.clone()
+    };
+    let digest = backend
+        .stage_publisher_source(&other, now + 900, now)
+        .unwrap();
+    backend
+        .stage_publisher_source_chunk(&publisher_chunk_request(&other, digest, 0, payload), now)
+        .unwrap();
+    assert!(!damaged.exists(), "unadmitted damaged bytes are discarded");
+    assert!(stray.is_file(), "an unknown file is left alone");
+    // The affected publisher starts over instead of waiting for the deadline.
+    backend
+        .stage_publisher_source(&header, now + 900, now)
+        .unwrap();
+}
+
+#[test]
+fn a_damaged_staged_chunk_is_uploaded_again() {
+    let payload = b"a damaged chunk is a missing chunk";
+    let (_temp, backend, header, authorization) = publisher_source_fixture(payload);
+    let now = crate::unix_now_secs();
+    let digest = backend
+        .stage_publisher_source(&header, now + 900, now)
+        .unwrap();
+    let request = publisher_chunk_request(&header, digest, 0, payload);
+    backend.stage_publisher_source_chunk(&request, now).unwrap();
+    let progress = || {
+        backend
+            .publisher_source_progress(
+                header.provider_id,
+                header.order_id,
+                authorization.manifest_digest(),
+                1,
+                now + 900,
+            )
+            .unwrap()
+    };
+    assert_eq!(progress(), PublisherSourceProgressV1::Available);
+    let chunk = backend
+        .root_dir
+        .join(PUBLISHER_SOURCE_DIR_V1)
+        .join(hex::encode(header.order_id))
+        .join("chunk-00000000");
+    let mut same_length = payload.to_vec();
+    same_length[0] ^= 1;
+    for damage in [&same_length[..], b"short", &[0; 200]] {
+        fs::write(&chunk, damage).unwrap();
+        assert_eq!(progress(), PublisherSourceProgressV1::NeedsChunk(0));
+        backend.stage_publisher_source_chunk(&request, now).unwrap();
+        assert_eq!(progress(), PublisherSourceProgressV1::Available);
+    }
+}
+
+#[test]
+fn ingest_discards_a_damaged_session_so_the_worker_can_fetch_remotely() {
+    let payload = b"damaged staging falls back to another replica";
+    for damage_metadata in [false, true] {
+        let (_temp, backend, header, authorization) = publisher_source_fixture(payload);
+        let now = crate::unix_now_secs();
+        let digest = backend
+            .stage_publisher_source(&header, now + 900, now)
+            .unwrap();
+        backend
+            .stage_publisher_source_chunk(
+                &publisher_chunk_request(&header, digest, 0, payload),
+                now,
+            )
+            .unwrap();
+        let session = backend
+            .root_dir
+            .join(PUBLISHER_SOURCE_DIR_V1)
+            .join(hex::encode(header.order_id));
+        fs::write(
+            session.join(if damage_metadata {
+                PUBLISHER_SOURCE_METADATA_V1
+            } else {
+                "chunk-00000000"
+            }),
+            vec![0; payload.len()],
+        )
+        .unwrap();
+        assert_eq!(
+            backend
+                .ingest_staged_publisher_source(&authorization, 1, &mut || Ok(()))
+                .unwrap(),
+            None
+        );
+        assert!(!session.exists());
+        assert_eq!(backend.manifest_count(), 0);
+        assert_eq!(
+            backend.available_capacity(),
+            backend.config.max_capacity_bytes().0
+        );
+    }
+}
+
+#[test]
+fn expired_sessions_are_reclaimed_without_another_publisher() {
+    let (_temp, backend, header, _) = publisher_source_fixture(b"an idle node keeps no scratch");
+    let now = crate::unix_now_secs();
+    backend.reclaim_expired_publisher_sources(now).unwrap();
+    backend
+        .stage_publisher_source(&header, now + 100, now)
+        .unwrap();
+    let session = backend
+        .root_dir
+        .join(PUBLISHER_SOURCE_DIR_V1)
+        .join(hex::encode(header.order_id));
+    backend
+        .reclaim_expired_publisher_sources(now + 100)
+        .unwrap();
+    assert!(session.is_dir(), "the deadline epoch itself is still valid");
+    let held = backend.publisher_sources.lock().unwrap();
+    backend
+        .reclaim_expired_publisher_sources(now + 101)
+        .unwrap();
+    assert!(session.is_dir(), "a sweep never waits for the staging area");
+    drop(held);
+    backend
+        .reclaim_expired_publisher_sources(now + 101)
+        .unwrap();
+    assert!(!session.exists());
+}
+
+#[test]
+fn other_publishers_continue_while_a_staged_source_is_ingested() {
+    let payload = b"one long ingest must not hold up every publisher";
+    let (_temp, backend, header, authorization) = publisher_source_fixture(payload);
+    let now = crate::unix_now_secs();
+    let digest = backend
+        .stage_publisher_source(&header, now + 100, now)
+        .unwrap();
+    let upload = publisher_chunk_request(&header, digest, 0, payload);
+    backend.stage_publisher_source_chunk(&upload, now).unwrap();
+    let session = backend
+        .root_dir
+        .join(PUBLISHER_SOURCE_DIR_V1)
+        .join(hex::encode(header.order_id));
+    let manifest = *header.verify().unwrap().0.digest().unwrap().as_bytes();
+    let (reached, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let node = &backend;
+    let ingested = thread::scope(|scope| {
+        let ingest = scope.spawn(move || {
+            let mut calls = 0;
+            node.ingest_staged_publisher_source(&authorization, 1, &mut || {
+                calls += 1;
+                if calls == 2 {
+                    reached.send(()).unwrap();
+                    // A limit turns a deadlock or an earlier failure into a failed test.
+                    released.recv_timeout(Duration::from_secs(60)).unwrap();
+                }
+                Ok(())
+            })
+        });
+        waiting.recv_timeout(Duration::from_secs(30)).unwrap();
+        // Another assignment stages its header and bytes.
+        let other = PublisherSourceHeaderV1 {
+            order_id: [0x77; 32],
+            ..header.clone()
+        };
+        let other_digest = node.stage_publisher_source(&other, now + 100, now).unwrap();
+        node.stage_publisher_source_chunk(
+            &publisher_chunk_request(&other, other_digest, 0, payload),
+            now,
+        )
+        .unwrap();
+        // The session being ingested stays exactly as it is.
+        assert_eq!(
+            node.publisher_source_progress(
+                header.provider_id,
+                header.order_id,
+                manifest,
+                1,
+                now + 100
+            )
+            .unwrap(),
+            PublisherSourceProgressV1::Available
+        );
+        let chunk = session.join("chunk-00000000");
+        let before = fs::metadata(&chunk).unwrap().modified().unwrap();
+        node.stage_publisher_source_chunk(&upload, now).unwrap();
+        assert_eq!(fs::metadata(&chunk).unwrap().modified().unwrap(), before);
+        let successor = PublisherSourceHeaderV1 {
+            assignment_revision: 2,
+            ..header.clone()
+        };
+        assert!(
+            node.stage_publisher_source(&successor, now + 100, now)
+                .is_err()
+        );
+        node.reclaim_expired_publisher_sources(now + 101).unwrap();
+        assert!(session.is_dir(), "a sweep leaves the ingested session");
+        assert!(!session.with_file_name("77".repeat(32)).exists());
+        release.send(()).unwrap();
+        ingest.join().unwrap().unwrap().unwrap()
+    });
+    assert_eq!(
+        backend
+            .read_payload_range(&ingested, 0, payload.len())
+            .unwrap(),
+        payload
+    );
+    assert!(!session.exists());
+    // A finished or refused ingest leaves nothing marked.
+    assert!(
+        backend
+            .publisher_sources
+            .lock()
+            .unwrap()
+            .ingesting
+            .is_empty()
+    );
+}
+
 fn publisher_source_fixture(
     payload: &[u8],
 ) -> (
@@ -330,7 +561,7 @@ fn publisher_source_observation_survives_restart_and_preserves_chunks_until_nati
     );
     assert_eq!(backend.manifest_count(), 0);
     write_atomic(&chunk, &vec![0x11; header.chunks[0].length as usize]).unwrap();
-    assert!(progress(&backend, 1, deadline).is_err());
+    assert_eq!(progress(&backend, 1, deadline).unwrap(), NeedsChunk(0));
     backend
         .stage_publisher_source_chunk(&upload(0), now)
         .unwrap();
@@ -552,6 +783,7 @@ fn publisher_source_reader_rechecks_buffered_reads_and_eof_with_sticky_failure()
             deadline: now + 900,
             current_authority: &mut authority,
             failed: false,
+            damaged: false,
         };
         let mut buffer = vec![0; first_read];
         assert_eq!(reader.read(&mut buffer).unwrap(), first_read);
@@ -861,4 +1093,224 @@ fn complete_publisher_source_charges_header_and_payload_against_staging_quotas()
         ),
         Err(StorageError::PinLimitReached { .. })
     ));
+}
+
+fn staged_session(backend: &StorageBackend, header: &PublisherSourceHeaderV1) -> PathBuf {
+    backend
+        .root_dir
+        .join(PUBLISHER_SOURCE_DIR_V1)
+        .join(hex::encode(header.order_id))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staged_chunk_touched_during_its_ingest_is_read_again() {
+    let _serial = CHUNK_READ_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let payload = b"a backup agent may touch a staged chunk while it is read";
+    let (_temp, backend, header, authorization) = publisher_source_fixture(payload);
+    let now = crate::unix_now_secs();
+    let digest = backend
+        .stage_publisher_source(&header, now + 900, now)
+        .unwrap();
+    backend
+        .stage_publisher_source_chunk(&publisher_chunk_request(&header, digest, 0, payload), now)
+        .unwrap();
+    let chunk = staged_session(&backend, &header).join("chunk-00000000");
+    let (entered, reading) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    *CHUNK_READ_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ChunkReadTestHook {
+        path: chunk.clone(),
+        entered,
+        release: released,
+    });
+    let node = &backend;
+    let ingested = thread::scope(|scope| {
+        let ingest = scope
+            .spawn(move || node.ingest_staged_publisher_source(&authorization, 1, &mut || Ok(())));
+        reading
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the ingest opened the chunk");
+        fs::File::options()
+            .write(true)
+            .open(&chunk)
+            .and_then(|file| file.set_modified(UNIX_EPOCH))
+            .expect("touch the chunk");
+        release.send(()).expect("release the read");
+        ingest.join().unwrap().unwrap()
+    });
+    let stored = ingested.expect("an intact upload is never discarded");
+    assert_eq!(
+        backend
+            .read_payload_range(&stored, 0, payload.len())
+            .unwrap(),
+        payload
+    );
+}
+
+#[test]
+fn a_callers_spent_decode_budget_never_discards_a_session() {
+    let payload = b"another publisher's complete upload";
+    let (_temp, backend, header, _) = publisher_source_fixture(payload);
+    let now = crate::unix_now_secs();
+    backend
+        .stage_publisher_source(&header, now + 900, now)
+        .unwrap();
+    let config = backend.config.clone();
+    drop(backend);
+    // A restarted store has no cached copy, so it must decode the header again.
+    let backend = StorageBackend::new(config).unwrap();
+    backend
+        .publisher_sources
+        .lock()
+        .unwrap()
+        .remove(&header.order_id);
+    let session = staged_session(&backend, &header);
+    let spent = norito::DecodeLimits::new(1 << 20, 1 << 20, 0, 0, 64);
+    let refused =
+        norito::with_decode_limits_scope(spent, || backend.reclaim_expired_publisher_sources(now));
+    assert!(refused.is_err());
+    assert!(session.is_dir());
+    // The same sweep outside that scope reads the healthy header and keeps it too.
+    backend.reclaim_expired_publisher_sources(now).unwrap();
+    assert!(session.is_dir());
+}
+
+#[test]
+fn a_full_disk_refuses_staging_and_ingest_but_keeps_the_upload() {
+    let payload = b"space is needed twice until the ingest ends";
+    let (_temp, backend, header, authorization) = publisher_source_fixture(payload);
+    let now = crate::unix_now_secs();
+    let session = staged_session(&backend, &header);
+    let free = |bytes: Option<u64>| *backend.free_space.lock().unwrap() = bytes;
+    let refused = |result: Result<(), StorageError>| {
+        assert!(
+            matches!(result, Err(StorageError::DiskSpaceExhausted { .. })),
+            "{result:?}"
+        );
+    };
+    let bytes = payload.len() as u64;
+
+    // Room for one copy is not enough to start.
+    free(Some(CONTROL_WRITE_HEADROOM_BYTES + bytes));
+    refused(
+        backend
+            .stage_publisher_source(&header, now + 900, now)
+            .map(drop),
+    );
+    refused(
+        backend
+            .stage_complete_publisher_source(
+                &header,
+                now + 900,
+                &mut &payload[..],
+                || Ok(now),
+                || Ok(()),
+            )
+            .map(drop),
+    );
+    assert!(!session.exists());
+
+    free(None);
+    let digest = backend
+        .stage_publisher_source(&header, now + 900, now)
+        .unwrap();
+    let upload = publisher_chunk_request(&header, digest, 0, payload);
+    free(Some(CONTROL_WRITE_HEADROOM_BYTES + bytes - 1));
+    refused(backend.stage_publisher_source_chunk(&upload, now));
+    free(Some(CONTROL_WRITE_HEADROOM_BYTES + bytes));
+    backend.stage_publisher_source_chunk(&upload, now).unwrap();
+
+    free(Some(CONTROL_WRITE_HEADROOM_BYTES + bytes - 1));
+    refused(
+        backend
+            .ingest_staged_publisher_source(&authorization, 1, &mut || Ok(()))
+            .map(drop),
+    );
+    assert!(session.join("chunk-00000000").is_file());
+    assert_eq!(
+        backend.available_capacity(),
+        backend.config.max_capacity_bytes().0,
+        "a refused ingest returns its reservation"
+    );
+    free(None);
+    assert!(
+        backend
+            .ingest_staged_publisher_source(&authorization, 1, &mut || Ok(()))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_header_lost_during_its_ingest_does_not_stop_other_publishers() {
+    let payload = b"only the affected assignment starts over";
+    let (_temp, backend, header, authorization) = publisher_source_fixture(payload);
+    let now = crate::unix_now_secs();
+    let digest = backend
+        .stage_publisher_source(&header, now + 900, now)
+        .unwrap();
+    backend
+        .stage_publisher_source_chunk(&publisher_chunk_request(&header, digest, 0, payload), now)
+        .unwrap();
+    let session = staged_session(&backend, &header);
+    let other = PublisherSourceHeaderV1 {
+        order_id: [0x77; 32],
+        ..header.clone()
+    };
+    let mut calls = 0;
+    let result = backend.ingest_staged_publisher_source(&authorization, 1, &mut || {
+        calls += 1;
+        if calls == 2 {
+            fs::write(session.join(PUBLISHER_SOURCE_METADATA_V1), b"not Norito").unwrap();
+            backend
+                .stage_publisher_source(&other, now + 900, now)
+                .expect("another publisher continues");
+            backend.reclaim_expired_publisher_sources(now).unwrap();
+            assert!(session.is_dir(), "the ingest still reads this session");
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(backend.manifest_count(), 0);
+    assert!(
+        backend
+            .publisher_sources
+            .lock()
+            .unwrap()
+            .ingesting
+            .is_empty()
+    );
+    // Its publisher replaces the damaged session at once.
+    backend
+        .stage_publisher_source(&header, now + 900, now)
+        .unwrap();
+    assert!(!session.join("chunk-00000000").exists());
+}
+
+#[test]
+fn a_restart_reclaims_expired_uploads() {
+    let (_temp, backend, header, _) = publisher_source_fixture(b"left behind by a stopped node");
+    let now = crate::unix_now_secs();
+    backend
+        .stage_publisher_source(&header, now + 1, now)
+        .unwrap();
+    let live = PublisherSourceHeaderV1 {
+        order_id: [0x77; 32],
+        ..header.clone()
+    };
+    backend
+        .stage_publisher_source(&live, now + 900, now)
+        .unwrap();
+    let config = backend.config.clone();
+    drop(backend);
+    while crate::unix_now_secs() <= now + 1 {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let backend = StorageBackend::new(config).unwrap();
+    assert!(!staged_session(&backend, &header).exists());
+    assert!(staged_session(&backend, &live).is_dir());
 }

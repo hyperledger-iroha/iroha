@@ -64,7 +64,7 @@ function createAdapter() {
 async function waitForHealth(port) {
   for (let attempt = 0; attempt < 200; attempt += 1) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/pii/api/healthz`);
+      const response = await fetch(`http://127.0.0.1:${port}/api/pii/healthz`);
       if (response.status === 200) {
         return;
       }
@@ -130,7 +130,7 @@ async function main() {
   await import(pathToFileURL(SERVER_PATH).href);
   await waitForHealth(port);
 
-  const challenge = await jsonRequest(port, "POST", "/pii/api/auth/challenge", {
+  const challenge = await jsonRequest(port, "POST", "/api/pii/auth/challenge", {
     public_key: publicKeyHex
   });
   assert(challenge.status === 200, `challenge failed: ${JSON.stringify(challenge)}`);
@@ -142,7 +142,7 @@ async function main() {
   const otherPublicKeyHex = publicKeyHexFromSpki(
     otherPublicKey.export({ format: "der", type: "spki" })
   );
-  const principalMismatch = await jsonRequest(port, "POST", "/pii/api/auth/login", {
+  const principalMismatch = await jsonRequest(port, "POST", "/api/pii/auth/login", {
     public_key: otherPublicKeyHex,
     challenge_id: challenge.body.challenge_id,
     signature: "00".repeat(64)
@@ -156,7 +156,7 @@ async function main() {
     `unexpected principal mismatch code: ${JSON.stringify(principalMismatch.body)}`
   );
 
-  const blockedByLock = await jsonRequest(port, "POST", "/pii/api/auth/login", {
+  const blockedByLock = await jsonRequest(port, "POST", "/api/pii/auth/login", {
     public_key: publicKeyHex,
     challenge_id: challenge.body.challenge_id,
     signature
@@ -172,7 +172,7 @@ async function main() {
 
   adapter.releaseChallengeLockBlock();
 
-  const login = await jsonRequest(port, "POST", "/pii/api/auth/login", {
+  const login = await jsonRequest(port, "POST", "/api/pii/auth/login", {
     public_key: publicKeyHex,
     challenge_id: challenge.body.challenge_id,
     signature

@@ -82,8 +82,9 @@ and uses the adjacent sanitizer under Bubblewrap for attachment uploads.
 The harness checks all five binaries before replacing its previous bundle,
 which defaults to `/var/lib/iroha-taira-devnet/`. Kagami generates four
 fresh-key NPoS validators for the canonical Taira chain with the required
-storage and closed egress profile. The harness validates each configuration,
-then the compiled
+storage profile. Their genesis activates the SoraCloud hosting rules
+(`--runtime-foundation soracloud-hosting`). The harness validates each
+configuration, then the compiled
 `iroha taira inrou-stage` command stages the trusted guest and, through the
 required `--bind-validator-config-dir`, atomically binds each peer to the
 complete first-release Inrou backend: one
@@ -215,7 +216,7 @@ before packaging the closure:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -t trixie-backports qemu-system-x86 qemu-utils
+sudo apt-get install -t trixie-backports qemu-system-x86
 ```
 
 The packager probes the exact executable with `-run-with help` and requires
@@ -243,9 +244,9 @@ fails if that destination already exists. Its only source overrides are
 canonical absolute `--qemu`, `--setpriv`, and `--ldd` paths; this Taira x86_64
 posture uses the defaults.
 
-The daemon startup boundary additionally requires direct root-custodied
-`/usr/bin/qemu-img`, one root-custodied `iptables` executable at
-`/usr/sbin/iptables`, `/sbin/iptables`, `/usr/bin/iptables`, or `/bin/iptables`,
+The daemon startup boundary additionally requires one root-custodied `iptables`
+executable at `/usr/sbin/iptables`, `/sbin/iptables`, `/usr/bin/iptables`, or
+`/bin/iptables`,
 `/dev/kvm` with API version 12, and unified cgroup v2 with the `cpu`, `io`,
 `memory`, and `pids` controllers available. Kernel namespace, QEMU user-network
 listener/private-connector, QMP, firewall owner-match, and cgroup controls are
@@ -288,14 +289,14 @@ TAIRA_RUST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 cargo build --locked --profile local-release --target "$TAIRA_RUST_TARGET" \
   -p iroha_cli --bin iroha
 
-eval "$(python3 scripts/ci/prepare_inrou_portable_guest_assets.py \
-  --output-dir /private/runtime/taira-inrou-assets \
-  --print-env)"
+# Prints the directory. Its guest-assets.json names the three files used below.
+GUEST_ASSETS="$(python3 scripts/ci/prepare_inrou_portable_guest_assets.py \
+  --output-dir /private/runtime/taira-inrou-assets)"
 
 target/"$TAIRA_RUST_TARGET"/local-release/iroha taira inrou-workspace \
-  --kernel "$IROHA_INROU_PORTABLE_KERNEL_IMAGE" \
-  --rootfs "$IROHA_INROU_PORTABLE_ROOTFS_IMAGE" \
-  --initrd "$IROHA_INROU_PORTABLE_INITRD_IMAGE" \
+  --kernel "$GUEST_ASSETS/vmlinux-x86_64" \
+  --rootfs "$GUEST_ASSETS/rootfs-x86_64.ext4" \
+  --initrd "$GUEST_ASSETS/initrd-x86_64.img" \
   --output-dir /private/runtime/taira-inrou-canary \
   --json
 

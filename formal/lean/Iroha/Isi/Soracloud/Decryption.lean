@@ -46,7 +46,7 @@ def after (s : State) (x : Args) (d : Deployment) (n : Nat) : State :=
     svc := { s.svc with
       decryptions := fun sv id => if sv = x.service ∧ id = x.request.id then
         some ⟨d.version, x.policy.hash, x.request.hash, n⟩ else s.svc.decryptions sv id
-      events := d.event .decryption n s.env.height :: s.svc.events } }
+      events := d.event .decryption n s.env :: s.svc.events } }
 
 def exec (a : AccountId) (x : Args) : Prog State Unit := do
   requirePerm a manage
@@ -61,7 +61,7 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require (b.encryption != .plaintext) .policy
   require (x.prefixOk b.keyPrefix) .policy
   expectNone (w.fam.svc.decryptions x.service x.request.id) .alreadyExists
-  require (d.event .decryption n w.fam.env.height).valid .malformed
+  require (d.event .decryption n w.fam.env).valid .malformed
   setFam (after w.fam x d n)
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
@@ -71,7 +71,7 @@ def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   ∃ b, bundle.bindings.find? (·.name == x.request.binding) = some b ∧
   (b.encryption.supported w.fam.svc.taira) = true ∧ (b.encryption != .plaintext) = true ∧
   x.prefixOk b.keyPrefix = true ∧ w.fam.svc.decryptions x.service x.request.id = none ∧
-  (d.event .decryption n w.fam.env.height).valid = true ∧
+  (d.event .decryption n w.fam.env).valid = true ∧
   w' = { w with fam := after w.fam x d n }
 
 theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' := by

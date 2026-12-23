@@ -153,6 +153,7 @@ use connect_approval_ffi::{
 };
 mod confidential_note_ffi;
 mod confidential_prover_ffi;
+mod kaigi_proof;
 mod native_payment_ffi;
 mod parliament_wallet;
 mod zk_x509_holder_ffi;

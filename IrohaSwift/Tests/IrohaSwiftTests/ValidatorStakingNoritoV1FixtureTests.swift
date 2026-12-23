@@ -11,6 +11,7 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         "validator_generation", "epoch_authorization", "dkg_session", "dkg_transcript",
         "committee_transition", "monetary_plan", "monetary_bond_plan", "monetary_unbond_plan",
         "monetary_slash_plan", "fee_reward_claim_plan", "rebind_peer",
+        "pq_validator_generation", "pq_epoch_authorization", "voting_upgrade_authorization",
     ]
 
     func testCanonicalRustFixtures() throws {
@@ -113,6 +114,69 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         )
         XCTAssertEqual(rebind.laneID, 0)
         XCTAssertEqual(rebind.noritoPayload, rows["rebind_peer"])
+    }
+
+    func testPqGenerationAndVotingUpgradeMatchRustBytes() throws {
+        let rows = try fixtureRows()
+        let generation = try XCTUnwrap(rows["pq_validator_generation"], "regenerate norito_v1.tsv")
+        let authority = try ValidatorStakingNoritoV1.ValidatorGeneration(noritoPayload: generation)
+        XCTAssertEqual(authority.validators.count, 4)
+        XCTAssertTrue(authority.validators.allSatisfy { $0.algorithm == .mlDsa })
+        XCTAssertEqual(authority.noritoPayload, generation)
+
+        let pqGenesis = try XCTUnwrap(rows["pq_epoch_authorization"], "regenerate norito_v1.tsv")
+        let genesis = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: pqGenesis)
+        XCTAssertEqual(genesis.version, 1)
+        XCTAssertEqual(genesis.decision, .genesis)
+        guard case .pqV1 = genesis.beacon else { return XCTFail("expected PQ beacon") }
+        XCTAssertEqual(genesis.noritoPayload, pqGenesis)
+
+        let original = try XCTUnwrap(rows["voting_upgrade_authorization"], "regenerate norito_v1.tsv")
+        let upgrade = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: original)
+        XCTAssertEqual(upgrade.version, 2)
+        XCTAssertEqual(upgrade.epoch, 3)
+        XCTAssertEqual(upgrade.decision, .activate)
+        guard case .installed = upgrade.beacon else { return XCTFail("expected installed beacon") }
+        XCTAssertEqual(upgrade.noritoPayload, original)
+        let authorization = try fields(original)
+        let changes: [(Int, Data)] = [
+            (0, uint(3, bytes: 2)), (2, uint(2)), (7, uint(2, bytes: 4)), (10, uint(3, bytes: 4)),
+        ]
+        for (index, value) in changes {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.EpochAuthorization(
+                noritoPayload: replacing(authorization, index: index, value: value)))
+        }
+    }
+
+    func testEpochAuthorizationsThatRustRefusesDoNotDecode() throws {
+        typealias Authorization = ValidatorStakingNoritoV1.EpochAuthorization
+        let rows = try fixtureRows()
+        let absent = Data(repeating: 0, count: 32)
+        let named = Data(repeating: 7, count: 32)
+        let genesis = try fields(XCTUnwrap(rows["epoch_authorization"]))
+        let genesisChanges: [(Int, Data)] = [
+            (2, uint(1)), (3, uint(2)), (5, uint(1)), (6, absent), (8, named), (9, named),
+        ]
+        for (index, value) in genesisChanges {
+            XCTAssertThrowsError(try Authorization(
+                noritoPayload: replacing(genesis, index: index, value: value)), "genesis field \(index)")
+        }
+        var activation = try fields(XCTUnwrap(rows["voting_upgrade_authorization"]))
+        activation[0] = uint(1, bytes: 2)
+        XCTAssertNoThrow(try Authorization(noritoPayload: record(activation)))
+        let activationChanges: [(Int, Data)] = [
+            (2, uint(0)), (3, uint(1)), (6, absent), (8, absent), (9, absent), (10, uint(2, bytes: 4)),
+        ]
+        for (index, value) in activationChanges {
+            XCTAssertThrowsError(try Authorization(
+                noritoPayload: replacing(activation, index: index, value: value)), "activation field \(index)")
+        }
+        var retention = activation
+        retention[9] = absent
+        retention[10] = uint(2, bytes: 4)
+        XCTAssertEqual(try Authorization(noritoPayload: record(retention)).decision, .retain)
+        XCTAssertThrowsError(try Authorization(
+            noritoPayload: replacing(retention, index: 10, value: uint(3, bytes: 4))))
     }
 
     func testValidatorGenerationRequiresAnExactOrderedSingleSuiteRoster() throws {
@@ -397,6 +461,9 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
             "monetary_slash_plan": { _ = try ValidatorStakingNoritoV1.MonetaryPlan(noritoPayload: $0) },
             "fee_reward_claim_plan": { _ = try ValidatorStakingNoritoV1.RewardClaimPlan(noritoPayload: $0) },
             "rebind_peer": { _ = try ValidatorStakingNoritoV1.RebindPeer(noritoPayload: $0) },
+            "pq_validator_generation": { _ = try ValidatorStakingNoritoV1.ValidatorGeneration(noritoPayload: $0) },
+            "pq_epoch_authorization": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
+            "voting_upgrade_authorization": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
         ]
         for (kind, bytes) in rows {
             XCTAssertThrowsError(try decoders[kind]!(Data(bytes.dropLast())), kind)

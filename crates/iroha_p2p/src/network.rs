@@ -6580,9 +6580,9 @@ fn resolve_low_byte_burst(
     Ok(maximum.max(rate.map_or(1, core::num::NonZeroU32::get)))
 }
 
-const QUIC_DATAGRAM_DEPENDENCY_BLOCK_REASON: &str = "network.quic_datagrams_enabled=true is unavailable pending DATAGRAM transport requalification of locked quinn-proto 0.11.18; fixed per-entry accounting bounds zero-length frames but does not qualify the complete transport";
+const QUIC_DATAGRAM_DEPENDENCY_BLOCK_REASON: &str = "network.quic_datagrams_enabled=true is unavailable pending DATAGRAM transport requalification of locked quinn-proto; fixed per-entry accounting bounds zero-length frames but does not qualify the complete transport";
 
-const QUIC_DEPENDENCY_BLOCK_REASON: &str = "network.quic_enabled=true is unavailable pending transport requalification of locked quinn-proto 0.11.18; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
+const QUIC_DEPENDENCY_BLOCK_REASON: &str = "network.quic_enabled=true is unavailable pending transport requalification of locked quinn-proto; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
 
 fn validate_shipping_quic_policy(configured: bool) -> Result<bool, Error> {
     if configured {
@@ -6613,7 +6613,7 @@ fn validate_quic_configuration(
         ));
     }
     if quic_datagrams_enabled {
-        // The locked quinn-proto 0.11.18 requalification path charges
+        // The locked quinn-proto requalification path charges
         // `size_of::<Datagram>()`; that private frame contains exactly one
         // `Bytes`, so mirror the fixed entry charge without depending on a
         // private Quinn type.
@@ -9812,7 +9812,7 @@ mod accept_stream_tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         let reason = error.to_string();
-        assert!(reason.contains("quinn-proto 0.11.18"));
+        assert!(reason.contains("locked quinn-proto;"));
         assert!(reason.contains("zero-length frames"));
         assert!(reason.contains("requalification"));
     }
@@ -9825,7 +9825,7 @@ mod accept_stream_tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         let reason = error.to_string();
-        assert!(reason.contains("quinn-proto 0.11.18"));
+        assert!(reason.contains("locked quinn-proto;"));
         assert!(reason.contains("transport requalification"));
         assert!(reason.contains("requalification"));
         assert!(!validate_shipping_quic_policy(false).unwrap());

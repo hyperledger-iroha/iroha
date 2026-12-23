@@ -61,7 +61,7 @@ file refresh, and parsing on the blocking pool rather than a Tokio reactor.
 Tickets produced by the service are verified in the
 `volumetric_dos_soak_preserves_puzzle_and_latency_slo`
 integration test, which also exercises relay throttles during volumetric DoS
-scenarios.【tools/soranet-relay/tests/adaptive_and_puzzle.rs:337】
+scenarios.
 
 The JavaScript SDK exposes a lightweight client (`SoranetPuzzleClient`) that
 wraps these endpoints with typed DTOs and timeout/header handling so operators
@@ -114,17 +114,24 @@ Relay metrics expose `soranet_token_verify_total{issuer,relay,outcome}` counters
 for acceptance, replay, expiry/TTL, mismatch, revocation, and store failures so
 dashboards can alert on replay spikes or issuer/relay mismatches.
 
-The puzzle service reuses these values and automatically reloads the Norito
-JSON revocation file at runtime. Use the `soranet-admission-token` CLI
+The puzzle service and the relay both follow the Norito JSON revocation file at
+runtime. The file must exist; without revocations it contains `[]`. While it is
+missing or invalid, the service mints no tokens and the relay accepts none. Use the `soranet-admission-token` CLI
 (`cargo run -p soranet-relay --features dev-tools --bin soranet_admission_token`) to mint and inspect
 tokens offline, append `token_id_hex` entries to the revocation file, and audit
 existing credentials before pushing updates to production.
+
+The file holds at most 8,192 entries, and they do not expire. A revocation is
+needed only until the token itself expires. Once `max_ttl_secs` plus
+`clock_skew_secs` have passed since the last revocation, write `[]` to the file by
+an atomic replacement that keeps its owner, group and mode. Do this well before
+the file is full, because a full file refuses an urgent revocation.
 
 Pass the issuer secret key to the puzzle service via the CLI flags:
 
 ```bash
 cargo run -p soranet-puzzle-service -- \
-  --config /etc/soranet/relay/relay.entry.json \
+  --config /etc/soranet/relay/relay.json \
   --mint-auth-token-path /etc/soranet/relay/puzzle_mint_auth.token \
   --token-secret-path /etc/soranet/relay/token_issuer_secret.hex \
   --token-revocation-file /etc/soranet/relay/token_revocations.json \
@@ -168,10 +175,8 @@ presentation from genuine replay attempts and correlate spikes with store errors
 ID rotation. Alert on sustained `store_error` spikes; they usually indicate an
 unwritable snapshot path, exhausted capacity, or corruption. A persistence
 error on live traffic rejects the handshake; address the underlying filesystem
-issue and purge expired entries once the store is writable again.
-Tickets that exceed `revocation_store_ttl_secs` are rejected with the same `store_error`
-label; keep the TTL cap aligned with `pow.ticket_ttl` (or lower it only when you
-intentionally want shorter replay retention windows).
+issue. The store drops expired entries by itself. `revocation_store_ttl_secs` must
+be at least `max_future_skew_secs`, or the relay does not start.
 Set `pow.signed_ticket_public_key_hex` in the relay JSON to advertise the ML-DSA-44 public
 key used to verify signed Argon2 tickets; the `/v1/puzzle/config` endpoint now echoes both the
 public key and its BLAKE3 fingerprint (`signed_ticket_public_key_fingerprint_hex`) so clients
@@ -210,7 +215,7 @@ Norito snapshot and rejects handshakes while that replay ledger is unavailable.
    `pow.puzzle.{memory_kib,time_cost,lanes}` values align with the release
    plan. Operators should keep the Argon2 configuration deterministic across
    relays (minimum 4 MiB memory, 1 ≤ lanes ≤ 16).
-3. **Stage the restart.** Reload the systemd unit or container once governance
+3. **Stage the restart.** Restart the service once governance
    announces the rotation cutover. The service has no hot-reload support; a
    restart is required to pick up the new descriptor commit.
 4. **Validate.** Issue a ticket via `POST /v1/puzzle/mint` with a fresh,
@@ -236,18 +241,19 @@ Norito snapshot and rejects handshakes while that replay ledger is unavailable.
 
 ## Monitoring and alerting
 
-- **Latency SLO:** Track `soranet_handshake_latency_seconds` and keep the P95
-  below 300 ms. The soak test offsets provide calibration data for guard
-  throttles.【specs/soranet/reports/pow_resilience.md:1】
+- **Verification cost:** Track the mean of `sn16_puzzle_verify_seconds`
+  (`_sum` divided by `_count`). The relay exports no handshake latency. The
+  [soak test](reports/pow_resilience.md) provides calibration data for guard
+  throttles.
 - **Quota pressure:** Use `soranet_guard_capacity_report.py` with relay metrics
   to tune `pow.quotas` cooldowns (`soranet_abuse_remote_cooldowns`,
-  `soranet_handshake_throttled_remote_quota_total`).【specs/soranet/relay_audit_pipeline.md:68】
+  `soranet_handshake_throttled_remote_quota_total`).
 - **Puzzle alignment:** `soranet_handshake_pow_difficulty` must match the static
   difficulty returned by `/v1/puzzle/config`. Divergence means the issuer and
   relay loaded different configuration and should fail deployment readiness.
 - **Token readiness:** Alert if `/v1/token/config` drops to `enabled = false`
-  unexpectedly or if `revocation_source` reports stale timestamps. Operators
-  should rotate the Norito revocation file via the CLI whenever a token is
+  unexpectedly or if its revocation count differs from the file. Operators
+  should add a token to the Norito revocation file via the CLI whenever it is
   retired to keep this endpoint accurate.
 - **Token outcomes:** Track `soranet_token_verify_total{issuer,relay,outcome}`.
   Sustained increases in `outcome=replay|ttl_exceeded|store_error|issuer_mismatch`

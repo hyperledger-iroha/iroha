@@ -41,6 +41,8 @@ pub use amx_intents::{
     NativeAmxRelayDescriptorV1, NativeAmxRelayIntentV1, NativeAmxRelaySourceV1,
     prepared_amx_relays,
 };
+mod fee_windows;
+pub use fee_windows::fee_evidence_windows;
 pub(crate) mod ordinary_writes;
 mod reward_history;
 pub use amx_read::{
@@ -463,10 +465,11 @@ pub const MAX_FEE_EVIDENCE_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_FEE_EVIDENCE_ANCHOR_BYTES: usize =
     iroha_data_model::sumeragi_finality::MAX_FINALITY_CHECKPOINT_BYTES + 64 * 1024;
 
-/// Export a complete bounded accounting window from certified original writes.
+/// Export a complete period that fits one accounting window from certified original writes.
 ///
 /// The caller must independently authenticate the anchor's opening checkpoint and closing
-/// block; the exported proof is verified against it before it is returned.
+/// block; the exported proof is verified against it before it is returned. Use
+/// [`fee_evidence_windows`] for a period of any length.
 ///
 /// # Errors
 /// Invalid or unbounded window, or any missing/corrupt historical evidence.
@@ -479,8 +482,7 @@ pub fn fee_evidence_window_proof(
 
 /// Export a verified fee window under an additional canonical frame byte limit.
 ///
-/// Each block consumes the remaining allowance before it can join the retained window.
-/// The final count also charges all sequence and frame overhead. No prefix is returned.
+/// This is the only window of [`fee_evidence_windows`]. No prefix is returned.
 ///
 /// # Errors
 /// See [`fee_evidence_window_proof`]. Also fails if the complete frame exceeds `maximum`.
@@ -489,82 +491,31 @@ pub fn fee_evidence_window_proof_bounded(
     anchor: &iroha_data_model::fee_evidence::FeeEvidenceTrustAnchorV1,
     maximum: usize,
 ) -> Result<iroha_data_model::fee_evidence::FeeEvidenceWindowProofV1, String> {
-    use iroha_data_model::fee_evidence::{FeeEvidenceFinalizedBlockV1, FeeEvidenceWindowProofV1};
-    let maximum = maximum.min(MAX_FEE_EVIDENCE_WINDOW_BYTES);
-    let opening = anchor.opening_height();
-    if maximum == 0
-        || opening < 2
-        || anchor.closing_height <= opening
-        || anchor.closing_height - opening
-            >= u64::try_from(iroha_data_model::sumeragi::finality::NATIVE_FINALITY_MAX_BLOCK_COUNT)
-                .unwrap_or(u64::MAX)
+    if anchor
+        .closing_height
+        .checked_sub(anchor.opening_height())
+        .and_then(|span| usize::try_from(span).ok())
+        .is_none_or(|span| {
+            span >= iroha_data_model::sumeragi::finality::NATIVE_FINALITY_MAX_BLOCK_COUNT
+        })
     {
         return Err("invalid or unbounded native fee window".into());
     }
-    // Refuse a foreign or unavailable selection before walking its authenticated prefix.
-    // The final independent certificate check below still binds both decisions.
-    let local_hash = |height: u64| {
-        usize::try_from(height - 1)
-            .ok()
-            .and_then(|index| view.block_hashes().get(index))
-            .copied()
-    };
-    if anchor.network_id != *view.network_id()
-        || anchor.opening_checkpoint.network_id() != anchor.network_id
-        || anchor.opening_checkpoint.chain_id() != view.chain_id().as_str()
-        || local_hash(opening) != Some(anchor.opening_block_hash())
-        || local_hash(anchor.closing_height) != Some(anchor.closing_block_hash)
-    {
-        return Err("native fee anchor differs from the selected chain or committed bounds".into());
-    }
-    let scope = view
-        .native_execution_tip()
-        .ok_or("native execution scope is unavailable")?
-        .root_scope()
-        .into();
-    let mut proof = FeeEvidenceWindowProofV1 {
-        version: 1,
-        blocks: Vec::new(),
-    };
-    let mut remaining = maximum;
-    crate::sumeragi::finality::with_proof_reader(view, |reader| {
-        for height in opening..=anchor.closing_height {
-            let finality = reader.proof(height).map_err(|error| error.to_string())?;
-            let source = original_source_from_proof(view, height, scope, finality)?;
-            let evidence = fee_evidence_from_source(&source, height)?;
-            let (policy_witness, _) =
-                crate::receiver_snapshot::validation_fee_policy_witness_proof_v1(
-                    source.witness.get(),
-                )?;
-            let registry = evidence.registry().cloned();
-            let block = FeeEvidenceFinalizedBlockV1 {
-                finality: source.finality,
-                evidence,
-                policy_witness,
-                registry,
-            };
-            let _flags =
-                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-            let size = norito::core::encoded_payload_len_bounded(&block, remaining)
-                .map_err(|error| format!("fee window byte limit at height {height}: {error}"))?;
-            remaining = remaining
-                .checked_sub(size)
-                .ok_or("fee window exceeds byte limit")?;
-            proof
-                .blocks
-                .try_reserve(1)
-                .map_err(|error| error.to_string())?;
-            proof.blocks.push(block);
+    let mut complete = None;
+    fee_evidence_windows(view, anchor, maximum, |window| {
+        if window
+            .blocks
+            .last()
+            .is_none_or(|closing| closing.finality.height() != anchor.closing_height)
+        {
+            return Err(format!(
+                "the native fee evidence period needs more than one window of {maximum} bytes"
+            ));
         }
-        Ok::<_, String>(())
+        complete = Some(window);
+        Ok(())
     })?;
-    {
-        let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-        norito::core::encoded_frame_len_bounded(&proof, maximum)
-            .map_err(|error| format!("fee window frame byte limit: {error}"))?;
-    }
-    proof.verify(anchor)?;
-    Ok(proof)
+    complete.ok_or_else(|| "native fee evidence has no window".into())
 }
 
 /// Construct a historical casting membership proof from original execution leaves.

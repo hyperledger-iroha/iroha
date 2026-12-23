@@ -1,5 +1,4 @@
 use ivm::error::VmErrorRef;
-const INROU_HEALTH_SERVER_PY: &str = include_str!("fixtures/inrou_health_server.py");
 
 #[test]
 fn probe_hosted_http_health_requires_the_admitted_absolute_path() -> Result<()> {
@@ -36,33 +35,6 @@ fn probe_hosted_http_health_requires_the_admitted_absolute_path() -> Result<()> 
     );
     probe_hosted_http_health(&origin, Some("/healthz"))?;
     handle.join().expect("fixture thread should complete");
-    Ok(())
-}
-#[test]
-fn fetch_hosted_http_text_accepts_paths_without_a_leading_slash() -> Result<()> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?;
-    let handle = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut request = [0_u8; 1024];
-            let read = std::io::Read::read(&mut stream, &mut request).unwrap_or(0);
-            let request = String::from_utf8_lossy(&request[..read]);
-            let (status_line, body) = if request.starts_with("GET /root-slot HTTP/1.1") {
-                ("HTTP/1.1 200 OK\r\n", b"replica-1\n".as_slice())
-            } else {
-                ("HTTP/1.1 404 Not Found\r\n", b"".as_slice())
-            };
-            let response = format!(
-                "{status_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
-            let _ = std::io::Write::write_all(&mut stream, body);
-        }
-    });
-    let body = fetch_hosted_http_text(&format!("http://{address}"), "root-slot")?;
-    handle.join().expect("fixture thread should complete");
-    assert_eq!(body, "replica-1\n");
     Ok(())
 }
 #[test]
@@ -476,7 +448,7 @@ fn execute_local_read_fails_closed_when_runtime_snapshot_is_behind() -> Result<(
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
-    manager.snapshot.write().observed_height = 99;
+    Arc::make_mut(&mut manager.snapshot.write()).observed_height = 99;
     let handle = test_runtime_handle(&manager, Arc::clone(&state));
     let error = handle
         .execute_local_read(SoracloudLocalReadRequest {

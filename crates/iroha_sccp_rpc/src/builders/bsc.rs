@@ -29,7 +29,7 @@ use iroha_data_model::{
         inbound::SccpSourceProofBytesV1,
         light_client::{
             SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcCheckpointV1, SccpLcConsensusSetV1,
-            SccpLightClientV1,
+            SccpLcHeadV1, SccpLightClientV1,
         },
     },
 };
@@ -48,22 +48,28 @@ use iroha_sccp::{
 };
 
 use super::{
-    AdvanceBudgetV1, BuildError, SourceChainBuilder, SourceEventRefV1, SourceEvidenceV1,
+    AdvanceBudgetV1, BuildError, Failures, SourceChainBuilder, SourceEventRefV1, SourceEvidenceV1,
     TairaLightClientView, backfill_bytes,
     ethereum::{EthereumEventV1, EvmEventBlockV1, evm_event_block, evm_headers_at},
     fit_advance, fresh_with_margin, plan_backfill,
 };
-use crate::{EvmClient, evm::BlockTag};
+use crate::{EvmClient, SourceSelection, evm::BlockTag};
 
-/// Headers scanned after a block for a vote attestation finalizing it.
-pub const MAX_ATTESTATION_SCAN: u64 = 32;
+/// Headers read at a time while looking for a finalizing vote attestation, and how far behind
+/// the last block a proof may finalize its attestation is still looked for. A header usually
+/// carries the attestation that finalizes the block two before it.
+pub const ATTESTATION_SCAN: u64 = 32;
+/// Epoch checkpoints beyond the light client's head that one advance looks at. The head's signing
+/// set goes stale after `ws_bound_ms`, five days, which is under 1 000 epochs of 1 000 blocks
+/// every 0.45 s, so this only ends the walk of an endpoint that reports finality far ahead.
+const MAX_CHECKPOINT_WALK: u64 = 4_096;
 
 /// The stored set covering vote target `target` and its successor, from the light client's
 /// stored sets (any order): the set with the highest first covered height at or below `target`.
 ///
 /// # Errors
 ///
-/// [`BuildError::Unavailable`] when no stored set covers `target`.
+/// [`BuildError::NotServed`] when no stored set covers `target`, which an endpoint named.
 pub fn covering_set(
     sets: &[SccpLcConsensusSetV1],
     target: u64,
@@ -77,7 +83,7 @@ pub fn covering_set(
         .iter()
         .rposition(|(valid_from, _)| *valid_from <= target)
         .ok_or_else(|| {
-            BuildError::Unavailable(format!("no stored BSC set covers vote target {target}"))
+            BuildError::NotServed(format!("no stored BSC set covers vote target {target}"))
         })?;
     Ok((
         ordered[position].1,
@@ -144,8 +150,11 @@ pub trait BscSource {
         max_proof_bytes: usize,
     ) -> Result<EvmEventBlockV1, BuildError>;
 
-    /// The first vote attestation, carried by one of the [`MAX_ATTESTATION_SCAN`] headers after
-    /// `from`, that finalizes a block in `from..=until`, with its vote.
+    /// The first vote attestation that finalizes a block in `from..=until`, with its vote.
+    ///
+    /// The headers up to [`ATTESTATION_SCAN`] behind `until` can carry it. All of them are
+    /// looked at, in steps, because fast finality can pause: a scan that ended sooner would
+    /// never get past a pause right after a set transition.
     ///
     /// # Errors
     ///
@@ -156,26 +165,27 @@ pub trait BscSource {
         from: u64,
         until: u64,
     ) -> Result<(Vec<u8>, BscVoteV1), BuildError> {
-        let end = from
-            .saturating_add(MAX_ATTESTATION_SCAN)
+        let end = until
+            .saturating_add(ATTESTATION_SCAN)
             .min(self.latest_number()?);
-        if end <= from {
-            return Err(BuildError::Unavailable(format!(
-                "BSC block {from} has no descendants yet"
-            )));
-        }
-        for header in headers(self, from + 1..=end)? {
-            let vote = header_attestation(profile, &header)
-                .map_err(|error| BuildError::Inconsistent(format!("BSC header: {error}")))?;
-            if let Some((attestation, vote)) = vote
-                && vote.finalizes_source()
-                && (from..=until).contains(&vote.source_number)
-            {
-                return Ok((attestation, vote));
+        let mut scanned = from;
+        while scanned < end {
+            let step = scanned.saturating_add(ATTESTATION_SCAN).min(end);
+            for header in headers(self, scanned + 1..=step)? {
+                let vote = header_attestation(profile, &header)
+                    .map_err(|error| BuildError::Inconsistent(format!("BSC header: {error}")))?;
+                if let Some((attestation, vote)) = vote
+                    && vote.finalizes_source()
+                    && (from..=until).contains(&vote.source_number)
+                {
+                    return Ok((attestation, vote));
+                }
             }
+            scanned = step;
         }
-        Err(BuildError::Unavailable(format!(
-            "no vote attestation finalizes a BSC block in {from}..={until} yet"
+        Err(BuildError::NotServed(format!(
+            "a vote attestation finalizing a BSC block in {from}..={until} (searched up to \
+             {scanned})"
         )))
     }
 }
@@ -234,83 +244,123 @@ fn activation(checkpoint: u64, previous: &(Vec<BscValidatorV1>, u8)) -> Result<u
         .ok_or_else(|| BuildError::Inconsistent("BSC activation height overflows".into()))
 }
 
-/// Build an advance from the newest stored set `latest_set_id` (its checkpoint height): a
-/// transition step for every later finalized checkpoint that announces another set, then a step
-/// from the latest finalized epoch checkpoint (re-announcing the newest set) to the first block a
-/// vote finalizes, stepped to `budget`. The light client measures the newest set's freshness from
+/// Build an advance of a light client at `head`: a transition step for every later finalized
+/// epoch checkpoint that announces another set than the newest stored one, then a step from the
+/// latest finalized epoch checkpoint (re-announcing the newest set) to the first block a vote
+/// finalizes, stepped to `budget`. The light client measures the newest set's freshness from
 /// that checkpoint (§4.13.3).
+///
+/// Every step verifies on its own after the ones before it, so under a `partial` budget a source
+/// that fails midway yields the finished steps. A client far behind then gains ground on every
+/// attempt, however slow or unreliable its endpoints are.
 ///
 /// # Errors
 ///
-/// Any source failure, an inconsistent response, or nothing to advance.
+/// Any source failure or inconsistent response, unless a `partial` budget accepts the steps
+/// finished before it, or [`BuildError::UpToDate`] without a finalized epoch checkpoint beyond
+/// `head`.
 pub fn build_advance<S: BscSource + ?Sized>(
     source: &S,
     profile: &BscChainProfileV1,
-    latest_set_id: u64,
+    head: &SccpLcHeadV1,
     budget: AdvanceBudgetV1,
 ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
-    let epoch = profile.epoch_length;
-    let max_steps = budget.max_items;
     let finalized = source.finalized_number()?;
-    let stored = source.headers_at(&[latest_set_id.saturating_sub(epoch), latest_set_id])?;
-    let mut newest = latest_set_id;
-    let mut current = announced(&stored[1])?;
-    let mut valid_from = activation(latest_set_id, &announced(&stored[0])?)?;
-    let checkpoints: Vec<u64> = (1..)
-        .map_while(|index: u64| latest_set_id.checked_add(index.checked_mul(epoch)?))
-        .take_while(|height| *height <= finalized)
-        .collect();
     let mut steps = Vec::new();
-    for (height, header) in checkpoints.iter().zip(source.headers_at(&checkpoints)?) {
-        if steps.len() == max_steps {
-            break;
-        }
-        let next = announced(&header)?;
-        if next == current {
-            continue;
-        }
-        let next_valid_from = activation(*height, &current)?;
-        let until = height
-            .saturating_add(BSC_MAX_SEGMENT_HEADERS as u64 - 1)
-            .min(next_valid_from.saturating_sub(2))
-            .min(finalized);
-        let (attestation, vote) = source.finalizing_vote(profile, *height, until)?;
-        steps.push(BscAdvanceStepV1 {
-            headers: headers(source, *height..=vote.source_number)?,
-            finality: BscFinalityV1 {
-                set_id: newest,
-                successor_set_id: None,
-                attestation,
-            },
-        });
-        newest = *height;
-        current = next;
-        valid_from = next_valid_from;
-    }
-    let checkpoint = finalized / epoch * epoch;
-    let from = checkpoint.max(valid_from.saturating_sub(1));
-    let until = checkpoint
-        .saturating_add(BSC_MAX_SEGMENT_HEADERS as u64 - 1)
-        .min(finalized);
-    if steps.len() < max_steps && checkpoint > newest && from <= until {
-        let (attestation, vote) = source.finalizing_vote(profile, from, until)?;
-        steps.push(BscAdvanceStepV1 {
-            headers: headers(source, checkpoint..=vote.source_number)?,
-            finality: BscFinalityV1 {
-                set_id: newest,
-                successor_set_id: None,
-                attestation,
-            },
-        });
+    let ended = collect_steps(
+        source,
+        profile,
+        head,
+        finalized,
+        budget.max_items,
+        &mut steps,
+    );
+    if steps.is_empty() || !budget.partial {
+        ended?;
     }
     if steps.is_empty() {
-        return Err(BuildError::Unavailable(
-            "no finalized BSC epoch checkpoint after the newest set yet".into(),
-        ));
+        return Err(BuildError::UpToDate(format!(
+            "no finalized BSC epoch checkpoint beyond the light client's (finalized: {finalized})"
+        )));
     }
     fit_advance(steps, budget, |steps| {
         SccpLcAdvanceV1::Bsc(BscLcAdvanceV1 { steps })
     })
+}
+
+/// Push the steps of [`build_advance`], at most `max_steps`, onto `steps` as each is finished.
+fn collect_steps<S: BscSource + ?Sized>(
+    source: &S,
+    profile: &BscChainProfileV1,
+    head: &SccpLcHeadV1,
+    finalized: u64,
+    max_steps: usize,
+    steps: &mut Vec<BscAdvanceStepV1>,
+) -> Result<(), BuildError> {
+    let latest_set_id = head.latest_set_id;
+    let epoch = profile.epoch_length;
+    // The head is a finalized checkpoint that announced the newest stored set, so only later
+    // checkpoints can announce another one.
+    let known = latest_set_id.max(head.latest_finalized.source_height / epoch * epoch);
+    let finalized = finalized.min(known.saturating_add(epoch.saturating_mul(MAX_CHECKPOINT_WALK)));
+    let mut step = |set_id, first, (attestation, vote): (Vec<u8>, BscVoteV1)| {
+        steps.push(BscAdvanceStepV1 {
+            headers: headers(source, first..=vote.source_number)?,
+            finality: BscFinalityV1 {
+                set_id,
+                successor_set_id: None,
+                attestation,
+            },
+        });
+        Ok::<_, BuildError>(steps.len())
+    };
+    let stored = source.headers_at(&[latest_set_id.saturating_sub(epoch), latest_set_id])?;
+    let mut newest = latest_set_id;
+    let mut current = announced(&stored[1])?;
+    let mut valid_from = activation(latest_set_id, &announced(&stored[0])?)?;
+    let mut count = 0;
+    let mut checkpoints = std::iter::successors(known.checked_add(epoch), |last: &u64| {
+        last.checked_add(epoch)
+    })
+    .take_while(|height| *height <= finalized);
+    // As a rule every epoch changes the set, so a longer read would mostly be wasted.
+    while count < max_steps {
+        let some: Vec<u64> = checkpoints.by_ref().take(max_steps - count).collect();
+        if some.is_empty() {
+            break;
+        }
+        for (height, header) in some.iter().zip(source.headers_at(&some)?) {
+            let next = announced(&header)?;
+            if next == current {
+                continue;
+            }
+            let next_valid_from = activation(*height, &current)?;
+            let until = height
+                .saturating_add(BSC_MAX_SEGMENT_HEADERS as u64 - 1)
+                .min(next_valid_from.saturating_sub(2))
+                .min(finalized);
+            let vote = source.finalizing_vote(profile, *height, until)?;
+            count = step(newest, *height, vote)?;
+            newest = *height;
+            current = next;
+            valid_from = next_valid_from;
+            if count == max_steps {
+                break;
+            }
+        }
+    }
+    // Repeating a checkpoint the head already has would verify and move nothing.
+    let checkpoint = finalized / epoch * epoch;
+    let refreshes = checkpoint > newest.max(head.latest_finalized.source_height);
+    let from = checkpoint.max(valid_from.saturating_sub(1));
+    let until = checkpoint
+        .saturating_add(BSC_MAX_SEGMENT_HEADERS as u64 - 1)
+        .min(finalized);
+    if count < max_steps && refreshes && from <= until {
+        let vote = source.finalizing_vote(profile, from, until)?;
+        step(newest, checkpoint, vote)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -346,7 +396,7 @@ fn finality_proof<S: BscSource + ?Sized>(
     now_ms: u64,
 ) -> Result<SccpSourceProofBytesV1, BuildError> {
     let stale = |set_id: u64| {
-        BuildError::Unavailable(format!(
+        BuildError::NotServed(format!(
             "the stored set {set_id} covering BSC block {} is stale or about to be",
             block.number
         ))
@@ -449,7 +499,8 @@ pub fn build_evidence<S: BscSource + ?Sized>(
     let block = source.event_block(tx_hash, light_client.params.max_proof_bytes as usize)?;
     let selector = event.selector();
     let sets = taira.sets()?;
-    let finality_error = match finality_proof(
+    let mut failures = Failures::default();
+    match finality_proof(
         profile,
         source,
         &block,
@@ -464,13 +515,14 @@ pub fn build_evidence<S: BscSource + ?Sized>(
                 proof,
             });
         }
-        Err(error) => error,
-    };
+        Err(error) => failures.build("from a vote attestation", &error),
+    }
     let Some(checkpoint) = taira.checkpoint_covering(block.number)? else {
-        return Err(BuildError::Unavailable(format!(
-            "{finality_error}; Taira retains no checkpoint at or above BSC block {}",
+        failures.state(format!(
+            "Taira retains no checkpoint at or above BSC block {}",
             block.number
-        )));
+        ));
+        return Err(failures.into_error());
     };
     checkpoint_evidence(
         source,
@@ -480,6 +532,11 @@ pub fn build_evidence<S: BscSource + ?Sized>(
         max_backfill,
         selector,
     )
+    .map_err(|error| {
+        let top = checkpoint.data.source_height;
+        failures.build(format_args!("from checkpoint {top}"), &error);
+        failures.into_error()
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -503,11 +560,20 @@ impl BscBuilder {
     pub fn set_profile(&mut self, profile: BscChainProfileV1) {
         self.profile = profile;
     }
+}
 
-    /// Moves the JSON-RPC client to its next endpoint, for a caller whose build failed on the
-    /// data it was served or whose verification rejected what was built.
-    pub fn rotate_endpoints(&self) {
-        self.rpc.transport().rotate_preferred();
+/// One selection per JSON-RPC endpoint.
+impl SourceSelection for BscBuilder {
+    fn selections(&self) -> usize {
+        self.rpc.transport().endpoints().selections()
+    }
+
+    fn selection(&self) -> usize {
+        self.rpc.transport().endpoints().selection()
+    }
+
+    fn select(&self, index: usize) {
+        self.rpc.transport().endpoints().select(index);
     }
 }
 
@@ -516,7 +582,7 @@ impl BscSource for BscBuilder {
         Ok(self
             .rpc
             .block_by_number(BlockTag::Finalized)?
-            .ok_or_else(|| BuildError::Unavailable("no finalized BSC block is served".into()))?
+            .ok_or_else(|| BuildError::NotServed("the finalized BSC block".into()))?
             .header
             .number)
     }
@@ -534,19 +600,12 @@ impl BscSource for BscBuilder {
         tx_hash: &[u8; 32],
         max_proof_bytes: usize,
     ) -> Result<EvmEventBlockV1, BuildError> {
-        evm_event_block(&self.rpc, tx_hash, max_proof_bytes)
+        // Votes finalize a BSC block within seconds, and the proof itself looks for them.
+        evm_event_block(&self.rpc, tx_hash, max_proof_bytes, None)
     }
 }
 
 impl SourceChainBuilder for BscBuilder {
-    fn source_attempts(&self) -> usize {
-        self.rpc.transport().endpoints().len()
-    }
-
-    fn rotate_endpoints(&self) {
-        BscBuilder::rotate_endpoints(self);
-    }
-
     fn network(&self) -> SccpNetworkV1 {
         SccpNetworkV1::BscMainnet
     }
@@ -556,8 +615,8 @@ impl SourceChainBuilder for BscBuilder {
         let epoch = self.profile.epoch_length;
         let checkpoint = self.finalized_number()? / epoch * epoch;
         if checkpoint < epoch {
-            return Err(BuildError::Unavailable(
-                "no finalized BSC epoch checkpoint".into(),
+            return Err(BuildError::NotServed(
+                "two finalized BSC epoch checkpoints".into(),
             ));
         }
         let headers = self.headers_at(&[checkpoint - epoch, checkpoint])?;
@@ -571,10 +630,10 @@ impl SourceChainBuilder for BscBuilder {
 
     fn advance(
         &self,
-        latest_set_id: u64,
+        head: &SccpLcHeadV1,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
-        build_advance(self, &self.profile, latest_set_id, budget)
+        build_advance(self, &self.profile, head, budget)
     }
 
     fn evidence(
@@ -627,7 +686,7 @@ mod tests {
         assert_eq!(covering_set(&sets, 9_500).expect("covered"), (9_000, None));
         assert!(matches!(
             covering_set(&sets, 5_000),
-            Err(BuildError::Unavailable(_))
+            Err(BuildError::NotServed(_))
         ));
         assert!(covering_set(&[], 1).is_err());
     }
@@ -683,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn rotating_moves_the_client_to_its_next_endpoint() {
+    fn the_selections_are_the_endpoints_of_the_client() {
         let mut builder = BscBuilder::new(
             iroha_sccp::light_client::profile::SccpChainProfilesV1::latest().bsc,
             EvmClient::new(crate::builders::test_support::two_endpoint_transport()),
@@ -692,11 +751,11 @@ mod tests {
         selected.supported_until_ms = 1;
         builder.set_profile(selected);
         assert_eq!(builder.profile, selected);
-        assert_eq!(builder.source_attempts(), 2);
-        assert_eq!(builder.rpc.transport().endpoints().preferred(), 0);
-        builder.rotate_endpoints();
-        assert_eq!(builder.rpc.transport().endpoints().preferred(), 1);
-        builder.rotate_endpoints();
-        assert_eq!(builder.rpc.transport().endpoints().preferred(), 0);
+        assert_eq!(builder.selections(), 2);
+        for (index, endpoint) in [(1, 1), (2, 0), (3, 1)] {
+            builder.select(index);
+            assert_eq!(builder.selection(), endpoint);
+            assert_eq!(builder.rpc.transport().endpoints().preferred(), endpoint);
+        }
     }
 }

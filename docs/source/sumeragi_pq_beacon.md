@@ -182,6 +182,21 @@ the freeze is independent of the dealer key. Neither a missing file nor
 a stale backup is permission to deal again. Software pins detect partial
 loss and corruption but cannot detect a rollback of the entire operator.
 
+Private custody holds a bounded number of rounds. `rounds.norito` lists each
+round before its first key exists. When State applies a boundary and the worker
+starts the next round, it keeps that round and the last finished one. It removes
+the keys and deliveries of older listed rounds. The ledger durably raises its
+floor before the first removal, and a round at or below the floor never opens
+again. An older State beside the same custody therefore cannot deal twice. Back
+up the ledger with the keys and deliveries. Losing it loses the floor. A record
+that cannot be removed, for example because a backup tool holds a second hard
+link, stays listed and is retried at the next round. Rounds that were completed
+before the ledger existed are not listed and stay until the operator removes them.
+
+The staged public frames of a removed round leave `pq-finality/beacon-inbox/`
+at the same time, provided that the committed archive holds both certified
+originals. The archive itself is never pruned.
+
 The worker publishes the public freeze and opening as canonical
 `beacon-{height:020}.norito` files in `pq-finality/beacon-inbox/`.
 Each checked alternative is retained by height and control for view changes.
@@ -227,9 +242,12 @@ owns a dealer key, authorizes release, or replaces the native decision.
    publications. The World accumulator case recomputes the full root.
    The overlay is discarded without applying it. A separate path,
    `State::stage_pq_election`, takes an isolated original B−2 replay
-   and checks a cold capture against the same parent root. Preserve a
-   replay source through B−2 when recovering at B−1. A B−1 snapshot
-   alone cannot reconstruct the prior publication. B−1 supplies the
+   and checks a cold capture against the same parent root. A B−1
+   snapshot alone cannot reconstruct the prior publication, so the
+   snapshot writer skips that height. The committed checkpoint policy
+   can still name it. Startup passes over such a checkpoint and
+   restores the next older generation, or replays from genesis if there
+   is none above the history boundary. B−1 supplies the
    active prestate, budget and application barrier. Each proposal
    re-admits the same election into its execution pool. Failure to admit a proposal leaves the checked
    election intact. A different State generation requires fresh staging.
@@ -372,8 +390,8 @@ The daemon rehearsals ran on one machine using disposable keys.
 Operator approvals and the witness policy were provisioned locally.
 Before deployment, audit the construction independently. Repeat the
 handoff across independent hosts under faulty withholding and partitions.
-Exercise cold custody restoration, bounded retention and recovery from
-the authenticated public archive. Repeat the paid race on the intended
+Exercise cold custody restoration and recovery from the authenticated public
+archive, and observe bounded retention over many epochs on real peers. Repeat the paid race on the intended
 deployment profile. The tested checkpoint executed before the policy
 expired. Recovery of an approval that executes only after its original
 witness interval has expired remains unqualified.

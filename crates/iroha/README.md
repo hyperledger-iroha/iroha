@@ -478,61 +478,74 @@ receive on the same subscription. Blocking calls reject execution inside an asyn
 runtime. Custom stream connectors implement `StreamTransport` and `StreamSocket`;
 the SDK retains request signing, protocol checks, deadlines and typed decoding.
 
-## Kaigi media
+## Kaigi calls
 
-`iroha::kaigi` encrypts pairwise and group frames over an application-provided
-transport. Each endpoint needs an authenticated roster and current committed
-time for every operation. A public Torii summary lacks those inputs.
+`iroha::kaigi` runs the client side of a call: who is in it, encrypted media,
+admission to a relay, and payment for service. Media secrets stay off the ledger.
 
-For private rooms on native keyed State, keep one
-[`CertifiedKaigiMediaRoster`](src/kaigi/certified.rs) per endpoint and call.
-Pass a fresh independently verified Global block and the trusted selected
-schema to `refresh`. The reader needs signed access to the entire domain row
-and each active original signer's account row. Joining grants no read access.
-The view's `host_signer()` and `signers()` return the verified signing account
-IDs. Supply the corresponding public keys at handshake time. To require a
-specific peer, check its key with `AccountId::bind_signer_key` first.
-After a failed or cancelled read, discard all offers and sessions. A later
-successful read requires new handshakes even if the same members return.
+**Take a seat.** Make a `KaigiMediaIdentity` for each call and send its
+`install(call)` instruction in the same transaction as `JoinKaigi` or
+`CreateKaigi`. It puts the hash of a fresh media key on the ledger. No account key
+is needed while the call runs, so multisig and hardware-backed accounts can take
+part. Members are named by the account that first took the seat, also after a rekey.
 
-With independent membership evidence, use `KaigiMediaRoster::from_private_record`
-for private rooms or `from_committed` with an authenticated membership change
-counter for transparent rooms. Resolve each original account to its current
-signer. Refresh the snapshot on every change, including billing updates, and
-pass current committed time via `roster.at(ledger_ms)`. Revoke on loss of
-trusted state.
+**Follow the membership.** Keep one
+[`CertifiedKaigiMediaRoster`](src/kaigi/certified.rs) per endpoint and call. Pass a
+fresh independently verified Global block and the trusted selected schema to
+`refresh` until it shows this member's seat. Members may read the call while they are
+in it and need no other grant. An application with its own proof of committed rows can
+use `KaigiMediaRoster::from_call`.
 
-The publisher sends the bytes from `KaigiMediaOffer::start`. The viewer returns
-the answer from `KaigiMediaSession::accept`. The publisher calls `finish` and
-sends the first frame with `seal`. After `open` authenticates that frame, both
-parties can transmit. Frames may skip sequence numbers, and late or repeated
-frames are rejected. The [loopback tests](src/kaigi/tests.rs) exercise both
-directions, revocation, and rekeying.
+**Talk.** [`KaigiLive`](src/kaigi/live.rs) runs the call: it reads the membership again
+with every block, makes and replaces keys, and sends and receives through a
+`KaigiChannel`.
 
-Repeat the handshake after every membership or signer change. A pair of
-directional keys carries at most 64 MiB of combined plaintext for at most
-five minutes, measured by both committed time and a local monotonic clock.
-`KaigiMediaError::Rekey` requires a fresh handshake. Derive a separate
-session for each pair of participants.
+```rust,ignore
+let mut live = KaigiLive::new(roster, identity, channel);
+live.start_speaking()?;
+loop {
+    tokio::select! {
+        event = live.next() => match event {
+            Some(KaigiLiveEvent::Heard(heard)) => play(heard.speaker, heard.media),
+            Some(KaigiLiveEvent::Ended(why)) => break show(why),
+            Some(other) => show_state(other),
+            None => break,
+        },
+        Some((block, schema)) = verified_blocks.recv() => live.follow(block, schema),
+        Some(audio) = microphone.recv() => live.speak(&audio)?,
+    }
+}
+```
 
-For [group media](src/kaigi/group.rs), each speaker establishes a fresh,
-unused pairwise session with every other signer. `KaigiGroupPublisher::start`
-consumes these sessions and returns one key packet per listener. Each listener
-installs its own packet with `KaigiGroupReceiver::accept`. The speaker can
-then send one signed ciphertext to all listeners. After eviction, stop sending
-on the old stream and distribute a new key to the remaining members.
+A join, a departure or a changed media key replaces every group key. Members who
+stay need no new handshake. While a membership read is under way, media goes on under the
+previous roster for at most ten seconds. After a proof that fails or a node that refuses,
+`Unverified` reports that media stands still, and it resumes by itself with the next
+successful read. The lower layers are public as well: [`KaigiRoom`](src/kaigi/room.rs)
+does the same without input or output, `KaigiMediaOffer` and `KaigiMediaSession` serve
+a pair, and [`group`](src/kaigi/group.rs) one speaker's stream.
 
-For a host-published stream, the viewer can call `acknowledge_usage` after
-authenticating new frames. The host calls `verify_usage_receipt` with its own
-measured duration and cumulative spending limit. Refresh committed meter state
-after each report without changing the membership epoch. These signatures show
-agreement on a report. They do not authorize payment or prove media quality.
+**Reach a hub.** With the feature `kaigi-soranet`,
+[`KaigiRelayChannel`](src/kaigi/soranet.rs) carries the call over a SoraNet relay and a
+Kaigi hub, and changes relays when one fails. The call host runs a `KaigiRouteDesk`: it
+answers a member's signed request with a one-use ticket for one relay, and ends the
+sessions of members who left. Members reach the desk through a `KaigiHostLine` that the
+application provides. After `Ended(Over)` the host calls
+`live.into_channel().end_call()`, which ends every session at once. The `iroha_kaigi_route` crate has the hub.
 
-Account signatures authenticate ephemeral X25519 key exchange. Media uses
-ChaCha20-Poly1305 with a separate key per direction and frame. ML-DSA account
-signatures do not make this encryption post-quantum. Transport addresses,
-timing, frame sizes and ledger-visible membership remain observable. This
-module provides no relay service or media codec.
+**Pay for service.** A member funds a deposit, and
+[`KaigiUsagePayer`](src/kaigi/usage.rs) signs cumulative vouchers for the time in
+which authenticated frames arrived. `KaigiUsagePayee` checks them for the host and
+builds the claim. The ledger pays the least of the acknowledged, the metered and
+the funded amount. A voucher says how long service lasted and nothing about its
+quality.
+
+Keys carry at most 64 MiB for at most five minutes, by committed time and by a local
+clock. Media uses ChaCha20-Poly1305 with a key per frame, after an X25519 exchange
+that the media keys sign. This is not post-quantum encryption, whichever media key
+is used. The transport sees addresses, times, sizes and media public keys. The
+ledger shows its readers which accounts are in a call, in either privacy mode. This
+module has no media codec.
 
 ## Subscription drafts
 

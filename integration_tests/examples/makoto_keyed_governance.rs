@@ -1,6 +1,9 @@
-//! Exercise the ordinary keyed-State adoption proposal on four disposable Rust validators.
-//! Retain public proposal, attempt, certified block and stopped replay evidence.
-//! Only a Parliament schedule permits attestations and the next governed change set.
+//! Exercise both governed keyed-State change sets on four disposable Rust validators.
+//! Retain public schedule, certified block and stopped replay evidence.
+//!
+//! By default the fixture proposes the kernel adoption to Parliament. Only a Parliament
+//! schedule permits attestations and the next governed change set. With `signed-genesis` it
+//! founds a new root whose own signed genesis scheduled both changes ([`founding`]).
 use eyre::{Result, WrapErr, ensure, eyre};
 use integration_tests::{process::output_with_timeout, sync::published_snapshot_height};
 use iroha_data_model::{
@@ -24,10 +27,46 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+#[path = "makoto_keyed_governance/founding.rs"]
+mod founding;
 #[path = "../tests/support/governed_activation.rs"]
 pub mod harness;
 #[path = "makoto_keyed_governance/replay.rs"]
 mod replay;
+
+/// Certified blocks each stopped validator must reproduce above its keyed snapshot.
+const SUCCESSORS: u64 = 3;
+
+/// Who authorizes the two change sets of this run.
+enum Authority {
+    /// Parliament, on a baseline root. The attempt stays open without a binding ballot.
+    Parliament,
+    /// The founding key of a new root, in its original signed genesis.
+    SignedGenesis(founding::Plan),
+}
+
+impl Authority {
+    fn select(argument: Option<&std::ffi::OsStr>, evidence: &[u8]) -> Result<Self> {
+        match argument.map(|value| value.to_str()) {
+            None => Ok(Self::Parliament),
+            Some(Some("signed-genesis")) => Ok(Self::SignedGenesis(founding::Plan::new(evidence)?)),
+            Some(_) => Err(eyre!("the only other authority is signed-genesis")),
+        }
+    }
+}
+
+#[test]
+fn only_the_named_founding_authority_replaces_parliament() {
+    let select = |value: Option<&str>| Authority::select(value.map(AsRef::as_ref), b"evidence");
+    assert!(matches!(select(None), Ok(Authority::Parliament)));
+    assert!(matches!(
+        select(Some("signed-genesis")),
+        Ok(Authority::SignedGenesis(_))
+    ));
+    for refused in ["", "parliament", "Signed-Genesis", "signed-genesis "] {
+        assert!(select(Some(refused)).is_err());
+    }
+}
 
 fn retain_cuts(network: &Network, output: &Path, through: u64) -> Result<String> {
     let genesis = network.genesis().0;
@@ -110,6 +149,59 @@ fn retain_cuts(network: &Network, output: &Path, through: u64) -> Result<String>
     tip_hash.ok_or_else(|| eyre!("no certified tip"))
 }
 
+/// Retain every validator's signed snapshot at the keyed `cutover`, then its certified
+/// successors. The chain is idle at the cutover until each validator has published, so no
+/// snapshot can already cover a successor. The stopped daemon authenticates these claims.
+fn retain_keyed_history(network: &Network, output: &Path, cutover: u64) -> Result<CertifiedTip> {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    for (seat, peer) in network.validators().iter().enumerate() {
+        let snapshots = peer.kura_store_dir().join("snapshot");
+        while published_snapshot_height(&snapshots)? != Some(cutover) {
+            ensure!(
+                Instant::now() < deadline,
+                "seat {seat} published no snapshot at the keyed cut"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        replay::retain_generation(
+            &snapshots,
+            &output.join(format!("keyed-seat-{seat}")),
+            cutover,
+        )?;
+    }
+    let height = cutover + SUCCESSORS;
+    harness::carry_to_height(
+        network,
+        &network.client(),
+        height,
+        "certified snapshot successor",
+    )?;
+    let hash = retain_cuts(network, output, height)?;
+    Ok(CertifiedTip {
+        height,
+        hash,
+        cutover: Some(cutover),
+    })
+}
+
+/// Take both steps the signed genesis scheduled, then retain the keyed history.
+fn found(network: &Network, output: &Path, plan: &founding::Plan) -> Result<CertifiedTip> {
+    ensure!(
+        network.validators().len() == 4,
+        "four voting seats required"
+    );
+    let founded = plan.activate(network, output)?;
+    let tip = retain_keyed_history(network, output, founded.cutover)?;
+    let [kernel, keyed] = founded.change_sets;
+    let receipt = norito::json!({"addition":ADDITION,"network":(network.network_id().to_string()),
+        "seats":4u64,"authority":"signed-genesis","parliament_decision":false,
+        "kernel_change_set":kernel,"keyed_change_set":keyed,"cutover":(founded.cutover),
+        "selection":(founded.selection.to_string()),"schema":(founded.schema),
+        "tip":(tip.height),"scheduled":true,"activated":true});
+    fs::write(output.join("receipt.json"), json::to_json_pretty(&receipt)?)?;
+    Ok(tip)
+}
+
 fn exercise(network: &Network, output: &Path, evidence: &[u8]) -> Result<CertifiedTip> {
     ensure!(
         network.validators().len() == 4,
@@ -149,37 +241,14 @@ fn exercise(network: &Network, output: &Path, evidence: &[u8]) -> Result<Certifi
                 "the second approved change did not select keyed State after kernel adoption"
             );
             let cutover = keyed.change_set.effective_height;
-            // Hold the chain at the activated cut while every seat publishes. The stopped
-            // daemon authenticates these claims against the signed successor below.
-            let deadline = Instant::now() + Duration::from_secs(180);
-            for (seat, peer) in network.validators().iter().enumerate() {
-                let snapshots = peer.kura_store_dir().join("snapshot");
-                while published_snapshot_height(&snapshots)? != Some(cutover) {
-                    ensure!(
-                        Instant::now() < deadline,
-                        "missing snapshot at the keyed cut"
-                    );
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                replay::retain_generation(
-                    &snapshots,
-                    &output.join(format!("keyed-seat-{seat}")),
-                    cutover,
-                )?;
-            }
-            let height = cutover + 1;
-            harness::carry_to_height(network, &client, height, "certified snapshot successor")?;
-            let hash = retain_cuts(network, output, height)?;
+            let tip = retain_keyed_history(network, output, cutover)?;
             let receipt = norito::json!({"addition":ADDITION,"network":(network.network_id().to_string()),
-                "seats":4u64,"kernel_change_set":(hex::encode(adopted.id.0)),
+                "seats":4u64,"authority":"parliament","parliament_decision":true,
+                "kernel_change_set":(hex::encode(adopted.id.0)),
                 "keyed_change_set":(hex::encode(keyed.id.0)), "cutover":cutover,
                 "scheduled":true,"activated":true});
             fs::write(output.join("receipt.json"), json::to_json_pretty(&receipt)?)?;
-            return Ok(CertifiedTip {
-                height,
-                hash,
-                cutover: Some(cutover),
-            });
+            return Ok(tip);
         }
         Err(error) => error,
     };
@@ -245,6 +314,7 @@ fn exercise(network: &Network, output: &Path, evidence: &[u8]) -> Result<Certifi
     }
     let hash = retain_cuts(network, output, effective + 1)?;
     let receipt = norito::json!({"addition":ADDITION,"network":(network.network_id().to_string()),"seats":4u64,
+        "authority":"parliament","parliament_decision":false,
         "founded_selection":(founded.selection_id_hex),"proposal":(attempt.proposed.proposal_id_hex()),
         "proposal_height":(attempt.proposed.height),"attempt":(hex::encode(attempt.attempt_id.as_bytes())),
         "effective_height":effective,"change_set":(hex::encode(attempt.proposed.drafted.id.0)),
@@ -414,16 +484,17 @@ fn main() -> Result<()> {
     let qualification = args
         .next()
         .ok_or_else(|| eyre!("supply a qualification artifact"))?;
+    let selected = args.next();
     ensure!(args.next().is_none(), "unexpected arguments");
     let evidence = fs::read(qualification)?;
     ensure!(!evidence.is_empty(), "empty qualification artifact");
+    let authority = Authority::select(selected.as_deref(), &evidence)?;
     let output = Path::new(&path);
     fs::create_dir(output).wrap_err("create a fresh evidence directory")?;
     fs::write(output.join("qualification.bin"), &evidence)?;
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_npos_consensus()
         .with_block_cadence(Duration::from_secs(1))
         .with_config_layer(|layer| {
             layer
@@ -453,12 +524,20 @@ fn main() -> Result<()> {
                     1_i64,
                 );
         });
-    let (network, runtime) = harness::with_governed_activation_genesis(builder)?.build_blocking();
+    let builder = harness::with_governed_activation_genesis(builder)?;
+    let builder = match &authority {
+        Authority::Parliament => builder.with_npos_consensus(),
+        Authority::SignedGenesis(plan) => plan.configure(builder)?,
+    };
+    let (network, runtime) = builder.build_blocking();
     let result = (|| {
         runtime.block_on(network.start_all())?;
         runtime.block_on(network.ensure_blocks(1))?;
         harness::await_height_on_every_peer(&network, 1)?;
-        exercise(&network, output, &evidence)
+        match &authority {
+            Authority::Parliament => exercise(&network, output, &evidence),
+            Authority::SignedGenesis(plan) => found(&network, output, plan),
+        }
     })();
     let mut exits: Vec<_> = network
         .validators()

@@ -109,7 +109,7 @@ impl Payment {
 
 #[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "integration_tests::private_onecall::ReceiveKeys")]
-struct Keys {
+pub(in super::super) struct Keys {
     view: [u8; 32],
     spending: [u8; 32],
 }
@@ -122,21 +122,21 @@ impl Drop for Keys {
 }
 
 impl Keys {
-    fn generate() -> Self {
+    pub(in super::super) fn generate() -> Self {
         Self {
             view: rand::random(),
             spending: rand::random(),
         }
     }
 
-    fn address(&self) -> Result<NoteAddress> {
+    pub(in super::super) fn address(&self) -> Result<NoteAddress> {
         Ok(NoteAddress {
             view: ivm_private_recipient_public_key_v1(&self.view)?,
             authority: derive_note_authority_v1(&self.spending)?,
         })
     }
 
-    fn borrow(&self) -> PrivateSettlementReceiveKey<'_> {
+    pub(in super::super) fn borrow(&self) -> PrivateSettlementReceiveKey<'_> {
         PrivateSettlementReceiveKey {
             view: &self.view,
             spending: &self.spending,
@@ -502,13 +502,14 @@ fn execute(input: &Input, phase: &mut &'static str) -> Result<()> {
     Ok(())
 }
 
-fn wallet_error_category(error: &eyre::Report) -> &'static str {
+pub(in super::super) fn wallet_error_category(error: &eyre::Report) -> &'static str {
     use std::io::ErrorKind;
     if error.is::<iroha::client::PrivateSettlementAdmissionError>() {
         return "admission";
     }
     if let Some(response) = error.downcast_ref::<iroha::client::NativeReadHttpError>() {
         return match response.status() {
+            409 => "http_409",
             429 => "http_429",
             503 => "http_503",
             _ => "http_other",
@@ -553,7 +554,12 @@ fn wallet_child_classifies_only_typed_errors() {
     }
     let refusal = iroha::client::PrivateSettlementAdmissionError::SponsorQuotaExceeded;
     assert_eq!(wallet_error_category(&eyre!(refusal)), "admission");
-    for (status, category) in [(429, "http_429"), (503, "http_503"), (403, "http_other")] {
+    for (status, category) in [
+        (409, "http_409"),
+        (429, "http_429"),
+        (503, "http_503"),
+        (403, "http_other"),
+    ] {
         let reply =
             iroha::client::NativeReadHttpError::new(reqwest::StatusCode::from_u16(status).unwrap());
         assert_eq!(
@@ -627,14 +633,14 @@ fn wallet_child_invalid_input_fails_with_only_the_closed_diagnostic() -> Result<
     Ok(())
 }
 
-struct Store {
+pub(in super::super) struct Store {
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
 }
 
 // The system temp parent can use an OS alias (e.g. /var on macOS). Resolve it
 // before creating custody, so every backup can use strict, no-follow opens.
-fn wallet_directory(parent: &std::path::Path) -> Result<tempfile::TempDir> {
+pub(in super::super) fn wallet_directory(parent: &std::path::Path) -> Result<tempfile::TempDir> {
     let directory = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent.canonicalize()?)?;
@@ -643,14 +649,14 @@ fn wallet_directory(parent: &std::path::Path) -> Result<tempfile::TempDir> {
 }
 
 impl Store {
-    fn new(path: PathBuf) -> Self {
+    pub(in super::super) fn new(path: PathBuf) -> Self {
         Self {
             path,
             key: Zeroizing::new(rand::random()),
         }
     }
 
-    fn reopen(&self) -> Result<FilePrivateSettlementWallet> {
+    pub(in super::super) fn reopen(&self) -> Result<FilePrivateSettlementWallet> {
         Ok(FilePrivateSettlementWallet::open(
             &self.path,
             &self.key,
@@ -660,7 +666,7 @@ impl Store {
 
     // Copy only a closed store's bounded authenticated envelope. No artifacts, prepared
     // requests, active lock files or unencrypted inputs survive in this backup.
-    fn copy_to(&self, path: PathBuf) -> Result<Self> {
+    pub(in super::super) fn copy_to(&self, path: PathBuf) -> Result<Self> {
         const ENVELOPE: &str = "authorized-inputs.wallet";
         let source = PrivateDirectory::open_exact(&self.path)?;
         let bytes = source.read(ENVELOPE, wallet::MAX_WALLET_INDEX_BYTES + 28)?;
@@ -925,6 +931,7 @@ impl Journey<'_> {
             store.reopen()?,
             staged.terms.clone(),
             tempfile::tempdir_in(self.network.env_dir())?,
+            None,
         )?
         .require_same_promotion_height();
         Ok((client, proof_owner))
@@ -1091,6 +1098,10 @@ pub(in super::super) fn run(case: WalletRecovery) -> Result<()> {
         // validators before starting the first wallet's exact-cut read.
         let funded = wait_for_converged_fault_state_snapshot(&network, "reuse-funded")?;
         require_reuse_cut(&funded.validators, funded_height)?;
+        // The timed case also separates the server time and refusals of each route.
+        let routes = matches!(case, WalletRecovery::TimedDisjoint)
+            .then(|| benchmark_one_call::route_metrics::RouteMetrics::read(&network, &runtime))
+            .transpose()?;
         let mut journey = Journey {
             network: &network,
             runtime: &runtime,
@@ -1149,6 +1160,12 @@ pub(in super::super) fn run(case: WalletRecovery) -> Result<()> {
         ensure!(journey.history.len() == payments && journey.pids.len() == processes);
         ensure!(journey.wallet_ms.len() == payments);
         ensure!(Instant::now() < journey.deadline);
+        if let Some(before) = routes {
+            let after = benchmark_one_call::route_metrics::RouteMetrics::read(&network, &runtime)?;
+            for line in after.since(&before)?.report("wallet-journey") {
+                println!("{line}");
+            }
+        }
         let heights = journey
             .history
             .iter()

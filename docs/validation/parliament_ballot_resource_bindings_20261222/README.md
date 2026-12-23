@@ -118,6 +118,40 @@ One of the original 14 missed deploy positions still took 251.004 ms.
 This additional series failed its combined wall-clock check. Its
 observations are separate from the primary series and the CPU diagnostic.
 
+## Recheck after the source changes
+
+The [new series](recheck/timing.json) used clean source
+`00e4441e3baaa8f109d0b9d904187c2f52de4da6` on the same shared host.
+The source change includes transaction admission, queue and Norito
+changes. The VOLE and ballot proof implementations are unchanged.
+All 124 public proof identities and retry counts matched in the release,
+deploy and portable runs. All six canonical fixtures retained their
+original work stamps. The 55 controls per canonical mode and the
+[60 charged pairs](recheck/charged-peaks.json) passed.
+
+| Accelerated measurements | Calls | Maximum ms | At or above 250 ms |
+|---|---:|---:|---:|
+| Canonical release, fresh process | 186 | 104.395 | 0 |
+| Charged standalone, including launch | 248 | 122.244 | 0 |
+| Standalone release | 248 | 154.199 | 0 |
+| Standalone deploy run 1 | 248 | 87.053 | 0 |
+| Standalone deploy run 2 | 248 | 297.247 | 1 |
+| Standalone deploy run 3 | 248 | 190.611 | 0 |
+
+The maximum at the 14 previously missed positions was 190.611 ms.
+Run 2 missed at a different position, late-invalid registration at
+zero-based sample index 2. **The combined check failed on 1 of 1,426
+observations.** The wall times alone cannot explain this failure.
+
+The [new TLS](recheck/worker-tls.json), [provider](recheck/worker-provider.json),
+[constructor](recheck/worker-expansion.json), [exception](recheck/worker-exceptions.json)
+and [routing](recheck/worker-routing.json) analyses each use the new
+executables. The canonical landing pad counts changed to 862 accelerated
+and 867 portable. The instruction totals for the scheduled provider and
+constructor calls stayed equal. The Norito observer descriptor moved
+to template offset `0x50`. The [registration analysis](recheck/worker-registration.json)
+uses these new images and checks the predecessor graph for each state test.
+
 ## Evaluating the allocation and compiled paths
 
 The [memory model](../../../scripts/parliament_ballot_workspace_accounting.py)
@@ -156,8 +190,20 @@ Four sites remain in each verifier. A separate analysis excludes entries
 to two panic routines and the allocation error handler. Four canonical
 sites still remain, two requiring TLS destructor-list registration and two
 requiring a wait for initialization. No charged verifier sites remain in
-this narrower analysis. Counts describe instruction addresses, with no
-claim about call frequency, native storage or unmapped indirect calls.
+this narrower analysis. Counts describe instruction addresses.
+
+On the rebuilt images the [registration audit](recheck/worker-registration.json)
+follows four destructor registration calls per canonical image. All four use
+the same Norito observer. They read its state byte and clear the
+unregistered state after success. The first insertion in an empty list
+allocates four entries of 16 bytes. Under the receipt's fresh-thread,
+ordinary success and noninterference assumptions this gives at most
+one 64-byte System request, no reallocation and one native list guard
+registration. The two wait calls require an initialization already in
+progress. With no such initial state or competing or recursive initializer,
+neither can execute. The executable TLS template occupies a separate
+6,488 bytes. Native TLS registration, allocator overhead, unresolved
+calls, unwind and teardown remain outside this bound.
 
 ## Logical inventory after the measurements
 
@@ -190,19 +236,27 @@ verifier correspondence and native memory obligations.
 The [expansion audit](worker-expansion.json) checks the four retained
 images against the updated key counts. It verifies the local branches
 and the address and contents of the ARM round-constant table. The
-portable path binds each direct call to its helper or stub. The scope
-starts after the 32-byte length test and stops before allocation.
+portable path binds each direct call to its helper or stub. The first
+two rows count expansion after the 32-byte length test and before allocation.
 
 | Path | Instructions per key | Instructions for 19,133 keys |
 |---|---:|---:|
 | ARM AES | 809 | 15,478,597 |
 | Portable | 6,042 | 115,601,586 |
+| ARM AES constructor outside expansion | 39 | 746,187 |
+| Portable constructor outside expansion | 38 | 727,054 |
 
 In the portable path each expansion also calls native zeroing and copy
-once each for 960 bytes. The table counts the two calls and excludes
-their stub and native bodies. The key schedule is additional to the
-provider encryption and drop counts. Instruction visits assume ordinary
-execution and the named provider. The audit does not measure elapsed time.
+once each for 960 bytes. In both modes the remaining constructor
+instructions check the length, request an aligned box, copy the
+expanded schedule into the box, publish both pointers and return.
+The entry checks include the no-op shim return. The box requests
+and copies each total 18,367,680 bytes per candidate vote. These
+requests are already in the allocation trace. The table counts call
+instructions and excludes allocator, stub and native bodies. The
+constructor is additional to encryption and drop. Instruction visits
+assume ordinary execution and the named provider. The audit does
+not measure elapsed time.
 
 ## Evidence boundary
 

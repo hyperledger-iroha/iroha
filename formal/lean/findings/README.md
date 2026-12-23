@@ -40,6 +40,7 @@ activates that addition. The [validation report](../../../artifacts/isi-findings
 - A relay of an expired route can retire or rotate its key, and the state no longer restores — **Reproduced** (handler and restore decoder).
 - A host can end a call before its latest health report, and the state no longer restores — **Reproduced** (handler and restore decoder).
 - Health of a retired relay can be reported, which orphans its feedback — **Reproduced** (handler and restore decoder).
+- A receipt can register an account ID again that a rekey gave up, which locks the present account out of its calls — **Source review**, **Fixed** by `iroha.kaigi.sessions.v1`.
 - A certified AMX Commit can be refused by the destination's transfer policy
 - Cancelled game transfers exhaust a world's identity retention
 - A plain export to a root with reserved transfers strands the unit

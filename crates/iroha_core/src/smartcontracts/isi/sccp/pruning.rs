@@ -14,6 +14,9 @@ const MAX_RETIREMENTS: usize = 8;
 /// offence index provides at most 31 exact, funded member probes per retained generation.
 /// The ascending selection and minimum-height scan are O(retained generations); §4.11
 /// bounds deletions, not visits, and Pending penalties can extend retention indefinitely.
+/// This runs in every block, so a visit reads scalars only: construction and restore
+/// validated the immutable keys, and validating them again would cost 31 subgroup checks for
+/// each retained generation.
 pub(super) fn prune(stx: &mut StateTransaction<'_, '_>) -> Result<(), StateStorageAdmissionError> {
     let current = *store::committee_current::get(&*stx.world);
     // A degraded/uninitialized SCCP state grants no retirement authority.
@@ -25,7 +28,7 @@ pub(super) fn prune(stx: &mut StateTransaction<'_, '_>) -> Result<(), StateStora
     let mut generations = [0_u64; MAX_RETIREMENTS];
     let mut count = 0;
     for (id, record) in store::committee_generations::iter(&*stx.world) {
-        if *id != record.generation || !record.is_well_formed() {
+        if *id != record.generation {
             return Err(ForgeryStorageError::Invalid.into());
         }
         if *id >= current || record.is_liable(current, clock) {

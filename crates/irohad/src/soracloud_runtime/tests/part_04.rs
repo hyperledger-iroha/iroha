@@ -91,7 +91,16 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
                 false,
             )
         };
-        let snapshot = build(&registry)?;
+        let assert_fails_with = |registry: &_, reason: &str| {
+            let snapshot = build(registry);
+            assert!(!snapshot.services.contains_key("web_portal"));
+            assert!(
+                snapshot.service_failures["web_portal"].contains(reason),
+                "expected `{reason}` in {:?}",
+                snapshot.service_failures
+            );
+        };
+        let snapshot = build(&registry);
         assert_eq!(snapshot.services["web_portal"].len(), 2);
         assert!(
             snapshot.services["web_portal"]
@@ -104,10 +113,7 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
         );
         let mut missing_current = registry.clone();
         missing_current.remove(&current_key);
-        assert_report_contains(
-            &build(&missing_current).expect_err("missing current authority"),
-            "missing current admitted revision",
-        );
+        assert_fails_with(&missing_current, "missing current admitted revision");
         let mut substituted_current = registry.clone();
         substituted_current
             .get_mut(&current_key)
@@ -115,10 +121,7 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
             .service
             .artifacts[0]
             .artifact_hash = Hash::new(b"substituted-current-artifact");
-        assert_report_contains(
-            &build(&substituted_current).expect_err("current manifest binding"),
-            "current_service_manifest_hash",
-        );
+        assert_fails_with(&substituted_current, "current_service_manifest_hash");
         let mut aliased_baseline = registry.clone();
         aliased_baseline.insert(
             (
@@ -127,8 +130,8 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
             ),
             canary_bundle.clone(),
         );
-        assert_report_contains(
-            &build(&aliased_baseline).expect_err("valid bundle under another revision key"),
+        assert_fails_with(
+            &aliased_baseline,
             "registry key does not match admitted revision identity",
         );
         let mut invalid_baseline = registry.clone();
@@ -141,10 +144,7 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
             .service
             .container
             .manifest_hash = Hash::new(b"substituted-baseline-container");
-        assert_report_contains(
-            &build(&invalid_baseline).expect_err("baseline admission binding"),
-            "service.container.manifest_hash",
-        );
+        assert_fails_with(&invalid_baseline, "service.container.manifest_hash");
     }
     let manager = SoracloudRuntimeManager::new(config, Arc::clone(&state));
     manager.reconcile_once()?;
@@ -291,6 +291,66 @@ fn reconcile_once_hydrates_missing_artifacts_from_committed_sorafs_store() -> Re
     Ok(())
 }
 #[test]
+fn shared_content_fails_only_the_service_that_declares_too_small_a_kind() -> Result<()> {
+    let mut state = test_state();
+    let payload = simple_soracloud_contract_artifact(&["update", "ciphertext_update"]);
+    // Three services name the same bytes. Each uses its own path, and `reader` also lists them
+    // as a journal, whose cache limit they exceed.
+    let service = |name: &str| -> Result<SoraDeploymentBundleV1> {
+        let mut bundle = load_deployment_bundle_fixture()?;
+        bundle.service.service_name = name.parse()?;
+        bundle.container.bundle_path = format!("/bundles/{name}.to");
+        assign_fixture_artifact_hashes(&mut bundle, &payload, name);
+        bundle
+            .service
+            .artifacts
+            .retain(|artifact| name == "reader" && artifact.kind == SoraArtifactKindV1::Journal);
+        for artifact in &mut bundle.service.artifacts {
+            artifact.artifact_hash = Hash::new(&payload);
+        }
+        Ok(bundle)
+    };
+    {
+        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+        for name in ["mirror", "reader", "web_portal"] {
+            let bundle = service(name)?;
+            insert_service_revision_fixture(world, &bundle);
+            insert_service_deployment_fixture(world, &bundle, sample_deployment_state(&bundle));
+            insert_service_runtime_fixture(world, &bundle, sample_runtime_state(&bundle));
+        }
+    }
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let sorafs_node = test_sorafs_node(&temp_dir);
+    let manifest = ingest_sorafs_payload(&sorafs_node, &payload)?;
+    approve_sorafs_manifests(&state, &sorafs_node, std::slice::from_ref(&manifest))?;
+    let mut config = test_runtime_manager_config(temp_dir.path().to_path_buf());
+    config.cache_budgets.journal_bytes =
+        std::num::NonZeroU64::new(8).expect("nonzero journal budget");
+    let manager =
+        SoracloudRuntimeManager::new(config, Arc::clone(&state)).with_sorafs_node(sorafs_node);
+    // The second pass finds the content in the cache and has to reach the same result.
+    for _ in 0..2 {
+        manager.reconcile_once()?;
+        let snapshot = manager.snapshot.read().clone();
+        assert_eq!(
+            snapshot.service_failures.keys().collect::<Vec<_>>(),
+            ["reader"]
+        );
+        assert!(
+            snapshot.service_failures["reader"].contains("8-byte cache limit"),
+            "{:?}",
+            snapshot.service_failures
+        );
+        for name in ["mirror", "web_portal"] {
+            assert!(
+                snapshot.services[name]["2026.02.0"].bundle_available_locally,
+                "{name}"
+            );
+        }
+    }
+    Ok(())
+}
+#[test]
 fn generic_ivm_hydration_preserves_committed_remote_sorafs_fallback() -> Result<()> {
     let mut state = test_state();
     let mut bundle = load_deployment_bundle_fixture()?;
@@ -339,7 +399,7 @@ fn generic_ivm_hydration_preserves_committed_remote_sorafs_fallback() -> Result<
             None,
             None,
             false,
-        )?
+        )
     };
     {
         let view = state.view();
@@ -356,7 +416,7 @@ fn generic_ivm_hydration_preserves_committed_remote_sorafs_fallback() -> Result<
             None,
             None,
             false,
-        )?
+        )
     };
     let plan = snapshot
         .services
@@ -444,7 +504,7 @@ fn locally_assigned_inrou_hydration_rejects_remote_only_and_shared_cache_fallbac
             config.local_validator_account_id.as_ref(),
             config.local_peer_id.as_deref(),
             true,
-        )?
+        )
     };
     let plan = snapshot
         .services
@@ -457,13 +517,18 @@ fn locally_assigned_inrou_hydration_rejects_remote_only_and_shared_cache_fallbac
         .with_test_remote_stream_token_operator(*state.network_id_ref())
         .with_sorafs_provider_cache(provider_cache);
 
-    let error = {
-        let view = state.view();
-        manager
-            .hydrate_missing_artifacts(&view, &snapshot)
-            .expect_err("a remote provider must not satisfy an assigned Inrou artifact")
+    let assert_refused = |case: &str| -> Result<()> {
+        manager.hydrate_missing_artifacts(&state.view(), &snapshot)?;
+        let failures = std::mem::take(&mut *manager.failures.lock());
+        assert!(
+            failures.services[bundle.service.service_name.as_ref()]
+                .contains("remote hydration fallback is forbidden"),
+            "{case}: {:?}",
+            failures.services
+        );
+        Ok(())
     };
-    assert_report_contains(&error, "remote hydration fallback is forbidden");
+    assert_refused("a remote provider must not satisfy an assigned Inrou artifact")?;
     let cache_path = temp_dir
         .path()
         .join("artifacts")
@@ -472,13 +537,7 @@ fn locally_assigned_inrou_hydration_rejects_remote_only_and_shared_cache_fallbac
 
     fs::create_dir_all(cache_path.parent().expect("cache path parent"))?;
     fs::write(&cache_path, &bundle_bytes)?;
-    let error = {
-        let view = state.view();
-        manager
-            .hydrate_missing_artifacts(&view, &snapshot)
-            .expect_err("an unqualified shared cache hit must not satisfy assigned Inrou")
-    };
-    assert_report_contains(&error, "remote hydration fallback is forbidden");
+    assert_refused("an unqualified shared cache hit must not satisfy assigned Inrou")?;
     assert_eq!(fs::read(cache_path)?, bundle_bytes);
     Ok(())
 }
@@ -608,8 +667,7 @@ fn reconcile_once_requires_completed_ingest_for_hash_matched_local_artifacts() -
     Ok(())
 }
 #[test]
-fn restore_persisted_snapshot_rehydrates_missing_artifacts_from_committed_sorafs_store()
--> Result<()> {
+fn restart_rehydrates_missing_artifacts_from_committed_sorafs_store() -> Result<()> {
     let mut state = test_state();
     let mut bundle = load_deployment_bundle_fixture()?;
     let bundle_bytes = simple_soracloud_contract_artifact(&["update", "ciphertext_update"]);
@@ -653,13 +711,14 @@ fn restore_persisted_snapshot_rehydrates_missing_artifacts_from_committed_sorafs
     for path in &artifact_cache_paths {
         fs::remove_file(path)?;
     }
-    let restarted_manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
-        Arc::clone(&state),
-    )
-    .with_sorafs_node(sorafs_node);
-    assert!(restarted_manager.restore_persisted_snapshot()?);
-    restarted_manager.reconcile_once()?;
+    let restarted_manager = Arc::new(
+        SoracloudRuntimeManager::new(
+            test_runtime_manager_config(temp_dir.path().to_path_buf()),
+            Arc::clone(&state),
+        )
+        .with_sorafs_node(sorafs_node),
+    );
+    Arc::clone(&restarted_manager).initialize_for_startup()?;
     let snapshot = restarted_manager.snapshot.read().clone();
     let plan = snapshot
         .services
@@ -679,30 +738,49 @@ fn restore_persisted_snapshot_rehydrates_missing_artifacts_from_committed_sorafs
     Ok(())
 }
 #[test]
-fn startup_rejects_invalid_persisted_snapshot_before_returning_handle() -> Result<()> {
-    let state = test_state();
+fn startup_discards_what_an_earlier_process_published() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
-    fs::write(
-        temp_dir.path().join("runtime_snapshot.json"),
-        b"{not-valid-json",
-    )?;
-    let mut config = test_runtime_manager_config(temp_dir.path().to_path_buf());
-    config.production_mode = false;
-    config.inrou.enabled = false;
-    config.inrou.portable_vm_uid = None;
-    config.inrou.portable_vm_gid = None;
-    config.inrou.trusted_guest_artifact = None;
-    let manager = SoracloudRuntimeManager::new(config, state);
-    let result = manager.start(ShutdownSignal::new());
-    let Err(error) = result else {
-        panic!("invalid persisted state must not yield a runtime handle");
+    let path = temp_dir.path().join("runtime_snapshot.json");
+    let start = || {
+        let manager = Arc::new(SoracloudRuntimeManager::new(
+            test_runtime_manager_config(temp_dir.path().to_path_buf()),
+            test_state(),
+        ));
+        (manager.initialize_for_startup(), manager)
     };
-    assert!(
-        error
-            .to_string()
-            .contains("restore persisted Soracloud runtime-manager snapshot"),
-        "unexpected startup error: {error:?}"
+    let earlier = SoracloudRuntimeSnapshot {
+        observed_height: 77,
+        service_failures: BTreeMap::from([("old_service".to_owned(), "old reason".to_owned())]),
+        ..Default::default()
+    };
+    write_json_atomic(&path, &earlier)?;
+    let earlier = fs::read(&path)?;
+    for published in [&b"{not-valid-json"[..], b"", &earlier] {
+        fs::write(&path, published)?;
+        let (started, manager) = start();
+        started?;
+        let current = manager.snapshot.read().clone();
+        assert_eq!(current.observed_height, 0);
+        assert!(current.service_failures.is_empty());
+        let persisted = read_json_optional::<SoracloudRuntimeSnapshot>(
+            &path,
+            SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+            "test Soracloud runtime snapshot",
+        )?;
+        assert_eq!(persisted.as_ref(), Some(&*current));
+    }
+
+    // A failed start must not leave the earlier claims behind either.
+    fs::write(&path, &earlier)?;
+    fs::remove_dir_all(temp_dir.path().join("journals"))?;
+    fs::write(temp_dir.path().join("journals"), b"not a directory")?;
+    let (started, manager) = start();
+    assert_report_contains(
+        &started.expect_err("startup without a journal directory"),
+        "journals",
     );
+    assert_ne!(manager.snapshot.read().observed_height, 77);
+    assert!(!String::from_utf8_lossy(&fs::read(&path)?).contains("old_service"));
     Ok(())
 }
 #[test]
@@ -727,41 +805,6 @@ fn read_json_optional_treats_only_a_missing_file_as_absent() -> Result<()> {
     assert!(
         error.to_string().contains("is empty"),
         "unexpected error: {error:?}"
-    );
-    Ok(())
-}
-#[test]
-fn restore_persisted_snapshot_rejects_non_v1_schema() -> Result<()> {
-    let state = test_state();
-    let temp_dir = canonical_runtime_fixture_tempdir()?;
-    let persisted = SoracloudRuntimeSnapshot {
-        schema_version: SORACLOUD_RUNTIME_SNAPSHOT_VERSION_V1 + 1,
-        ..Default::default()
-    };
-    write_json_atomic_bounded(
-        &temp_dir.path().join("runtime_snapshot.json"),
-        &persisted,
-        SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
-        "test Soracloud runtime snapshot",
-    )?;
-    let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
-        state,
-    );
-
-    let error = manager
-        .restore_persisted_snapshot()
-        .expect_err("a non-V1 runtime snapshot must fail closed");
-    assert!(
-        error
-            .to_string()
-            .contains("unsupported Soracloud runtime snapshot schema version"),
-        "unexpected error: {error:?}"
-    );
-    assert_eq!(
-        manager.snapshot.read().clone(),
-        SoracloudRuntimeSnapshot::default(),
-        "a rejected snapshot must not replace the in-memory state"
     );
     Ok(())
 }
@@ -819,114 +862,6 @@ fn production_startup_rejects_missing_or_unqualified_mutation_sink() -> Result<(
         rendered.contains("not backed by a qualified production signer"),
         "unexpected startup error: {rendered}"
     );
-    Ok(())
-}
-#[test]
-fn restore_persisted_snapshot_preserves_last_snapshot_if_reconcile_fails() -> Result<()> {
-    let mut state = test_state();
-    let bundle = load_deployment_bundle_fixture()?;
-    {
-        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
-        insert_service_deployment_fixture(world, &bundle, sample_deployment_state(&bundle));
-    }
-    let temp_dir = canonical_runtime_fixture_tempdir()?;
-    let expected_snapshot = SoracloudRuntimeSnapshot {
-        schema_version: SoracloudRuntimeSnapshot::default().schema_version,
-        observed_height: 77,
-        observed_block_hash: Some(Hash::prehashed([0x55; Hash::LENGTH]).to_string()),
-        local_peer_id: None,
-        services: BTreeMap::from([(
-            "restored_service".to_string(),
-            BTreeMap::from([(
-                "2026.03.0".to_string(),
-                SoracloudRuntimeServicePlan {
-                    service_name: "restored_service".to_string(),
-                    service_version: "2026.03.0".to_string(),
-                    role: SoracloudRuntimeRevisionRole::Active,
-                    traffic_percent: 100,
-                    runtime: SoraContainerRuntimeV1::Ivm,
-                    execution_plane:
-                        iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::DeterministicService,
-                    bundle_hash: Hash::prehashed([0x33; Hash::LENGTH]).to_string(),
-                    bundle_path: "sorafs://restored.bundle".to_string(),
-                    entrypoint: "main".to_string(),
-                    inrou: None,
-                    bundle_cache_path: temp_dir
-                        .path()
-                        .join("artifacts/restored_bundle")
-                        .display()
-                        .to_string(),
-                    bundle_available_locally: true,
-                    process_generation: Some(9),
-                    desired_replica_count: 1,
-                    local_replica_slots: Vec::new(),
-                    local_replicas: Vec::new(),
-                    health_status: SoraServiceHealthStatusV1::Healthy,
-                    load_factor_bps: 250,
-                    authoritative_pending_mailbox_messages: 2,
-                    rollout_handle: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    quota_class: None,
-                    service_lease_status: None,
-                    lease_expires_height: None,
-                    remaining_runtime_balance: None,
-                    config_entry_count: 0,
-                    secret_entry_count: 0,
-                    config_exports: Vec::new(),
-                    supports_host_read_config: true,
-                    supports_host_read_secret_envelope: true,
-                    materialization_dir: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0")
-                        .display()
-                        .to_string(),
-                    config_materialization_dir: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0/configs")
-                        .display()
-                        .to_string(),
-                    effective_env: BTreeMap::new(),
-                    effective_env_materialization_path: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0/effective_env.json")
-                        .display()
-                        .to_string(),
-                    config_exports_materialization_dir: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0/config_exports")
-                        .display()
-                        .to_string(),
-                    secret_envelopes_materialization_dir: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0/secret_envelopes")
-                        .display()
-                        .to_string(),
-                    lease_volumes: Vec::new(),
-                    mailboxes: Vec::new(),
-                    artifacts: Vec::new(),
-                },
-            )]),
-        )]),
-        apartments: BTreeMap::new(),
-    };
-    write_json_atomic(
-        temp_dir.path().join("runtime_snapshot.json").as_path(),
-        &expected_snapshot,
-    )?;
-    let manager = Arc::new(SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
-        Arc::clone(&state),
-    ));
-    let error = manager
-        .initialize_for_startup()
-        .expect_err("startup must fail without the admitted revision bundle");
-    let error_detail = format!("{error:#}");
-    assert!(
-        error_detail.contains("references missing current admitted revision"),
-        "unexpected reconcile error: {error:?}"
-    );
-    assert_eq!(manager.snapshot.read().clone(), expected_snapshot);
     Ok(())
 }
 #[test]
@@ -1895,93 +1830,6 @@ fn portable_vm_network_plan_has_no_selectable_alternate_backend() -> Result<()> 
 }
 #[cfg(target_os = "linux")]
 #[test]
-fn inrou_loopback_owner_rule_targets_the_dedicated_chain() {
-    let chain = SORACLOUD_INROU_IPTABLES_CHAIN_SPECS[2];
-    let insert = planned_inrou_loopback_owner_rule(chain, 41_231, 0);
-    assert_eq!(
-        insert,
-        [
-            "-w",
-            "5",
-            "-I",
-            "IROHA_INROU_S2_V1",
-            "1",
-            "-o",
-            "lo",
-            "-p",
-            "tcp",
-            "-d",
-            "127.0.0.1",
-            "--dport",
-            "41231",
-            "-m",
-            "owner",
-            "!",
-            "--uid-owner",
-            "0",
-            "-j",
-            "REJECT",
-            "--reject-with",
-            "tcp-reset",
-        ]
-        .map(ToOwned::to_owned)
-    );
-}
-#[cfg(target_os = "linux")]
-#[test]
-fn inrou_owned_chain_commands_reconcile_only_one_canonical_slot() {
-    let chain = SORACLOUD_INROU_IPTABLES_CHAIN_SPECS[2];
-    assert_eq!(
-        inrou_iptables_output_jump_args(chain, "-I", true),
-        ["-w", "5", "-I", "OUTPUT", "1", "-j", "IROHA_INROU_S2_V1"].map(ToOwned::to_owned)
-    );
-    assert_eq!(
-        inrou_iptables_output_jump_args(chain, "-D", false),
-        ["-w", "5", "-D", "OUTPUT", "-j", "IROHA_INROU_S2_V1"].map(ToOwned::to_owned)
-    );
-    assert_eq!(
-        inrou_iptables_chain_marker_args(chain, "-A"),
-        [
-            "-w",
-            "5",
-            "-A",
-            "IROHA_INROU_S2_V1",
-            "-m",
-            "comment",
-            "--comment",
-            "iroha-inrou-owned-v1-slot-2",
-            "-j",
-            "RETURN",
-        ]
-        .map(ToOwned::to_owned)
-    );
-    assert_eq!(
-        SORACLOUD_INROU_RETIRED_IPTABLES_CHAIN_SPEC.name,
-        "IROHA_INROU_V1"
-    );
-    assert!(
-        SORACLOUD_INROU_IPTABLES_CHAIN_SPECS
-            .iter()
-            .all(|candidate| candidate.name != SORACLOUD_INROU_RETIRED_IPTABLES_CHAIN_SPEC.name)
-    );
-    assert_eq!(
-        SORACLOUD_INROU_IPTABLES_CHAIN_SPECS
-            .iter()
-            .map(|candidate| candidate.name)
-            .collect::<BTreeSet<_>>()
-            .len(),
-        4
-    );
-    assert_eq!(
-        SORACLOUD_INROU_IPTABLES_LOCK_PATHS
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .len(),
-        4
-    );
-}
-#[cfg(target_os = "linux")]
-#[test]
 fn inrou_owner_firewall_setup_drains_preexisting_public_connections() -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut client = TcpStream::connect(listener.local_addr()?)?;
@@ -2058,54 +1906,6 @@ fn inrou_lifecycle_grace_uses_the_greater_declared_minimum_without_a_hidden_floo
 }
 #[cfg(target_os = "linux")]
 #[test]
-fn inrou_qmp_system_powerdown_uses_exact_command_and_requires_ack() -> Result<()> {
-    const EXPECTED_REQUEST: &[u8] =
-        b"{\"execute\":\"system_powerdown\",\"id\":\"inrou-system-powerdown\"}\n";
-    let (supervisor_qmp, mut qemu_qmp) = UnixStream::pair()?;
-    let qemu = thread::spawn(move || -> io::Result<()> {
-        qemu_qmp.set_read_timeout(Some(Duration::from_secs(1)))?;
-        let mut request = Vec::new();
-        loop {
-            let mut byte = [0_u8; 1];
-            qemu_qmp.read_exact(&mut byte)?;
-            request.push(byte[0]);
-            if byte[0] == b'\n' {
-                break;
-            }
-        }
-        if request != EXPECTED_REQUEST {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "supervisor emitted a noncanonical system_powerdown request",
-            ));
-        }
-        qemu_qmp.write_all(b"{\"return\":{},\"id\":\"inrou-system-powerdown\"}\n")
-    });
-    let mut control = PortableVmQmpControl {
-        reader: io::BufReader::new(supervisor_qmp),
-    };
-    request_inrou_qmp_system_powerdown(&mut control, Duration::from_secs(1))?;
-    qemu.join().expect("QMP fixture")?;
-
-    let (supervisor_qmp, mut qemu_qmp) = UnixStream::pair()?;
-    let qemu = thread::spawn(move || -> io::Result<()> {
-        let mut request = vec![0_u8; EXPECTED_REQUEST.len()];
-        qemu_qmp.read_exact(&mut request)?;
-        qemu_qmp.write_all(
-            b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"denied\"},\"id\":\"inrou-system-powerdown\"}\n",
-        )
-    });
-    let mut control = PortableVmQmpControl {
-        reader: io::BufReader::new(supervisor_qmp),
-    };
-    let _powerdown_rejection_error =
-        request_inrou_qmp_system_powerdown(&mut control, Duration::from_secs(1))
-            .expect_err("a rejected system_powerdown request must fail closed");
-    qemu.join().expect("QMP rejection fixture")?;
-    Ok(())
-}
-#[cfg(target_os = "linux")]
-#[test]
 fn inrou_qemu_proc_status_requires_exact_sandboxed_identity() -> Result<()> {
     let identity = PortableVmChildIdentity {
         uid: 60_001,
@@ -2125,31 +1925,6 @@ fn inrou_qemu_proc_status_requires_exact_sandboxed_identity() -> Result<()> {
         "NoNewPrivs:\t1\n",
         "Seccomp:\t2\n",
     );
-    assert!(inrou_proc_status_matches_identity(valid, &identity)?);
-    assert!(inrou_proc_status_matches_identity(
-        valid,
-        &PortableVmChildIdentity {
-            uid: 70_001,
-            gid: identity.gid,
-            supplementary_gids: Vec::new(),
-        },
-    )?);
-    assert!(inrou_proc_status_matches_identity(
-        valid,
-        &PortableVmChildIdentity {
-            uid: 70_001,
-            gid: 109,
-            supplementary_gids: Vec::new(),
-        },
-    )?);
-    assert!(!inrou_proc_status_matches_identity(
-        valid,
-        &PortableVmChildIdentity {
-            uid: 70_001,
-            gid: 70_002,
-            supplementary_gids: Vec::new(),
-        },
-    )?);
     validate_inrou_qemu_proc_status(valid, &identity)?;
     assert_eyre_error_contains(
         &validate_inrou_qemu_proc_status(
@@ -2761,7 +2536,7 @@ fn durable_inrou_egress_checkpoint_rejects_symlinked_state_ancestor() -> Result<
     Ok(())
 }
 #[test]
-fn durable_inrou_egress_gc_rejects_active_rollout() -> Result<()> {
+fn durable_inrou_egress_gc_fails_only_the_service_with_an_active_rollout() -> Result<()> {
     let mut state = test_state();
     let bundle = sample_inrou_test_bundle()?;
     let mut deployment = sample_deployment_state(&bundle);
@@ -2791,16 +2566,14 @@ fn durable_inrou_egress_gc_rejects_active_rollout() -> Result<()> {
     );
     let view = state.view();
 
-    let error = manager
-        .reconcile_inrou_egress_checkpoint_files(&view)
-        .expect_err("first-release Inrou checkpoint GC must reject an active rollout");
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    manager.reconcile_inrou_egress_checkpoint_files(&view)?;
+    let failures = manager.failures.lock();
+    let reason = &failures.services[bundle.service.service_name.as_ref()];
     assert!(
-        error
-            .to_string()
-            .contains("unsupported active Inrou canary"),
-        "unexpected error: {error}"
+        reason.contains("unsupported active Inrou canary"),
+        "unexpected error: {reason}"
     );
+    assert_eq!(failures.count(), 1);
     Ok(())
 }
 
@@ -2888,7 +2661,13 @@ fn durable_inrou_egress_gc_keeps_finalized_revision_for_rollback_until_epoch_ret
     )?;
     assert_eq!(reopened.accounted_egress_bytes(), 7);
     drop(reopened);
-    let cleared_state = test_state();
+    // The ledger ended the lease at height 1. Until a node that rebuilds its ledger has reached
+    // that height again, it must not trust what the ledger says.
+    let mut cleared_state = test_state();
+    push_committed_test_block_hash(&mut cleared_state, 1)?;
+    manager.advance_inrou_ledger_height(&cleared_state.view())?;
+    manager.reconcile_inrou_egress_checkpoint_files(&test_state().view())?;
+    assert!(retired_path.is_file(), "the ledger has not caught up");
     manager.reconcile_inrou_egress_checkpoint_files(&cleared_state.view())?;
     assert!(
         !retired_path.exists(),
@@ -2916,7 +2695,7 @@ fn windows_inrou_egress_disabled_boot_and_restart_preserve_absence() -> Result<(
         );
         assert!(fs::rename(&state_dir, state_dir.with_file_name("moved")).is_err());
         manager.initialize_for_startup()?;
-        assert!(manager.restore_persisted_snapshot()?);
+        assert!(manager.runtime_snapshot_path().is_file());
         assert!(
             !state_dir
                 .join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR)
@@ -3147,7 +2926,7 @@ fn inrou_restart_reserves_uncommitted_prior_revisions_against_the_same_slot() ->
                 manager.config.local_validator_account_id.as_ref(),
                 manager.config.local_peer_id.as_deref(),
                 true,
-            )?;
+            );
             manager.reconcile_hosted_http_workers(&view, &snapshot)?;
             // No bundle is installed. Check the bridge accounting directly.
             assert!(manager.hosted_http_workers.lock().is_empty());
@@ -3191,7 +2970,7 @@ fn inrou_restart_reserves_uncommitted_prior_revisions_against_the_same_slot() ->
                 manager.config.local_validator_account_id.as_ref(),
                 manager.config.local_peer_id.as_deref(),
                 true,
-            )?;
+            );
             let plan = snapshot
                 .services
                 .get_mut(&service)
@@ -3304,7 +3083,7 @@ fn inrou_slot_waits_for_a_foreign_owners_terminal_report_before_opening() -> Res
             manager.config.local_validator_account_id.as_ref(),
             manager.config.local_peer_id.as_deref(),
             true,
-        )?;
+        );
         manager.reconcile_hosted_http_workers(&view, &snapshot)
     };
     reconcile(&manager)?;
@@ -3422,7 +3201,7 @@ fn fenced_inrou_restart_finalizes_same_revision_only_after_withdrawal() -> Resul
         manager.config.local_validator_account_id.as_ref(),
         manager.config.local_peer_id.as_deref(),
         true,
-    )?;
+    );
     assert!(
         manager
             .desired_hosted_http_worker_keys(&view, &projected)?
@@ -3459,7 +3238,12 @@ fn durable_inrou_egress_checkpoint_accepts_fresh_relative_state_dir() -> Result<
     assert!(relative_state_dir.is_relative());
 
     assert_eq!(
-        reconcile_inrou_egress_checkpoint_directory(relative_state_dir, &BTreeSet::new(), 8,)?,
+        reconcile_inrou_egress_checkpoint_directory(
+            relative_state_dir,
+            &BTreeSet::new(),
+            false,
+            8
+        )?,
         0
     );
     let checkpoint_metadata = fs::symlink_metadata(&checkpoint_dir)?;
@@ -3488,7 +3272,7 @@ fn durable_inrou_egress_gc_retains_current_and_ahead_reporters() -> Result<()> {
     }
     let retained = BTreeSet::from([current, locally_ahead]);
     assert_eq!(
-        reconcile_inrou_egress_checkpoint_directory(&state_dir, &retained, 8)?,
+        reconcile_inrou_egress_checkpoint_directory(&state_dir, &retained, true, 8)?,
         1
     );
     assert!(

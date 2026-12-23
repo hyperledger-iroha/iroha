@@ -17,16 +17,23 @@ pub mod metrics;
 pub mod popctl;
 pub mod privacy;
 #[cfg(feature = "runtime")]
+pub mod private_read;
+#[cfg(feature = "runtime")]
 pub mod runtime;
-pub mod scheduler;
+mod store_clock;
 pub mod token_tool;
 pub mod vpn;
 pub mod vpn_adapter;
-pub(crate) fn canonical_remote_ip(remote: std::net::SocketAddr) -> std::net::IpAddr {
-    match remote.ip() {
-        std::net::IpAddr::V6(address) => address
-            .to_ipv4_mapped()
-            .map_or(std::net::IpAddr::V6(address), std::net::IpAddr::V4),
+pub mod vpn_settlement;
+/// The unit that every per-client limit counts: an IPv4 address or an IPv6 /64 network.
+///
+/// An IPv6 host usually controls a complete /64 network. A limit for each address would let one
+/// host take the share of any number of clients.
+pub(crate) fn client_network(peer: std::net::IpAddr) -> std::net::IpAddr {
+    match peer.to_canonical() {
+        std::net::IpAddr::V6(address) => {
+            std::net::Ipv6Addr::from_bits(address.to_bits() & (u128::MAX << 64)).into()
+        }
         address => address,
     }
 }
@@ -48,6 +55,16 @@ pub(crate) fn checked_ed25519_verifying_key_from_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_is_an_ipv4_address_or_an_ipv6_network() {
+        let network = |peer: &str| client_network(peer.parse().expect("address")).to_string();
+        assert_eq!(network("192.0.2.1"), "192.0.2.1");
+        assert_eq!(network("::ffff:192.0.2.1"), "192.0.2.1");
+        assert_eq!(network("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::");
+        assert_eq!(network("2001:db8:1:2::"), "2001:db8:1:2::");
+        assert_ne!(network("2001:db8:1:3::1"), network("2001:db8:1:2::1"));
+    }
 
     #[cfg(not(windows))]
     pub(super) type PrivateTestDir = tempfile::TempDir;

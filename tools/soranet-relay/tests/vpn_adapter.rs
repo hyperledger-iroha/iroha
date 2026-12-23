@@ -1,18 +1,17 @@
 use iroha_data_model::soranet::vpn::{
-    VPN_CELL_LEN, VpnCellClassV1, VpnCellFlagsV1, VpnCellHeaderV1, VpnCellV1, VpnExitClassV1,
-    VpnFlowLabelV1,
+    VPN_CELL_LEN, VpnCellClassV1, VpnCellFlagsV1, VpnCellHeaderV1, VpnCellV1, VpnFlowLabelV1,
 };
 use soranet_relay::{
     config::{VpnConfig, VpnCoverTrafficConfig},
     metrics::Metrics,
     vpn::{
         CoverFrameMeta, VpnFrameBuildError, VpnFrameIoError, VpnOverlay as RelayVpnOverlay,
-        VpnSession, read_frame, schedule_frames, send_scheduled_frames_with_adapter, write_frame,
+        VpnPacer, VpnSession, read_frame, schedule_frames, send_scheduled_frames, write_frame,
     },
     vpn_adapter::{VpnAdapter, VpnBridge, VpnDataFrameBatch},
 };
-use std::{sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+use std::sync::Arc;
+use tokio::io::{AsyncWriteExt, duplex};
 
 /// Build a framing-only overlay without activating the privileged VPN control plane.
 struct VpnOverlay;
@@ -53,7 +52,6 @@ fn overlay_creates_adapter_and_increments_sessions() {
     metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
-        pacing_millis: 10,
         cover: VpnCoverTrafficConfig {
             enabled: true,
             cover_to_data_per_mille: 800,
@@ -211,10 +209,6 @@ async fn adapter_tracks_control_frames_separately() {
         .write_egress_frame(&mut writer, egress_cell)
         .await
         .expect("control egress frame");
-    let receipt = adapter.finish_receipt([0xAA; 16], VpnExitClassV1::Standard, [0xBB; 32]);
-    assert_eq!(0, receipt.ingress_bytes);
-    assert_eq!(0, receipt.egress_bytes);
-    assert_eq!(0, receipt.cover_bytes);
     let snapshot = metrics.snapshot();
     assert_eq!(0, snapshot.vpn_frames);
     assert_eq!(0, snapshot.vpn_ingress_frames);
@@ -297,7 +291,7 @@ fn adapter_encodes_egress_cell_without_accounting() {
     assert_eq!(0, snapshot.vpn_cover_frames);
 }
 #[test]
-fn session_can_emit_receipt_with_cover_bytes() {
+fn session_counts_data_and_cover_separately() {
     let metrics = Arc::new(Metrics::new());
     metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
     let overlay = VpnOverlay::from_config(VpnConfig {
@@ -348,70 +342,12 @@ fn session_can_emit_receipt_with_cover_bytes() {
     let _ = session
         .record_frame_egress(&overlay, cover_frame.as_ref())
         .expect("parsed cover egress");
-    let receipt = session.finish_receipt([0x11; 16], VpnExitClassV1::Standard, [0x22; 32]);
-    assert_eq!(8, receipt.ingress_bytes);
-    assert_eq!(6, receipt.cover_bytes);
-    assert_eq!(6, receipt.egress_bytes);
-    assert_eq!(VpnExitClassV1::Standard, receipt.exit_class);
-    assert_eq!(1, receipt.uptime_secs);
     let snapshot = metrics.snapshot();
     assert_eq!(2, snapshot.vpn_frames);
     assert_eq!(1, snapshot.vpn_data_frames);
     assert_eq!(1, snapshot.vpn_cover_frames);
     assert_eq!(8, snapshot.vpn_data_ingress_bytes);
     assert_eq!(6, snapshot.vpn_cover_egress_bytes);
-}
-#[test]
-fn adapter_emits_receipt() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let overlay = VpnOverlay::from_config(VpnConfig {
-        enabled: true,
-        ..Default::default()
-    });
-    let adapter = overlay.start_adapter(Arc::clone(&metrics));
-    let header = VpnCellHeaderV1 {
-        version: 1,
-        class: VpnCellClassV1::Data,
-        flags: VpnCellFlagsV1::new(false, false, false, false),
-        circuit_id: [0xAA; 16],
-        flow_label: VpnFlowLabelV1::from_u32(0x42).expect("flow"),
-        sequence: 1,
-        ack: 0,
-        padding_budget_ms: overlay.config().padding_budget_ms,
-        payload_len: 0,
-    };
-    let frame = VpnCellV1 {
-        header,
-        payload: vec![0xEE; 10],
-    }
-    .into_padded_frame()
-    .expect("frame");
-    adapter
-        .record_frame_ingress(frame.as_ref())
-        .expect("ingress parsed");
-    let receipt = adapter.finish_receipt([0xAA; 16], VpnExitClassV1::LowLatency, [0x55; 32]);
-    assert_eq!(10, receipt.ingress_bytes);
-    assert_eq!(0, receipt.cover_bytes);
-    assert_eq!(VpnExitClassV1::LowLatency, receipt.exit_class);
-}
-#[test]
-fn overlay_binds_session_receipt_metadata() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let mut cfg = VpnConfig {
-        enabled: true,
-        exit_class: "high-security".to_string(),
-        ..Default::default()
-    };
-    cfg.billing.meter_hash_hex = hex::encode([0x44u8; 32]);
-    let overlay = VpnOverlay::from_config(cfg);
-    let session = overlay.start_session(Arc::clone(&metrics));
-    let handle = overlay.bind_session(session, [0xCC; 16]);
-    let receipt = handle.receipt().expect("billing state available");
-    assert_eq!(VpnExitClassV1::HighSecurity, receipt.exit_class);
-    assert_eq!([0x44u8; 32], receipt.meter_hash);
-    assert_eq!([0xCC; 16], receipt.session_id);
 }
 #[test]
 fn adapter_encapsulates_data_cell_without_accounting() {
@@ -648,11 +584,11 @@ async fn adapter_paces_data_frames_and_cover() {
     }
     let schedule = schedule_frames(&overlay, data_cells, cover_meta, [0x11; 32]).expect("schedule");
     let (mut writer, mut reader) = duplex(VPN_CELL_LEN * 16);
-    send_scheduled_frames_with_adapter(
+    send_scheduled_frames(
         &schedule,
         &mut writer,
-        Some(&adapter),
-        Some(adapter.session()),
+        adapter.session(),
+        &mut VpnPacer::new(1_000_000, 1_000_000),
     )
     .await
     .expect("paced frames sent");
@@ -798,7 +734,6 @@ async fn relay_metrics_cover_and_data_end_to_end() {
             max_cover_burst: 1,
             max_jitter_millis: 1,
         },
-        pacing_millis: 5,
         ..Default::default()
     });
     let adapter = overlay.start_adapter(Arc::clone(&metrics));
@@ -928,7 +863,6 @@ async fn bridge_fragments_large_payload() {
 async fn bridge_buffer_matches_explicit_payloads_across_batches() {
     let overlay = VpnOverlay::from_config(VpnConfig {
         enabled: true,
-        pacing_millis: 1,
         cover: VpnCoverTrafficConfig {
             enabled: true,
             cover_to_data_per_mille: 1_000,
@@ -979,244 +913,71 @@ async fn bridge_buffer_matches_explicit_payloads_across_batches() {
     }
 }
 #[tokio::test]
-async fn bridge_pumps_tun_to_vpn() {
+async fn cells_of_a_foreign_session_are_refused_before_accounting() {
     let metrics = Arc::new(Metrics::new());
     metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let overlay = VpnOverlay::from_config(VpnConfig {
-        enabled: true,
-        cover: VpnCoverTrafficConfig {
-            enabled: false,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    let mut bridge = overlay
-        .start_bridge(
-            Arc::clone(&metrics),
-            [0x44; 16],
-            VpnFlowLabelV1::from_u32(4).unwrap(),
-        )
-        .expect("cover scheduler seed");
-    let (mut tun_writer, mut tun_reader) = duplex(2048);
-    let (mut vpn_writer, mut vpn_reader) = duplex(VPN_CELL_LEN * 4);
-    let pump = tokio::spawn(async move {
-        bridge
-            .pump_tun_to_vpn(&mut tun_reader, &mut vpn_writer, 512)
-            .await
-    });
-    let payload = vec![0xAA; 40];
-    tun_writer.write_all(&payload).await.expect("tun write");
-    drop(tun_writer);
-    let outcome = pump.await.expect("pump join").expect("pump result");
-    assert_eq!(1, outcome.data_frames);
-    assert_eq!(0, outcome.cover_frames);
-    let frame = read_frame(&overlay, &mut vpn_reader).await.expect("frame");
-    assert_eq!(payload, frame.payload);
-    let snapshot = metrics.snapshot();
-    assert_eq!(1, snapshot.vpn_egress_frames);
-    assert_eq!(payload.len() as u64, snapshot.vpn_egress_bytes);
-    assert_eq!(payload.len() as u64, snapshot.vpn_data_bytes);
-    assert_eq!(1, snapshot.vpn_data_frames);
-}
-#[tokio::test]
-async fn bridge_forwards_vpn_to_tun() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let overlay = VpnOverlay::from_config(VpnConfig {
-        enabled: true,
-        ..Default::default()
-    });
-    let bridge = overlay
-        .start_bridge(
-            Arc::clone(&metrics),
-            [0x55; 16],
-            VpnFlowLabelV1::from_u32(5).unwrap(),
-        )
-        .expect("cover scheduler seed");
-    let payload = vec![0xBC; 12];
-    let padded = overlay
-        .pad_cell(VpnCellV1 {
-            header: VpnCellHeaderV1 {
-                version: 1,
-                class: VpnCellClassV1::Data,
-                flags: VpnCellFlagsV1::new(false, false, false, false),
-                circuit_id: [0x55; 16],
-                flow_label: VpnFlowLabelV1::from_u32(5).unwrap(),
-                sequence: 0,
-                ack: 0,
-                padding_budget_ms: overlay.config().padding_budget_ms,
-                payload_len: 0,
-            },
-            payload: payload.clone(),
-        })
-        .expect("padded");
-    let (mut vpn_writer, mut vpn_reader) = duplex(VPN_CELL_LEN * 2);
-    vpn_writer
-        .write_all(padded.frame.as_ref())
-        .await
-        .expect("write frame");
-    drop(vpn_writer);
-    let (mut tun_writer, mut tun_reader) = duplex(2048);
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        bridge.forward_vpn_to_tun(&mut vpn_reader, &mut tun_writer),
-    )
-    .await
-    .expect("vpn->tun forward timed out")
-    .expect("forward");
-    drop(tun_writer);
-    let mut received = Vec::new();
-    tun_reader
-        .read_to_end(&mut received)
-        .await
-        .expect("read tun");
-    assert_eq!(payload, received);
-    let snapshot = metrics.snapshot();
-    assert_eq!(1, snapshot.vpn_ingress_frames);
-    assert_eq!(1, snapshot.vpn_data_ingress_frames);
-    assert_eq!(payload.len() as u64, snapshot.vpn_data_ingress_bytes);
-}
-
-#[tokio::test]
-async fn bridge_rejects_foreign_session_before_tun_write_or_accounting() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let overlay = VpnOverlay::from_config(VpnConfig {
-        enabled: true,
-        ..Default::default()
-    });
+    let overlay = VpnOverlay::from_config(VpnConfig::default());
+    let adapter = overlay.start_adapter(Arc::clone(&metrics));
     let circuit_id = [0x65; 16];
     let flow_label = VpnFlowLabelV1::from_u32(6).unwrap();
-    let bridge = overlay
-        .start_bridge(Arc::clone(&metrics), circuit_id, flow_label)
-        .expect("cover scheduler seed");
     let payload = vec![0xCA; 12];
-    let make_frame = |frame_circuit_id| {
-        overlay
-            .pad_cell(VpnCellV1 {
-                header: VpnCellHeaderV1 {
-                    version: 1,
-                    class: VpnCellClassV1::Data,
-                    flags: VpnCellFlagsV1::new(false, false, false, false),
-                    circuit_id: frame_circuit_id,
-                    flow_label,
-                    sequence: 0,
-                    ack: 0,
-                    padding_budget_ms: overlay.config().padding_budget_ms,
-                    payload_len: 0,
-                },
-                payload: payload.clone(),
-            })
-            .expect("padded frame")
+    let frame = |circuit_id, flow_label| {
+        let flags = VpnCellFlagsV1::new(false, false, false, false);
+        let cell = overlay
+            .data_cell(circuit_id, flow_label, 0, 0, flags, payload.clone())
+            .expect("data cell");
+        overlay.pad_cell(cell).expect("padded cell").frame
     };
-
-    let foreign = make_frame([0x66; 16]);
-    let (mut vpn_writer, mut vpn_reader) = duplex(VPN_CELL_LEN * 2);
-    vpn_writer
-        .write_all(foreign.frame.as_ref())
+    for foreign in [
+        frame([0x66; 16], flow_label),
+        frame(circuit_id, VpnFlowLabelV1::from_u32(7).unwrap()),
+    ] {
+        let error = adapter
+            .read_bound_ingress_frame(&mut foreign.as_ref(), circuit_id, flow_label)
+            .await
+            .expect_err("a foreign cell must fail closed");
+        assert!(matches!(error, VpnFrameIoError::SessionBindingMismatch));
+        assert_eq!(metrics.snapshot().vpn_ingress_frames, 0);
+        assert_eq!(metrics.snapshot().vpn_ingress_bytes, 0);
+    }
+    let valid = frame(circuit_id, flow_label);
+    let cell = adapter
+        .read_bound_ingress_frame(&mut valid.as_ref(), circuit_id, flow_label)
         .await
-        .expect("write foreign frame");
-    drop(vpn_writer);
-    let (mut tun_writer, mut tun_reader) = duplex(2048);
-    let error = bridge
-        .forward_vpn_to_tun(&mut vpn_reader, &mut tun_writer)
-        .await
-        .expect_err("foreign session frame must fail closed");
-    assert!(matches!(error, VpnFrameIoError::SessionBindingMismatch));
-    drop(tun_writer);
-    let mut received = Vec::new();
-    tun_reader
-        .read_to_end(&mut received)
-        .await
-        .expect("read rejected TUN output");
-    assert!(received.is_empty());
-    let snapshot = metrics.snapshot();
-    assert_eq!(0, snapshot.vpn_ingress_frames);
-    assert_eq!(0, snapshot.vpn_ingress_bytes);
-
-    let valid = make_frame(circuit_id);
-    let (mut vpn_writer, mut vpn_reader) = duplex(VPN_CELL_LEN * 2);
-    vpn_writer
-        .write_all(valid.frame.as_ref())
-        .await
-        .expect("write valid frame");
-    drop(vpn_writer);
-    let (mut tun_writer, mut tun_reader) = duplex(2048);
-    bridge
-        .forward_vpn_to_tun(&mut vpn_reader, &mut tun_writer)
-        .await
-        .expect("rejected foreign sequence must remain available");
-    drop(tun_writer);
-    let mut received = Vec::new();
-    tun_reader
-        .read_to_end(&mut received)
-        .await
-        .expect("read valid TUN output");
-    assert_eq!(payload, received);
-    let snapshot = metrics.snapshot();
-    assert_eq!(1, snapshot.vpn_ingress_frames);
-    assert_eq!(payload.len() as u64, snapshot.vpn_ingress_bytes);
+        .expect("the refused cells must not use up the sequence");
+    assert_eq!(cell.payload, payload);
+    assert_eq!(metrics.snapshot().vpn_ingress_frames, 1);
+    assert_eq!(metrics.snapshot().vpn_ingress_bytes, payload.len() as u64);
 }
 
-#[tokio::test]
-async fn bridge_drops_cover_frames_on_tun_forward() {
-    let metrics = Arc::new(Metrics::new());
-    metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let overlay = VpnOverlay::from_config(VpnConfig {
-        enabled: true,
-        ..Default::default()
-    });
-    let bridge = overlay
+/// `specs/soranet_vpn.md` documents this throughput for the default configuration.
+#[tokio::test(start_paused = true)]
+async fn full_packets_reach_the_documented_throughput() {
+    const PACKET_BYTES: usize = 1_280;
+    const PACKETS: usize = 61_035;
+    let overlay = VpnOverlay::from_config(VpnConfig::default());
+    let mut bridge = overlay
         .start_bridge(
-            Arc::clone(&metrics),
-            [0x77; 16],
-            VpnFlowLabelV1::from_u32(9).unwrap(),
+            Arc::new(Metrics::new()),
+            [0x33; 16],
+            VpnFlowLabelV1::from_u32(3).unwrap(),
         )
-        .expect("cover scheduler seed");
-    let payload = vec![0xAD; 7];
-    let padded = overlay
-        .pad_cell(VpnCellV1 {
-            header: VpnCellHeaderV1 {
-                version: 1,
-                class: VpnCellClassV1::Cover,
-                flags: VpnCellFlagsV1::new(true, false, false, false),
-                circuit_id: [0x77; 16],
-                flow_label: VpnFlowLabelV1::from_u32(9).unwrap(),
-                sequence: 0,
-                ack: 0,
-                padding_budget_ms: overlay.config().padding_budget_ms,
-                payload_len: 0,
-            },
-            payload: payload.clone(),
-        })
-        .expect("padded cover");
-    let (mut vpn_writer, mut vpn_reader) = duplex(VPN_CELL_LEN * 2);
-    vpn_writer
-        .write_all(padded.frame.as_ref())
-        .await
-        .expect("write cover frame");
-    drop(vpn_writer);
-    let (mut tun_writer, mut tun_reader) = duplex(2048);
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        bridge.forward_vpn_to_tun(&mut vpn_reader, &mut tun_writer),
-    )
-    .await
-    .expect("vpn->tun forward timed out")
-    .expect("forward");
-    drop(tun_writer);
-    let mut received = Vec::new();
-    tun_reader
-        .read_to_end(&mut received)
-        .await
-        .expect("read tun");
-    assert!(received.is_empty(), "cover payload should be dropped");
-    let snapshot = metrics.snapshot();
-    assert_eq!(1, snapshot.vpn_ingress_frames);
-    assert_eq!(1, snapshot.vpn_cover_ingress_frames);
-    assert_eq!(0, snapshot.vpn_data_ingress_frames);
-    assert_eq!(payload.len() as u64, snapshot.vpn_cover_ingress_bytes);
-    assert_eq!(0, snapshot.vpn_data_ingress_bytes);
+        .expect("bridge");
+    // A packet travels with its two-byte length.
+    let packet = vec![0x45; 2 + PACKET_BYTES];
+    let start = tokio::time::Instant::now();
+    for _ in 0..PACKETS {
+        bridge
+            .send_buffer(&mut tokio::io::sink(), &packet)
+            .await
+            .expect("packet");
+    }
+    let megabits_per_sec =
+        (PACKETS * PACKET_BYTES * 8) as f64 / start.elapsed().as_secs_f64() / 1_000_000.0;
+    assert!(
+        (62.0..63.0).contains(&megabits_per_sec),
+        "measured {megabits_per_sec} Mbit/s"
+    );
 }
 #[tokio::test]
 async fn bridge_and_adapter_end_to_end_record_metrics() {
@@ -1226,7 +987,6 @@ async fn bridge_and_adapter_end_to_end_record_metrics() {
     exit_metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
     let make_cfg = || VpnConfig {
         enabled: true,
-        pacing_millis: 1,
         cover: VpnCoverTrafficConfig {
             enabled: true,
             cover_to_data_per_mille: 999,

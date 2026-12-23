@@ -810,7 +810,7 @@ pub fn resolve_active_inrou_placement_record(
 }
 
 /// Return the current lease's physical reservations, including unavailable slots
-/// and reservations held while service is suspended or out of quota.
+/// and reservations held while the service is out of quota.
 ///
 /// This view is for capacity planning. It never authorizes serving traffic.
 ///
@@ -825,8 +825,8 @@ pub fn resolve_reserved_inrou_placement_record(
     inrou_placement_record_at(world, service_name, service_version, current_height, false)
 }
 
-// An exhausted or suspended service cannot serve, but still reserves its
-// exact disks and host through the contractual expiry height.
+// An exhausted service cannot serve, but still reserves its exact disks and
+// host through the contractual expiry height.
 fn inrou_placement_record_at(
     world: &impl WorldReadOnly,
     service_name: &str,
@@ -1646,6 +1646,20 @@ pub struct SoracloudHostedHttpRuntimeStateV1 {
     /// Timestamp when the state file was last refreshed.
     pub updated_at_ms: u64,
 }
+/// Whether this node can run Inrou guests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(tag = "state", content = "value")]
+pub enum SoracloudRuntimeHostingStateV1 {
+    /// Hosting is not configured on this node.
+    #[default]
+    Disabled,
+    /// Hosting is configured, but this node cannot prove that it is safe. It runs no guest.
+    Fenced,
+    /// This node runs the guests that the ledger assigns to it.
+    Hosting,
+    /// The daemon is shutting down and stops its guests.
+    Stopping,
+}
 /// Schema version for [`SoracloudRuntimeSnapshot`].
 pub const SORACLOUD_RUNTIME_SNAPSHOT_VERSION_V1: u16 = 1;
 /// Persisted snapshot of node-local Soracloud runtime materialization state.
@@ -1666,6 +1680,15 @@ pub struct SoracloudRuntimeSnapshot {
     pub services: BTreeMap<String, BTreeMap<String, SoracloudRuntimeServicePlan>>,
     /// Materialized active agent apartments keyed by apartment name.
     pub apartments: BTreeMap<String, SoracloudRuntimeApartmentPlan>,
+    /// Services that this node cannot run, with the reason. They have no entry in `services`.
+    pub service_failures: BTreeMap<String, String>,
+    /// Apartments that this node cannot materialize, with the reason.
+    pub apartment_failures: BTreeMap<String, String>,
+    /// Whether this node can run Inrou guests.
+    pub hosting: SoracloudRuntimeHostingStateV1,
+    /// Why the latest pass published nothing or skipped cache maintenance. Empty after a clean pass.
+    #[norito(required)]
+    pub last_error: Option<String>,
 }
 impl Default for SoracloudRuntimeSnapshot {
     fn default() -> Self {
@@ -1676,13 +1699,19 @@ impl Default for SoracloudRuntimeSnapshot {
             local_peer_id: None,
             services: BTreeMap::new(),
             apartments: BTreeMap::new(),
+            service_failures: BTreeMap::new(),
+            apartment_failures: BTreeMap::new(),
+            hosting: SoracloudRuntimeHostingStateV1::Disabled,
+            last_error: None,
         }
     }
 }
 /// Read-only Soracloud runtime handle exposed to Torii and other consumers.
 pub trait SoracloudRuntimeReadHandle: Send + Sync {
     /// Return the latest node-local runtime materialization snapshot.
-    fn snapshot(&self) -> SoracloudRuntimeSnapshot;
+    ///
+    /// Callers share it, because routing reads it for every request and it covers every service.
+    fn snapshot(&self) -> std::sync::Arc<SoracloudRuntimeSnapshot>;
     /// Return the local runtime-manager state directory.
     fn state_dir(&self) -> PathBuf;
     /// Return the local peer id, when the runtime knows its host identity.
@@ -2027,8 +2056,6 @@ impl From<SoracloudLocalReadKind> for SoraServiceHandlerClassV1 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Bounded runtime write-back instruction set used for internal Soracloud integration points.
 pub enum SoracloudRuntimeInstruction {
-    /// Persist an updated runtime-state snapshot.
-    SetRuntimeState(iroha_data_model::isi::soracloud::SetSoracloudRuntimeState),
     /// Persist an outbound cross-service mailbox message.
     RecordMailboxMessage(iroha_data_model::isi::soracloud::RecordSoracloudMailboxMessage),
     /// Persist an authoritative runtime receipt.
@@ -2039,7 +2066,6 @@ impl SoracloudRuntimeInstruction {
     #[must_use]
     pub fn into_instruction_box(self) -> InstructionBox {
         match self {
-            Self::SetRuntimeState(isi) => InstructionBox::from(isi),
             Self::RecordMailboxMessage(isi) => InstructionBox::from(isi),
             Self::RecordRuntimeReceipt(isi) => InstructionBox::from(isi),
         }

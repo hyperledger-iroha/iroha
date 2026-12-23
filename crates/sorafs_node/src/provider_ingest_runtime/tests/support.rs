@@ -90,9 +90,8 @@ fn validate_assignment(
     row: &ProviderIngestFinalizedAssignmentV1,
     cursor: ProviderIngestFinalizedCursorV1,
     provider_id: [u8; 32],
-    policy: ProviderIngestRuntimePolicyV1,
 ) -> Result<ValidatedAssignmentV1, ProviderIngestRuntimeErrorV1> {
-    super::validate_assignment(row, cursor, provider_id, &test_network_id(), policy)
+    super::validate_assignment(row, cursor, provider_id, &test_network_id())
 }
 fn account(seed: u8) -> AccountId {
     let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("key");

@@ -46,6 +46,11 @@ class GatewayFetchOptions(
         require(it >= 0) { "retryBudget must be non-negative" }
     }
 
+    /** Whether these options forbid every direct transport, including this SDK's HTTPS client. */
+    internal val requiresEstablishedRoute: Boolean
+        get() = transportPolicy == TransportPolicy.SORANET_STRICT ||
+            writeModeHint == WriteModeHint.UPLOAD_PQ_ONLY
+
     /**
      * Serialise the options to a JSON-ready map. Only explicitly configured entries are
      * included.
@@ -61,7 +66,7 @@ class GatewayFetchOptions(
         put("transport_policy", transportPolicy.label)
         put("anonymity_policy", anonymityPolicy.label)
         if (writeModeHint != WriteModeHint.READ_ONLY) {
-            put("write_mode_hint", writeModeHint.label)
+            put("write_mode", writeModeHint.label)
         }
     }
 }

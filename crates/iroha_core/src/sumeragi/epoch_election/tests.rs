@@ -292,6 +292,73 @@ fn election_ranks_only_the_incumbent_suite_before_committee_sizing() {
 }
 
 #[test]
+fn distinct_valid_proofs_of_one_key_select_one_canonical_proof() {
+    let keys = (1..=4_u8)
+        .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap())
+        .collect();
+    let (mut world, policy, keys, _) = custody_pool_with_keys(keys);
+    let key = &keys[0];
+    let peer = PeerId::new(key.public_key().clone());
+    let original = iroha_crypto::consensus_pop_prove(key.private_key()).unwrap();
+    let second = soranet_pq::sign_mldsa_from_os(
+        soranet_pq::MlDsaSuite::MlDsa65,
+        &key.private_key().try_payload().unwrap(),
+        b"iroha.sumeragi.validator-pop.v1",
+        key.public_key().to_bytes().1,
+    )
+    .unwrap()
+    .into_bytes();
+    assert_ne!(original, second, "the suite admits another valid proof");
+    iroha_crypto::consensus_pop_verify(key.public_key(), &second).unwrap();
+    let selected = |world: &World| -> Result<Vec<(PeerId, Vec<u8>)>, String> {
+        let view = world.view();
+        let budget = AllocationBudget::new(1 << 20);
+        let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
+        let picked = source
+            .select(Algorithm::MlDsa, network(), 1, [7; 32], 21, 30, None)
+            .map_err(|error| error.to_string())?;
+        let target = plan::FutureMembers::from_selection(&picked).unwrap();
+        Ok(target
+            .members()
+            .map(|(peer, proof)| (peer.clone(), proof.to_vec()))
+            .collect())
+    };
+    let before = selected(&world).unwrap();
+    assert_eq!(before.len(), 4);
+    // Both store orders of the two records must choose the same proof.
+    for name in ["a-second-record", "z-second-record"] {
+        let id = ConsensusKeyId::new(ConsensusKeyRole::Validator, name);
+        let record = ConsensusKeyRecord {
+            id: id.clone(),
+            public_key: key.public_key().clone(),
+            pop: Some(second.clone()),
+            activation_height: 1,
+            expiry_height: None,
+            replaces: None,
+            status: ConsensusKeyStatus::Active,
+        };
+        world.consensus_keys.insert(id.clone(), record.clone());
+        let actual = selected(&world).expect("one key owner cannot stop the boundary");
+        for ((member, proof), (expected, earlier)) in actual.iter().zip(&before) {
+            assert_eq!(member, expected);
+            if member == &peer {
+                assert_eq!(proof, (&original).min(&second));
+            } else {
+                assert_eq!(proof, earlier);
+            }
+        }
+        // An invalid stored proof still refuses the whole source.
+        let mut forged = record;
+        forged.pop.as_mut().unwrap()[0] ^= 1;
+        world.consensus_keys.insert(id.clone(), forged);
+        assert!(selected(&world).is_err());
+        let mut rows = world.consensus_keys.block();
+        rows.remove(id);
+        rows.commit();
+    }
+}
+
+#[test]
 fn cancelled_preparation_defers_only_its_unavailable_seats() {
     let fixture = crate::state::validator_committee::tests::fixture(7);
     let mut attempt = fixture.transition;

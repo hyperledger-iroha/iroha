@@ -267,8 +267,19 @@ fn seed_completed_recovery_placement(
     let pin = tx.world.pin_manifests.get(&digest).unwrap().clone();
     let id = derive_sorafs_auto_replication_order_id_v1(&digest);
     let pending = tx.world.replication_orders.get(&id).unwrap().clone();
+    let completed = seed_order_completion(tx, &pin, &pending, &providers, 5);
+    (providers, pin, completed)
+}
+
+fn seed_order_completion(
+    tx: &mut StateTransaction<'_, '_>,
+    pin: &PinManifestRecord,
+    pending: &ReplicationOrderRecord,
+    providers: &[ProviderId],
+    epoch: u64,
+) -> ReplicationOrderRecord {
     let mut completed = pending.clone();
-    for provider in &providers {
+    for provider in providers {
         let authority = tx
             .world
             .provider_ingest_completion_authorities
@@ -280,7 +291,7 @@ fn seed_completed_recovery_placement(
             .push(ReplicationOrderCompletionRecord {
                 provider_id: *provider,
                 completed_by: authority.completion_signer.clone(),
-                completion_epoch: 5,
+                completion_epoch: epoch,
                 assignment_revision: 1,
                 completion_authority: authority,
                 finalized_anchor: ProviderIngestFinalizedAnchorV1 {
@@ -289,12 +300,40 @@ fn seed_completed_recovery_placement(
                 },
             });
     }
-    completed.status = ReplicationOrderStatus::Completed(5);
-    reliability::update(tx.world(), &pin, Some(&pending), Some(&completed))
+    completed.status = ReplicationOrderStatus::Completed(epoch);
+    reliability::update(tx.world(), pin, Some(pending), Some(&completed))
         .unwrap()
         .apply(tx);
-    tx.world.replication_orders.insert(id, completed.clone());
-    (providers, pin, completed)
+    tx.world
+        .replication_orders
+        .insert(completed.order_id, completed.clone());
+    completed
+}
+
+fn seed_recovery_spares(tx: &mut StateTransaction<'_, '_>, count: usize) -> Vec<ProviderId> {
+    (0..count)
+        .map(|_| {
+            seed_eligible_auto_replication_providers_for_test(
+                tx,
+                &AccountId::new(checked_ed25519_keypair().public_key().clone()),
+                1,
+                StorageClass::Hot,
+                &default_chunker(),
+                (5, 100_000),
+                1,
+            )
+            .unwrap()[0]
+        })
+        .collect()
+}
+
+fn planned_spare(issue: &IssueReplicationOrder) -> ProviderId {
+    let payload = decode_canonical_with_limits::<ReplicationOrderV1>(
+        &issue.order_payload,
+        REPLICATION_ORDER_DECODE_LIMITS,
+    )
+    .unwrap();
+    ProviderId::new(payload.assignments[0].provider_id)
 }
 
 fn seed_escalated_recovery_ticket(
@@ -510,7 +549,7 @@ fn sorafs_reliability_automatic_recovery_binds_the_exact_loss_and_terminal_milli
         for stale in ["REP-STALE", "REP-TIED"] {
             plan_replication_recovery(tx.world(), &alice(), stale, 6_500)?;
             let err = plan(&alice(), stale, digest, lost, 1, 6_500).unwrap_err();
-            assert!(smart_contract_error_message(&err).contains("after the original copy"));
+            assert!(smart_contract_error_message(&err).contains("after the lost copy"));
         }
         assert!(plan(&alice(), ticket, digest, lost, 1, 6_499).is_err());
         assert!(plan(&bob(), ticket, digest, lost, 1, 6_500).is_err());
@@ -566,19 +605,11 @@ fn sorafs_reliability_automatic_recovery_selects_only_admitted_peers() {
                     admitted,
                 )
             };
-        let assigned = |issue: &IssueReplicationOrder| {
-            let payload = decode_canonical_with_limits::<ReplicationOrderV1>(
-                &issue.order_payload,
-                REPLICATION_ORDER_DECODE_LIMITS,
-            )
-            .unwrap();
-            ProviderId::new(payload.assignments[0].provider_id)
-        };
         let manual = plan_replication_recovery(tx.world(), &alice(), ticket, 7_000)?;
-        let first = assigned(&manual);
+        let first = planned_spare(&manual);
         let alternative = plan(&mut |id| Ok(id != first && id != providers[1]))?;
-        assert!(spares.contains(&assigned(&alternative)));
-        assert_ne!(first, assigned(&alternative));
+        assert!(spares.contains(&planned_spare(&alternative)));
+        assert_ne!(first, planned_spare(&alternative));
         let no_source = plan(&mut |id| Ok(spares.contains(&id))).unwrap_err();
         assert!(
             smart_contract_error_message(&no_source)
@@ -666,12 +697,7 @@ fn sorafs_reliability_expired_recovery_never_restores_a_lost_source() {
     let epoch = first.deadline_epoch + 1;
     first.execute(&alice(), &mut tx).unwrap();
     let loss = reliability::recovery::loss_key(&pin.digest, *providers[0].as_bytes());
-    assert!(
-        tx.world
-            .smart_contract_state
-            .get(&loss)
-            .is_some_and(Vec::is_empty)
-    );
+    assert!(tx.world.smart_contract_state.get(&loss).is_some());
     tx.apply();
     block.commit_world_overlay_for_testing().unwrap();
 
@@ -690,25 +716,31 @@ fn sorafs_reliability_expired_recovery_never_restores_a_lost_source() {
         routing_loss(tx.world(), &pin, &expired).unwrap(),
         *providers[0].as_bytes()
     );
+    assert!(!lost_copy_is_covered(tx.world(), &pin, *providers[0].as_bytes()).unwrap());
     reliability::validate_index(tx.world()).unwrap();
-    tx.world.smart_contract_state.remove(loss.clone());
+    let marker = tx.world.smart_contract_state.remove(loss.clone()).unwrap();
     assert!(routing_loss(tx.world(), &pin, &expired).is_err());
     assert!(reliability::validate_index(tx.world()).is_err());
-    tx.world.smart_contract_state.insert(loss, Vec::new());
-    // Even a different ticket cannot automatically retry the same original
-    // slot. An authorized manual replacement remains possible after expiry.
-    plan_replication_recovery(tx.world(), &alice(), "REP-RETRY", epoch * 1_000).unwrap();
+    tx.world.smart_contract_state.insert(loss, marker);
+    // Attempts are strictly ordered, so none starts in the second one ended.
+    let tied =
+        plan_replication_recovery(tx.world(), &alice(), "REP-RETRY", epoch * 1_000).unwrap_err();
+    assert!(smart_contract_error_message(&tied).contains("previous attempt ended"));
+    // A finding from before the expiry cannot restart an automatic replacement.
+    // An authorized operator may still act on it.
+    let next = epoch + 1;
+    plan_replication_recovery(tx.world(), &alice(), "REP-RETRY", next * 1_000).unwrap();
     let retry = reliability::recovery::plan_for_authorized_loss(
         tx.world(),
         &alice(),
         "REP-RETRY",
         (*pin.digest.as_bytes(), *providers[0].as_bytes()),
         5_000,
-        epoch * 1_000,
+        next * 1_000,
         &mut |_| Ok(true),
     )
     .unwrap_err();
-    assert!(smart_contract_error_message(&retry).contains("previously replaced"));
+    assert!(smart_contract_error_message(&retry).contains("any earlier attempt ended"));
 
     // The first provider is still admitted, but its completed receipt predates
     // the loss. Revoking the last survivor must leave no usable source.
@@ -877,7 +909,7 @@ fn sorafs_reliability_requires_failed_ticket_for_an_independent_supplemental_cop
         &mut |_| Ok(true),
     )
     .unwrap_err();
-    assert!(smart_contract_error_message(&err).contains("after the original copy"));
+    assert!(smart_contract_error_message(&err).contains("after the lost copy"));
     for field in ["availability", "proof", "deadline", "window"] {
         let mut weaker = recovery.clone();
         match field {
@@ -935,11 +967,11 @@ fn sorafs_reliability_requires_failed_ticket_for_an_independent_supplemental_cop
         .unwrap()
         .clone();
     // Identical bytes are a legal ordinary manual order for a one-copy pin.
-    // It releases only its pending marker, with no supplemental charge.
+    // It releases only its pending and deadline markers, with no supplemental charge.
     let mut single = pin.clone();
     single.policy.min_replicas = 1;
     let ordinary = reliability::update(tx.world(), &single, Some(&active), None).unwrap();
-    assert_eq!(ordinary.removals.len(), 1);
+    assert_eq!(ordinary.removals.len(), 2);
     assert!(ordinary.writes.is_empty());
     assert_eq!(
         reliability::routing_loss(tx.world(), &pin, &active).unwrap(),
@@ -1011,4 +1043,741 @@ fn sorafs_reliability_requires_failed_ticket_for_an_independent_supplemental_cop
     assert!(!pin_history::recycle(&mut tx, pin.policy.retention_epoch + 1).unwrap());
     assert!(tx.world.pin_manifests.get(&digest).is_some());
     assert!(reliability::recovery::source_candidates(tx.world(), &pin, &active, spare, 5).is_err());
+}
+
+#[test]
+fn sorafs_reliability_replaces_a_lost_replacement_in_its_original_slot() {
+    let state = reliability_state();
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (providers, pin, _) = seed_completed_recovery_placement(&mut tx);
+    let spares = seed_recovery_spares(&mut tx, 3);
+    let lose = |tx: &mut StateTransaction<'_, '_>, ticket: &str, source, provider| {
+        seed_escalated_recovery_ticket(tx, ticket, [source; 32], provider);
+    };
+    let covered = |world: &crate::state::WorldTransaction<'_, '_>, lost: ProviderId| {
+        lost_copy_is_covered(world, &pin, *lost.as_bytes()).unwrap()
+    };
+    lose(&mut tx, "REP-A", 0xA1, providers[0]);
+    assert!(!covered(tx.world(), providers[0]));
+    let first = plan_replication_recovery(tx.world(), &alice(), "REP-A", 5_000).unwrap();
+    let (first_id, b) = (first.order_id, planned_spare(&first));
+    first.execute(&alice(), &mut tx).unwrap();
+    // A spare that never acknowledged its copy has nothing to replace.
+    lose(&mut tx, "REP-EARLY", 0xA2, b);
+    let early = plan_replication_recovery(tx.world(), &alice(), "REP-EARLY", 5_000).unwrap_err();
+    assert!(smart_contract_error_message(&early).contains("previously completed copy"));
+    let pending = tx.world.replication_orders.get(&first_id).unwrap().clone();
+    assert!(covered(tx.world(), providers[0]));
+    let supplied = seed_order_completion(&mut tx, &pin, &pending, &[b], 5);
+    assert!(covered(tx.world(), providers[0]));
+    assert!(!covered(tx.world(), b) && !covered(tx.world(), providers[1]));
+    reliability::validate_index(tx.world()).unwrap();
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+
+    let mut block = state.block(block_header_at_epoch(6));
+    let mut tx = block.transaction();
+    lose(&mut tx, "REP-B", 0xA3, b);
+    let second = reliability::recovery::plan_for_authorized_loss(
+        tx.world(),
+        &alice(),
+        "REP-B",
+        (*pin.digest.as_bytes(), *b.as_bytes()),
+        6_000,
+        6_000,
+        &mut |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(
+        second,
+        plan_replication_recovery(tx.world(), &alice(), "REP-B", 6_000).unwrap()
+    );
+    let (second_id, c) = (second.order_id, planned_spare(&second));
+    assert!(spares.contains(&c) && c != b);
+    second.execute(&alice(), &mut tx).unwrap();
+    let pending = tx.world.replication_orders.get(&second_id).unwrap().clone();
+    // The lost replacement keeps its receipt and reservation like a lost original.
+    let profile = pin.chunker.to_handle();
+    for provider in [b, c] {
+        assert_eq!(
+            reliability::reserved(tx.world(), provider, &profile).unwrap(),
+            BYTES_PER_GIB
+        );
+    }
+    assert_eq!(tx.world.replication_orders.get(&first_id), Some(&supplied));
+    let sources = |world: &crate::state::WorldTransaction<'_, '_>| {
+        reliability::recovery::source_candidates(world, &pin, &pending, c, 6).unwrap()
+    };
+    let survivors = BTreeSet::from([*providers[1].as_bytes(), *providers[2].as_bytes()]);
+    assert_eq!(sources(tx.world()), survivors);
+    assert_eq!(
+        routing_loss(tx.world(), &pin, &supplied).unwrap(),
+        *providers[0].as_bytes()
+    );
+    assert_eq!(
+        routing_loss(tx.world(), &pin, &pending).unwrap(),
+        *b.as_bytes()
+    );
+    assert!(covered(tx.world(), providers[0]) && covered(tx.world(), b));
+    // The chain covers one slot. Neither end admits a parallel replacement.
+    for (ticket, source, provider) in [("REP-A2", 0xA4, providers[0]), ("REP-B2", 0xA5, b)] {
+        lose(&mut tx, ticket, source, provider);
+        let covered = plan_replication_recovery(tx.world(), &alice(), ticket, 6_000).unwrap_err();
+        assert!(smart_contract_error_message(&covered).contains("already covers"));
+    }
+    // Another original slot recovers independently, without reusing a failed spare.
+    lose(&mut tx, "REP-OTHER", 0xA6, providers[1]);
+    let other = plan_replication_recovery(tx.world(), &alice(), "REP-OTHER", 6_000).unwrap();
+    assert!(spares.contains(&planned_spare(&other)));
+    assert!(![b, c].contains(&planned_spare(&other)));
+    let completed = seed_order_completion(&mut tx, &pin, &pending, &[c], 6);
+    reliability::validate_index(tx.world()).unwrap();
+    // Restore derives the same markers from the retained orders alone.
+    let marker = reliability::recovery::loss_key(&pin.digest, *b.as_bytes());
+    let original_marker = tx
+        .world
+        .smart_contract_state
+        .get(&reliability::recovery::loss_key(
+            &pin.digest,
+            *providers[0].as_bytes(),
+        ))
+        .unwrap()
+        .clone();
+    let stored = tx
+        .world
+        .smart_contract_state
+        .insert(marker.clone(), original_marker)
+        .unwrap();
+    assert!(reliability::validate_index(tx.world()).is_err());
+    tx.world.smart_contract_state.insert(marker, stored);
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+
+    let mut block = state.block(block_header_at_epoch(pin.policy.retention_epoch));
+    assert_eq!(
+        expire_pin_manifests_at_consensus_time(&mut block).unwrap(),
+        1
+    );
+    let retired = block.world.pin_manifests.get(&pin.digest).unwrap();
+    for (order, lost) in [(&supplied, providers[0]), (&completed, b)] {
+        assert_eq!(
+            routing_loss(&block.world, retired, order).unwrap(),
+            *lost.as_bytes()
+        );
+    }
+    for provider in providers.into_iter().chain(spares) {
+        assert_eq!(
+            reliability::reserved(&block.world, provider, &profile).unwrap(),
+            0
+        );
+    }
+    reliability::validate_index(&block.world).unwrap();
+}
+
+#[test]
+fn sorafs_reliability_block_sweep_frees_an_overdue_replacement_for_a_fresh_retry() {
+    let state = reliability_state();
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (providers, pin, original) = seed_completed_recovery_placement(&mut tx);
+    seed_recovery_spares(&mut tx, 2);
+    let mut issued = Vec::new();
+    for (ticket, source, provider) in [("REP-A", 0xA1, providers[0]), ("REP-B", 0xA2, providers[1])]
+    {
+        seed_escalated_recovery_ticket(&mut tx, ticket, [source; 32], provider);
+        let issue = plan_replication_recovery(tx.world(), &alice(), ticket, 5_000).unwrap();
+        issued.push((issue.order_id, planned_spare(&issue)));
+        issue.execute(&alice(), &mut tx).unwrap();
+    }
+    let deadline = tx
+        .world
+        .replication_orders
+        .get(&issued[0].0)
+        .unwrap()
+        .deadline_epoch;
+    let open = |world: &crate::state::WorldTransaction<'_, '_>| {
+        issued
+            .iter()
+            .filter(|(id, _)| {
+                world
+                    .replication_orders
+                    .get(id)
+                    .unwrap()
+                    .status
+                    .is_pending()
+            })
+            .count()
+    };
+    // The deadline is inclusive. Afterwards a bounded sweep drains over several calls.
+    assert!(!reliability::expire_overdue(&mut tx, deadline, 1).unwrap());
+    assert_eq!(open(tx.world()), 2);
+    for remaining in [1, 0] {
+        assert!(reliability::expire_overdue(&mut tx, deadline + 1, 1).unwrap());
+        assert_eq!(open(tx.world()), remaining);
+        reliability::validate_index(tx.world()).unwrap();
+    }
+    assert!(!reliability::expire_overdue(&mut tx, deadline + 1, 1).unwrap());
+    let profile = pin.chunker.to_handle();
+    for (id, spare) in &issued {
+        assert_eq!(
+            tx.world.replication_orders.get(id).unwrap().status,
+            ReplicationOrderStatus::Expired(deadline + 1)
+        );
+        assert_eq!(
+            reliability::reserved(tx.world(), *spare, &profile).unwrap(),
+            0
+        );
+    }
+    assert_eq!(
+        tx.world.replication_orders.get(&original.order_id),
+        Some(&original)
+    );
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+
+    // A new report after the abandoned attempt restarts the automatic path.
+    let now = deadline + 2;
+    let mut block = state.block(block_header_at_epoch(now));
+    let mut tx = block.transaction();
+    seed_escalated_recovery_ticket(&mut tx, "REP-A2", [0xA3; 32], providers[0]);
+    let retry = reliability::recovery::plan_for_authorized_loss(
+        tx.world(),
+        &alice(),
+        "REP-A2",
+        (*pin.digest.as_bytes(), *providers[0].as_bytes()),
+        5_000,
+        now * 1_000,
+        &mut |_| Ok(true),
+    )
+    .unwrap();
+    let id = retry.order_id;
+    retry.execute(&alice(), &mut tx).unwrap();
+    assert!(
+        tx.world
+            .replication_orders
+            .get(&id)
+            .unwrap()
+            .status
+            .is_pending()
+    );
+    assert_eq!(
+        reliability::recovery::live(tx.world(), &pin).unwrap().len(),
+        1
+    );
+    reliability::validate_index(tx.world()).unwrap();
+}
+
+#[test]
+fn sorafs_reliability_block_start_closes_an_overdue_replacement_of_a_live_pin() {
+    let state = reliability_state();
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (providers, pin, original) = seed_completed_recovery_placement(&mut tx);
+    seed_recovery_spares(&mut tx, 1);
+    seed_escalated_recovery_ticket(&mut tx, "REP-A", [0xA1; 32], providers[0]);
+    let issue = plan_replication_recovery(tx.world(), &alice(), "REP-A", 5_000).unwrap();
+    let (id, spare) = (issue.order_id, planned_spare(&issue));
+    issue.execute(&alice(), &mut tx).unwrap();
+    let deadline = tx.world.replication_orders.get(&id).unwrap().deadline_epoch;
+    // The pin outlives the order, so only the order sweep can close it here.
+    assert!(deadline + 1 < pin.policy.retention_epoch);
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+
+    let profile = pin.chunker.to_handle();
+    for (now, status, bytes) in [
+        (
+            deadline,
+            ReplicationOrderStatus::Pending,
+            pin.content_length,
+        ),
+        (
+            deadline + 1,
+            ReplicationOrderStatus::Expired(deadline + 1),
+            0,
+        ),
+    ] {
+        let mut block = state.block(block_header_at_epoch(now));
+        assert_eq!(
+            expire_pin_manifests_at_consensus_time(&mut block).unwrap(),
+            0
+        );
+        let world = &block.world;
+        assert_eq!(world.replication_orders.get(&id).unwrap().status, status);
+        assert_eq!(
+            reliability::reserved(world, spare, &profile).unwrap(),
+            bytes
+        );
+        assert_eq!(world.pin_manifests.get(&pin.digest).unwrap(), &pin);
+        assert_eq!(
+            world.replication_orders.get(&original.order_id),
+            Some(&original)
+        );
+        reliability::validate_index(world).unwrap();
+    }
+}
+
+#[test]
+fn sorafs_reliability_block_start_closes_a_limited_number_of_overdue_orders() {
+    let state = reliability_state();
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    seed_recovery_spares(&mut tx, usize::from(default_policy().min_replicas));
+    let count = RELIABILITY_EXPIRIES_PER_BLOCK + 1;
+    let mut orders = Vec::new();
+    for seed in 1..=u8::try_from(count).unwrap() {
+        let mut manifest = manifest_fixture(seed);
+        manifest.content_length = 1;
+        manifest.car_size = 4_096;
+        RegisterPinManifest {
+            manifest_payload: manifest.encode().unwrap(),
+            alias: None,
+            successor_of: None,
+        }
+        .execute(&alice(), &mut tx)
+        .unwrap();
+        let digest = ManifestDigest::from_manifest(&manifest).unwrap();
+        orders.push(derive_sorafs_auto_replication_order_id_v1(&digest));
+    }
+    let deadline = tx
+        .world
+        .replication_orders
+        .get(&orders[0])
+        .unwrap()
+        .deadline_epoch;
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+
+    for (now, remaining) in [(deadline + 1, 1), (deadline + 2, 0)] {
+        let mut block = state.block(block_header_at_epoch(now));
+        assert_eq!(
+            expire_pin_manifests_at_consensus_time(&mut block).unwrap(),
+            0
+        );
+        let pending = orders
+            .iter()
+            .filter(|id| {
+                let order = block.world.replication_orders.get(*id).unwrap();
+                order.status.is_pending()
+            })
+            .count();
+        assert_eq!(pending, remaining);
+        reliability::validate_index(&block.world).unwrap();
+        block.commit_world_overlay_for_testing().unwrap();
+    }
+}
+
+#[test]
+fn sorafs_reliability_bounds_the_pin_expiry_read_without_a_count_error() {
+    let mut state = reliability_state();
+    state.gov.sorafs_pin_policy.max_global_manifests = 1;
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (_, pin, _) = seed_completed_recovery_placement(&mut tx);
+    let ends = pin.policy.retention_epoch;
+    let first = (ends, pin.digest);
+    let second = (ends + 1, ManifestDigest::new([0xEE; 32]));
+    tx.world
+        .smart_contract_state
+        .insert(pin_expiry_key(second.0, &second.1), Vec::new());
+    assert_eq!(due_pin_expiries(&tx, ends, Some(4)).unwrap(), [first]);
+    assert_eq!(due_pin_expiries(&tx, ends + 1, Some(1)).unwrap(), [first]);
+    assert_eq!(
+        due_pin_expiries(&tx, ends + 1, Some(4)).unwrap(),
+        [first, second]
+    );
+    // Only the predecessor rule treats a long backlog as corruption.
+    assert!(due_pin_expiries(&tx, ends + 1, None).is_err());
+}
+
+/// The canonical bytes of the shared capacity declaration with another term.
+fn capacity_term(valid_from: u64, valid_until: u64) -> Vec<u8> {
+    let mut declaration = sample_capacity_declaration();
+    declaration.valid_from = valid_from;
+    declaration.valid_until = valid_until;
+    norito::encode_canonical(&declaration).unwrap()
+}
+
+/// One fully used window of the shared provider, reported by its independent meter.
+fn full_window(window: (u64, u64), uptime_bps: u32, nonce: u64) -> RecordCapacityTelemetry {
+    let declaration = sample_capacity_declaration();
+    let gib = declaration.committed_capacity_gib;
+    RecordCapacityTelemetry {
+        record: CapacityTelemetryRecord::new(
+            ProviderId::new(declaration.provider_id),
+            window.0,
+            window.1,
+            gib,
+            gib,
+            gib,
+            0,
+            0,
+            uptime_bps,
+            10_000,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        .with_nonce(nonce),
+    }
+}
+
+fn metered_state() -> State {
+    let mut state = reliability_state();
+    seed_sorafs_permissions(&mut state, &bob());
+    state.gov.sorafs_telemetry.submitters.push(bob());
+    state
+}
+
+#[test]
+fn sorafs_reliability_metering_continues_across_a_declaration_renewal() {
+    let state = metered_state();
+    let mut block = state.block(block_header_at_epoch(100));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (provider, declaration) = sample_capacity_record();
+    let committed = u128::from(declaration.committed_capacity_gib);
+    register_governed_capacity_declaration(&mut tx, &alice(), declaration).unwrap();
+    let renew = |tx: &mut StateTransaction<'_, '_>| {
+        // The renewal keeps the bond above the requirement metering just raised.
+        let mut credit = tx
+            .world
+            .provider_credit_ledger
+            .get(&provider)
+            .unwrap()
+            .clone();
+        credit.required_bond = Quantity::zero();
+        tx.world.provider_credit_ledger.insert(provider, credit);
+        RegisterCapacityDeclaration {
+            declaration: capacity_term(0, 2_000_000_000),
+        }
+        .execute(&alice(), tx)
+        .unwrap();
+    };
+    for (nonce, start) in [(1, 0), (2, 10)] {
+        full_window((start, start + 10), 10_000, nonce)
+            .execute(&bob(), &mut tx)
+            .unwrap();
+    }
+    renew(&mut tx);
+    full_window((20, 30), 10_000, 3)
+        .execute(&bob(), &mut tx)
+        .expect("a renewal must not stop the meter");
+    let totals = |tx: &StateTransaction<'_, '_>| {
+        let ledger = tx.world.capacity_fee_ledger.get(&provider).unwrap();
+        (ledger.total_declared_gib, ledger.total_utilised_gib)
+    };
+    let (declared, utilised) = totals(&tx);
+    assert_eq!(utilised, 3 * committed);
+    assert!(declared >= utilised);
+
+    // The original rules could leave less declared than used. That heals by itself.
+    let mut ledger = tx.world.capacity_fee_ledger.get(&provider).unwrap().clone();
+    ledger.total_declared_gib = committed;
+    tx.world.capacity_fee_ledger.insert(provider, ledger);
+    full_window((30, 40), 10_000, 4)
+        .execute(&bob(), &mut tx)
+        .expect("an earlier renewal must not stop the meter forever");
+    assert_eq!(totals(&tx), (4 * committed, 4 * committed));
+}
+
+#[test]
+fn sorafs_reliability_a_lapsed_term_can_be_metered_again_but_a_hidden_gap_cannot() {
+    let mut state = metered_state();
+    state.gov.sorafs_telemetry.max_window_gap = std::time::Duration::from_secs(100);
+    let provider = ProviderId::new(sample_capacity_declaration().provider_id);
+    let mut block = state.block(block_header_at_epoch(20));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    seed_governed_capacity_provider(&mut tx, provider, &alice(), Quantity::from(1_u32));
+    RegisterCapacityDeclaration {
+        declaration: capacity_term(0, 20),
+    }
+    .execute(&alice(), &mut tx)
+    .unwrap();
+    full_window((0, 20), 10_000, 1)
+        .execute(&bob(), &mut tx)
+        .unwrap();
+    let mut credit = tx
+        .world
+        .provider_credit_ledger
+        .get(&provider)
+        .unwrap()
+        .clone();
+    credit.required_bond = Quantity::zero();
+    tx.world.provider_credit_ledger.insert(provider, credit);
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+
+    let mut block = state.block(block_header_at_epoch(6_000));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x52; Hash::LENGTH]));
+    RegisterCapacityDeclaration {
+        declaration: capacity_term(5_000, 100_000),
+    }
+    .execute(&alice(), &mut tx)
+    .unwrap();
+    let hidden = full_window((5_101, 5_110), 10_000, 2)
+        .execute(&bob(), &mut tx)
+        .unwrap_err();
+    assert!(smart_contract_error_message(&hidden).contains("gap"));
+    full_window((5_000, 5_050), 10_000, 2)
+        .execute(&bob(), &mut tx)
+        .expect("time without a declaration is not a metering gap");
+    full_window((5_151, 5_160), 10_000, 3)
+        .execute(&bob(), &mut tx)
+        .expect_err("a gap inside the term is still refused");
+}
+
+#[test]
+fn sorafs_reliability_exhausted_credit_does_not_cancel_strikes_or_the_slash() {
+    let mut state = metered_state();
+    ProofHealthFixture::all_proofs(2, 1_000, 0).configure(&mut state);
+    let mut block = state.block(block_header_at_epoch(100));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (provider, declaration) = sample_capacity_record();
+    register_governed_capacity_declaration(&mut tx, &alice(), declaration).unwrap();
+    let credit = |tx: &StateTransaction<'_, '_>| {
+        tx.world
+            .provider_credit_ledger
+            .get(&provider)
+            .unwrap()
+            .clone()
+    };
+    let bond = credit(&tx).bonded;
+    assert!(credit(&tx).available_credit.is_zero());
+    // Half the uptime still earns a fee, which this provider has no credit to pay.
+    full_window((0, 50), 5_000, 1)
+        .execute(&bob(), &mut tx)
+        .unwrap();
+    assert_eq!(credit(&tx).under_delivery_strikes, 1);
+    assert_eq!(credit(&tx).bonded, bond);
+    full_window((50, 100), 5_000, 2)
+        .execute(&bob(), &mut tx)
+        .unwrap();
+    let after = credit(&tx);
+    assert!(
+        after.bonded < bond,
+        "an unpaid provider must still be slashed"
+    );
+    assert_eq!(after.bonded.checked_add(&after.slashed).unwrap(), bond);
+    assert!(after.available_credit.is_zero());
+    let ledger = tx.world.capacity_fee_ledger.get(&provider).unwrap();
+    assert!(
+        !ledger.storage_fee.is_zero(),
+        "the full charge stays recorded"
+    );
+}
+
+#[test]
+fn sorafs_reliability_only_the_owner_can_start_the_declaration_scan() {
+    let state = reliability_state();
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (providers, ..) = seed_completed_recovery_placement(&mut tx);
+    let stored = tx
+        .world
+        .capacity_declarations
+        .get(&providers[0])
+        .unwrap()
+        .clone();
+    let mut rotated = validate_stored_capacity_declaration(&stored, "assigned").unwrap();
+    rotated.stake.pool_id[0] ^= 1;
+    let declare = RegisterCapacityDeclaration {
+        declaration: norito::encode_canonical(&rotated).unwrap(),
+    };
+    let stranger = declare.clone().execute(&bob(), &mut tx).unwrap_err();
+    assert!(smart_contract_error_message(&stranger).contains("is owned by"));
+    let owner = declare.execute(&alice(), &mut tx).unwrap_err();
+    assert!(!smart_contract_error_message(&owner).contains("is owned by"));
+}
+
+#[test]
+fn sorafs_reliability_a_provider_in_default_keeps_its_copies_and_gets_no_new_one() {
+    let state = reliability_state();
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let (providers, pin, _) = seed_completed_recovery_placement(&mut tx);
+    let spares = seed_recovery_spares(&mut tx, 2);
+    let under_bonded = |tx: &mut StateTransaction<'_, '_>, id: ProviderId| {
+        let mut credit = provider_credit_nanos(id, 0, 1);
+        credit.required_bond = xor_quantity_nanos(2);
+        tx.world.provider_credit_ledger.insert(id, credit);
+    };
+    let in_default = |tx: &mut StateTransaction<'_, '_>, id: ProviderId| {
+        let owner = tx.world.provider_owners.get(&id).unwrap().clone();
+        super::sorafs_reserve::seed_verified_provider_bond_for_test(
+            tx,
+            id,
+            &owner,
+            1,
+            Quantity::from(1_u32),
+        )
+        .unwrap();
+        super::sorafs_reserve::seed_provider_default_for_test(tx, id).unwrap();
+    };
+    // Every remaining holder is out of standing: the copies stay usable recovery sources.
+    under_bonded(&mut tx, providers[1]);
+    in_default(&mut tx, providers[2]);
+    let ticket = "REP-STANDING-1";
+    seed_escalated_recovery_ticket(&mut tx, ticket, [0xA6; 32], providers[0]);
+    let first = plan_replication_recovery(tx.world(), &alice(), ticket, 5_000).unwrap();
+    let chosen = planned_spare(&first);
+    let other = *spares.iter().find(|id| **id != chosen).unwrap();
+
+    under_bonded(&mut tx, chosen);
+    let second = plan_replication_recovery(tx.world(), &alice(), ticket, 5_000).unwrap();
+    assert_eq!(planned_spare(&second), other);
+    first
+        .execute(&alice(), &mut tx)
+        .expect_err("an order planned before the default is refused");
+    in_default(&mut tx, other);
+    plan_replication_recovery(tx.world(), &alice(), ticket, 5_000)
+        .expect_err("no spare is in good standing");
+
+    // The original holder has no room left, so one fresh provider is the only candidate.
+    seed_recovery_spares(&mut tx, 1);
+    let selected = reliability::select(tx.world(), &pin, 5);
+    let error = selected.expect_err("only one provider may still take new copies");
+    assert!(smart_contract_error_message(&error).contains("found 1"));
+    reliability::validate_index(tx.world()).unwrap();
+}
+
+#[test]
+fn sorafs_reliability_retirement_frees_a_name_and_a_pending_request_holds_it() {
+    let mut state = reliability_state();
+    let council = checked_ed25519_keypair();
+    set_council_approval_policy(
+        &mut state,
+        1,
+        vec![council_approval_signer("council-a", &council, 0, None)],
+    );
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    seed_recycling_providers(&mut tx);
+    let named = |seed| RegisterPinManifest {
+        manifest_payload: manifest_payload_for_seed(seed),
+        alias: Some(alias_binding_for(
+            manifest_digest_for_seed(seed),
+            "sora",
+            "docs",
+            5,
+            default_policy().retention_epoch,
+        )),
+        successor_of: None,
+    };
+    let approve = |tx: &mut StateTransaction<'_, '_>, digest: ManifestDigest| {
+        let record = tx.world.pin_manifests.get(&digest).unwrap().clone();
+        ApprovePinManifest {
+            digest,
+            council_envelope: Some(build_envelope(&record, &council).0),
+            council_envelope_digest: None,
+        }
+        .execute(&alice(), tx)
+        .unwrap();
+    };
+    named(0xAA).execute(&alice(), &mut tx).unwrap();
+    named(0xBB)
+        .execute(&alice(), &mut tx)
+        .expect_err("a request that waits for approval holds its name");
+    approve(&mut tx, default_digest());
+    named(0xBB)
+        .execute(&alice(), &mut tx)
+        .expect_err("a live manifest holds its name");
+    RetirePinManifest {
+        digest: default_digest(),
+        reason: None,
+    }
+    .execute(&alice(), &mut tx)
+    .unwrap();
+    named(0xBB)
+        .execute(&alice(), &mut tx)
+        .expect("the next version takes the name while the old record is retained");
+    approve(&mut tx, second_digest());
+    let holder = tx
+        .world
+        .manifest_aliases
+        .get(&ManifestAliasId::from(&default_alias_binding()))
+        .unwrap();
+    assert!(holder.targets_manifest(&second_digest()));
+    reliability::validate_index(tx.world()).unwrap();
+}
+
+#[test]
+fn sorafs_reliability_repeating_an_approval_leaves_the_alias_binding_alone() {
+    let mut state = reliability_state();
+    let council = checked_ed25519_keypair();
+    set_council_approval_policy(
+        &mut state,
+        1,
+        vec![council_approval_signer("council-a", &council, 0, None)],
+    );
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    seed_recycling_providers(&mut tx);
+    RegisterPinManifest {
+        manifest_payload: default_manifest_payload(),
+        alias: Some(default_alias_binding()),
+        successor_of: None,
+    }
+    .execute(&alice(), &mut tx)
+    .unwrap();
+    let record = tx
+        .world
+        .pin_manifests
+        .get(&default_digest())
+        .unwrap()
+        .clone();
+    ApprovePinManifest {
+        digest: default_digest(),
+        council_envelope: Some(build_envelope(&record, &council).0),
+        council_envelope_digest: None,
+    }
+    .execute(&alice(), &mut tx)
+    .unwrap();
+    let expiry = 50_000;
+    BindManifestAlias {
+        digest: default_digest(),
+        binding: alias_binding_for(default_digest(), "sora", "docs", 5, expiry),
+        bound_epoch: 5,
+        expiry_epoch: expiry,
+    }
+    .execute(&alice(), &mut tx)
+    .unwrap();
+    let id = ManifestAliasId::from(&default_alias_binding());
+    let bound = tx.world.manifest_aliases.get(&id).unwrap().clone();
+    ApprovePinManifest {
+        digest: default_digest(),
+        council_envelope: None,
+        council_envelope_digest: None,
+    }
+    .execute(&bob(), &mut tx)
+    .expect("an exact repetition stays accepted");
+    assert_eq!(tx.world.manifest_aliases.get(&id), Some(&bound));
+    assert_eq!(bound.expiry_epoch, expiry);
+}
+
+#[test]
+fn sorafs_reliability_only_the_owner_adds_a_successor() {
+    let state = reliability_state();
+    let mut block = state.block(block_header());
+    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    seed_recycling_providers(&mut tx);
+    let register = |seed, successor_of| RegisterPinManifest {
+        manifest_payload: manifest_payload_for_seed(seed),
+        alias: None,
+        successor_of,
+    };
+    register(0xAA, None).execute(&alice(), &mut tx).unwrap();
+    let successor = register(0xBB, Some(default_digest()));
+    let error = successor.clone().execute(&bob(), &mut tx).unwrap_err();
+    assert!(smart_contract_error_message(&error).contains("belongs to another account"));
+    successor.execute(&alice(), &mut tx).unwrap();
+    assert_eq!(
+        read_pin_lineage(tx.world(), &default_digest())
+            .unwrap()
+            .unwrap()
+            .direct_successor_count,
+        1
+    );
 }

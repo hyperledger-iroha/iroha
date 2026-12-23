@@ -8,16 +8,45 @@ use tiny_keccak::{Hasher as _, Keccak};
 
 use super::constants::{HISTORY_TAG, LEAF_TAG, MESSAGE_TAG, NODE_TAG, PAYLOAD_TAG};
 
+/// Incremental Ethereum Keccak-256, for input that arrives in pieces.
+#[derive(Clone)]
+pub struct Keccak256(Keccak);
+
+impl Keccak256 {
+    /// A hasher of the empty input.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Keccak::v256())
+    }
+
+    /// Append `bytes` to the hashed input.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The digest of everything appended.
+    #[must_use]
+    pub fn finalize(self) -> [u8; 32] {
+        let mut out = [0_u8; 32];
+        self.0.finalize(&mut out);
+        out
+    }
+}
+
+impl Default for Keccak256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Ethereum Keccak-256 over the concatenation of `parts`.
 #[must_use]
 pub fn keccak256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut hasher = Keccak::v256();
+    let mut hasher = Keccak256::new();
     for part in parts {
         hasher.update(part);
     }
-    let mut out = [0_u8; 32];
-    hasher.finalize(&mut out);
-    out
+    hasher.finalize()
 }
 
 /// `word(x)` of an unsigned integer: left-zero-padded big-endian 32 bytes.
@@ -117,6 +146,24 @@ mod tests {
         );
         // Concatenation is part-boundary independent.
         assert_eq!(keccak256(&[b"ab", b"c"]), keccak256(&[b"abc"]));
+    }
+
+    #[test]
+    fn incremental_keccak_matches_the_whole_input_at_every_split() {
+        // Longer than two 136-byte blocks, so that splits fall inside, on and across blocks.
+        let input: Vec<u8> = (0..300_u16).map(|byte| byte.to_le_bytes()[0]).collect();
+        let whole = keccak256(&[&input]);
+        for split in 0..=input.len() {
+            let mut hasher = Keccak256::default();
+            hasher.update(&input[..split]);
+            hasher.update(&input[split..]);
+            assert_eq!(hasher.finalize(), whole, "split at {split}");
+        }
+        let mut hasher = Keccak256::new();
+        for byte in input.chunks(1) {
+            hasher.update(byte);
+        }
+        assert_eq!(hasher.finalize(), whole);
     }
 
     #[test]

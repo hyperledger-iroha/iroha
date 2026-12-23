@@ -1398,6 +1398,7 @@ name = "iroha_schema_derive"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "darling",
+ "norito_derive_syntax",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
@@ -1630,8 +1631,16 @@ dependencies = [
 name = "norito_derive"
 version = "2.0.0-rc.2.0"
 dependencies = [
+ "norito_derive_syntax",
  "proc-macro2",
  "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "norito_derive_syntax"
+version = "2.0.0-rc.2.0"
+dependencies = [
  "syn 3.0.9",
 ]
 

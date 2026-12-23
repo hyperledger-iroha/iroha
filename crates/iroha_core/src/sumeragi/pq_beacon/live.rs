@@ -2,6 +2,7 @@
 //! bounded worker. Peers supply availability only. Local State selects the
 //! roster and the durable native certificate authorizes row disclosure.
 mod participant;
+mod retention;
 #[cfg(test)]
 pub(super) mod tests;
 mod wire;
@@ -174,6 +175,8 @@ struct Session {
     last_public_peer: Option<PeerId>,
     producer: Option<ProducerV1>,
     rows: Option<Vec<u8>>,
+    // Set once if this custody already retired the round. No retry can open it.
+    retired: bool,
     // The freeze fixes every (recipient, dealer) obligation. A partial
     // response only satisfies the entries whose rows were actually checked.
     pending_rows: BTreeMap<u8, BTreeSet<u8>>,
@@ -201,6 +204,7 @@ impl Session {
             last_public_peer: None,
             producer: None,
             rows: None,
+            retired: false,
             pending_rows: BTreeMap::new(),
             opening: None,
         }
@@ -702,6 +706,12 @@ impl Worker {
             .as_ref()
             .is_none_or(|a| a.round.slot() != round.slot())
         {
+            // Close the previous session before touching finished records. A failed
+            // removal keeps its ledger entry and is repeated at the next round.
+            self.active = None;
+            if let Err(error) = retention::retire(home, inbox, &round) {
+                iroha_logger::warn!(height, %error, "PQ finished round retention incomplete");
+            }
             self.active = Some(Session::new(round, key));
             self.receipt = None;
             self.next_poll = Instant::now();
@@ -711,12 +721,16 @@ impl Worker {
         }
         let session = self.active.as_mut().ok_or(io::ErrorKind::NotFound)?;
         if session.participant.is_none()
+            && !session.retired
             && let Some(seat) = session.me
             && can_sign()
         {
-            session.participant = Participant::open(home, &session.round, key, seat).ok();
-            if session.participant.is_none() {
-                iroha_logger::warn!(height, seat, "PQ local ceremony unavailable");
+            match Participant::open(home, &session.round, key, seat) {
+                Ok(participant) => session.participant = Some(participant),
+                Err(error) => {
+                    session.retired = matches!(error, ceremony::storage::StorageError::Retired);
+                    iroha_logger::warn!(height, seat, %error, "PQ local ceremony unavailable");
+                }
             }
         }
         if height <= freeze && session.proposal.is_none() {

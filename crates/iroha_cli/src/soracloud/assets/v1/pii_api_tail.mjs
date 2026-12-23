@@ -11,32 +11,32 @@ const retentionRuns = [];
 async function handlePiiAppRequest(req, res) {
   cleanupExpiredAuthRecords();
 
-  if (req.url === "/pii/api/healthz") {
+  if (req.url === "/api/pii/healthz") {
     sendJson(res, 200, { ok: true });
     return;
   }
 
-  if (req.method === "POST" && req.url === "/pii/api/auth/challenge") {
+  if (req.method === "POST" && req.url === "/api/pii/auth/challenge") {
     await handleAuthChallenge(req, res);
     return;
   }
 
-  if (req.method === "POST" && req.url === "/pii/api/auth/login") {
+  if (req.method === "POST" && req.url === "/api/pii/auth/login") {
     await handleAuthLogin(req, res, CAPABILITY_MAP);
     return;
   }
 
-  if (req.method === "GET" && req.url === "/pii/api/auth/me") {
+  if (req.method === "GET" && req.url === "/api/pii/auth/me") {
     handleAuthMe(req, res, CAPABILITY_MAP);
     return;
   }
 
-  if (req.method === "POST" && req.url === "/pii/api/auth/logout") {
+  if (req.method === "POST" && req.url === "/api/pii/auth/logout") {
     handleAuthLogout(req, res);
     return;
   }
 
-  if (req.method === "POST" && req.url === "/pii/api/consent/grant") {
+  if (req.method === "POST" && req.url === "/api/pii/consent/grant") {
     try {
       const session = requireAuthenticatedSession(req, res, CAPABILITY_MAP, "pii.consent.grant");
       if (!session) {
@@ -58,7 +58,7 @@ async function handlePiiAppRequest(req, res) {
     return;
   }
 
-  if (req.method === "POST" && req.url === "/pii/api/consent/revoke") {
+  if (req.method === "POST" && req.url === "/api/pii/consent/revoke") {
     try {
       const session = requireAuthenticatedSession(req, res, CAPABILITY_MAP, "pii.consent.revoke");
       if (!session) {
@@ -80,7 +80,7 @@ async function handlePiiAppRequest(req, res) {
     return;
   }
 
-  if (req.method === "POST" && req.url === "/pii/api/records/retention/sweep") {
+  if (req.method === "POST" && req.url === "/api/pii/records/retention/sweep") {
     try {
       const session = requireAuthenticatedSession(
         req,
@@ -110,7 +110,7 @@ async function handlePiiAppRequest(req, res) {
     return;
   }
 
-  if (req.method === "POST" && req.url === "/pii/api/records/delete") {
+  if (req.method === "POST" && req.url === "/api/pii/records/delete") {
     try {
       const session = requireAuthenticatedSession(req, res, CAPABILITY_MAP, "pii.records.delete");
       if (!session) {
@@ -132,7 +132,7 @@ async function handlePiiAppRequest(req, res) {
     return;
   }
 
-  if (req.method === "GET" && req.url === "/pii/api/consent/state") {
+  if (req.method === "GET" && req.url === "/api/pii/consent/state") {
     const session = requireAuthenticatedSession(req, res, CAPABILITY_MAP, "pii.records.read");
     if (!session) {
       return;
@@ -144,7 +144,7 @@ async function handlePiiAppRequest(req, res) {
     return;
   }
 
-  if (req.method === "GET" && req.url === "/pii/api/retention/runs") {
+  if (req.method === "GET" && req.url === "/api/pii/retention/runs") {
     const session = requireAuthenticatedSession(req, res, CAPABILITY_MAP, "pii.records.read");
     if (!session) {
       return;

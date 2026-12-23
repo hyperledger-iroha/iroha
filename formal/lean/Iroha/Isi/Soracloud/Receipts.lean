@@ -2,9 +2,9 @@ import Iroha.Isi.Soracloud.Assignments
 import Iroha.Isi.Soracloud.InrouHost
 
 /-!
-# Runtime state, receipts and the ordered mailbox
+# Receipts and the ordered mailbox
 
-`SetSoracloudRuntimeState`, `RecordSoracloudRuntimeReceipt`, `RecordSoracloudMailboxMessage` and
+`RecordSoracloudRuntimeReceipt`, `RecordSoracloudMailboxMessage` and
 `ApplySoracloudOrderedMailboxResult`. Ordered mailbox admission and execution are closed in this
 release: `require_consensus_verified_ordered_mailbox_execution` always refuses.
 -/
@@ -33,51 +33,6 @@ theorem serviceAuthority_ok (a sv v) (w w' : W) {u : Unit} :
 
 theorem serviceAuthority_within (a sv v) : (serviceAuthority a sv v).Within Effects.tables := by
   unfold serviceAuthority; effects
-
-namespace SetRuntime
-structure Args where
-  state : RuntimeState
-  fmtOk : Bool
-
-def after (s : State) (r : RuntimeState) : State :=
-  { s with svc := { s.svc with runtime := upd s.svc.runtime r.service (some r) } }
-
-/-- `write_soracloud_runtime_state`: the row reports the active revision and its exact bundle. -/
-def exec (a : AccountId) (x : Args) : Prog State Unit := do
-  serviceAuthority a x.state.service x.state.version
-  require (x.fmtOk && decide (x.state.loadBps ≤ 10000)) .malformed
-  let w ← view
-  let d ← expect (w.fam.deployment x.state.service) .notFound
-  require (d.version == x.state.version) .policy
-  let b ← expect (w.fam.svc.revisions x.state.service x.state.version) .notFound
-  require (x.state.bundleHash == b.bundleHash) .malformed
-  setFam (after w.fam x.state)
-
-theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔
-    Authorized a x.state.service x.state.version w ∧ x.fmtOk = true ∧ x.state.loadBps ≤ 10000 ∧
-    ∃ d, w.fam.deployment x.state.service = some d ∧ d.version = x.state.version ∧
-    ∃ b, w.fam.svc.revisions x.state.service x.state.version = some b ∧
-    x.state.bundleHash = b.bundleHash ∧ w' = { w with fam := after w.fam x.state } := by
-  isi_ok [exec, serviceAuthority_ok]
-theorem within (a x) : (exec a x).Within Effects.tables := by
-  unfold exec; effects [serviceAuthority_within]
-theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
-    Authorized a x.state.service x.state.version w := ((ok ..).1 h).1
-
-/-- Every runtime row names the active revision of a deployed service. -/
-def RuntimeCurrent (s : State) : Prop := ∀ sv r, s.svc.runtime sv = some r →
-  ∃ d, s.deployment sv = some d ∧ d.version = r.version
-
-theorem current {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
-    (hc : RuntimeCurrent w.fam) : RuntimeCurrent w'.fam ∧ w'.fam.seq = w.fam.seq := by
-  obtain ⟨_, _, _, d, hd, hv, _, _, _, rfl⟩ := (ok ..).1 h
-  refine ⟨fun sv r hr => ?_, rfl⟩
-  by_cases e : sv = x.state.service
-  · subst e
-    have : x.state = r := Option.some.inj ((upd_same _ _ _).symm.trans hr)
-    exact ⟨d, hd, this ▸ hv⟩
-  · exact hc sv r ((upd_other _ _ e).symm.trans hr)
-end SetRuntime
 
 namespace RecordReceipt
 structure Args where
@@ -191,18 +146,6 @@ def exec (_ : AccountId) : Prog State Unit := fail .closed
 theorem refused (a) (w : W) : (exec a).run w = .error .closed := rfl
 theorem within (a) : (exec a).Within Effects.none := Prog.Within.fail _
 end ApplyMailbox
-
-isi "soracloud::SetSoracloudRuntimeState" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudRuntimeState {",
-    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_runtime_state(",
-    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_service_runtime_authority(",
-    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments(",
-    "crates/iroha_core/src/soracloud_runtime.rs::fn resolve_inrou_assignments_with_reservations("]
-  model := SetRuntime.exec
-  characterization := [SetRuntime.ok]
-  effects := [SetRuntime.within]
-  authority := [SetRuntime.authority]
-  invariant := [SetRuntime.current]
 
 isi "soracloud::RecordSoracloudRuntimeReceipt" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RecordSoracloudRuntimeReceipt {",

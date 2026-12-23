@@ -21,8 +21,8 @@
 //! Like the baseline bundle, an addition declares a conservative superset of dependencies: every
 //! storage definition and interface of the baseline and of the additions before it. Additions are
 //! therefore activated in declaration order, except the explicitly independent additions (the
-//! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle and multisig
-//! registration additions)
+//! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle, multisig
+//! registration and Kaigi session additions)
 //! whose dependencies are exactly the baseline. Published dependency
 //! descriptors never change after a selection contains them.
 
@@ -115,7 +115,43 @@ pub const ADDITIONS: &[Addition] = &[
     PRIVATE_SETTLEMENT_PADDING,
     KAGEMUSHA_REDEMPTION,
     STOCK_REPLAY,
+    // Independent of every addition before it: its dependencies are exactly the baseline.
+    KAIGI_SESSIONS,
 ];
+
+/// Typed Kaigi calls: bounded headers, paged rosters, per-member media keys and payment for
+/// acknowledged service (`specs/kaigi_sessions.md`).
+///
+/// A call keeps the module that created it. The rebound handlers look a call up in the typed
+/// tables first and leave a call that is still in domain metadata to the baseline rules.
+pub const KAIGI_SESSIONS: Addition = Addition {
+    module: "iroha.kaigi.sessions.v1",
+    instructions: &[
+        iroha_data_model::isi::kaigi_session::SetKaigiMediaKeyV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::PruneKaigiV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::SetKaigiTariffV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::FundKaigiUsageV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1::WIRE_ID,
+    ],
+    rebinds: &[
+        "iroha.instruction.v1::kaigi::CreateKaigi",
+        "iroha.instruction.v1::kaigi::EndKaigi",
+        "iroha.instruction.v1::kaigi::JoinKaigi",
+        "iroha.instruction.v1::kaigi::LeaveKaigi",
+        "iroha.instruction.v1::kaigi::RecordKaigiUsage",
+        "iroha.instruction.v1::kaigi::RegisterKaigiRelay",
+        "iroha.instruction.v1::kaigi::ReportKaigiRelayHealth",
+        "iroha.instruction.v1::kaigi::SetKaigiRelayManifest",
+        "iroha.instruction.v1::kaigi::UnregisterKaigiRelay",
+    ],
+    storage: &[
+        StorageAddition::Table("world.kaigi_calls"),
+        StorageAddition::Table("world.kaigi_deposits"),
+        StorageAddition::Table("world.kaigi_roster_pages"),
+        StorageAddition::Table("world.kaigi_seats"),
+    ],
+};
 
 /// Commit a pool's capsule class in new governed instructions and storage. The two
 /// digest-only interfaces move to refusal handlers in the same selection.
@@ -152,22 +188,28 @@ pub const SCCP_RISK: Addition = Addition {
     ],
 };
 
-/// Atomic SoraFS placement, retention, metering and buyer-receipt successor.
+/// Atomic SoraFS placement, retention, metering, orderbook custody and buyer-receipt successor.
 /// All interfaces retain their canonical wire encoding and the same storage owners.
 pub const SORAFS_RELIABILITY: Addition = Addition {
     module: "iroha.sorafs.reliability.v1",
     instructions: &[],
     rebinds: &[
         "iroha.instruction.v1::sorafs::ApprovePinManifest",
+        "iroha.instruction.v1::sorafs::BindManifestAlias",
+        "iroha.instruction.v1::sorafs::CancelSorafsOrderbookOrder",
         "iroha.instruction.v1::sorafs::CompleteReplicationOrder",
         "iroha.instruction.v1::sorafs::ExpireReplicationOrder",
         "iroha.instruction.v1::sorafs::IssueReplicationOrder",
+        "iroha.instruction.v1::sorafs::MaintainSorafsOrderbook",
+        "iroha.instruction.v1::sorafs::MatchSorafsOrderbook",
         "iroha.instruction.v1::sorafs::RecordCapacityTelemetry",
         "iroha.instruction.v1::sorafs::RecordSorafsOrderbookSettlementReceipt",
         "iroha.instruction.v1::sorafs::RegisterCapacityDeclaration",
         "iroha.instruction.v1::sorafs::RegisterPinManifest",
         "iroha.instruction.v1::sorafs::RetirePinManifest",
         "iroha.instruction.v1::sorafs::ReviseReplicationOrderAssignments",
+        "iroha.instruction.v1::sorafs::SubmitSorafsOrderbookOrder",
+        "iroha.instruction.v1::sorafs::SubmitSorafsProofOutcome",
         "iroha.sorafs.v1.publication.assert",
     ],
     storage: &[],

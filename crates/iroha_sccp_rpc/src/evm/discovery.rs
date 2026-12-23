@@ -19,32 +19,64 @@ const RECEIPTS_PER_PAGE: usize = 8;
 pub(super) const LOGS_PER_PAGE: usize = 16;
 const WATCH_LOGS_PER_PAGE: usize = 256;
 
-// Only for eth_getLogs. Providers use the same codes for quotas, bad
-// parameters and query size. A code alone must never amplify a rate limit
-// into more queries. A spent poll budget always ends the walk.
+/// Whether an `eth_getLogs` failure says that a narrower query could succeed.
+///
+/// Providers limit the matches, the response size and the block range, and use
+/// the same codes for quotas and bad parameters. Only the text tells them
+/// apart: a code alone must never amplify a rate limit into more queries. A
+/// mistaken match costs at most the twelve queries that reach a single block,
+/// and a spent poll budget always ends the walk.
 pub(super) fn log_capacity_error(error: &RpcError) -> bool {
     match error {
         RpcError::Exhausted { failures } => failures
             .iter()
             .any(|attempt| log_capacity_error(&attempt.error)),
         RpcError::ResponseTooLarge { .. } | RpcError::ResponseTooComplex { .. } => true,
-        RpcError::JsonRpc {
-            code: -32005 | -32000 | -32602,
-            message,
+        RpcError::JsonRpc { message, .. }
+        | RpcError::Status {
+            status: 400 | 413,
+            message: Some(message),
             ..
-        } => {
-            let message = message.trim().to_ascii_lowercase();
-            message.starts_with("log response size exceeded")
-                || message.starts_with("query exceeds max results")
-                || message
-                    .strip_prefix("query returned more than ")
-                    .and_then(|tail| tail.split_once(' '))
-                    .is_some_and(|(count, rest)| {
-                        count.parse::<u64>().is_ok() && rest.starts_with("results")
-                    })
-        }
+        } => query_too_broad(message),
         _ => false,
     }
+}
+
+fn query_too_broad(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    let any = |words: &[&str]| words.iter().any(|word| message.contains(word));
+    if any(&[
+        "rate limit",
+        "too many requests",
+        "requests per",
+        "request limit",
+        "quota",
+        "credits",
+        "daily",
+    ]) {
+        return false;
+    }
+    any(&[
+        "log response size exceeded",
+        "query exceeds max results",
+        "query returned more than",
+        "query timeout",
+        "query timed out",
+    ]) || any(&["range", "blocks"])
+        && any(&[
+            "exceed",
+            "too large",
+            "too wide",
+            "too many",
+            "too big",
+            "limited to",
+            "limit is",
+            "range limit",
+            "maximum",
+            "max ",
+            "up to a",
+            "ranges over",
+        ])
 }
 
 /// The receipt-backed part of a single-block discovery page.
@@ -261,93 +293,84 @@ impl<'a> Walk<'a> {
             tx: position.tx,
             hash: *hash,
         };
-        client.transport.evm_stream(
-            crate::http::EvmStream::Receipt,
-            hash,
-            |input, id, endpoint, _| {
-                let mut logs: Vec<EvmLog> = Vec::new();
-                let mut index = position.first;
-                let mut more = None;
-                let mut digest = Sha256::new();
-                let receipt =
-                    receipt_stream::visit_logs(input, id, endpoint, EVENT_DATA_LIMIT, |event| {
-                        let log = event.metadata();
-                        let here = index;
-                        index = location.advance(log, here)?;
-                        event.bind(&mut digest);
-                        if log.address != self.address
-                            || !log.topics.first().is_some_and(|t| self.topics.contains(t))
-                        {
-                            return Ok(());
-                        }
-                        let log = event.into_log()?;
-                        if here < position.next || more.is_some() {
-                            return Ok(());
-                        }
-                        // A pair can extend the page by one row. They must be
-                        // actual neighbours in this same successful receipt.
-                        let paired = log.topics.first() == Some(&TOPIC_COMMITTEE_ROTATED)
-                            && logs.last().is_some_and(|prior| {
-                                prior.topics.first() == Some(&TOPIC_CHECKPOINTED)
-                                    && prior.log_index.and_then(|n| n.checked_add(1)) == Some(here)
-                            });
-                        if logs.len() < remaining || paired {
-                            logs.push(log);
-                        } else {
-                            more = Some(here);
-                        }
-                        Ok(())
-                    })?;
-                if !location.matches(&receipt)
-                    || receipt.cumulative_gas.checked_sub(position.gas_before)
-                        != Some(receipt.gas_used)
-                    || receipt.cumulative_gas > header.gas_used
-                {
-                    return Err(invalid_response(
-                        "receipt differs from selected block, transaction or gas progression",
-                    ));
-                }
-                // The last transaction can itself span many pages. Check the
-                // total before releasing even its first slice.
-                if position.tx + 1 == self.block.transactions.len() as u64
-                    && receipt.cumulative_gas != header.gas_used
-                {
-                    return Err(invalid_response(
-                        "complete receipt gas differs from destination block",
-                    ));
-                }
-                digest.update(receipt.cumulative_gas.to_be_bytes());
-                digest.update([receipt.status]);
-                let fingerprint: [u8; 32] = digest.finalize().into();
-                if let Some(cursor) = resume
-                    && position.next != position.first
-                    && (cursor != self.cursor(position, Some(fingerprint))
-                        || logs.first().and_then(|log| log.log_index) != Some(position.next))
-                {
-                    return Err(RpcError::DestinationChanged {
-                        block: header.number,
-                    });
-                }
-                if let Some(next) = more {
-                    return Ok(ReceiptBatch {
-                        logs,
-                        position: Position { next, ..position },
-                        partial: Some(fingerprint),
-                    });
-                }
-                let next = Position {
-                    tx: position.tx + 1,
-                    first: index,
-                    next: index,
-                    gas_before: receipt.cumulative_gas,
-                };
-                Ok(ReceiptBatch {
+        let batch = client.read_receipt(hash, |input, id, endpoint| {
+            let mut logs: Vec<EvmLog> = Vec::new();
+            let mut index = position.first;
+            let mut more = None;
+            let mut digest = Sha256::new();
+            let receipt =
+                receipt_stream::visit_logs(input, id, endpoint, EVENT_DATA_LIMIT, |event| {
+                    let log = event.metadata();
+                    let here = index;
+                    index = location.advance(log, here)?;
+                    event.bind(&mut digest);
+                    if log.address != self.address
+                        || !log.topics.first().is_some_and(|t| self.topics.contains(t))
+                    {
+                        return Ok(());
+                    }
+                    let log = event.into_log()?;
+                    if here < position.next || more.is_some() {
+                        return Ok(());
+                    }
+                    // A pair can extend the page by one row. They must be
+                    // actual neighbours in this same successful receipt.
+                    let paired = log.topics.first() == Some(&TOPIC_COMMITTEE_ROTATED)
+                        && logs.last().is_some_and(|prior| {
+                            prior.topics.first() == Some(&TOPIC_CHECKPOINTED)
+                                && prior.log_index.and_then(|n| n.checked_add(1)) == Some(here)
+                        });
+                    if logs.len() < remaining || paired {
+                        logs.push(log);
+                    } else {
+                        more = Some(here);
+                    }
+                    Ok(())
+                })?;
+            let Some(receipt) = receipt else {
+                return Ok(None);
+            };
+            // The header's gas_used is no reference for this: EIP-7778 and
+            // EIP-8037 count gas for the block that no receipt reports.
+            if !location.matches(&receipt)
+                || receipt.cumulative_gas.checked_sub(position.gas_before) != Some(receipt.gas_used)
+            {
+                return Err(invalid_response(
+                    "receipt differs from selected block, transaction or gas progression",
+                ));
+            }
+            digest.update(receipt.cumulative_gas.to_be_bytes());
+            digest.update([receipt.status]);
+            let fingerprint: [u8; 32] = digest.finalize().into();
+            if let Some(cursor) = resume
+                && position.next != position.first
+                && (cursor != self.cursor(position, Some(fingerprint))
+                    || logs.first().and_then(|log| log.log_index) != Some(position.next))
+            {
+                return Err(RpcError::DestinationChanged {
+                    block: header.number,
+                });
+            }
+            if let Some(next) = more {
+                return Ok(Some(ReceiptBatch {
                     logs,
-                    position: next,
-                    partial: None,
-                })
-            },
-        )
+                    position: Position { next, ..position },
+                    partial: Some(fingerprint),
+                }));
+            }
+            let next = Position {
+                tx: position.tx + 1,
+                first: index,
+                next: index,
+                gas_before: receipt.cumulative_gas,
+            };
+            Ok(Some(ReceiptBatch {
+                logs,
+                position: next,
+                partial: None,
+            }))
+        })?;
+        batch.ok_or_else(|| invalid_response("no endpoint has a receipt of the destination block"))
     }
 }
 
@@ -377,34 +400,34 @@ impl EvmClient {
             tx: first.transaction_index.ok_or_else(invalid)?,
             hash: *hash,
         };
-        self.transport.evm_stream(
-            crate::http::EvmStream::Receipt,
-            hash,
-            |input, id, endpoint, _| {
-                let mut expected = reported.clone();
-                let mut next = None;
-                let receipt =
-                    receipt_stream::visit_logs(input, id, endpoint, EVENT_DATA_LIMIT, |event| {
-                        let log = event.metadata();
-                        let index = next.or(log.log_index).ok_or_else(invalid)?;
-                        next = Some(location.advance(log, index)?);
-                        if log.address == address
-                            && log
-                                .topics
-                                .first()
-                                .is_some_and(|topic| topics.contains(topic))
-                            && expected.next() != Some(&event.into_log()?)
-                        {
-                            return Err(invalid());
-                        }
-                        Ok(())
-                    })?;
-                if receipt.status != 1 || !location.matches(&receipt) || expected.next().is_some() {
-                    return Err(invalid());
-                }
-                Ok(())
-            },
-        )
+        self.read_receipt(hash, |input, id, endpoint| {
+            let mut expected = reported.clone();
+            let mut next = None;
+            let receipt =
+                receipt_stream::visit_logs(input, id, endpoint, EVENT_DATA_LIMIT, |event| {
+                    let log = event.metadata();
+                    let index = next.or(log.log_index).ok_or_else(invalid)?;
+                    next = Some(location.advance(log, index)?);
+                    if log.address == address
+                        && log
+                            .topics
+                            .first()
+                            .is_some_and(|topic| topics.contains(topic))
+                        && expected.next() != Some(&event.into_log()?)
+                    {
+                        return Err(invalid());
+                    }
+                    Ok(())
+                })?;
+            let Some(receipt) = receipt else {
+                return Ok(None);
+            };
+            if receipt.status != 1 || !location.matches(&receipt) || expected.next().is_some() {
+                return Err(invalid());
+            }
+            Ok(Some(()))
+        })?
+        .ok_or_else(invalid)
     }
 
     /// Continue the receipt walk for the same destination and ordered topic set.
@@ -457,24 +480,31 @@ impl EvmClient {
                 "invalid destination topic count".into(),
             ));
         }
-        let block = self.transport.json_rpc_then(
-            "eth_getBlockByNumber",
-            vec![Value::from(format_quantity(number)), Value::from(false)],
-            |value| {
-                let block = parse_block(value)?
-                    .ok_or_else(|| invalid_response("destination block unavailable"))?;
-                let mut seen = BTreeSet::new();
-                if block.header.number != number
-                    || (resume.is_none() && block.transactions.is_empty())
-                    || block.transactions.iter().any(|hash| !seen.insert(*hash))
-                {
-                    return Err(invalid_response(
-                        "invalid destination block or transaction list",
-                    ));
-                }
-                Ok(block)
-            },
-        )?;
+        let read = || {
+            self.transport.json_rpc_then(
+                "eth_getBlockByNumber",
+                vec![Value::from(format_quantity(number)), Value::from(false)],
+                |value| {
+                    let Some(block) = parse_block(value)? else {
+                        return Ok(None);
+                    };
+                    let mut seen = BTreeSet::new();
+                    if block.header.number != number
+                        || (resume.is_none() && block.transactions.is_empty())
+                        || block.transactions.iter().any(|hash| !seen.insert(*hash))
+                    {
+                        return Err(invalid_response(
+                            "invalid destination block or transaction list",
+                        ));
+                    }
+                    Ok(Some(block))
+                },
+            )
+        };
+        let block = self
+            .transport
+            .ask_each(read)?
+            .ok_or_else(|| invalid_response("destination block unavailable"))?;
         let walk = Walk::new(&block, address, topics);
         let mut position = resume.map_or_else(Position::default, |cursor| cursor.position);
         let count = block.transactions.len() as u64;

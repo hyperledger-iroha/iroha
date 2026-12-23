@@ -232,7 +232,8 @@ impl MainMixedDeepPointsV1 {
                     .retained
                     .as_ref()
                     .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
-                if coefficients.len() != powers.powers[0].len()
+                if coefficients.is_empty()
+                    || coefficients.len() != powers.powers[0].len()
                     || coefficients
                         .iter()
                         .any(|value| F::canonical(value.0).is_none())
@@ -248,14 +249,25 @@ impl MainMixedDeepPointsV1 {
         input: MainMixedInputV1<'_>,
     ) -> Result<[E; 2], ZkX509StarkErrorV1> {
         self.validate_input_v1(input)?;
-        match input {
-            MainMixedInputV1::Native(native, mask) => self.native.evaluate_v1(native, mask),
+        self.evaluate_validated_v1(input)
+    }
+
+    // Accept only the same immutable input just checked by validate_input_v1,
+    // either individually above or for every column of the borrowed batch.
+    fn evaluate_validated_v1(
+        &self,
+        input: MainMixedInputV1<'_>,
+    ) -> Result<[E; 2], ZkX509StarkErrorV1> {
+        Ok(match input {
+            MainMixedInputV1::Native(native, mask) => {
+                self.native.evaluate_validated_v1(native, mask)
+            }
             MainMixedInputV1::Retained(coefficients) => self
                 .retained
                 .as_ref()
                 .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
-                .evaluate_v1(coefficients),
-        }
+                .evaluate_validated_v1(coefficients),
+        })
     }
 }
 
@@ -366,7 +378,7 @@ impl MainMixedDeepQuotientV1 {
             .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?;
         // No weighted owner changes until every original opening has passed.
         columns.par_iter().try_for_each(|(input, values, _)| {
-            if points.evaluate_v1(*input)? != *values {
+            if points.evaluate_validated_v1(*input)? != *values {
                 return Err(ZkX509StarkErrorV1::ConstraintOpening);
             }
             Ok(())

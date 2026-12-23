@@ -3560,6 +3560,12 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
     let manifest_cid_hex = gateway_config.expected_manifest_cid_hex.clone();
     let context = GatewayFetchContext::new(gateway_config.clone(), provider_inputs.clone())
         .map_err(|err| format!("failed to construct gateway context: {err}"))?;
+    for skipped in context.skipped_providers() {
+        eprintln!(
+            "warning: provider `{}` is not used: {}",
+            skipped.name, skipped.reason
+        );
+    }
     let context_providers = context.providers();
     if context_providers.is_empty() {
         return Err("gateway context did not expose any providers".to_string());
@@ -10739,6 +10745,13 @@ fn moderation_honey_audit(raw_args: Vec<String>) -> Result<(), String> {
     };
     let context = GatewayFetchContext::new(gateway_config, provider_inputs)
         .map_err(|err| format!("failed to construct gateway context: {err}"))?;
+    // The probe reports on every named provider, so none may be left out.
+    if let Some(skipped) = context.skipped_providers().first() {
+        return Err(format!(
+            "cannot probe provider `{}`: {}",
+            skipped.name, skipped.reason
+        ));
+    }
     let providers = context.providers();
     if providers.is_empty() {
         return Err("gateway context did not expose any providers".to_string());

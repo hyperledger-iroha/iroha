@@ -105,7 +105,7 @@ fn service_validate_rejects_duplicate_binding_names() {
         placement_targets: BTreeSet::new(),
         route: Some(SoraRouteTargetV1 {
             host: "wallet.sora".to_string(),
-            path_prefix: "/".to_string(),
+            path_prefix: "/api".to_string(),
             service_port: NonZeroU16::new(8080).expect("nonzero"),
             visibility: SoraRouteVisibilityV1::Public,
             tls_mode: SoraTlsModeV1::Required,
@@ -2521,7 +2521,6 @@ fn service_lease_norito_rejects_retired_implicit_audit_sequence_clock_layout() {
         SoraServiceLeaseStatusV1::Active,
         SoraServiceLeaseStatusV1::Expired,
         SoraServiceLeaseStatusV1::Exhausted,
-        SoraServiceLeaseStatusV1::Suspended,
     ] {
         let retired = RetiredImplicitClockLeaseStateV1 {
             schema_version: lease.schema_version,

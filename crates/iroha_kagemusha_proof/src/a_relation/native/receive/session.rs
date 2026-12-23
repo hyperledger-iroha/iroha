@@ -12,16 +12,10 @@ impl Prover {
         seal: &'a SourceAdmissionSealV2<Eq>,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceBoundViewV2<'a, Eq>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let artifact = self.a.get(stage).ok_or(Error::Artifact)?;
         seal.bind(artifact.binding(), artifact.key(), cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Artifact
-                }
-            })
+            .map_err(Error::from)
     }
     /// Bind a previously source-admitted seal to this exact installed W stage.
     /// This borrows existing metadata and retains no proving polynomials.
@@ -33,16 +27,10 @@ impl Prover {
         seal: &'a SourceAdmissionSealV2<Ep>,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceBoundViewV2<'a, Ep>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let artifact = self.w.get(stage).ok_or(Error::Artifact)?;
         seal.bind(artifact.binding(), artifact.key(), cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Artifact
-                }
-            })
+            .map_err(Error::from)
     }
 }
 
@@ -51,7 +39,6 @@ mod tests;
 
 #[path = "checkpoint.rs"]
 mod checkpoint;
-pub use checkpoint::{CheckpointKind, CheckpointLayout};
 #[path = "original.rs"]
 mod original;
 
@@ -157,7 +144,7 @@ impl Prover {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<Session<'_>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         Ok(Session {
             prover: self,
             prepared: self.plan.prepare_cancellable(input, budget, cancellation)?,
@@ -234,7 +221,7 @@ impl Session<'_> {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<(), Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         self.require_a(source)?;
         let key = &self.prover.a[source.stage];
         iroha_plonk::verifier::verify_full_cancellable(
@@ -245,45 +232,19 @@ impl Session<'_> {
             &source.proof,
             budget,
             cancellation,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        source
-            .circuit
-            .pallas
-            .decide_cancellable(&self.prepared.plan.pallas, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        )?;
+        source.circuit.pallas.decide_cancellable(
+            &self.prepared.plan.pallas,
+            budget,
+            cancellation,
+        )?;
         source
             .part
-            .decide_cancellable(&self.prepared.plan.vesta, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+            .decide_cancellable(&self.prepared.plan.vesta, budget, cancellation)?;
         source
             .opening
             .decide_cancellable(&self.prepared.plan.vesta, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })
+            .map_err(Error::from)
     }
 
     /// Execute the same native check with an explicit operation signal.
@@ -297,7 +258,7 @@ impl Session<'_> {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<ACheckpoint, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         if stage >= A_STAGE_COUNT
             || circuit.continuation.as_ref().map_or(0, |c| c.plan.stage()) != stage
         {
@@ -313,15 +274,8 @@ impl Session<'_> {
             &proof,
             budget,
             cancellation,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        let opening = opening_vesta_cancellable(
+        )?;
+        let opening = decided_opening(
             &self.prepared.plan.vesta,
             key.binding(),
             key.key(),
@@ -435,7 +389,7 @@ impl Session<'_> {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<ACheckpoint, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let pallas = AccumulatorT::from_bytes(pallas).map_err(|_| Error::Input)?;
         let circuit = Stage {
             source: self.prepared.source.clone(),
@@ -492,27 +446,12 @@ impl Session<'_> {
             &source.proof,
             tape,
             fold,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        vesta
-            .decide_cancellable(
-                &self.prepared.plan.vesta,
-                fold.kernel_budget,
-                config.cancellation,
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        )?;
+        vesta.decide_cancellable(
+            &self.prepared.plan.vesta,
+            fold.kernel_budget,
+            config.cancellation,
+        )?;
         let a = &self.prover.a[source.stage];
         let allowed = a
             .key()
@@ -576,21 +515,13 @@ impl Session<'_> {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<WCheckpoint, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         self.verify_a_cancellable(source, budget, cancellation)?;
         if source.stage + 1 >= A_STAGE_COUNT {
             return Err(Error::Input);
         }
         let vesta = AccumulatorT::from_bytes(vesta).map_err(|_| Error::Input)?;
-        vesta
-            .decide_cancellable(&self.prepared.plan.vesta, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        vesta.decide_cancellable(&self.prepared.plan.vesta, budget, cancellation)?;
         let public = omega_instances(source.public[0], &vesta)?;
         let key = &self.prover.w[source.stage];
         iroha_plonk::verifier::verify_full_cancellable(
@@ -601,15 +532,8 @@ impl Session<'_> {
             &proof,
             budget,
             cancellation,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        let opening = opening_pallas_cancellable(
+        )?;
+        let opening = decided_opening(
             &self.prepared.plan.pallas,
             key.binding(),
             key.key(),
@@ -688,38 +612,17 @@ impl Session<'_> {
                 .map(|i| self.prepared.source.q[*i].opening.clone()),
         );
         let purpose = if index + 1 == A_STAGE_COUNT {
-            crate::private_fold::terminal_inputs(&self.prepared.plan.pallas, &mut claims, fold)
-                .map_err(|error| {
-                    if error.is_cancelled() {
-                        Error::Cancelled
-                    } else {
-                        Error::Proof
-                    }
-                })?
+            crate::private_fold::terminal_inputs(&self.prepared.plan.pallas, &mut claims, fold)?
         } else {
             iroha_plonk_recursion::FoldPurpose::AContinuation
         };
-        let (proof, pallas) = create_fold(&self.prepared.plan.pallas, &claims, tape, purpose, fold)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
-        pallas
-            .decide_cancellable(
-                &self.prepared.plan.pallas,
-                fold.kernel_budget,
-                fold.cancellation.as_ref(),
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        let (proof, pallas) =
+            create_fold(&self.prepared.plan.pallas, &claims, tape, purpose, fold)?;
+        pallas.decide_cancellable(
+            &self.prepared.plan.pallas,
+            fold.kernel_budget,
+            fold.cancellation.as_ref(),
+        )?;
         self.continuation(
             &wrapper,
             pallas,
@@ -801,7 +704,7 @@ impl Session<'_> {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<ACheckpoint, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let wrapper = self.restore_wrapper_cancellable(
             &wrapper.source,
             wrapper.proof.clone(),
@@ -839,7 +742,7 @@ impl Session<'_> {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<Terminal, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         self.verify_a_cancellable(source, budget, cancellation)?;
         if source.stage + 1 != A_STAGE_COUNT {
             return Err(Error::Input);

@@ -1154,13 +1154,8 @@ where
             .try_reserve(page.rows.len())
             .map_err(|_| ProviderIngestRuntimeErrorV1::InvalidFinalizedPage)?;
         for row in &page.rows {
-            let validated = validate_assignment_with_source_bound(
-                row,
-                finalized_cursor,
-                self.provider_id,
-                &self.network_id,
-                MAX_REPLICATION_ORDER_ASSIGNMENTS,
-            )?;
+            let validated =
+                validate_assignment(row, finalized_cursor, self.provider_id, &self.network_id)?;
             if let Some(completed_claim) = row.completed_musubi_archive.as_ref() {
                 if !completed_claim
                     .matches_completed_musubi_store_instance(&self.completed_musubi_store_instance)
@@ -1588,7 +1583,9 @@ impl crate::NodeHandle {
                     candidate.completed_claim(),
                 )
                 .map_err(|error| match error {
-                    ProviderIngestLocalStorageErrorV1::Retryable => {
+                    ProviderIngestLocalStorageErrorV1::Retryable
+                    | ProviderIngestLocalStorageErrorV1::SourceInterrupted
+                    | ProviderIngestLocalStorageErrorV1::Full => {
                         ProviderIngestCompletedMusubiReconcileErrorV1::VerificationUnavailable
                     }
                     ProviderIngestLocalStorageErrorV1::Permanent

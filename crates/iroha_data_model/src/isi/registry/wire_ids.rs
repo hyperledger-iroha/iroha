@@ -169,6 +169,13 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::game_partition::CancelReservedGameUnitImportV1 => "iroha.game_partition.cancel_import_reservation.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.account.signing_key.v1` addition.
     built_in_wire_id!(crate::isi::account_signing_key::SetAccountSigningKeyV1 => "iroha.account.signing_key.set.v1", register, tolerant),
+    // Added after the frozen baseline by the `iroha.kaigi.sessions.v1` addition.
+    built_in_wire_id!(crate::isi::kaigi_session::SetKaigiMediaKeyV1 => "iroha.kaigi.media_key.set.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::SetKaigiTariffV1 => "iroha.kaigi.tariff.set.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::FundKaigiUsageV1 => "iroha.kaigi.usage.fund.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::ClaimKaigiUsageV1 => "iroha.kaigi.usage.claim.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::RefundKaigiUsageV1 => "iroha.kaigi.usage.refund.v1", register, tolerant),
+    built_in_wire_id!(crate::isi::kaigi_session::PruneKaigiV1 => "iroha.kaigi.prune.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.private_swap.v1` addition.
     built_in_wire_id!(crate::isi::private_swap::RegisterPrivateSwapPoolV1 => "iroha.private_swap.register_pool.v1", register, tolerant),
     built_in_wire_id!(crate::isi::private_swap::UpdatePrivateSwapPoolV1 => "iroha.private_swap.update_pool.v1", register, tolerant),
@@ -331,7 +338,6 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(soracloud::RegisterSoracloudUploadedModelBundle => "soracloud::RegisterSoracloudUploadedModelBundle"),
     built_in_wire_id!(soracloud::FinalizeSoracloudUploadedModelBundle => "soracloud::FinalizeSoracloudUploadedModelBundle"),
     built_in_wire_id!(soracloud::AdvanceSoracloudRollout => "soracloud::AdvanceSoracloudRollout"),
-    built_in_wire_id!(soracloud::SetSoracloudRuntimeState => "soracloud::SetSoracloudRuntimeState"),
     built_in_wire_id!(soracloud::SetSoracloudInrouReplicaRuntimeState => "soracloud::SetSoracloudInrouReplicaRuntimeState"),
     built_in_wire_id!(soracloud::ClearSoracloudInrouReplicaRuntimeState => "soracloud::ClearSoracloudInrouReplicaRuntimeState"),
     built_in_wire_id!(soracloud::ReportSoracloudServiceLeaseUsage => "soracloud::ReportSoracloudServiceLeaseUsage"),

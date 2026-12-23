@@ -27,12 +27,14 @@ struct Payment {
     receipt: u64,
 }
 
-/// Evidence for one verified fee window. Receipt numbers are global, whereas the
+/// Evidence for one verified chain of fee windows. Receipt numbers are global, whereas the
 /// signed plan's next-claim counter belongs to the original beneficiary.
 #[derive(Default)]
 pub struct SignedClaims {
     require_xor_burn: bool,
-    payments: BTreeMap<PublicLaneRewardClaimPlanV1, Payment>,
+    /// Paid plans by their signed expiry height. A replay counts only while its plan is
+    /// still valid, so an expired plan is released.
+    payments: BTreeMap<u64, BTreeMap<PublicLaneRewardClaimPlanV1, Payment>>,
     paid: BTreeSet<u64>,
     replayed: BTreeSet<u64>,
 }
@@ -49,9 +51,10 @@ impl SignedClaims {
     }
 
     /// Inspect one block after the opening checkpoint, in certificate order.
-    /// The caller must first verify the entire fee window and supply exactly
-    /// the authenticated records for this block. Only direct, single-instruction
-    /// claims qualify. Other ways of executing claims remain in the accounting.
+    /// The caller must first authenticate this block in the chain and supply exactly
+    /// its authenticated records. The result is a conclusion only once the complete
+    /// chain is verified. Only direct, single-instruction claims qualify. Other ways
+    /// of executing claims remain in the accounting.
     ///
     /// # Errors
     /// Returns an error for a missing or inconsistent outcome, a bad fee receipt
@@ -62,6 +65,7 @@ impl SignedClaims {
         records: &[FeeEvidenceRecordV1],
         network: &NetworkId,
     ) -> Result<(), String> {
+        self.release_expired(verified.height());
         let Some(custody) = records.iter().find_map(|record| match &record.payload {
             FeeEvidencePayloadV1::RewardCustody(c) => Some(c),
             _ => None,
@@ -161,7 +165,12 @@ impl SignedClaims {
                         receipt: receipt.sequence,
                     };
                     if !self.paid.insert(receipt.sequence)
-                        || self.payments.insert(plan.clone(), paid).is_some()
+                        || self
+                            .payments
+                            .entry(plan.valid_until_height)
+                            .or_default()
+                            .insert(plan.clone(), paid)
+                            .is_some()
                     {
                         return Err("duplicate successful staking claim or receipt".into());
                     }
@@ -171,7 +180,10 @@ impl SignedClaims {
                 ))) if matches!(reason.as_ref(), NO_CLAIM_CREDIT | STALE_CLAIM_PLAN) => {
                     // Lookup uses the entire plan, including expiry, recipient,
                     // beneficiary revision and per-beneficiary sequence.
-                    if let Some(paid) = self.payments.get(plan)
+                    if let Some(paid) = self
+                        .payments
+                        .get(&plan.valid_until_height)
+                        .and_then(|plans| plans.get(plan))
                         && paid.height < height
                         && paid.lane == claim.lane_id
                         && paid.transaction != transaction
@@ -185,6 +197,15 @@ impl SignedClaims {
         Ok(())
     }
 
+    /// Release plans that no later block can validly submit again.
+    fn release_expired(&mut self, height: u64) {
+        while let Some(plans) = self.payments.first_entry()
+            && *plans.key() < height
+        {
+            plans.remove();
+        }
+    }
+
     /// Whether this receipt has a matching successful direct signed payment.
     #[must_use]
     pub fn paid(&self, sequence: u64) -> bool {
@@ -196,5 +217,25 @@ impl SignedClaims {
     #[must_use]
     pub fn replayed(&self, sequence: u64) -> bool {
         self.replayed.contains(&sequence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paid_plans_are_retained_through_their_signed_expiry() {
+        let mut claims = SignedClaims::default();
+        for height in [19, 20, 21] {
+            claims.payments.entry(height).or_default();
+        }
+        claims.release_expired(20);
+        assert_eq!(
+            claims.payments.keys().copied().collect::<Vec<_>>(),
+            [20, 21]
+        );
+        claims.release_expired(22);
+        assert!(claims.payments.is_empty());
     }
 }

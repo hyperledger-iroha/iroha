@@ -71,7 +71,7 @@ async function stopServer(server) {
 async function waitForHealth(port) {
   for (let attempt = 0; attempt < 160; attempt += 1) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/pii/api/healthz`);
+      const response = await fetch(`http://127.0.0.1:${port}/api/pii/healthz`);
       if (response.status === 200) {
         return;
       }
@@ -139,14 +139,14 @@ async function main() {
   server = startServer(port, env);
   await waitForHealth(port);
 
-  const challenge = await jsonRequest(port, "POST", "/pii/api/auth/challenge", {
+  const challenge = await jsonRequest(port, "POST", "/api/pii/auth/challenge", {
     public_key: publicKeyHex
   });
   assert(challenge.status === 200, `challenge failed: ${JSON.stringify(challenge)}`);
   const signature = crypto
     .sign(null, Buffer.from(challenge.body.message, "utf8"), privateKey)
     .toString("hex");
-  const login = await jsonRequest(port, "POST", "/pii/api/auth/login", {
+  const login = await jsonRequest(port, "POST", "/api/pii/auth/login", {
     public_key: publicKeyHex,
     challenge_id: challenge.body.challenge_id,
     signature
@@ -155,7 +155,7 @@ async function main() {
   assert(login.setCookie && login.setCookie.includes("session="), "login must set cookie");
   const sessionCookie = login.setCookie.split(";")[0];
 
-  const replay = await jsonRequest(port, "POST", "/pii/api/auth/login", {
+  const replay = await jsonRequest(port, "POST", "/api/pii/auth/login", {
     public_key: publicKeyHex,
     challenge_id: challenge.body.challenge_id,
     signature
@@ -169,7 +169,7 @@ async function main() {
   const forbiddenGrant = await jsonRequest(
     port,
     "POST",
-    "/pii/api/consent/grant",
+    "/api/pii/consent/grant",
     { subject_id: "subject-1", scope: "records.read" },
     { cookie: sessionCookie }
   );
@@ -186,7 +186,7 @@ async function main() {
   const forbiddenRevoke = await jsonRequest(
     port,
     "POST",
-    "/pii/api/consent/revoke",
+    "/api/pii/consent/revoke",
     { subject_id: "subject-1", scope: "records.read" },
     { cookie: sessionCookie }
   );
@@ -202,7 +202,7 @@ async function main() {
   const forbiddenSweep = await jsonRequest(
     port,
     "POST",
-    "/pii/api/records/retention/sweep",
+    "/api/pii/records/retention/sweep",
     { jurisdiction: "us", policy_version: "v1" },
     { cookie: sessionCookie }
   );
@@ -218,7 +218,7 @@ async function main() {
   const forbiddenDelete = await jsonRequest(
     port,
     "POST",
-    "/pii/api/records/delete",
+    "/api/pii/records/delete",
     { subject_id: "subject-1", reason: "request" },
     { cookie: sessionCookie }
   );
@@ -234,7 +234,7 @@ async function main() {
   const readableState = await jsonRequest(
     port,
     "GET",
-    "/pii/api/consent/state",
+    "/api/pii/consent/state",
     undefined,
     { cookie: sessionCookie }
   );
@@ -243,7 +243,7 @@ async function main() {
   const readableRuns = await jsonRequest(
     port,
     "GET",
-    "/pii/api/retention/runs",
+    "/api/pii/retention/runs",
     undefined,
     { cookie: sessionCookie }
   );
@@ -252,7 +252,7 @@ async function main() {
     `pii.records.read retention view should succeed: ${JSON.stringify(readableRuns)}`
   );
 
-  const unauthenticatedDelete = await jsonRequest(port, "POST", "/pii/api/records/delete", {
+  const unauthenticatedDelete = await jsonRequest(port, "POST", "/api/pii/records/delete", {
     subject_id: "subject-1",
     reason: "request"
   });

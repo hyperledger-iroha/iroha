@@ -6505,7 +6505,7 @@ final class ToriiClientTests: XCTestCase {
             "dns_servers": [],
             "tunnel_addresses": ["10.208.0.2/32"],
             "mtu_bytes": 1280,
-            "helper_ticket_hex": "5356504e48543100" + String(repeating: "00", count: 780),
+            "helper_ticket_hex": "5356504e48543100" + String(repeating: "00", count: 781),
             "bytes_in": 0,
             "bytes_out": 0,
             "status": "active"
@@ -7316,7 +7316,7 @@ final class ToriiClientTests: XCTestCase {
         let sessionId = String(repeating: "44", count: 16)
         let paymentHash = String(repeating: "22", count: 32)
         let meteringKey = String(repeating: "33", count: 32)
-        let helperTicketHex = "5356504e48543100" + String(repeating: "00", count: 780)
+        let helperTicketHex = "5356504e48543100" + String(repeating: "00", count: 781)
         let auth = ToriiCanonicalRequestAuth(accountId: "alice@universal",
                                              privateKey: Data(repeating: 7, count: 32))
         var callCount = 0
@@ -7386,14 +7386,14 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(fetched?.paymentTransactionHash, paymentHash)
         XCTAssertEqual(fetched?.relayMldsa65PublicKeyHex, vpnRelayMldsa65PublicKeyHex)
         XCTAssertEqual(created.helperTicketHex, helperTicketHex)
-        XCTAssertEqual(created.helperTicketHex.utf8.count, 1_576)
+        XCTAssertEqual(created.helperTicketHex.utf8.count, 1_578)
     }
 
     func testVpnSessionRejectsNonCanonicalHelperTicketHex() throws {
         let sessionId = String(repeating: "11", count: 16)
         let quoteId = String(repeating: "33", count: 32)
         let paymentHash = String(repeating: "22", count: 32)
-        let validHelperTicketHex = "5356504e48543100" + String(repeating: "00", count: 780)
+        let validHelperTicketHex = "5356504e48543100" + String(repeating: "00", count: 781)
 
         func sessionData(helperTicketHex: String) throws -> Data {
             let payload: [String: Any] = [

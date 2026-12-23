@@ -4,7 +4,7 @@ use crate::{
     checked_ed25519_verifying_key_from_bytes,
     constant_rate::{CONSTANT_RATE_CELL_BYTES, ConstantRateProfileName},
     incentive_log::IncentiveLogConfig,
-    token_tool::read_revocation_file,
+    token_tool::RevocationFile,
 };
 use ed25519_dalek::VerifyingKey;
 use hex::FromHexError;
@@ -21,10 +21,7 @@ use iroha_crypto::{
         },
     },
 };
-use iroha_data_model::soranet::{
-    privacy_metrics::SoranetPrivacyModeV1,
-    vpn::{VPN_CELL_LEN, VpnExitClassV1, VpnRouteV1},
-};
+use iroha_data_model::soranet::{privacy_metrics::SoranetPrivacyModeV1, vpn::VPN_CELL_LEN};
 use iroha_fs::FileMetadata;
 use norito::{
     DecodeLimits,
@@ -35,7 +32,6 @@ use soranet_pq::MlDsaSuite;
 #[cfg(any(unix, test))]
 use std::fs;
 use std::{
-    collections::BTreeSet,
     fmt,
     fs::{File, OpenOptions},
     io::{self, Read as _},
@@ -48,6 +44,12 @@ use std::{
 };
 use thiserror::Error;
 use tokio_tungstenite::tungstenite::http::Uri;
+mod kaigi;
+mod private_read;
+mod shutdown;
+pub use kaigi::{KAIGI_CIRCUIT_SESSIONS_MAX_V1, KaigiHubConfig, KaigiStreamRoutingConfig};
+pub use private_read::PrivateReadConfig;
+pub use shutdown::ShutdownConfig;
 #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
 const ED25519_IDENTITY_SEED_LEN_V1: usize = 32;
 // First-release admission limits for operator-controlled relay artifacts. The
@@ -862,23 +864,24 @@ const VPN_SHARED_SECRET_FILE_MAX_BYTES_V1: usize = 65;
 const DEFAULT_PRIVACY_MIN_HANDSHAKES: u64 = 12;
 const DEFAULT_PRIVACY_FLUSH_DELAY_BUCKETS: u64 = 1;
 const DEFAULT_PRIVACY_FORCE_FLUSH_BUCKETS: u64 = 6;
-const DEFAULT_PRIVACY_MAX_COMPLETED_BUCKETS: usize = 60;
-const DEFAULT_PRIVACY_EXPECTED_SHARES: u16 = 2;
 const DEFAULT_PRIVACY_EVENT_BUFFER_CAPACITY: usize = 4_096;
 /// Maximum first-release age, in buckets, of open privacy aggregates.
 pub const PRIVACY_MAX_OPEN_BUCKETS_V1: u64 = 256;
-/// Maximum first-release number of completed privacy buckets retained in memory.
-pub const PRIVACY_MAX_COMPLETED_BUCKETS_V1: usize = 256;
 /// Maximum first-release capacity of either in-memory privacy event queue.
 pub const PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1: usize = 16_384;
-/// Maximum first-release collector contributions retained for one privacy bucket.
-pub const PRIVACY_MAX_EXPECTED_SHARES_V1: u16 = 16;
 /// Maximum first-release entries retained by either admission quota tracker.
 pub const QUOTA_TRACKER_MAX_ENTRIES_V1: usize = 65_536;
 /// Maximum first-release number of simultaneously active relay circuits.
 pub const CONGESTION_MAX_ACTIVE_CIRCUITS_V1: usize = 65_536;
 const DEFAULT_VPN_CELL_SIZE_BYTES: u16 = 1_024;
-const DEFAULT_VPN_PACING_MILLIS: u64 = 25;
+/// 100 Mbit/s of cells for one circuit.
+const DEFAULT_VPN_EGRESS_RATE_BYTES_PER_SEC: u64 = 12_500_000;
+const VPN_MIN_EGRESS_RATE_BYTES_PER_SEC_V1: u64 = 125_000;
+const VPN_MAX_EGRESS_RATE_BYTES_PER_SEC_V1: u64 = 1_250_000_000;
+const DEFAULT_VPN_EGRESS_BURST_BYTES: u64 = 64 * 1_024;
+/// Cells of one packet of the maximum size.
+const VPN_MIN_EGRESS_BURST_BYTES_V1: u64 = 2 * VPN_CELL_LEN as u64;
+const VPN_MAX_EGRESS_BURST_BYTES_V1: u64 = 4 * 1_048_576;
 const DEFAULT_VPN_PADDING_BUDGET_MS: u16 = 15;
 const DEFAULT_VPN_COVER_TO_DATA_PER_MILLE: u16 = 250;
 const DEFAULT_VPN_HEARTBEAT_MILLIS: u16 = 500;
@@ -886,20 +889,18 @@ const DEFAULT_VPN_COVER_BURST_CELLS: u16 = 3;
 const DEFAULT_VPN_COVER_JITTER_MILLIS: u16 = 10;
 /// Maximum cover-cell burst accepted by the first-release relay scheduler.
 pub const VPN_MAX_COVER_BURST_CELLS_V1: u16 = 64;
-const DEFAULT_VPN_EXIT_CLASS: &str = "standard";
 const DEFAULT_VPN_LEASE_SECS: u32 = 10 * 60;
-const DEFAULT_VPN_DNS_PUSH_INTERVAL_SECS: u32 = 90;
 const DEFAULT_VPN_USAGE_VOUCHER_CREDIT_WINDOW_BYTES: u64 = 1_048_576;
-const DEFAULT_VPN_USAGE_VOUCHER_MAX_AGE_MS: u64 = 5_000;
+const DEFAULT_VPN_USAGE_VOUCHER_MAX_AGE_MS: u64 = 15_000;
 const DEFAULT_VPN_USAGE_VOUCHER_SETUP_TIMEOUT_MS: u64 = 30_000;
 const VPN_USAGE_VOUCHER_MIN_CREDIT_WINDOW_BYTES_V1: u64 = 256 * 1_024;
 const VPN_USAGE_VOUCHER_MAX_CREDIT_WINDOW_BYTES_V1: u64 = 16 * 1_048_576;
 const VPN_USAGE_VOUCHER_MIN_AGE_MS_V1: u64 = 2_000;
 const VPN_USAGE_VOUCHER_MAX_AGE_MS_V1: u64 = 30_000;
+const DEFAULT_VPN_CLOCK_SKEW_ALLOWANCE_MS: u64 = 5_000;
+const VPN_MAX_CLOCK_SKEW_ALLOWANCE_MS_V1: u64 = 30_000;
 const VPN_USAGE_VOUCHER_MAX_SETUP_TIMEOUT_MS_V1: u64 = 120_000;
 const DEFAULT_VPN_HELPER_TICKET_REPLAY_STORE_CAPACITY: usize = 8_192;
-const DEFAULT_VPN_METER_HASH_HEX: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
 /// Maximum byte length of one canonical first-release GAR category.
 pub(crate) const GAR_CATEGORY_MAX_BYTES_V1: usize = 64;
 const WSS_ENDPOINT_MAX_BYTES_V1: usize = 2_048;
@@ -1071,6 +1072,7 @@ impl json::JsonDeserialize for RelayMode {
 }
 /// TLS configuration for the QUIC endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, Default)]
+#[norito(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Path to the PEM-encoded certificate chain served by the relay.
     ///
@@ -1105,17 +1107,12 @@ fn default_privacy_flush_delay_buckets() -> u64 {
 fn default_privacy_force_flush_buckets() -> u64 {
     DEFAULT_PRIVACY_FORCE_FLUSH_BUCKETS
 }
-fn default_privacy_max_completed_buckets() -> usize {
-    DEFAULT_PRIVACY_MAX_COMPLETED_BUCKETS
-}
-fn default_privacy_expected_shares() -> u16 {
-    DEFAULT_PRIVACY_EXPECTED_SHARES
-}
 fn default_privacy_event_buffer_capacity() -> usize {
     DEFAULT_PRIVACY_EVENT_BUFFER_CAPACITY
 }
 /// Configuration for the privacy-preserving telemetry buckets.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct PrivacyTelemetryConfig {
     /// Duration of each privacy bucket in seconds.
     #[norito(default = "default_privacy_bucket_secs")]
@@ -1129,12 +1126,6 @@ pub struct PrivacyTelemetryConfig {
     /// Maximum buckets to wait before forcing a flush even when incomplete.
     #[norito(default = "default_privacy_force_flush_buckets")]
     pub force_flush_buckets: u64,
-    /// Maximum completed buckets retained in memory at once.
-    #[norito(default = "default_privacy_max_completed_buckets")]
-    pub max_completed_buckets: usize,
-    /// Expected number of shares contributed by relays for aggregation.
-    #[norito(default = "default_privacy_expected_shares")]
-    pub expected_shares: u16,
     /// Capacity for the in-memory privacy event buffer.
     #[norito(default = "default_privacy_event_buffer_capacity")]
     pub event_buffer_capacity: usize,
@@ -1146,8 +1137,6 @@ impl Default for PrivacyTelemetryConfig {
             min_handshakes: DEFAULT_PRIVACY_MIN_HANDSHAKES,
             flush_delay_buckets: DEFAULT_PRIVACY_FLUSH_DELAY_BUCKETS,
             force_flush_buckets: DEFAULT_PRIVACY_FORCE_FLUSH_BUCKETS,
-            max_completed_buckets: DEFAULT_PRIVACY_MAX_COMPLETED_BUCKETS,
-            expected_shares: DEFAULT_PRIVACY_EXPECTED_SHARES,
             event_buffer_capacity: DEFAULT_PRIVACY_EVENT_BUFFER_CAPACITY,
         }
     }
@@ -1163,28 +1152,6 @@ impl PrivacyTelemetryConfig {
             return Err(ConfigError::Privacy(
                 "privacy.min_handshakes must be greater than zero".to_string(),
             ));
-        }
-        if self.max_completed_buckets == 0 {
-            return Err(ConfigError::Privacy(
-                "privacy.max_completed_buckets must be greater than zero".to_string(),
-            ));
-        }
-        if self.max_completed_buckets > PRIVACY_MAX_COMPLETED_BUCKETS_V1 {
-            return Err(ConfigError::Privacy(format!(
-                "privacy.max_completed_buckets ({}) exceeds the first-release limit of {PRIVACY_MAX_COMPLETED_BUCKETS_V1}",
-                self.max_completed_buckets
-            )));
-        }
-        if self.expected_shares == 0 {
-            return Err(ConfigError::Privacy(
-                "privacy.expected_shares must be greater than zero".to_string(),
-            ));
-        }
-        if self.expected_shares > PRIVACY_MAX_EXPECTED_SHARES_V1 {
-            return Err(ConfigError::Privacy(format!(
-                "privacy.expected_shares ({}) exceeds the first-release limit of {PRIVACY_MAX_EXPECTED_SHARES_V1}",
-                self.expected_shares
-            )));
         }
         if self.event_buffer_capacity == 0 {
             self.event_buffer_capacity = DEFAULT_PRIVACY_EVENT_BUFFER_CAPACITY;
@@ -1217,32 +1184,14 @@ impl PrivacyTelemetryConfig {
     }
 }
 /// Parsed admission token parameters produced from configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TokenPolicySource {
     /// Verifier used to authenticate admission tokens.
     pub verifier: AdmissionTokenVerifier,
-    /// Revoked token identifiers (32-byte digests).
+    /// Token identifiers revoked in the configuration itself.
     pub revocations: Vec<[u8; 32]>,
-}
-const DEFAULT_NORITO_CONNECT_TIMEOUT_MILLIS: u64 = 5_000;
-const DEFAULT_NORITO_PADDING_TARGET_MILLIS: u64 = 35;
-const DEFAULT_NORITO_ROUTE_REFRESH_SECS: u64 = 5;
-fn default_norito_connect_timeout_millis() -> u64 {
-    DEFAULT_NORITO_CONNECT_TIMEOUT_MILLIS
-}
-fn default_norito_padding_target_millis() -> u64 {
-    DEFAULT_NORITO_PADDING_TARGET_MILLIS
-}
-fn default_norito_route_refresh_secs() -> u64 {
-    DEFAULT_NORITO_ROUTE_REFRESH_SECS
-}
-const DEFAULT_KAIGI_CONNECT_TIMEOUT_MILLIS: u64 = 5_000;
-const DEFAULT_KAIGI_ROUTE_REFRESH_SECS: u64 = 5;
-fn default_kaigi_connect_timeout_millis() -> u64 {
-    DEFAULT_KAIGI_CONNECT_TIMEOUT_MILLIS
-}
-fn default_kaigi_route_refresh_secs() -> u64 {
-    DEFAULT_KAIGI_ROUTE_REFRESH_SECS
+    /// List that the operator changes while the relay runs.
+    pub revocation_file: Option<RevocationFile>,
 }
 fn default_vpn_cell_size_bytes() -> u16 {
     DEFAULT_VPN_CELL_SIZE_BYTES
@@ -1250,20 +1199,20 @@ fn default_vpn_cell_size_bytes() -> u16 {
 fn default_vpn_flow_label_bits() -> u8 {
     iroha_data_model::soranet::vpn::VpnFlowLabelV1::MAX_BITS
 }
-fn default_vpn_pacing_millis() -> u64 {
-    DEFAULT_VPN_PACING_MILLIS
+fn default_vpn_egress_rate_bytes_per_sec() -> u64 {
+    DEFAULT_VPN_EGRESS_RATE_BYTES_PER_SEC
+}
+fn default_vpn_egress_burst_bytes() -> u64 {
+    DEFAULT_VPN_EGRESS_BURST_BYTES
+}
+fn default_vpn_clock_skew_allowance_ms() -> u64 {
+    DEFAULT_VPN_CLOCK_SKEW_ALLOWANCE_MS
 }
 fn default_vpn_padding_budget_ms() -> u16 {
     DEFAULT_VPN_PADDING_BUDGET_MS
 }
-fn default_vpn_exit_class() -> String {
-    DEFAULT_VPN_EXIT_CLASS.to_string()
-}
 fn default_vpn_lease_secs() -> u32 {
     DEFAULT_VPN_LEASE_SECS
-}
-fn default_vpn_dns_push_interval_secs() -> u32 {
-    DEFAULT_VPN_DNS_PUSH_INTERVAL_SECS
 }
 fn default_vpn_usage_voucher_credit_window_bytes() -> u64 {
     DEFAULT_VPN_USAGE_VOUCHER_CREDIT_WINDOW_BYTES
@@ -1298,114 +1247,29 @@ fn default_vpn_session_meter_label() -> String {
 fn default_vpn_byte_meter_label() -> String {
     "vpn.egress.bytes".to_string()
 }
-fn default_vpn_meter_hash_hex() -> String {
-    DEFAULT_VPN_METER_HASH_HEX.to_string()
-}
 /// Exit routing configuration for the relay's streaming services.
+///
+/// The relay serves no Norito stream: such a route carries no proof of the viewer's authority.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, Default)]
+#[norito(deny_unknown_fields)]
 pub struct ExitRoutingConfig {
-    /// Norito streaming configuration exposed to Torii.
-    #[norito(default)]
-    pub norito_stream: Option<NoritoStreamRoutingConfig>,
-    /// Kaigi streaming configuration exposed to Torii.
+    /// Kaigi hubs this relay serves.
     #[norito(default)]
     pub kaigi_stream: Option<KaigiStreamRoutingConfig>,
 }
 impl ExitRoutingConfig {
-    pub fn validate(&mut self) -> Result<(), ConfigError> {
-        if let Some(route) = self.norito_stream.as_mut() {
-            route.apply_defaults();
-            validate_wss_endpoint_v1("norito_stream.torii_ws_url", &route.torii_ws_url)?;
-            if let Some(category) = route.gar_category_read_only.as_deref() {
-                validate_gar_category_v1("norito_stream.gar_category_read_only", category)?;
-            }
-            if let Some(category) = route.gar_category_authenticated.as_deref() {
-                validate_gar_category_v1("norito_stream.gar_category_authenticated", category)?;
-            }
-        }
-        if let Some(route) = self.kaigi_stream.as_mut() {
-            route.apply_defaults();
-            validate_wss_endpoint_v1("kaigi_stream.hub_ws_url", &route.hub_ws_url)?;
-            if let Some(category) = route.gar_category_public.as_deref() {
-                validate_gar_category_v1("kaigi_stream.gar_category_public", category)?;
-            }
-            if let Some(category) = route.gar_category_authenticated.as_deref() {
-                validate_gar_category_v1("kaigi_stream.gar_category_authenticated", category)?;
-            }
+    /// # Errors
+    /// Names the first invalid setting of a service.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(route) = self.kaigi_stream.as_ref() {
+            route.validate()?;
         }
         Ok(())
     }
 }
-/// Connection settings for the Norito streaming endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
-pub struct NoritoStreamRoutingConfig {
-    /// Exact TLS WebSocket endpoint (`wss://`) exposed by Torii.
-    pub torii_ws_url: String,
-    /// Connection timeout when opening a Norito route.
-    #[norito(default = "default_norito_connect_timeout_millis")]
-    pub connect_timeout_millis: u64,
-    /// Target padding delay used when smoothing Norito traffic.
-    #[norito(default = "default_norito_padding_target_millis")]
-    pub padding_target_millis: u64,
-    /// GAR category recorded for read-only access failures.
-    #[norito(default)]
-    pub gar_category_read_only: Option<String>,
-    /// GAR category recorded for authenticated access failures.
-    #[norito(default)]
-    pub gar_category_authenticated: Option<String>,
-    /// Optional on-disk spool directory for deframed Norito payloads.
-    #[norito(default)]
-    pub spool_dir: Option<PathBuf>,
-    /// How often the relay refreshes Norito routes from Torii.
-    #[norito(default = "default_norito_route_refresh_secs")]
-    pub route_refresh_secs: u64,
-}
-impl NoritoStreamRoutingConfig {
-    fn apply_defaults(&mut self) {
-        if self.connect_timeout_millis == 0 {
-            self.connect_timeout_millis = default_norito_connect_timeout_millis();
-        }
-        if self.padding_target_millis == 0 {
-            self.padding_target_millis = default_norito_padding_target_millis();
-        }
-        if self.route_refresh_secs == 0 {
-            self.route_refresh_secs = default_norito_route_refresh_secs();
-        }
-    }
-}
-/// Connection settings for the Kaigi streaming endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
-pub struct KaigiStreamRoutingConfig {
-    /// Exact TLS WebSocket endpoint (`wss://`) used for Kaigi streams.
-    pub hub_ws_url: String,
-    /// Connection timeout when opening a Kaigi route.
-    #[norito(default = "default_kaigi_connect_timeout_millis")]
-    pub connect_timeout_millis: u64,
-    /// GAR category recorded for unauthenticated access failures.
-    #[norito(default)]
-    pub gar_category_public: Option<String>,
-    /// GAR category recorded for authenticated access failures.
-    #[norito(default)]
-    pub gar_category_authenticated: Option<String>,
-    /// Optional on-disk spool directory for Kaigi payloads.
-    #[norito(default)]
-    pub spool_dir: Option<PathBuf>,
-    /// How often the relay refreshes Kaigi routes from Torii.
-    #[norito(default = "default_kaigi_route_refresh_secs")]
-    pub route_refresh_secs: u64,
-}
-impl KaigiStreamRoutingConfig {
-    fn apply_defaults(&mut self) {
-        if self.connect_timeout_millis == 0 {
-            self.connect_timeout_millis = default_kaigi_connect_timeout_millis();
-        }
-        if self.route_refresh_secs == 0 {
-            self.route_refresh_secs = default_kaigi_route_refresh_secs();
-        }
-    }
-}
 /// VPN overlay configuration (IP-over-SoraNet tunnel).
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct VpnConfig {
     /// Whether the VPN overlay is enabled.
     #[norito(default)]
@@ -1416,27 +1280,18 @@ pub struct VpnConfig {
     /// Number of bits allocated for VPN flow labels.
     #[norito(default = "default_vpn_flow_label_bits")]
     pub flow_label_bits: u8,
-    /// Target pacing interval between VPN cells in milliseconds.
-    #[norito(default = "default_vpn_pacing_millis")]
-    pub pacing_millis: u64,
+    /// Rate limit of the cells that the relay sends on one circuit, cover cells included.
+    #[norito(default = "default_vpn_egress_rate_bytes_per_sec")]
+    pub egress_rate_bytes_per_sec: u64,
+    /// Bytes of cells that one circuit may send at once after it was idle.
+    #[norito(default = "default_vpn_egress_burst_bytes")]
+    pub egress_burst_bytes: u64,
     /// Padding budget for each VPN cell in milliseconds.
     #[norito(default = "default_vpn_padding_budget_ms")]
     pub padding_budget_ms: u16,
-    /// Exit-class label advertised to upstream relays.
-    #[norito(default = "default_vpn_exit_class")]
-    pub exit_class: String,
     /// Control-plane lease duration (seconds).
     #[norito(default = "default_vpn_lease_secs")]
     pub lease_secs: u32,
-    /// Interval for pushing DNS updates to clients (seconds).
-    #[norito(default = "default_vpn_dns_push_interval_secs")]
-    pub dns_push_interval_secs: u32,
-    /// Routes pushed into the VPN client on connect.
-    #[norito(default)]
-    pub route_push: Vec<String>,
-    /// DNS resolver overrides pushed into the VPN client on connect.
-    #[norito(default)]
-    pub dns_overrides: Vec<String>,
     /// Owner-private file containing the pinned Ed25519 helper-ticket issuer public key as hex.
     #[norito(default)]
     pub helper_ticket_issuer_public_key_path: Option<PathBuf>,
@@ -1473,6 +1328,9 @@ pub struct VpnConfig {
     /// Maximum time allowed for authenticated client setup before the initial voucher.
     #[norito(default = "default_vpn_usage_voucher_setup_timeout_ms")]
     pub usage_voucher_setup_timeout_ms: u64,
+    /// Accepted difference between a client clock and the relay clock. Zero accepts none.
+    #[norito(default = "default_vpn_clock_skew_allowance_ms")]
+    pub clock_skew_allowance_ms: u64,
     /// Cover traffic generation parameters.
     #[norito(default)]
     pub cover: VpnCoverTrafficConfig,
@@ -1486,13 +1344,10 @@ impl Default for VpnConfig {
             enabled: false,
             cell_size_bytes: default_vpn_cell_size_bytes(),
             flow_label_bits: default_vpn_flow_label_bits(),
-            pacing_millis: default_vpn_pacing_millis(),
+            egress_rate_bytes_per_sec: default_vpn_egress_rate_bytes_per_sec(),
+            egress_burst_bytes: default_vpn_egress_burst_bytes(),
             padding_budget_ms: default_vpn_padding_budget_ms(),
-            exit_class: default_vpn_exit_class(),
             lease_secs: default_vpn_lease_secs(),
-            dns_push_interval_secs: default_vpn_dns_push_interval_secs(),
-            route_push: Vec::new(),
-            dns_overrides: Vec::new(),
             helper_ticket_issuer_public_key_path: None,
             helper_ticket_replay_store_capacity: default_vpn_helper_ticket_replay_store_capacity(),
             helper_ticket_replay_store_path: default_vpn_helper_ticket_replay_store_path(),
@@ -1504,6 +1359,7 @@ impl Default for VpnConfig {
             usage_voucher_credit_window_bytes: default_vpn_usage_voucher_credit_window_bytes(),
             usage_voucher_max_age_ms: default_vpn_usage_voucher_max_age_ms(),
             usage_voucher_setup_timeout_ms: default_vpn_usage_voucher_setup_timeout_ms(),
+            clock_skew_allowance_ms: default_vpn_clock_skew_allowance_ms(),
             cover: VpnCoverTrafficConfig::default(),
             billing: VpnBillingConfig::default(),
         }
@@ -1514,17 +1370,17 @@ impl VpnConfig {
         if self.cell_size_bytes == 0 {
             self.cell_size_bytes = default_vpn_cell_size_bytes();
         }
-        if self.pacing_millis == 0 {
-            self.pacing_millis = default_vpn_pacing_millis();
+        if self.egress_rate_bytes_per_sec == 0 {
+            self.egress_rate_bytes_per_sec = default_vpn_egress_rate_bytes_per_sec();
+        }
+        if self.egress_burst_bytes == 0 {
+            self.egress_burst_bytes = default_vpn_egress_burst_bytes();
         }
         if self.padding_budget_ms == 0 {
             self.padding_budget_ms = default_vpn_padding_budget_ms();
         }
         if self.lease_secs == 0 {
             self.lease_secs = default_vpn_lease_secs();
-        }
-        if self.dns_push_interval_secs == 0 {
-            self.dns_push_interval_secs = default_vpn_dns_push_interval_secs();
         }
         if self.usage_voucher_credit_window_bytes == 0 {
             self.usage_voucher_credit_window_bytes =
@@ -1549,11 +1405,6 @@ impl VpnConfig {
     pub fn validate(&mut self) -> Result<(), ConfigError> {
         self.apply_defaults();
         self.cover.validate()?;
-        self.billing.validate()?;
-        validate_config_list_len("vpn.route_push", self.route_push.len())
-            .map_err(ConfigError::Vpn)?;
-        validate_config_list_len("vpn.dns_overrides", self.dns_overrides.len())
-            .map_err(ConfigError::Vpn)?;
         if self.helper_ticket_replay_store_capacity > REPLAY_LEDGER_MAX_ENTRIES_V1 {
             return Err(ConfigError::Vpn(format!(
                 "vpn.helper_ticket_replay_store_capacity must not exceed the first-release limit of {REPLAY_LEDGER_MAX_ENTRIES_V1}"
@@ -1587,6 +1438,32 @@ impl VpnConfig {
                 "vpn.usage_voucher_setup_timeout_ms must be at least usage_voucher_max_age_ms and at most {VPN_USAGE_VOUCHER_MAX_SETUP_TIMEOUT_MS_V1} milliseconds"
             )));
         }
+        for (name, value, min, max) in [
+            (
+                "egress_rate_bytes_per_sec",
+                self.egress_rate_bytes_per_sec,
+                VPN_MIN_EGRESS_RATE_BYTES_PER_SEC_V1,
+                VPN_MAX_EGRESS_RATE_BYTES_PER_SEC_V1,
+            ),
+            (
+                "egress_burst_bytes",
+                self.egress_burst_bytes,
+                VPN_MIN_EGRESS_BURST_BYTES_V1,
+                VPN_MAX_EGRESS_BURST_BYTES_V1,
+            ),
+            (
+                "clock_skew_allowance_ms",
+                self.clock_skew_allowance_ms,
+                0,
+                VPN_MAX_CLOCK_SKEW_ALLOWANCE_MS_V1,
+            ),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(ConfigError::Vpn(format!(
+                    "vpn.{name} must be between {min} and {max}"
+                )));
+            }
+        }
         if !self.enabled {
             return Ok(());
         }
@@ -1595,23 +1472,11 @@ impl VpnConfig {
                 "vpn.cell_size_bytes must equal the pinned cell length ({VPN_CELL_LEN} bytes)"
             )));
         }
-        if self.pacing_millis == 0 {
-            return Err(ConfigError::Vpn(
-                "vpn.pacing_millis must be non-zero".to_string(),
-            ));
-        }
-        if self.pacing_millis > u64::from(u16::MAX) {
-            return Err(ConfigError::Vpn(
-                "vpn.pacing_millis must fit into a u16".to_string(),
-            ));
-        }
         if self.padding_budget_ms == 0 {
             return Err(ConfigError::Vpn(
                 "vpn.padding_budget_ms must be non-zero".to_string(),
             ));
         }
-        let routes = self.parse_route_push()?;
-        let dns_overrides = self.parse_dns_overrides()?;
         self.require_runtime_available()?;
         self.receipt_spool_dir = self.parse_receipt_spool_dir()?;
         if self
@@ -1657,14 +1522,6 @@ impl VpnConfig {
                     .to_string(),
             ));
         }
-        self.exit_class = self.exit_class.trim().to_owned();
-        if let Err(error) = VpnExitClassV1::try_from_label(&self.exit_class) {
-            return Err(ConfigError::Vpn(format!(
-                "vpn.exit_class must be standard|low-latency|high-security: {error}"
-            )));
-        }
-        self.route_push = routes.into_iter().map(|route| route.cidr.clone()).collect();
-        self.dns_overrides = dns_overrides;
         self.backend_endpoint = backend_endpoint;
         if self.receipt_spool_dir.is_none() {
             return Err(ConfigError::Vpn(
@@ -1674,22 +1531,6 @@ impl VpnConfig {
         }
         Ok(())
     }
-    /// Return the configured meter hash as raw bytes.
-    pub fn try_meter_hash_bytes(&self) -> Result<[u8; 32], ConfigError> {
-        let decoded = hex::decode(&self.billing.meter_hash_hex).map_err(|err| {
-            ConfigError::Vpn(format!(
-                "vpn.billing.meter_hash_hex must be valid hex: {err}"
-            ))
-        })?;
-        if decoded.len() != 32 {
-            return Err(ConfigError::Vpn(
-                "vpn.billing.meter_hash_hex must decode to 32 bytes".to_string(),
-            ));
-        }
-        let mut meter_hash = [0u8; 32];
-        meter_hash.copy_from_slice(&decoded);
-        Ok(meter_hash)
-    }
     /// Refuse an enabled VPN when the host cannot authenticate the backend.
     pub fn require_runtime_available(&self) -> Result<(), ConfigError> {
         if self.enabled && !vpn_runtime_available() {
@@ -1698,109 +1539,6 @@ impl VpnConfig {
             ));
         }
         Ok(())
-    }
-    pub(crate) fn parse_route_push(&self) -> Result<Vec<VpnRouteV1>, ConfigError> {
-        let mut parsed = Vec::with_capacity(self.route_push.len());
-        let mut seen = BTreeSet::new();
-        for (index, route) in self.route_push.iter().enumerate() {
-            let trimmed = route.trim();
-            if trimmed.is_empty() {
-                return Err(ConfigError::Vpn(
-                    "vpn.route_push entries must not be empty".to_string(),
-                ));
-            }
-            let (addr_str, prefix_str) = trimmed.split_once('/').ok_or_else(|| {
-                ConfigError::Vpn(
-                    "vpn.route_push entries must be CIDR strings (e.g. 10.0.0.0/24)".to_string(),
-                )
-            })?;
-            let addr = addr_str.parse::<std::net::IpAddr>().map_err(|err| {
-                ConfigError::Vpn(format!("vpn.route_push CIDR address is invalid: {err}"))
-            })?;
-            let prefix: u8 = prefix_str.parse().map_err(|err| {
-                ConfigError::Vpn(format!(
-                    "vpn.route_push CIDR prefix `{prefix_str}` is invalid: {err}"
-                ))
-            })?;
-            let max_prefix = match addr {
-                std::net::IpAddr::V4(_) => 32,
-                std::net::IpAddr::V6(_) => 128,
-            };
-            if prefix > max_prefix {
-                return Err(ConfigError::Vpn(format!(
-                    "vpn.route_push CIDR prefix `{prefix}` exceeds maximum {max_prefix} for `{addr}`"
-                )));
-            }
-            let network = match addr {
-                IpAddr::V4(addr) => {
-                    let mask = if prefix == 0 {
-                        0
-                    } else {
-                        u32::MAX << (32 - prefix)
-                    };
-                    IpAddr::V4((u32::from(addr) & mask).into())
-                }
-                IpAddr::V6(addr) => {
-                    let mask = if prefix == 0 {
-                        0
-                    } else {
-                        u128::MAX << (128 - prefix)
-                    };
-                    IpAddr::V6((u128::from(addr) & mask).into())
-                }
-            };
-            if addr != network {
-                return Err(ConfigError::Vpn(format!(
-                    "vpn.route_push[{index}] must clear all host bits; canonical network prefix is {network}/{prefix}"
-                )));
-            }
-            if !seen.insert((network, prefix)) {
-                return Err(ConfigError::Vpn(
-                    "vpn.route_push must not contain semantically duplicate entries".to_string(),
-                ));
-            }
-            parsed.push(VpnRouteV1 {
-                cidr: format!("{addr}/{prefix}"),
-                via: None,
-                metric: None,
-            });
-        }
-        Ok(parsed)
-    }
-    pub(crate) fn parse_dns_overrides(&self) -> Result<Vec<String>, ConfigError> {
-        let mut parsed = Vec::with_capacity(self.dns_overrides.len());
-        let mut seen = BTreeSet::new();
-        for (index, dns) in self.dns_overrides.iter().enumerate() {
-            let trimmed = dns.trim();
-            if trimmed.is_empty() {
-                return Err(ConfigError::Vpn(
-                    "vpn.dns_overrides entries must not be empty".to_string(),
-                ));
-            }
-            let addr = trimmed.parse::<std::net::IpAddr>().map_err(|err| {
-                ConfigError::Vpn(format!(
-                    "vpn.dns_overrides entry `{trimmed}` is not a valid IP address: {err}"
-                ))
-            })?;
-            let normalized = match addr {
-                IpAddr::V6(addr) => addr.to_ipv4_mapped().map_or(IpAddr::V6(addr), IpAddr::V4),
-                IpAddr::V4(_) => addr,
-            };
-            let limited_broadcast =
-                matches!(normalized, IpAddr::V4(addr) if addr == std::net::Ipv4Addr::BROADCAST);
-            if normalized.is_unspecified() || normalized.is_multicast() || limited_broadcast {
-                return Err(ConfigError::Vpn(format!(
-                    "vpn.dns_overrides[{index}] must be a unicast IP address"
-                )));
-            }
-            if !seen.insert(normalized) {
-                return Err(ConfigError::Vpn(
-                    "vpn.dns_overrides must not contain semantically duplicate entries".to_string(),
-                ));
-            }
-            parsed.push(addr.to_string());
-        }
-        Ok(parsed)
     }
     pub(crate) fn parse_backend_endpoint(&self) -> Result<Option<String>, ConfigError> {
         let trimmed = self
@@ -1962,21 +1700,19 @@ fn parse_vpn_backend_endpoint(endpoint: &str) -> Result<VpnBackendEndpoint, Conf
             .to_string(),
     ))
 }
-/// Billing/telemetry settings for VPN sessions.
+/// Names under which the metrics report VPN sessions and bytes.
+///
+/// Billing itself has no switch: every session is metered and settled with the
+/// tariff of its signed helper ticket.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct VpnBillingConfig {
-    /// Whether billing/telemetry emission is enabled.
-    #[norito(default)]
-    pub enabled: bool,
     /// Meter label used for per-session accounting.
     #[norito(default = "default_vpn_session_meter_label")]
     pub session_meter_label: String,
     /// Meter label used for byte-level accounting.
     #[norito(default = "default_vpn_byte_meter_label")]
     pub byte_meter_label: String,
-    /// Hex-encoded 32-byte meter hash expected by the accounting backend.
-    #[norito(default = "default_vpn_meter_hash_hex")]
-    pub meter_hash_hex: String,
 }
 impl VpnBillingConfig {
     fn apply_defaults(&mut self) {
@@ -1990,40 +1726,19 @@ impl VpnBillingConfig {
         } else {
             self.byte_meter_label = self.byte_meter_label.trim().to_owned();
         }
-        if self.meter_hash_hex.trim().is_empty() {
-            self.meter_hash_hex = default_vpn_meter_hash_hex();
-        } else {
-            self.meter_hash_hex = self.meter_hash_hex.trim().to_owned();
-        }
-    }
-    fn validate(&mut self) -> Result<(), ConfigError> {
-        self.apply_defaults();
-        if self.meter_hash_hex.len() != 64
-            || hex::decode(&self.meter_hash_hex)
-                .map(|bytes| bytes.len())
-                .unwrap_or(0)
-                != 32
-        {
-            return Err(ConfigError::Vpn(
-                "vpn.billing.meter_hash_hex must be a 64-character hex-encoded 32-byte hash"
-                    .to_string(),
-            ));
-        }
-        Ok(())
     }
 }
 impl Default for VpnBillingConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             session_meter_label: default_vpn_session_meter_label(),
             byte_meter_label: default_vpn_byte_meter_label(),
-            meter_hash_hex: default_vpn_meter_hash_hex(),
         }
     }
 }
 /// Cover-traffic configuration for the VPN overlay.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, Default)]
+#[norito(deny_unknown_fields)]
 pub struct VpnCoverTrafficConfig {
     /// Whether to emit cover traffic alongside user data.
     #[norito(default)]
@@ -2031,13 +1746,13 @@ pub struct VpnCoverTrafficConfig {
     /// Ratio of cover cells to data cells, expressed in permille.
     #[norito(default = "default_vpn_cover_to_data_per_mille")]
     pub cover_to_data_per_mille: u16,
-    /// Heartbeat cadence for cover streams in milliseconds.
+    /// Idle time in milliseconds after which the relay sends a cover cell.
     #[norito(default = "default_vpn_heartbeat_millis")]
     pub heartbeat_ms: u16,
     /// Maximum burst of consecutive cover cells permitted.
     #[norito(default = "default_vpn_cover_burst_cells")]
     pub max_cover_burst: u16,
-    /// Maximum jitter applied to cover heartbeats in milliseconds.
+    /// Maximum random addition to the idle time in milliseconds.
     #[norito(default = "default_vpn_cover_jitter_millis")]
     pub max_jitter_millis: u16,
 }
@@ -2193,6 +1908,13 @@ impl PowConfig {
         }
         if self.revocation_store_ttl_secs == 0 {
             self.revocation_store_ttl_secs = Self::default_revocation_store_ttl();
+        }
+        if self.revocation_store_ttl_secs < self.max_future_skew_secs {
+            return Err(ConfigError::TicketReplayStore(format!(
+                "pow.revocation_store_ttl_secs ({}) must be at least pow.max_future_skew_secs ({}); \
+                 otherwise a valid ticket could not be recorded and would be refused",
+                self.revocation_store_ttl_secs, self.max_future_skew_secs
+            )));
         }
         if self.revocation_store_path.as_os_str().is_empty() {
             self.revocation_store_path = Self::default_revocation_store_path();
@@ -2365,6 +2087,7 @@ impl PuzzleConfig {
 }
 /// Admission token configuration for bypassing puzzles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct TokenConfig {
     /// Whether signed admission tokens are accepted.
     #[norito(default)]
@@ -2387,14 +2110,15 @@ pub struct TokenConfig {
     /// Hex-encoded list of revoked token identifiers.
     #[norito(default)]
     pub revocation_list_hex: Vec<String>,
-    /// Path to a file containing revoked token identifiers.
+    /// Path to a JSON array of revoked token identifiers. The file must exist.
     #[norito(default)]
     pub revocation_list_path: Option<PathBuf>,
-    /// Optional refresh cadence for reloading revocation files.
+    /// Seconds between two reads of the file (default 30).
     #[norito(default)]
     pub revocation_refresh_secs: Option<u64>,
 }
 impl TokenConfig {
+    const DEFAULT_REVOCATION_REFRESH_SECS: u64 = 30;
     const fn default_max_ttl_secs() -> u64 {
         900
     }
@@ -2423,7 +2147,7 @@ impl TokenConfig {
         if let Some(refresh) = self.revocation_refresh_secs.as_mut()
             && *refresh == 0
         {
-            *refresh = 30;
+            *refresh = Self::DEFAULT_REVOCATION_REFRESH_SECS;
         }
     }
     fn validate(&self) -> Result<(), ConfigError> {
@@ -2543,6 +2267,11 @@ impl TokenConfig {
                         replay_store_path.display()
                     ))
                 })?;
+        crate::store_clock::check(
+            "token replay store (pow.token.replay_store_path)",
+            persistent.clock_lead(SystemTime::now()),
+        )
+        .map_err(ConfigError::Token)?;
         let store: Arc<Mutex<dyn TokenStore + Send>> = Arc::new(Mutex::new(persistent));
         let verifier = AdmissionTokenVerifier::try_new(
             MlDsaSuite::MlDsa44,
@@ -2571,23 +2300,31 @@ impl TokenConfig {
             id.copy_from_slice(&bytes);
             revocations.push(id);
         }
-        if let Some(path) = &self.revocation_list_path {
-            let ids = read_revocation_file(path).map_err(|err| {
-                ConfigError::Token(format!(
-                    "failed to load pow.token.revocation_list_path ({}): {err}",
-                    path.display()
-                ))
-            })?;
-            revocations.extend(ids);
-        }
+        let refresh = self
+            .revocation_refresh_secs
+            .unwrap_or(Self::DEFAULT_REVOCATION_REFRESH_SECS);
+        let revocation_file = self
+            .revocation_list_path
+            .as_ref()
+            .map(|path| {
+                RevocationFile::open(path.clone(), Duration::from_secs(refresh)).map_err(|err| {
+                    ConfigError::Token(format!(
+                        "failed to load pow.token.revocation_list_path ({}): {err}",
+                        path.display()
+                    ))
+                })
+            })
+            .transpose()?;
         Ok(Some(TokenPolicySource {
             verifier,
             revocations,
+            revocation_file,
         }))
     }
 }
-/// Emergency throttle configuration sourced from directory consensus.
+/// Relay descriptors whose clients are refused during an emergency.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct EmergencyThrottleConfig {
     /// Expected directory commit hashes that activate the throttle.
     #[norito(default)]
@@ -2617,7 +2354,7 @@ impl EmergencyThrottleConfig {
             self.refresh_secs = Self::default_refresh_secs();
         }
         validate_config_list_len(
-            "pow.emergency_throttle.descriptor_commit_hex",
+            "pow.emergency.descriptor_commit_hex",
             self.descriptor_commit_hex.len(),
         )
         .map_err(ConfigError::EmergencyThrottle)?;
@@ -2638,6 +2375,7 @@ impl EmergencyThrottleConfig {
 }
 /// Guard directory snapshot validation configuration.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct GuardDirectoryConfig {
     /// Path to the guard directory snapshot.
     pub snapshot_path: PathBuf,
@@ -2776,6 +2514,7 @@ impl QuotaConfig {
 }
 /// Optional overrides for quota configuration per relay hop.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, Default)]
+#[norito(deny_unknown_fields)]
 pub struct HopQuotaOverrides {
     /// Entry-relay quota overrides.
     #[norito(default)]
@@ -2821,6 +2560,7 @@ impl HopQuotaOverrides {
 }
 /// Slowloris-style connection detection thresholds.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct SlowlorisConfig {
     /// Whether slowloris detection is enabled.
     #[norito(default = "SlowlorisConfig::default_enabled")]
@@ -2882,10 +2622,12 @@ impl SlowlorisConfig {
 }
 /// Stream padding parameters.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct PaddingConfig {
     /// Size of each padding cell in bytes.
     pub cell_size: u16,
-    /// Maximum idle time before injecting cover padding.
+    /// Time between two padding cells of a circuit without a constant-rate profile. It does not
+    /// depend on what the circuit carries.
     pub max_idle_millis: u64,
     /// Optional global egress rate limit for padding bytes per second.
     #[norito(default = "PaddingConfig::default_global_rate_limit_bytes_per_sec")]
@@ -2949,6 +2691,7 @@ impl Default for PaddingConfig {
 }
 /// Capability advertisement for authenticated constant-rate transport lanes.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct ConstantRateCapabilityConfig {
     /// Whether constant-rate transport support is advertised.
     #[norito(default = "ConstantRateCapabilityConfig::default_enabled")]
@@ -2979,7 +2722,7 @@ impl ConstantRateCapabilityConfig {
         }
         if self.enabled && self.strict {
             return Err(ConfigError::ConstantRateCapability(
-                "strict constant-rate mode is unavailable pending end-to-end transport requalification with locked Quinn 0.11.12 / quinn-proto 0.11.19"
+                "strict constant-rate mode is unavailable pending end-to-end transport requalification with locked Quinn / quinn-proto"
                     .to_owned(),
             ));
         }
@@ -2999,6 +2742,7 @@ impl ConstantRateCapabilityConfig {
 }
 /// Per-client congestion control parameters.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct CongestionConfig {
     /// Maximum concurrent circuits permitted from a single client.
     #[norito(default = "CongestionConfig::default_max_circuits")]
@@ -3060,6 +2804,7 @@ impl CongestionConfig {
 }
 /// Compliance logging settings.
 #[derive(Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct ComplianceConfig {
     /// Whether compliance logging is enabled.
     #[norito(default)]
@@ -3196,6 +2941,7 @@ impl std::fmt::Debug for ComplianceConfig {
 }
 /// Advertised KEM capability in the handshake policy.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct KemPolicyEntry {
     /// Identifier of the KEM suite (`ml-kem-512`, `ml-kem-768`, or `ml-kem-1024`).
     pub id: String,
@@ -3205,6 +2951,7 @@ pub struct KemPolicyEntry {
 }
 /// Advertised signature capability in the handshake policy.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct SignaturePolicyEntry {
     /// Identifier of the v1 transcript signature suite (`dilithium3`).
     pub id: String,
@@ -3214,6 +2961,7 @@ pub struct SignaturePolicyEntry {
 }
 /// GREASE TLV entry that the relay appends to handshake responses.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct GreasePolicyEntry {
     /// TLV type reserved for GREASE.
     pub typ: u16,
@@ -3222,6 +2970,7 @@ pub struct GreasePolicyEntry {
 }
 /// Handshake policy describing relay capabilities.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct HandshakePolicy {
     /// KEM suites advertised during capability negotiation.
     #[norito(default)]
@@ -3244,6 +2993,7 @@ pub struct HandshakePolicy {
 }
 /// Certificate verification configuration.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct CertificateConfig {
     /// Path to the canonical SRCv2 CBOR certificate bundle.
     pub bundle_path: PathBuf,
@@ -3828,6 +3578,7 @@ fn decode_manifest_mldsa65_private_key(hex_value: &str) -> Result<Vec<u8>, Strin
 }
 /// Relay configuration structure loaded from a JSON file.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct RelayConfig {
     /// Operating mode for this relay (entry, middle, or exit).
     pub mode: RelayMode,
@@ -3872,62 +3623,12 @@ pub struct RelayConfig {
     /// Constant-rate profile name to advertise.
     #[norito(default)]
     pub constant_rate_profile: ConstantRateProfileName,
-}
-
-fn reject_retired_config_fields(value: &norito::json::Value) -> Result<(), ConfigError> {
-    if value
-        .as_object()
-        .and_then(|root| root.get("guard_directory"))
-        .and_then(norito::json::Value::as_object)
-        .is_some_and(|guard| guard.contains_key("allow_missing_entry"))
-    {
-        return Err(ConfigError::JsonAdmission(
-            "retired configuration field `guard_directory.allow_missing_entry` is not accepted; a configured directory always requires exact authenticated relay membership"
-                .to_owned(),
-        ));
-    }
-    if value
-        .as_object()
-        .and_then(|root| root.get("tls"))
-        .and_then(norito::json::Value::as_object)
-        .is_some_and(|tls| tls.contains_key("self_signed_subject"))
-    {
-        return Err(ConfigError::JsonAdmission(
-            "retired configuration field `tls.self_signed_subject` is not accepted; production relays require a pinned operator certificate and the self-signed path is test-only"
-                .to_owned(),
-        ));
-    }
-    const RETIRED_FIELDS: &[(&[&str], &str)] = &[
-        (&["handshake"], "identity_private_key_hex"),
-        (&["vpn"], "helper_ticket_secret_hex"),
-        (&["vpn"], "backend_bootstrap_secret_hex"),
-        (&["compliance"], "hash_salt_hex"),
-        (&["pow", "token"], "issuer_secret_key_hex"),
-        (&["pow", "token"], "issuer_secret_key_path"),
-    ];
-
-    for &(object_path, field) in RETIRED_FIELDS {
-        let mut current = value;
-        let mut present = true;
-        for segment in object_path {
-            let Some(next) = current.as_object().and_then(|object| object.get(*segment)) else {
-                present = false;
-                break;
-            };
-            current = next;
-        }
-        if present
-            && current
-                .as_object()
-                .is_some_and(|object| object.contains_key(field))
-        {
-            return Err(ConfigError::JsonAdmission(format!(
-                "retired secret-bearing configuration field `{}.{field}` is not accepted",
-                object_path.join(".")
-            )));
-        }
-    }
-    Ok(())
+    /// How long open circuits may take to end when the relay stops.
+    #[norito(default)]
+    pub shutdown: ShutdownConfig,
+    /// Private-read service. The relay offers none without this section.
+    #[norito(default)]
+    pub private_read: Option<PrivateReadConfig>,
 }
 
 impl RelayConfig {
@@ -3940,12 +3641,6 @@ impl RelayConfig {
         let result = (|| {
             json::preflight_slice(&data, relay_config_json_preflight_limits_v1())
                 .map_err(|error| ConfigError::JsonAdmission(error.to_string()))?;
-            let value =
-                norito::with_decode_limits_scope(RELAY_CONFIG_JSON_DECODE_LIMITS_V1, || {
-                    json::from_slice(&data)
-                })?;
-            let value = SensitiveManifestJson(value);
-            reject_retired_config_fields(&value.0)?;
             let mut config: RelayConfig =
                 norito::with_decode_limits_scope(RELAY_CONFIG_JSON_DECODE_LIMITS_V1, || {
                     json::from_slice(&data)
@@ -4045,7 +3740,29 @@ impl RelayConfig {
             }
             constant_rate.validate()?;
         }
+        self.shutdown.validate()?;
+        if let Some(reads) = &self.private_read {
+            reads.validate()?;
+            // A relay belongs to one network, whatever it is paid or trusted for.
+            let paid_by = self.incentives.as_ref().and_then(|log| log.network_id);
+            if paid_by.is_some_and(|network| network != reads.network_id) {
+                return Err(ConfigError::PrivateRead(
+                    "private_read.network_id differs from incentives.network_id".to_owned(),
+                ));
+            }
+        }
         self.exit_routing.validate()?;
+        if self.mode != RelayMode::Exit
+            && self
+                .exit_routing
+                .kaigi_stream
+                .as_ref()
+                .is_some_and(|route| !route.hubs.is_empty())
+        {
+            return Err(ConfigError::Routing(
+                "kaigi_stream.hubs requires relay mode Exit".to_owned(),
+            ));
+        }
         if let Some(vpn) = self.vpn.as_mut() {
             vpn.validate()?;
         }
@@ -4183,6 +3900,9 @@ impl RelayConfig {
     pub fn exit_routing_config(&self) -> &ExitRoutingConfig {
         &self.exit_routing
     }
+    pub fn shutdown_config(&self) -> &ShutdownConfig {
+        &self.shutdown
+    }
     pub fn vpn_config(&self) -> Option<&VpnConfig> {
         self.vpn.as_ref()
     }
@@ -4260,6 +3980,10 @@ pub enum ConfigError {
     GuardDirectory(String),
     #[error("vpn configuration error: {0}")]
     Vpn(String),
+    #[error("shutdown configuration error: {0}")]
+    Shutdown(String),
+    #[error("private-read configuration error: {0}")]
+    PrivateRead(String),
 }
 pub(crate) fn parse_kem_id(id: &str) -> Option<capability::KemId> {
     match id {

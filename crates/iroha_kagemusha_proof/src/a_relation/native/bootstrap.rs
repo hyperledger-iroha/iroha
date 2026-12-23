@@ -18,43 +18,37 @@ use iroha_plonk::keys::{SourceAdmissionSealV2, SourceBoundViewV2};
 mod checkpoint;
 pub use checkpoint::CheckpointLayout;
 
+use super::Error;
 use super::artifact::KeyArtifact;
+use super::cells::{Cells, StageConfig};
 use super::identity::{BoundV1, ProverInstanceV1};
-use core::fmt;
+use super::support::{
+    artifact_metadata, decided_opening, object_digest, original_bounds, push_pallas,
+    trivial_vesta_words,
+};
 use std::sync::Arc;
 
 use ff::{Field, PrimeField};
-use iroha_pasta::{Ep, Eq, Fp, Fq, PastaAffine, msm::MemoryBudget, poseidon::hash_with_domain};
+use iroha_pasta::{Ep, Eq, Fp, Fq, msm::MemoryBudget, poseidon::hash_with_domain};
 use iroha_plonk::{
-    DescriptorBinding, ProverConfig, ProverRandomness, VerifyingKey,
-    cs::{
-        Column, ConstraintSystem, CurveV1, Instance, InstanceModeV1, InstanceType, ProofSuffixV1,
-        TranscriptV2,
-    },
-    frontend::{Circuit, Error as LayoutError, Layouter, Region, SimpleFloorPlanner, Value},
+    DescriptorBinding, ProverConfig, ProverRandomness,
+    cs::{ConstraintSystem, CurveV1, InstanceType},
+    frontend::{Circuit, Error as LayoutError, Layouter, Region, SimpleFloorPlanner},
     keys::pk::artifact::ReadConfig,
     pcs::ipa::PinnedParams,
-    transcript::decode_point,
 };
 use iroha_plonk_gadgets::{
     GlueChip, Word,
-    bytes::{
-        element::le_message_segments,
-        le_value,
-        tape::{BytesChip, BytesConfig, SegmentSpec},
-    },
+    bytes::{le_value, tape::BytesChip},
     p256::VerifyMode,
     statement::foreign_limbs,
 };
 use iroha_plonk_recursion::{
-    AccumulatorT, FoldInput, K, VESTA_TRIVIAL_GENERATOR,
-    codec::ScalarCells,
-    obligation::ledger::Variant,
-    verifier::{VerifierChip, VerifierConfig},
+    AccumulatorT, FoldInput, obligation::ledger::Variant, verifier::VerifierChip,
 };
 
 use super::super::{
-    AProofPlan, LineagePublicCells, ProofMessageCells, bind_signature_q,
+    AProofPlan, bind_signature_q,
     bootstrap::{BootstrapInputs, BootstrapObjects, BootstrapPolicy},
     close_unsplit,
     context::ContextPlan,
@@ -62,72 +56,13 @@ use super::super::{
 };
 use crate::{
     admin_sigma::BootstrapWitness,
-    operation_relation::{
-        objects::{ObjectKind, signed_message_native},
-        state::StateCells,
-        statement::StatementCells,
-    },
+    operation_relation::{objects::ObjectKind, state::StateCells},
     q_signature::{QSignaturePlan, SignatureKey},
 };
 
 /// The fixed source profile measured with the complete Bootstrap/Load catalog.
 /// A witness cannot select another bus count or a generic fallback profile.
 pub const SOURCE_RANGE_BUSES: usize = 3;
-
-const DESCRIPTOR_MAX_BYTES: usize = 1 << 20;
-const VERIFYING_KEY_MAX_BYTES: usize = 1 << 18;
-
-/// Production preparation or proof failure. No failure changes a monetary head.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Error {
-    /// Original local checkpoint read refusal; no invalid-input or proof verdict completed.
-    DecodeResource(norito::core::DecodeLocalRefusal),
-    /// Explicit cancellation; no proof failure or burn verdict is produced.
-    Cancelled,
-    /// The installed stage/Q key, schema or pinned parameters differ.
-    Artifact,
-    /// A supplied original, frame, obligation or typed input is malformed.
-    Input,
-    /// A source or generated proof or complete decide failed.
-    Proof,
-    /// The exact installed circuit failed assignment or proving.
-    Prover,
-}
-impl From<super::proving::Error> for Error {
-    fn from(error: super::proving::Error) -> Self {
-        match error {
-            super::proving::Error::Cancelled => Self::Cancelled,
-            super::proving::Error::Artifact => Self::Artifact,
-            super::proving::Error::Prover => Self::Prover,
-        }
-    }
-}
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "native Bootstrap: {self:?}")
-    }
-}
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::DecodeResource(original) => Some(original),
-            _ => None,
-        }
-    }
-}
-impl From<norito::core::DecodeAttemptError> for Error {
-    fn from(error: norito::core::DecodeAttemptError) -> Self {
-        error
-            .into_local_refusal()
-            .map_or(Self::Input, Self::DecodeResource)
-    }
-}
-impl Error {
-    /// Whether the operation was cancelled instead of proving an invalid input.
-    pub fn is_cancelled(&self) -> bool {
-        matches!(self, Self::Cancelled)
-    }
-}
 
 /// One original Q proof and the exact public columns that proof authenticates.
 /// Public instance values are witnesses, never a native acceptance verdict.
@@ -252,7 +187,7 @@ impl Plan {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<Prepared, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         for (kind, original) in object_kinds().into_iter().zip(&input.objects) {
             if original.len() != kind.body_len() + 64 {
                 return Err(Error::Input);
@@ -268,14 +203,7 @@ impl Plan {
             &original.proof,
             budget,
             cancellation,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
+        )?;
         let claim = iroha_plonk::verifier::accumulate_generator_cancellable(
             fixed.verifier().params(),
             fixed.verifier().binding(),
@@ -284,25 +212,10 @@ impl Plan {
             &original.proof,
             budget,
             cancellation,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
+        )?;
         let opening =
             FoldInput::from_opening(*claim.g(), claim.challenges()).map_err(|_| Error::Proof)?;
-        opening
-            .decide_cancellable(&self.pallas, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        opening.decide_cancellable(&self.pallas, budget, cancellation)?;
         // The k16 Q opening is A's whole Pallas claim, forwarded unfolded.
         let pallas =
             AccumulatorT::new(*opening.g(), *opening.challenges()).map_err(|_| Error::Proof)?;
@@ -320,35 +233,6 @@ fn object_kinds() -> [ObjectKind; 3] {
         ObjectKind::Credential,
         ObjectKind::Receipt,
     ]
-}
-
-fn artifact_metadata<C: iroha_pasta::PastaCurve>(
-    artifact: &KeyArtifact<C>,
-    curve: CurveV1,
-    lengths: &[u32],
-    types: &[InstanceType],
-) -> Result<(), Error> {
-    let binding = artifact.binding();
-    let d = binding.descriptor();
-    if binding.encoded().len() > DESCRIPTOR_MAX_BYTES
-        || artifact.key().to_bytes().len() > VERIFYING_KEY_MAX_BYTES
-        || d.k != 16
-        || d.curve != curve
-        || d.transcript != TranscriptV2::KagemushaPoseidonRp57Base
-        || d.instance_mode != InstanceModeV1::Direct
-        || d.proof_suffix != ProofSuffixV1::FoldedGenerator
-        || d.instance_lengths.as_slice() != lengths
-        || d.instance_types.as_deref() != Some(types)
-    {
-        return Err(Error::Artifact);
-    }
-    Ok(())
-}
-fn original_bounds(original: &[u8], rows: usize, config: ReadConfig) -> Result<(), Error> {
-    if original.is_empty() || original.len() > config.maximum_bytes || rows > config.maximum_rows {
-        return Err(Error::Artifact);
-    }
-    Ok(())
 }
 
 /// Verifier metadata mounted against the single fixed Bootstrap plan.
@@ -447,26 +331,18 @@ impl Prover {
         admission: crate::original_admission::OriginalAdmission,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceAdmissionSealV2<Eq>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         original_bounds(original, self.terminal.binding().n(), config)?;
         let source = self.plan.source_circuit()?;
-        let key = admission
-            .admit(
-                original,
-                self.terminal.binding(),
-                self.terminal.key(),
-                &self.plan.vesta,
-                &source,
-                config,
-                cancellation,
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Artifact
-                }
-            })?;
+        let key = admission.admit(
+            original,
+            self.terminal.binding(),
+            self.terminal.key(),
+            &self.plan.vesta,
+            &source,
+            config,
+            cancellation,
+        )?;
         self.terminal
             .require_source_bound(&key.view())
             .map_err(|_| Error::Artifact)?;
@@ -490,7 +366,7 @@ impl Prover {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<Session<'_>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         Ok(Session {
             prover: self,
             prepared: self
@@ -530,16 +406,10 @@ impl Prover {
         seal: &'a SourceAdmissionSealV2<Eq>,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceBoundViewV2<'a, Eq>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let artifact = &self.terminal;
         seal.bind(artifact.binding(), artifact.key(), cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Artifact
-                }
-            })
+            .map_err(Error::from)
     }
 }
 
@@ -604,7 +474,7 @@ impl Session<'_> {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<Terminal, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let public = self.prepared.public()?;
         let source = &self.prover.terminal;
         let instances = std::slice::from_ref(&public);
@@ -616,14 +486,7 @@ impl Session<'_> {
             &proof,
             budget,
             cancellation,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
+        )?;
         let opening = decided_opening(
             &self.prepared.plan.vesta,
             source.binding(),
@@ -783,83 +646,10 @@ fn prove_vesta(
         &output.proof,
         MemoryBudget::DEFAULT,
         config.cancellation,
-    )
-    .map_err(|error| {
-        if error.is_cancelled() {
-            Error::Cancelled
-        } else {
-            Error::Proof
-        }
-    })?;
+    )?;
     Ok(output.proof)
 }
 
-// The verified terminal A proof's own opening, accumulated and completely decided.
-fn decided_opening(
-    params: &PinnedParams<Eq>,
-    binding: &DescriptorBinding,
-    key: &VerifyingKey<Eq>,
-    instances: &[Vec<Fp>],
-    proof: &[u8],
-    budget: MemoryBudget,
-    cancellation: Option<&iroha_pasta::CancellationToken>,
-) -> Result<FoldInput<Eq>, Error> {
-    let claim = iroha_plonk::verifier::accumulate_generator_cancellable(
-        params,
-        binding,
-        key,
-        instances,
-        proof,
-        budget,
-        cancellation,
-    )
-    .map_err(|error| {
-        if error.is_cancelled() {
-            Error::Cancelled
-        } else {
-            Error::Proof
-        }
-    })?;
-    let opening =
-        FoldInput::from_opening(*claim.g(), claim.challenges()).map_err(|_| Error::Proof)?;
-    opening
-        .decide_cancellable(params, budget, cancellation)
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-    Ok(opening)
-}
-
-fn object_digest(kind: ObjectKind, bytes: &[u8]) -> Result<Fp, Error> {
-    let end = kind.body_len();
-    if bytes.len() != end + 64 {
-        return Err(Error::Input);
-    }
-    let mut words = vec![signed_message_native(kind, &bytes[..end])];
-    for offset in [16, 0, 48, 32] {
-        words.push(Fp::from_u128(u128::from_be_bytes(
-            bytes[end + offset..end + offset + 16]
-                .try_into()
-                .map_err(|_| Error::Input)?,
-        )));
-    }
-    Ok(hash_with_domain(kind.object_domain(), &words))
-}
-fn push_pallas(words: &mut Vec<Fp>, claim: &FoldInput<Ep>) -> Result<(), Error> {
-    if claim.source_k() != 16 {
-        return Err(Error::Input);
-    }
-    let (x, y) = iroha_plonk::transcript::generator_coordinates::<Ep>(claim.g());
-    words.extend([Fp::from(16), x, y]);
-    for value in claim.challenges() {
-        words.extend(foreign_limbs(value).map(Fp::from_u128));
-    }
-    Ok(())
-}
 // `D_A` over the lineage and the forwarded Q opening, then the pinned trivial
 // part and the absent predecessor and incoming slots, as `close_unsplit` emits.
 fn frame(fields: &[Fp; 18], pallas: &FoldInput<Ep>) -> Result<Vec<Fp>, Error> {
@@ -867,35 +657,22 @@ fn frame(fields: &[Fp; 18], pallas: &FoldInput<Ep>) -> Result<Vec<Fp>, Error> {
     let mut claim = Vec::new();
     push_pallas(&mut claim, pallas)?;
     digest.extend(&claim[1..]);
-    let trivial = decode_point::<Eq>(&VESTA_TRIVIAL_GENERATOR).map_err(|_| Error::Artifact)?;
-    let (x, y) = Option::<(Fq, Fq)>::from(trivial.coordinates()).ok_or(Error::Artifact)?;
-    let coordinates = [x, y]
-        .into_iter()
-        .flat_map(|v| foreign_limbs(&v).map(Fp::from_u128))
-        .collect::<Vec<_>>();
+    let trivial = trivial_vesta_words()?;
     let mut out = vec![
         hash_with_domain(super::super::LINEAGE_DOMAIN, &digest),
         Fp::from(16),
     ];
     for _ in 0..3 {
-        out.extend(&coordinates);
-        out.extend([Fp::ONE; K]);
+        out.extend(&trivial);
     }
     out.extend([Fp::ZERO, Fp::ONE, Fp::ZERO]);
-    out.extend(coordinates);
+    out.extend(&trivial[..4]);
     if out.len() != 69 {
         return Err(Error::Input);
     }
     Ok(out)
 }
 
-/// Fixed source configuration. Its columns and range buses are metadata.
-#[derive(Clone, Debug)]
-pub struct StageConfig {
-    verifier: VerifierConfig<Ep>,
-    bytes: BytesConfig,
-    public: Column<Instance>,
-}
 /// Complete unsplit terminal Bootstrap A circuit. Keys are fixed by native
 /// assembly; source evidence and original tapes remain private witnesses.
 #[derive(Clone)]
@@ -948,72 +725,28 @@ impl StageCircuit {
         })
     }
 
-    fn value<T: Copy>(&self, value: T) -> Value<T> {
-        if self.known {
-            Value::known(value)
-        } else {
-            Value::unknown()
-        }
-    }
     fn assign(
         &self,
         chip: &mut VerifierChip<Ep>,
         bytes: &mut BytesChip<Fp>,
         region: &mut Region<'_, Fp>,
     ) -> Result<Vec<Word<Fp>>, LayoutError> {
+        let cells = Cells { known: self.known };
         let source = &self.original;
         let plan = &self.plan;
         let operation = plan.context.operation();
-        let core = chip
-            .uint()
-            .glue()
-            .witnesses(region, &source.state.core.map(|v| self.value(v)))?;
-        let rest = chip
-            .uint()
-            .glue()
-            .witnesses(region, &source.state.rest.map(|v| self.value(v)))?;
-        let state = StateCells::constrain_with_verifier(
-            chip,
-            region,
-            &core.try_into().map_err(|_| LayoutError::Synthesis)?,
-            &rest.try_into().map_err(|_| LayoutError::Synthesis)?,
-        )?;
-        let public = chip
-            .uint()
-            .glue()
-            .witnesses(region, &source.state.lineage.map(|v| self.value(v)))?;
-        let public = LineagePublicCells::constrain(
-            &mut chip.uint(),
-            region,
-            &public.try_into().map_err(|_| LayoutError::Synthesis)?,
-        )?;
-        let statement = chip
-            .uint()
-            .glue()
-            .witnesses(region, &source.state.statement.map(|v| self.value(v)))?;
-        let statement = StatementCells::constrain_with_verifier(
-            chip,
-            region,
-            Variant::Bootstrap,
-            &statement.try_into().map_err(|_| LayoutError::Synthesis)?,
-        )?;
+        let state = &source.state;
+        let core = cells.words(chip, region, &state.core)?;
+        let rest = cells.words(chip, region, &state.rest)?;
+        let assigned = StateCells::constrain_with_verifier(chip, region, &core, &rest)?;
+        let public = cells.lineage(chip, region, &state.lineage)?;
+        let statement = cells.statement(chip, region, Variant::Bootstrap, &state.statement)?;
         let original = &source.q[0];
-        let mut q = Vec::new();
-        for column in &original.instances {
-            q.push(
-                column
-                    .iter()
-                    .map(|v| scalar(chip, region, self.value(*v)))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-        }
-        let values = source
-            .objects
-            .each_ref()
-            .map(|object| object.iter().map(|v| self.value(*v)).collect::<Vec<_>>());
+        let q = cells.instances(chip, region, &original.instances)?;
+        let values = source.objects.each_ref().map(|object| cells.bytes(object));
         let objects =
             BootstrapObjects::decode(chip, bytes, region, values.each_ref().map(Vec::as_slice))?;
-        let proof = carrier(chip, bytes, region, &original.proof, self.known)?;
+        let proof = cells.carrier(chip, bytes, region, &original.proof)?;
         let verified = verify_q(chip, region, operation, 0, &q, &proof)?;
         let slots = bind_signature_q(chip, region, operation, 0, &plan.signatures, &verified)?;
         objects.authenticate(
@@ -1021,7 +754,7 @@ impl StageCircuit {
             region,
             plan.policy,
             BootstrapInputs {
-                state: &state,
+                state: &assigned,
                 lineage: &public,
                 statement: &statement,
                 signatures: slots.slots(),
@@ -1051,84 +784,20 @@ impl Circuit<Fp> for StageCircuit {
         }
     }
     fn configure(meta: &mut ConstraintSystem<Fp>) -> StageConfig {
-        let verifier =
-            VerifierConfig::configure_serialized_foreign_tagged(meta, SOURCE_RANGE_BUSES)
-                .expect("fixed native Bootstrap Tagged3 profile");
-        let a = meta.advice_column();
-        let b = meta.advice_column();
-        let bytes = BytesConfig::configure(meta, a, b);
-        let public = meta.instance_column(69);
-        meta.enable_equality(public);
-        StageConfig {
-            verifier,
-            bytes,
-            public,
-        }
+        StageConfig::configure(meta, SOURCE_RANGE_BUSES)
     }
     fn synthesize(
         &self,
         config: StageConfig,
         mut layouter: impl Layouter<Fp>,
     ) -> Result<(), LayoutError> {
-        let mut chip = VerifierChip::new(config.verifier);
-        let mut bytes = BytesChip::new(config.bytes);
-        chip.load_tables(&mut layouter)?;
-        bytes.load_table(&mut layouter)?;
+        let (mut chip, mut bytes) = config.chips(&mut layouter)?;
         let output = layouter.assign_region(
             || "complete production Bootstrap A",
             |mut region| self.assign(&mut chip, &mut bytes, &mut region),
         )?;
-        if output.len() != 69 {
-            return Err(LayoutError::Synthesis);
-        }
-        for (row, word) in output.iter().enumerate() {
-            layouter.constrain_instance(word.cell(), config.public, row)?;
-        }
-        Ok(())
+        config.expose(&mut layouter, &output)
     }
-}
-fn scalar(
-    chip: &mut VerifierChip<Ep>,
-    region: &mut Region<'_, Fp>,
-    value: Value<Fq>,
-) -> Result<ScalarCells<Ep>, LayoutError> {
-    let lo = chip
-        .uint()
-        .assign::<128>(region, value.map(|v| foreign_limbs(&v)[0]))?;
-    let hi = chip
-        .uint()
-        .assign::<127>(region, value.map(|v| foreign_limbs(&v)[1]))?;
-    ScalarCells::from_limbs(&mut chip.uint(), region, &lo, &hi)
-}
-fn carrier(
-    chip: &mut VerifierChip<Ep>,
-    bytes: &mut BytesChip<Fp>,
-    region: &mut Region<'_, Fp>,
-    body: &[u8],
-    known: bool,
-) -> Result<ProofMessageCells, LayoutError> {
-    let length = u32::try_from(body.len()).map_err(|_| LayoutError::BoundsFailure)?;
-    let raw = length
-        .to_le_bytes()
-        .into_iter()
-        .chain(body.iter().copied())
-        .map(|v| {
-            if known {
-                Value::known(v)
-            } else {
-                Value::unknown()
-            }
-        })
-        .collect::<Vec<_>>();
-    let mut segments = vec![SegmentSpec::little(0, 4)];
-    segments.extend(le_message_segments(4, body.len() / 32));
-    let run = bytes.run(
-        region,
-        &raw,
-        &raw.chunks(31).map(<[Value<u8>]>::len).collect::<Vec<_>>(),
-        &segments,
-    )?;
-    ProofMessageCells::from_run(chip, region, &run, 0, body.len())
 }
 
 #[cfg(test)]

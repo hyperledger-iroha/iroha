@@ -454,8 +454,14 @@ pub enum ProviderIngestFailureClassV1 {
     BindingMismatch,
     /// Governed completion-signer policy changed or was revoked.
     SignerPolicyChanged,
+    /// Local storage had no room for the payload. The job waits without a charge.
+    StorageFull,
 }
 impl ProviderIngestFailureClassV1 {
+    /// Whether the job waits for a condition that no attempt of its own can change.
+    const fn is_uncounted_wait(self) -> bool {
+        matches!(self, Self::SourceUnavailable | Self::StorageFull)
+    }
     const fn is_source_retryable(self) -> bool {
         matches!(
             self,
@@ -463,6 +469,7 @@ impl ProviderIngestFailureClassV1 {
                 | Self::SourceRejected
                 | Self::LeaseExpired
                 | Self::StorageRejected
+                | Self::StorageFull
         )
     }
     const fn is_retry_exhaustible(self) -> bool {
@@ -959,6 +966,26 @@ pub enum ProviderIngestDeliveryStateV1 {
         /// Finalized cursor observed at terminal transition.
         observed_finalized_cursor: ProviderIngestFinalizedCursorV1,
     },
+}
+impl ProviderIngestDeliveryStateV1 {
+    /// Whether a worker may claim this job's source at `now_ms`.
+    pub(crate) fn awaits_source_at(&self, now_ms: u64) -> bool {
+        match self {
+            Self::PendingSource { .. } => true,
+            Self::RetryScheduled {
+                next_attempt_at_ms: due,
+                ..
+            }
+            | Self::SourceClaimed {
+                lease_expires_at_ms: due,
+                ..
+            } => now_ms >= *due,
+            Self::LocalStored { .. }
+            | Self::FinalizedCompleted { .. }
+            | Self::Cancelled { .. }
+            | Self::DeadLetter { .. } => false,
+        }
+    }
 }
 /// Payload-free status row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2593,6 +2620,13 @@ impl ProviderIngestOutbox {
         self.persist_candidate(&mut state, candidate)?;
         Ok(ProviderIngestEnqueueResultV1::Inserted { job_id })
     }
+    /// Failures that one active job has been charged with.
+    #[cfg(test)]
+    pub(crate) fn source_attempts(&self, job_id: [u8; 32]) -> u32 {
+        let state = self.lock_state().expect("outbox state");
+        let position = active_position(&state.checkpoint, job_id).expect("active job");
+        state.checkpoint.active[position].source_attempts
+    }
     /// Atomically claim the next eligible source job in admission sequence.
     #[cfg(test)]
     pub fn claim_next_source(
@@ -2842,6 +2876,37 @@ impl ProviderIngestOutbox {
         now_ms: u64,
         observed_finalized_cursor: ProviderIngestFinalizedCursorV1,
     ) -> Result<ProviderIngestRetryOutcomeV1, ProviderIngestOutboxError> {
+        self.defer_source(
+            claim,
+            now_ms,
+            observed_finalized_cursor,
+            ProviderIngestFailureClassV1::SourceUnavailable,
+        )
+    }
+    /// Persist "this node has no room for the payload" without consuming the retry budget.
+    ///
+    /// A full disk or quota says nothing about the assignment. Garbage collection or the
+    /// operator can make room at any time before the finalized order deadline.
+    pub fn defer_source_storage_full(
+        &self,
+        claim: &ProviderIngestSourceClaimV1,
+        now_ms: u64,
+        observed_finalized_cursor: ProviderIngestFinalizedCursorV1,
+    ) -> Result<ProviderIngestRetryOutcomeV1, ProviderIngestOutboxError> {
+        self.defer_source(
+            claim,
+            now_ms,
+            observed_finalized_cursor,
+            ProviderIngestFailureClassV1::StorageFull,
+        )
+    }
+    fn defer_source(
+        &self,
+        claim: &ProviderIngestSourceClaimV1,
+        now_ms: u64,
+        observed_finalized_cursor: ProviderIngestFinalizedCursorV1,
+        failure_class: ProviderIngestFailureClassV1,
+    ) -> Result<ProviderIngestRetryOutcomeV1, ProviderIngestOutboxError> {
         observed_finalized_cursor.validate()?;
         let mut state = self.lock_state()?;
         let mut candidate = state.checkpoint.clone();
@@ -2860,7 +2925,7 @@ impl ProviderIngestOutbox {
             .ok_or(ProviderIngestOutboxError::TimestampOverflow)?;
         candidate.active[position].state = StoredProviderIngestStateV1::RetryScheduled {
             next_attempt_at_ms,
-            failure_class: ProviderIngestFailureClassV1::SourceUnavailable,
+            failure_class,
         };
         self.persist_candidate(&mut state, candidate)?;
         Ok(ProviderIngestRetryOutcomeV1::RetryScheduled {
@@ -3563,6 +3628,8 @@ impl ProviderIngestOutbox {
     /// This is safe after a worker task is aborted because signer-only claims
     /// cannot submit. A live claim remains protected until twice the source
     /// lease TTL, which is longer than the default resolver-plus-signer budget.
+    /// A job whose last attempt this was needs a terminal slot. While none is
+    /// free it keeps its interrupted claim, and every other job still recovers.
     pub fn recover_expired_completion_signing(
         &self,
         now_ms: u64,
@@ -3599,6 +3666,7 @@ impl ProviderIngestOutbox {
                 &candidate.active[position].authorization,
                 observed_finalized_cursor,
             )?;
+            let interrupted = candidate.active[position].clone();
             let attempts = {
                 let completion = local_completion_mut(&mut candidate.active[position])?;
                 if !durable::recover_interrupted_signing(completion) {
@@ -3614,9 +3682,8 @@ impl ProviderIngestOutbox {
                     consume_bounded_attempt(completion.attempts, self.policy.max_attempts)?;
                 completion.attempts
             };
-            recovered = recovered.saturating_add(1);
             if attempts >= self.policy.max_attempts {
-                move_active_to_dead_letter(
+                match move_active_to_dead_letter(
                     &mut candidate,
                     position,
                     attempts,
@@ -3624,9 +3691,17 @@ impl ProviderIngestOutbox {
                     ProviderIngestFailureClassV1::SignerUnavailable,
                     observed_finalized_cursor,
                     self.policy,
-                )?;
+                ) {
+                    Ok(()) => recovered = recovered.saturating_add(1),
+                    Err(error) if error.is_full() => {
+                        candidate.active[position] = interrupted;
+                        position += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
                 continue;
             }
+            recovered = recovered.saturating_add(1);
             let next_attempt_at_ms = retry_at(now_ms, attempts, self.policy)?;
             let completion = local_completion_mut(&mut candidate.active[position])?;
             completion.next_attempt_at_ms = next_attempt_at_ms;
@@ -4642,14 +4717,16 @@ impl ProviderIngestOutbox {
     /// Reconcile the exact interval (after, through] of a validated provider
     /// projection. Absence proves withdrawal of this local assignment only.
     /// A newer projection can reassign the provider, but never revive a signed
-    /// transaction, old source lease or prior admission anchor.
+    /// transaction, old source lease or prior admission anchor. An order listed
+    /// without a job identity failed validation: it is neither withdrawn nor
+    /// reassigned.
     pub(crate) fn reconcile_assignment_interval(
         &self,
         cursor: ProviderIngestFinalizedCursorV1,
         provider: [u8; 32],
         after: Option<[u8; 32]>,
         through: Option<[u8; 32]>,
-        present: &std::collections::BTreeMap<[u8; 32], [u8; 32]>,
+        present: &std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>,
         terminal_rows: usize,
     ) -> Result<usize, ProviderIngestOutboxError> {
         let mut state = self.lock_state()?;
@@ -4673,7 +4750,8 @@ impl ProviderIngestOutbox {
                         observed_finalized_cursor,
                     } if observed_finalized_cursor.height < cursor.height
                 )
-                && present.get(&entry.authorization.order_id) == Some(&entry.authorization.job_id)
+                && present.get(&entry.authorization.order_id)
+                    == Some(&Some(entry.authorization.job_id))
         };
         if !state.checkpoint.active.iter().any(withdrawn)
             && !state.checkpoint.terminal.iter().any(reassigned)
@@ -6186,9 +6264,8 @@ fn validate_active_state(
             next_attempt_at_ms,
             failure_class,
         } => {
-            // A job can wait for its first admitted source before any fetch has failed.
-            if (entry.source_attempts == 0
-                && *failure_class != ProviderIngestFailureClassV1::SourceUnavailable)
+            // A job can wait for its first admitted source, or for room, before any attempt failed.
+            if (entry.source_attempts == 0 && !failure_class.is_uncounted_wait())
                 || *next_attempt_at_ms == 0
                 || !failure_class.is_source_retryable()
             {
@@ -6623,6 +6700,75 @@ pub enum ProviderIngestOutboxError {
     /// A prior uncertain write poisoned all further mutation/readback.
     #[error("provider-ingest outbox durability is poisoned")]
     DurabilityPoisoned,
+}
+impl ProviderIngestOutboxError {
+    /// Whether a bound of the outbox, not the requested change, refused it.
+    pub(crate) fn is_full(&self) -> bool {
+        matches!(self, Self::CapacityExhausted | Self::CheckpointTooLarge)
+    }
+    /// Whether the outbox itself, not one of its jobs, cannot be used.
+    pub(crate) fn concerns_whole_outbox(&self) -> bool {
+        match self {
+            Self::InvalidPolicy
+            | Self::CanonicalEncoding(_)
+            | Self::Checkpoint(_)
+            | Self::CheckpointBusy
+            | Self::InvalidCheckpoint
+            | Self::InvalidCheckpointProviderBinding
+            | Self::CheckpointProviderIdentityMismatch
+            | Self::CheckpointProviderUnavailable
+            | Self::CheckpointProviderRejected
+            | Self::CheckpointProviderBusy
+            | Self::CheckpointProviderResponseLost
+            | Self::CheckpointProviderTimeout
+            | Self::CheckpointCasUnchanged
+            | Self::CheckpointAuthorityAmbiguous
+            | Self::InvalidSealedCheckpoint
+            | Self::CheckpointRollback
+            | Self::CheckpointFork
+            | Self::SequenceExhausted
+            | Self::StateUnavailable
+            | Self::DurabilityUncertain
+            | Self::DurabilityPoisoned => true,
+            Self::InvalidAuthorization
+            | Self::CheckpointTooLarge
+            | Self::CapacityExhausted
+            | Self::IdempotencyConflict
+            | Self::AdmissionEvidenceConflict
+            | Self::OrderBindingConflict
+            | Self::UnknownJob
+            | Self::InvalidClaimOwner
+            | Self::LeaseAlreadyHeld
+            | Self::LeaseGenerationExhausted
+            | Self::InvalidSourceClaim
+            | Self::SourceClaimExpired
+            | Self::RetryNotDue
+            | Self::InvalidFailureClass
+            | Self::InvalidManifestId
+            | Self::AttemptOverflow
+            | Self::RetryExhausted
+            | Self::TimestampOverflow
+            | Self::InvalidRuntimeTimestamp
+            | Self::InvalidFinalizedCursor
+            | Self::InvalidFinalizedBlockTime
+            | Self::StaleFinalizedCursor
+            | Self::FinalizedSnapshotConflict
+            | Self::InvalidFinalizedAuthorityObservation
+            | Self::FinalizedAuthorityConflict
+            | Self::InvalidSignedTransaction
+            | Self::InvalidSigningContext
+            | Self::InvalidSignerPolicy
+            | Self::SignerPolicyRollback
+            | Self::InvalidSigningClaim
+            | Self::SigningGenerationExhausted
+            | Self::TransactionHashMismatch
+            | Self::InvalidCompletionEvidence
+            | Self::InvalidCancellationEvidence
+            | Self::InvalidTransition
+            | Self::AlreadyTerminal
+            | Self::InvalidPageLimit => false,
+        }
+    }
 }
 impl From<DeliveryTransitionError> for ProviderIngestOutboxError {
     fn from(error: DeliveryTransitionError) -> Self {
@@ -7863,6 +8009,134 @@ mod tests {
         );
     }
     #[test]
+    fn a_full_store_waits_like_a_missing_source() {
+        let policy = ProviderIngestOutboxPolicyV1 {
+            max_attempts: 1,
+            ..policy()
+        };
+        let directory = tempdir().unwrap();
+        let path = checkpoint_path(&directory);
+        let authorization = authorization(0x55, 7);
+        let job = authorization.job_id();
+        let outbox = ProviderIngestOutbox::open(&path, policy).unwrap();
+        outbox.enqueue(authorization).unwrap();
+        let claim = outbox.claim_source(job, owner(1), 100, cursor(7)).unwrap();
+        outbox
+            .defer_source_storage_full(&claim, 101, cursor(7))
+            .unwrap();
+        drop(outbox);
+        let outbox = ProviderIngestOutbox::open(&path, policy).unwrap();
+        assert!(matches!(
+            outbox.status(job).unwrap().state,
+            ProviderIngestDeliveryStateV1::RetryScheduled {
+                attempts: 0,
+                failure_class: ProviderIngestFailureClassV1::StorageFull,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn a_source_is_awaited_only_when_its_job_is_due() {
+        let claimed = ProviderIngestDeliveryStateV1::SourceClaimed {
+            attempts: 0,
+            generation: 1,
+            lease_expires_at_ms: 10,
+        };
+        let scheduled = ProviderIngestDeliveryStateV1::RetryScheduled {
+            attempts: 1,
+            next_attempt_at_ms: 10,
+            failure_class: ProviderIngestFailureClassV1::SourceRejected,
+        };
+        for state in [claimed, scheduled] {
+            assert!(!state.awaits_source_at(9) && state.awaits_source_at(10));
+        }
+        assert!(ProviderIngestDeliveryStateV1::PendingSource { attempts: 0 }.awaits_source_at(1));
+        assert!(
+            !ProviderIngestDeliveryStateV1::Cancelled {
+                reason: ProviderIngestCancellationReasonV1::OrderExpired,
+                observed_finalized_cursor: cursor(8),
+            }
+            .awaits_source_at(u64::MAX)
+        );
+    }
+    #[test]
+    fn one_job_without_a_terminal_slot_does_not_stop_signing_recovery() {
+        let policy = ProviderIngestOutboxPolicyV1 {
+            max_terminal_entries: 1,
+            max_attempts: 1,
+            ..policy()
+        };
+        let outbox = ProviderIngestOutbox::in_memory(policy).unwrap();
+        // The only terminal slot is taken.
+        let ended = authorization(0x60, 7);
+        outbox.enqueue(ended.clone()).unwrap();
+        observe_finalized(&outbox, cursor(8));
+        outbox
+            .reconcile_finalized_cancellation(
+                ended.clone(),
+                cancellation_evidence(
+                    &ended,
+                    ProviderIngestCancellationReasonV1::ManifestRetired,
+                    8,
+                ),
+            )
+            .unwrap();
+        // Two signing claims are interrupted, and both have used their last attempt.
+        let jobs = [authorization(0x61, 7), authorization(0x62, 7)];
+        for job in &jobs {
+            enqueue_and_store_local(&outbox, job, 100);
+            let transaction = signed_completion(job, 8, 8);
+            claim_for_transaction(&outbox, job.job_id(), &transaction, 8, 102, cursor(8));
+        }
+        assert_eq!(
+            outbox.recover_expired_completion_signing(10_000, cursor(8)),
+            Ok(0)
+        );
+        for job in &jobs {
+            assert!(matches!(
+                outbox.status(job.job_id()).unwrap().state,
+                ProviderIngestDeliveryStateV1::LocalStored {
+                    completion: ProviderIngestCompletionStateV1::Signing { .. },
+                    ..
+                }
+            ));
+        }
+        // The slot is free again once its retention has passed.
+        let later = cursor(8 + policy.terminal_retention_blocks + 1);
+        observe_finalized(&outbox, later);
+        assert_eq!(
+            outbox.recover_expired_completion_signing(10_001, later),
+            Ok(1)
+        );
+    }
+    #[test]
+    fn only_outbox_wide_failures_stop_a_scan() {
+        for error in [
+            ProviderIngestOutboxError::Checkpoint("disk".to_owned()),
+            ProviderIngestOutboxError::CheckpointProviderUnavailable,
+            ProviderIngestOutboxError::StateUnavailable,
+            ProviderIngestOutboxError::DurabilityPoisoned,
+        ] {
+            assert!(error.concerns_whole_outbox() && !error.is_full(), "{error}");
+        }
+        for error in [
+            ProviderIngestOutboxError::OrderBindingConflict,
+            ProviderIngestOutboxError::InvalidManifestId,
+            ProviderIngestOutboxError::InvalidTransition,
+        ] {
+            assert!(
+                !error.concerns_whole_outbox() && !error.is_full(),
+                "{error}"
+            );
+        }
+        for error in [
+            ProviderIngestOutboxError::CapacityExhausted,
+            ProviderIngestOutboxError::CheckpointTooLarge,
+        ] {
+            assert!(error.is_full() && !error.concerns_whole_outbox(), "{error}");
+        }
+    }
+    #[test]
     fn missing_assignment_releases_only_older_admissions_in_the_authenticated_interval() {
         let outbox = ProviderIngestOutbox::in_memory(policy()).unwrap();
         for order in 1..=4 {
@@ -7870,7 +8144,8 @@ mod tests {
         }
         observe_finalized(&outbox, cursor(8));
         let retained = authorization(3, 8);
-        let rows = std::collections::BTreeMap::from([(retained.order_id(), retained.job_id())]);
+        let rows =
+            std::collections::BTreeMap::from([(retained.order_id(), Some(retained.job_id()))]);
         let reconcile = |head| {
             outbox.reconcile_assignment_interval(
                 cursor(head),
@@ -7896,8 +8171,28 @@ mod tests {
                 ..
             }
         ));
-        let rows = std::collections::BTreeMap::from([(returned.order_id(), returned.job_id())]);
         observe_finalized(&outbox, cursor(9));
+        // Listed but not valid: no evidence to withdraw or to revive the job.
+        let unusable = std::collections::BTreeMap::from([(returned.order_id(), None)]);
+        assert_eq!(
+            outbox
+                .reconcile_assignment_interval(
+                    cursor(9),
+                    returned.provider_id(),
+                    Some([1; 32]),
+                    Some([2; 32]),
+                    &unusable,
+                    0,
+                )
+                .unwrap(),
+            0
+        );
+        assert!(matches!(
+            outbox.status(returned.job_id()).unwrap().state,
+            ProviderIngestDeliveryStateV1::Cancelled { .. }
+        ));
+        let rows =
+            std::collections::BTreeMap::from([(returned.order_id(), Some(returned.job_id()))]);
         outbox
             .reconcile_assignment_interval(
                 cursor(9),

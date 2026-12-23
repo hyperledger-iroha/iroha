@@ -42,6 +42,8 @@ gost = [
     "iroha_crypto/gost",
     "iroha_data_model/gost",
 ]
+# Carry a Kaigi call's media over a SoraNet relay and a Kaigi hub. Brings in QUIC.
+kaigi-soranet = ["dep:iroha_kaigi_route"]
 
 tls-native = [
     "reqwest/native-tls",
@@ -70,6 +72,7 @@ tls-rustls-webpki-roots = [
 [dependencies]
 iroha_payment.workspace = true
 iroha_allocation = { workspace = true }
+iroha_kaigi_route = { path = "../iroha_kaigi_route", features = ["client"], optional = true }
 rustls = { workspace = true, optional = true }
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true }
@@ -116,7 +119,7 @@ iroha_measurement = { workspace = true }
 iroha_sumeragi = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
 iroha_test_samples = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tempfile = { workspace = true }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 rustls = { workspace = true, features = ["tls12"] }

@@ -109,7 +109,7 @@ use iroha_config::{
     base::toml::{MAX_TOML_SOURCE_BYTES, TomlSource},
     parameters::actual,
 };
-use iroha_crypto::{Hash, KeyPair, PublicKey, Signature};
+use iroha_crypto::{Hash, HashOf, KeyPair, PublicKey, Signature};
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 #[cfg(test)]
@@ -494,10 +494,12 @@ macro_rules! define_torii_args {
         }
     };
 }
-const DEFAULT_CONTAINER_MANIFEST: &str = "fixtures/soracloud/sora_container_manifest_v1.json";
-const DEFAULT_SERVICE_MANIFEST: &str = "fixtures/soracloud/sora_service_manifest_v1.json";
-const DEFAULT_AGENT_APARTMENT_MANIFEST: &str =
-    "fixtures/soracloud/agent_apartment_manifest_v1.json";
+/// Reviewed manifests that seed every scaffold. They are embedded, so an installed
+/// binary can scaffold without a source checkout.
+const SCAFFOLD_CONTAINER_MANIFEST_JSON: &str =
+    include_str!("../../../fixtures/soracloud/sora_container_manifest_v1.json");
+const SCAFFOLD_SERVICE_MANIFEST_JSON: &str =
+    include_str!("../../../fixtures/soracloud/sora_service_manifest_v1.json");
 const SORACLOUD_APP_MANIFEST_VERSION_V1: u16 = 1;
 const SORACLOUD_STATUS_SCHEMA_VERSION_V1: u16 = 1;
 const AGENT_AUTONOMY_DEFAULT_BUDGET_UNITS: u64 = 10_000;
@@ -564,6 +566,8 @@ const INROU_BUNDLE_PACK_MAX_ARCHIVE_BYTES: u64 = BUNDLE_ARCHIVE_PROTOCOL_MAX_COM
 const INROU_BUNDLE_PACK_MAX_SOURCE_BYTES: u64 = INROU_BUNDLE_PACK_MAX_ARCHIVE_BYTES - 1024 * 1024;
 const INROU_BUNDLE_PACK_TEMP_ATTEMPTS: usize = 16;
 const SORACLOUD_ARTIFACT_MIN_REPLICAS_V1: usize = 3;
+/// Causes of a release that differs from its preseeded artifacts.
+const PRESEED_MISMATCH_HELP: &str = "Release the same files with the same --sorafs-retention-epoch and publisher key. An upgrade keeps the deployed guest artifact, so its preseed command needs --torii-url";
 const HEADER_IROHA_ACCOUNT: &str = "X-Iroha-Account";
 const HEADER_IROHA_TIMESTAMP_MS: &str = "X-Iroha-Timestamp-Ms";
 const HEADER_IROHA_NONCE: &str = "X-Iroha-Nonce";
@@ -603,11 +607,14 @@ impl Drop for SoracloudInvocationGuard {
 }
 #[cfg(test)]
 thread_local! {
-    static SORACLOUD_TEST_SUBMITTED_TX_HASH: RefCell<Option<Hash>> = const { RefCell::new(None) };
+    /// Outcome of the next submission: a committed hash, or the hash of an unconfirmed one.
+    static SORACLOUD_TEST_SUBMISSION: RefCell<Option<std::result::Result<Hash, Hash>>> =
+        const { RefCell::new(None) };
 }
 mod availability;
 mod lease_projection;
 pub(crate) mod readiness;
+mod revision;
 mod rolling_preseed;
 mod wait;
 use readiness::InrouReadiness;
@@ -645,6 +652,55 @@ impl Command {
             Self::Agent(_) => AgentCommand::allows_fallback_config(),
         }
     }
+    /// Whether this invocation signs a transaction. A command that is not known to
+    /// be read-only or local counts as a publisher.
+    fn submits_transactions(&self) -> bool {
+        match self {
+            Self::App(command) => matches!(
+                command,
+                AppCommand::Release(args) | AppCommand::Upgrade(args) if !args.dry_run
+            ),
+            Self::Wait(_) => false,
+            Self::Service(command) => match command {
+                ServiceCommand::DeployWorkspace(args) | ServiceCommand::UpgradeWorkspace(args) => {
+                    !args.dry_run
+                }
+                ServiceCommand::Deploy(_)
+                | ServiceCommand::Upgrade(_)
+                | ServiceCommand::ConfigSet(_)
+                | ServiceCommand::ConfigDelete(_)
+                | ServiceCommand::SecretSet(_)
+                | ServiceCommand::SecretDelete(_)
+                | ServiceCommand::Rollback(_)
+                | ServiceCommand::Rollout(_) => true,
+                ServiceCommand::Init(_)
+                | ServiceCommand::BundlePack(_)
+                | ServiceCommand::LocalPlan(_)
+                | ServiceCommand::LocalDev(_)
+                | ServiceCommand::BuildAndSync(_)
+                | ServiceCommand::SyncManifests(_)
+                | ServiceCommand::Preseed(_)
+                | ServiceCommand::PreseedHost(_)
+                | ServiceCommand::Status(_)
+                | ServiceCommand::ConfigStatus(_)
+                | ServiceCommand::SecretStatus(_) => false,
+            },
+            Self::Model(command) => !matches!(
+                command,
+                ModelCommand::TrainingJobStatus(_)
+                    | ModelCommand::ArtifactStatus(_)
+                    | ModelCommand::WeightStatus(_)
+                    | ModelCommand::UploadStatus(_)
+            ),
+            Self::Hf(command) => !matches!(command, HfCommand::Status(_)),
+            Self::Agent(command) => !matches!(
+                command,
+                AgentCommand::Status(_)
+                    | AgentCommand::MailboxStatus(_)
+                    | AgentCommand::AutonomyStatus(_)
+            ),
+        }
+    }
 }
 #[derive(clap::Subcommand, Debug)]
 pub enum ServiceCommand {
@@ -662,9 +718,9 @@ pub enum ServiceCommand {
     /// Run the manifest-adjacent build and sync entrypoint for a single service workspace.
     #[command(name = "build")]
     BuildAndSync(BuildAndSyncArgs),
-    /// Run the manifest-adjacent deploy entrypoint for a single service workspace.
+    /// Build a single service workspace, then publish and deploy it in this process.
     DeployWorkspace(WorkspaceMutationArgs),
-    /// Run the manifest-adjacent upgrade entrypoint for a single service workspace.
+    /// Build a single service workspace, then publish and upgrade it in this process.
     UpgradeWorkspace(WorkspaceMutationArgs),
     /// Recompute Soracloud manifest hashes after local edits or bundle rebuilds.
     SyncManifests(SyncManifestsArgs),
@@ -674,7 +730,7 @@ pub enum ServiceCommand {
     /// Ingest a signed plan on this validator, using --online for a running daemon.
     PreseedHost(InrouPreseedHostArgs),
     /// Validate manifests and register a new service deployment.
-    Deploy(DeployArgs),
+    Deploy(ServiceReleaseArgs),
     /// Show authoritative Soracloud service state (all services or one service).
     Status(StatusArgs),
     /// Record or replace an authoritative service config entry.
@@ -690,7 +746,7 @@ pub enum ServiceCommand {
     /// Query authoritative service secret state.
     SecretStatus(SecretStatusArgs),
     /// Validate manifests and upgrade an existing deployed service.
-    Upgrade(UpgradeArgs),
+    Upgrade(ServiceReleaseArgs),
     /// Roll back a deployed service to an explicitly selected admitted version.
     Rollback(RollbackArgs),
     /// Advance or fail a rollout step using health-gated canary controls.
@@ -805,8 +861,10 @@ pub enum AppCommand {
     /// Export a signed app plan or qualify the hosted artifacts in offline validator stores.
     #[command(name = "preseed")]
     Preseed(InrouAppPreseedArgs),
-    /// Build, validate, deploy, and live-verify every service referenced by an app manifest.
+    /// Build, validate, deploy, and live-verify every service of a new app.
     Release(AppReleaseArgs),
+    /// Build, validate, upgrade, and live-verify every service of a deployed app.
+    Upgrade(AppReleaseArgs),
     /// Show app-scoped Soracloud service status from the control plane.
     Status(AppStatusArgs),
 }
@@ -820,7 +878,7 @@ impl AppCommand {
                 | Self::LocalDev(_)
                 | Self::BuildAndSync(_)
                 | Self::Simulate(_)
-        )
+        ) || matches!(self, Self::Release(args) | Self::Upgrade(args) if args.dry_run)
     }
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -837,16 +895,22 @@ impl AppCommand {
                 let output = args.run(&context.config().key_pair)?;
                 context.print_data(&output)
             }
-            Self::Release(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)?;
-                if output.mode != "dry_run" && !output.report.ok {
-                    return Err(eyre!("{}", output.report.next_action));
-                }
-                Ok(())
-            }
+            Self::Release(args) => Self::release(args, MutationMode::Deploy, context),
+            Self::Upgrade(args) => Self::release(args, MutationMode::Upgrade, context),
             Self::Status(args) => context.print_data(&args.run()?),
         }
+    }
+    fn release<C: RunContext>(
+        args: AppReleaseArgs,
+        mode: MutationMode,
+        context: &mut C,
+    ) -> Result<()> {
+        let output = args.run(mode, &context.config().account, &context.config().key_pair)?;
+        context.print_data(&output)?;
+        if output.mode != "dry_run" && !output.report.ok {
+            return Err(eyre!("{}", output.report.next_action));
+        }
+        Ok(())
     }
 }
 impl Run for Command {
@@ -858,6 +922,15 @@ impl Run for Command {
                 .transaction_fee_payment()
                 .map_err(|error| format!("{error:#}")),
         });
+        if self.submits_transactions() {
+            if !context.has_client_config() {
+                return Err(eyre!(
+                    "nothing was built, published or submitted: select the publisher with `iroha --config <PATH> soracloud ...`"
+                ));
+            }
+            soracloud_fee_payment()
+                .wrap_err("nothing was built, published or submitted: no fee payer was selected")?;
+        }
         match self {
             Command::App(command) => command.run(context),
             Command::Wait(args) => args.run(context),
@@ -877,9 +950,10 @@ impl ServiceCommand {
                 | Self::LocalPlan(_)
                 | Self::LocalDev(_)
                 | Self::BuildAndSync(_)
-                | Self::DeployWorkspace(_)
-                | Self::UpgradeWorkspace(_)
                 | Self::SyncManifests(_)
+        ) || matches!(
+            self,
+            Self::DeployWorkspace(args) | Self::UpgradeWorkspace(args) if args.dry_run
         )
     }
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
@@ -889,8 +963,22 @@ impl ServiceCommand {
             Self::LocalPlan(args) => context.print_data(&args.run()?),
             Self::LocalDev(args) => context.print_data(&args.run()?),
             Self::BuildAndSync(args) => context.print_data(&args.run()?),
-            Self::DeployWorkspace(args) => context.print_data(&args.run(MutationMode::Deploy)?),
-            Self::UpgradeWorkspace(args) => context.print_data(&args.run(MutationMode::Upgrade)?),
+            Self::DeployWorkspace(args) => {
+                let output = args.run(
+                    MutationMode::Deploy,
+                    &context.config().account,
+                    &context.config().key_pair,
+                )?;
+                context.print_data(&output)
+            }
+            Self::UpgradeWorkspace(args) => {
+                let output = args.run(
+                    MutationMode::Upgrade,
+                    &context.config().account,
+                    &context.config().key_pair,
+                )?;
+                context.print_data(&output)
+            }
             Self::SyncManifests(args) => context.print_data(&args.run()?),
             Self::Preseed(args) => {
                 let output = args.run(&context.config().key_pair)?;
@@ -939,11 +1027,11 @@ impl ServiceCommand {
                 context.print_data(&output)
             }
             Self::Rollback(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
+                let output = args.run(&context.config().key_pair)?;
                 context.print_data(&output)
             }
             Self::Rollout(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
+                let output = args.run(&context.config().key_pair)?;
                 context.print_data(&output)
             }
         }
@@ -1124,13 +1212,10 @@ impl InitArgs {
             .wrap_err("invalid --service-name for soracloud scaffold")?;
         let service_version =
             require_exact_nonempty_arg("--service-version", &self.service_version)?;
-        let mut container = UnpublishedContainerManifestV1::from_non_inrou_manifest(load_json::<
-            SoraContainerManifestV1,
-        >(
-            &workspace_fixture(DEFAULT_CONTAINER_MANIFEST),
-        )?)?;
-        let mut service =
-            load_json::<SoraServiceManifestV1>(&workspace_fixture(DEFAULT_SERVICE_MANIFEST))?;
+        let mut container = UnpublishedContainerManifestV1::from_non_inrou_manifest(
+            scaffold_container_manifest()?,
+        )?;
+        let mut service = scaffold_service_manifest()?;
         apply_init_template_defaults(self.template, &service_name, &mut service, &mut container);
         service.service_name = service_name;
         service.service_version = service_version;
@@ -1233,11 +1318,21 @@ pub struct SyncManifestsArgs {
     #[arg(long, value_name = "PATH")]
     app_manifest: Option<PathBuf>,
     /// Path to an unpublished Soracloud container workspace JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
-    container: PathBuf,
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present = "app_manifest",
+        conflicts_with = "app_manifest"
+    )]
+    container: Option<PathBuf>,
     /// Path to a `SoraServiceManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
-    service: PathBuf,
+    #[arg(
+        long,
+        value_name = "PATH",
+        required_unless_present = "app_manifest",
+        conflicts_with = "app_manifest"
+    )]
+    service: Option<PathBuf>,
     /// Optional compiled IVM/native bundle file used to refresh `container.bundle_hash`.
     #[arg(long, value_name = "PATH")]
     bundle_file: Option<PathBuf>,
@@ -1269,12 +1364,13 @@ impl SyncManifestsArgs {
                 services,
             });
         }
-        let synced = sync_manifest_pair(
-            &self.container,
-            &self.service,
-            self.bundle_file.as_deref(),
-            None,
-        )?;
+        let (Some(container), Some(service)) = (self.container.as_deref(), self.service.as_deref())
+        else {
+            return Err(eyre!(
+                "`iroha soracloud service sync-manifests` requires --app-manifest or both --container and --service"
+            ));
+        };
+        let synced = sync_manifest_pair(container, service, self.bundle_file.as_deref(), None)?;
         Ok(SyncManifestsOutput {
             app_manifest_path: None,
             container_manifest_path: Some(synced.container_manifest_path.clone()),
@@ -1291,10 +1387,10 @@ impl SyncManifestsArgs {
 #[derive(clap::Args, Debug)]
 pub struct LocalPlanArgs {
     /// Path to an unpublished Soracloud container workspace JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
+    #[arg(long, value_name = "PATH")]
     container: PathBuf,
     /// Path to a `SoraServiceManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
+    #[arg(long, value_name = "PATH")]
     service: PathBuf,
 }
 impl LocalPlanArgs {
@@ -1306,10 +1402,10 @@ impl LocalPlanArgs {
 #[derive(clap::Args, Debug)]
 pub struct LocalDevArgs {
     /// Path to an unpublished Soracloud container workspace JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
+    #[arg(long, value_name = "PATH")]
     container: PathBuf,
     /// Path to a `SoraServiceManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
+    #[arg(long, value_name = "PATH")]
     service: PathBuf,
     /// Print the resolved dev command plan without executing it.
     #[arg(long, default_value_t = false)]
@@ -1446,10 +1542,10 @@ impl LocalDevArgs {
 #[derive(clap::Args, Debug)]
 pub struct BuildAndSyncArgs {
     /// Path to an unpublished Soracloud container workspace JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
+    #[arg(long, value_name = "PATH")]
     container: PathBuf,
     /// Path to a `SoraServiceManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
+    #[arg(long, value_name = "PATH")]
     service: PathBuf,
     /// Print the resolved build-and-sync command plan without executing it.
     #[arg(long, default_value_t = false)]
@@ -1554,221 +1650,58 @@ impl BuildAndSyncArgs {
         })
     }
 }
-/// Arguments for `soracloud service deploy` and `soracloud service upgrade`.
+/// Arguments for `soracloud service deploy-workspace` and `soracloud service upgrade-workspace`.
 #[derive(clap::Args, Debug)]
 pub struct WorkspaceMutationArgs {
-    /// Path to an unpublished Soracloud container workspace JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
-    container: PathBuf,
-    /// Path to a `SoraServiceManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
-    service: PathBuf,
-    /// Exact Unix-second retention boundary forwarded unchanged to the workspace release script.
-    /// Reuse the same value for every retry of one release.
-    #[arg(long = "sorafs-retention-epoch", value_name = "UNIX_SECONDS")]
-    sorafs_retention_epoch: NonZeroU64,
-    /// Optional JSON file containing a map of inline config values committed atomically with deploy or upgrade.
-    #[arg(long, value_name = "PATH")]
-    initial_configs: Option<PathBuf>,
-    /// Optional JSON file containing a map of inline secret envelopes committed atomically with deploy or upgrade.
-    #[arg(long, value_name = "PATH")]
-    initial_secrets: Option<PathBuf>,
-    /// Forward an absolute local preseed qualification to the generated script.
-    #[arg(long, value_name = "PATH")]
-    inrou_preseed_receipt: Option<PathBuf>,
-    /// Forward one absolute signed receipt for each validator in a rolling preseed.
-    #[arg(
-        long = "inrou-host-receipt",
-        value_name = "PATH",
-        conflicts_with = "inrou_preseed_receipt"
-    )]
-    inrou_host_receipts: Vec<PathBuf>,
-    /// Forward an absolute output path for the signed release receipt used by `soracloud wait`.
-    #[arg(long, value_name = "PATH")]
-    receipt_out: Option<PathBuf>,
-    /// Torii base URL forwarded to the workspace entrypoint through `TORII_URL`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token forwarded to the workspace entrypoint through `API_TOKEN`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout forwarded to the underlying deploy or upgrade command.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
-    /// Print the resolved deploy or upgrade command plan without executing it.
-    #[arg(long, default_value_t = false)]
+    #[command(flatten)]
+    release: ServiceReleaseArgs,
+    /// Print the resolved plan without building, publishing or submitting anything.
+    #[arg(long, default_value_t = false, conflicts_with = "receipt_out")]
     dry_run: bool,
 }
 impl WorkspaceMutationArgs {
-    // The script runs in the manifest directory. Preserve receipt paths exactly,
-    // including the fresh output file which cannot be canonicalized yet.
-    fn workspace_mutation_args(
-        &self,
-        initial_configs: Option<&Path>,
-        initial_secrets: Option<&Path>,
-    ) -> Result<Vec<std::ffi::OsString>> {
-        let mut args = Vec::new();
-        for (flag, path) in [
-            ("--initial-configs", initial_configs),
-            ("--initial-secrets", initial_secrets),
+    /// Build through `build-and-sync.sh`, then release in this process, so the caller's
+    /// client configuration and fee payer apply to every transaction.
+    fn run(
+        self,
+        mode: MutationMode,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<ServiceWorkspaceReleaseOutput> {
+        let torii_url = require_torii_url(self.release.torii_url.as_deref())?.to_owned();
+        let uses_api_token = self.release.uses_api_token();
+        let build_and_sync = BuildAndSyncArgs {
+            container: self.release.container.clone(),
+            service: self.release.service.clone(),
+            dry_run: self.dry_run,
+        }
+        .run()?;
+        let (mode_label, release, note) = if self.dry_run {
             (
-                "--inrou-preseed-receipt",
-                self.inrou_preseed_receipt.as_deref(),
-            ),
-            ("--receipt-out", self.receipt_out.as_deref()),
-        ]
-        .into_iter()
-        .filter_map(|(flag, path)| path.map(|path| (flag, path)))
-        .chain(
-            self.inrou_host_receipts
-                .iter()
-                .map(|path| ("--inrou-host-receipt", path.as_path())),
-        ) {
-            if !path.is_absolute() {
-                return Err(eyre!(
-                    "{flag} requires an absolute path for workspace scripts"
-                ));
-            }
-            args.push(flag.into());
-            args.push(path.as_os_str().to_owned());
-        }
-        args.push("--timeout-secs".into());
-        args.push(self.timeout_secs.to_string().into());
-        Ok(args)
-    }
-
-    fn run(self, mode: MutationMode) -> Result<ServiceWorkspaceMutationScriptOutput> {
-        let plan = build_service_workspace_plan(&self.container, &self.service)?;
-        let ServiceWorkspacePlan {
-            service_name,
-            execution_plane,
-            runtime,
-            route_host,
-            route_path_prefix,
-            route_visibility,
-            replica_count,
-            state_binding_count,
-            lease_volume_count,
-            handler_count,
-            routes,
-            workspace_dir: _,
-            workspace_scripts,
-            notes: plan_notes,
-        } = plan;
-        let script_name = mode.workspace_script_name();
-        let script_path =
-            resolve_service_workspace_script(&self.container, &self.service, script_name)?;
-        let working_dir = script_path
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-        let initial_configs =
-            canonicalize_cli_arg_path(self.initial_configs.as_deref(), "--initial-configs")?;
-        let initial_secrets =
-            canonicalize_cli_arg_path(self.initial_secrets.as_deref(), "--initial-secrets")?;
-        let sorafs_retention_epoch = self.sorafs_retention_epoch.get().to_string();
-        let args =
-            self.workspace_mutation_args(initial_configs.as_deref(), initial_secrets.as_deref())?;
-        let command = std::iter::once(format!("./{script_name}"))
-            .chain(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
-            .collect();
-        let mut notes = plan_notes;
-        notes.push(format!(
-            "{} will run through the manifest-adjacent root script after exporting TORII_URL and the exact SoraFS retention epoch {}",
-            mode.label_lowercase(),
-            self.sorafs_retention_epoch
-        ));
-        if self.api_token.is_some() {
-            notes.push(
-                "API token will be forwarded through API_TOKEN instead of the command line"
-                    .to_owned(),
-            );
-        }
-        if self.dry_run {
-            return Ok(ServiceWorkspaceMutationScriptOutput {
-                service_name,
-                container_manifest_path: self.container.to_string_lossy().into_owned(),
-                service_manifest_path: self.service.to_string_lossy().into_owned(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                script_name: script_name.to_owned(),
-                mode: "dry_run".to_owned(),
-                execution_plane,
-                runtime,
-                workspace_scripts,
-                route_host,
-                route_path_prefix,
-                route_visibility,
-                replica_count,
-                state_binding_count,
-                lease_volume_count,
-                handler_count,
-                routes,
-                torii_url,
-                uses_api_token: self.api_token.is_some(),
-                command,
-                exit_status: None,
-                notes,
-            });
-        }
-        let mut process = ProcessCommand::new(&script_path);
-        process
-            .current_dir(&working_dir)
-            .env("TORII_URL", &torii_url)
-            .env("SORAFS_RETENTION_EPOCH", &sorafs_retention_epoch);
-        if let Some(api_token) = self.api_token.as_deref() {
-            process.env("API_TOKEN", api_token);
-        }
-        process.args(args);
-        let status = process.status().wrap_err_with(|| {
-            format!(
-                "failed to run {} script `{}` resolved from `{}` and `{}`",
-                mode.label_lowercase(),
-                script_path.display(),
-                self.container.display(),
-                self.service.display()
+                "dry_run",
+                None,
+                format!(
+                    "{} would build this workspace, publish `{}` and submit with the selected client configuration and fee payer",
+                    mode.label_lowercase(),
+                    self.release.bundle_file.display()
+                ),
             )
-        })?;
-        let exit_status = status.code();
-        if !status.success() {
-            let rendered_status = exit_status.map_or_else(
-                || "terminated by signal".to_owned(),
-                |code| code.to_string(),
+        } else {
+            let release = self.release.run(mode, authority, key_pair)?;
+            let note = format!(
+                "{} built this workspace and submitted the resulting revision",
+                mode.label_lowercase()
             );
-            return Err(eyre!(
-                "{} script `{}` exited with status {rendered_status}",
-                mode.label_lowercase(),
-                script_path.display()
-            ));
-        }
-        notes.push(format!(
-            "{} completed through the manifest-adjacent root script",
-            mode.label_lowercase()
-        ));
-        Ok(ServiceWorkspaceMutationScriptOutput {
-            service_name,
-            container_manifest_path: self.container.to_string_lossy().into_owned(),
-            service_manifest_path: self.service.to_string_lossy().into_owned(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
-            script_path: script_path.to_string_lossy().into_owned(),
-            script_name: script_name.to_owned(),
-            mode: "completed".to_owned(),
-            execution_plane,
-            runtime,
-            workspace_scripts,
-            route_host,
-            route_path_prefix,
-            route_visibility,
-            replica_count,
-            state_binding_count,
-            lease_volume_count,
-            handler_count,
-            routes,
+            ("submitted", Some(release), note)
+        };
+        Ok(ServiceWorkspaceReleaseOutput {
+            mode: mode_label.to_owned(),
+            release_mode: mode.label_lowercase().to_owned(),
             torii_url,
-            uses_api_token: self.api_token.is_some(),
-            command,
-            exit_status,
-            notes,
+            uses_api_token,
+            build_and_sync,
+            release,
+            notes: vec![note],
         })
     }
 }
@@ -1841,10 +1774,8 @@ impl AppInitArgs {
         let static_site_dist_dir = self.resolve_static_site_dist_dir("web/dist")?;
         let manifest_path = self.output_dir.join("app_manifest.json");
         ensure_can_write(&manifest_path, self.overwrite)?;
-        let mut container =
-            load_json::<SoraContainerManifestV1>(&workspace_fixture(DEFAULT_CONTAINER_MANIFEST))?;
-        let mut service =
-            load_json::<SoraServiceManifestV1>(&workspace_fixture(DEFAULT_SERVICE_MANIFEST))?;
+        let mut container = scaffold_container_manifest()?;
+        let mut service = scaffold_service_manifest()?;
         let api_service_name: Name = format!("{app_name}_api")
             .parse()
             .wrap_err("invalid derived api service name for soracloud app scaffold")?;
@@ -2042,9 +1973,9 @@ impl AppInitArgs {
 }
 define_torii_args! {
     " Torii base URL for the canonical app-infra release mutation.",
-    " Optional API token sent as `x-api-token` when mutating live control-plane APIs.",
-    " Positive timeout for each Torii request; the durable Inrou qualification is reread before online side effects.";
-    /// Internal canonical app-infra mutation arguments used by `app release`.
+    " Optional API token sent as `x-api-token`. Prefer --api-token-file, because local users can read command arguments.",
+    " Positive timeout for each Torii request, including artifact transfer and each pin approval wait.";
+    /// Canonical app-infra mutation arguments shared by `app release` and `app upgrade`.
     pub struct AppReleaseMutationArgs {
         /// Path to a `SoracloudAppManifestV1` JSON document.
         #[arg(long, value_name = "PATH", default_value = "app_manifest.json")]
@@ -2062,12 +1993,33 @@ define_torii_args! {
         /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
         #[arg(long, value_name = "PATH")]
         receipt_out: Option<PathBuf>,
+        /// Read x-api-token from a private file of at most 65536 bytes.
+        /// Supply visible ASCII without spaces and at most one final LF.
+        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
+        api_token_file: Option<PathBuf>,
     }
 }
 impl AppReleaseMutationArgs {
+    fn uses_api_token(&self) -> bool {
+        self.api_token.is_some() || self.api_token_file.is_some()
+    }
+    #[cfg(test)]
     fn run(
         self,
         mode: MutationMode,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<AppMutationOutput> {
+        with_api_token(
+            self.api_token.as_deref(),
+            self.api_token_file.as_deref(),
+            |api_token| self.release(mode, api_token, authority, key_pair),
+        )
+    }
+    fn release(
+        &self,
+        mode: MutationMode,
+        api_token: Option<&str>,
         authority: &AccountId,
         key_pair: &KeyPair,
     ) -> Result<AppMutationOutput> {
@@ -2165,12 +2117,8 @@ impl AppReleaseMutationArgs {
                 app_service_workspace_dir(container_manifest, service_manifest);
             validate_local_inrou_guest_image_sources(service_workspace_dir.as_deref(), bundle)?;
         }
-        let (_, app_preflight_status) = fetch_torii_soracloud_app_infra_status(
-            &torii_url,
-            None,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
+        let (_, app_preflight_status) =
+            fetch_torii_soracloud_app_infra_status(&torii_url, None, api_token, self.timeout_secs)?;
         let app_precondition = derive_app_infra_mutation_precondition(
             &app_preflight_status,
             &manifest.app_name,
@@ -2178,17 +2126,9 @@ impl AppReleaseMutationArgs {
             mode,
             "Soracloud app infra",
         )?;
-        let (_, service_preflight_status) = fetch_torii_soracloud_status(
-            &torii_url,
-            None,
-            self.api_token.as_deref(),
-            self.timeout_secs,
-        )?;
-        let mode_label = match mode {
-            MutationMode::Deploy => "deploy",
-            MutationMode::Upgrade => "upgrade",
-        }
-        .to_owned();
+        let (_, service_preflight_status) =
+            fetch_torii_soracloud_status(&torii_url, None, api_token, self.timeout_secs)?;
+        let mode_label = mode.label_lowercase().to_owned();
         let prepared_static_site_publication = manifest
             .static_site
             .as_ref()
@@ -2215,20 +2155,6 @@ impl AppReleaseMutationArgs {
         let mut hosted_http_service_count = 0_u32;
         let mut deterministic_service_count = 0_u32;
         for (service, container_manifest, service_manifest, bundle) in planned_service_mutations {
-            let precondition = derive_service_mutation_precondition(
-                &service_preflight_status,
-                &service.service_name,
-                &bundle.service.service_version,
-                mode,
-                "Soracloud app service",
-            )?;
-            preflight_service_upgrade_identity(
-                &service_preflight_status,
-                &bundle.service,
-                bundle.container.runtime,
-                mode,
-                "Soracloud app service",
-            )?;
             let is_hosted_http = bundle.service.execution_plane
                 == SoraServiceExecutionPlaneV1::HttpService
                 && bundle.container.runtime == SoraContainerRuntimeV1::Inrou;
@@ -2257,6 +2183,27 @@ impl AppReleaseMutationArgs {
                 static_site_root_binding.as_ref(),
                 static_site_binding_attached,
             )?;
+            let initial_service_secrets = load_initial_service_secrets(
+                service
+                    .initial_secrets
+                    .as_deref()
+                    .map(|path| resolve_manifest_path(&manifest_dir, path))
+                    .as_deref(),
+            )?;
+            let ReleasePreflight {
+                precondition,
+                guest_platform,
+            } = preflight_service_release(
+                &service_preflight_status,
+                &bundle,
+                &revision::Materials {
+                    configs: &initial_service_configs,
+                    secrets: &initial_service_secrets,
+                },
+                mode,
+                (&torii_url, api_token, self.timeout_secs),
+                "Soracloud app service",
+            )?;
             let bundle_file = service
                 .bundle_file
                 .as_deref()
@@ -2271,6 +2218,7 @@ impl AppReleaseMutationArgs {
                 &bundle_file,
                 service_workspace_dir.as_deref(),
                 bundle,
+                guest_platform.as_ref(),
                 key_pair,
                 release_identity,
             )?;
@@ -2278,17 +2226,10 @@ impl AppReleaseMutationArgs {
                 &service_artifacts.admitted_bundle,
                 &initial_service_configs,
                 &torii_url,
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
                 key_pair,
                 release_identity,
-            )?;
-            let initial_service_secrets = load_initial_service_secrets(
-                service
-                    .initial_secrets
-                    .as_deref()
-                    .map(|path| resolve_manifest_path(&manifest_dir, path))
-                    .as_deref(),
             )?;
             prepared_service_publications.push(PreparedAppServiceMutation {
                 service,
@@ -2320,15 +2261,12 @@ impl AppReleaseMutationArgs {
         if let Some(qualification) = preseed_qualification.as_ref() {
             qualification.require_exact_artifacts(&inrou_artifacts)?;
             qualification.revalidate()?;
-            let (_, current_host_status) = fetch_torii_soracloud_status(
-                &torii_url,
-                None,
-                self.api_token.as_deref(),
-                self.timeout_secs,
-            )?;
+            let (_, current_host_status) =
+                fetch_torii_soracloud_status(&torii_url, None, api_token, self.timeout_secs)?;
             let (_, current_host_status) =
                 decode_network_control_plane_snapshot(&current_host_status)?;
             availability::preflight(
+                availability::Stage::Publish,
                 &qualification.placement_targets(),
                 &current_host_status,
                 prepared_service_publications.iter().map(|prepared| {
@@ -2484,14 +2422,11 @@ impl AppReleaseMutationArgs {
         )?;
         if let Some(qualification) = preseed_qualification.as_ref() {
             qualification.revalidate()?;
-            let (_, current_status) = fetch_torii_soracloud_status(
-                &torii_url,
-                None,
-                self.api_token.as_deref(),
-                self.timeout_secs,
-            )?;
+            let (_, current_status) =
+                fetch_torii_soracloud_status(&torii_url, None, api_token, self.timeout_secs)?;
             let (_, current_status) = decode_network_control_plane_snapshot(&current_status)?;
             availability::preflight(
+                availability::Stage::Publish,
                 &qualification.placement_targets(),
                 &current_status,
                 app_infra_request
@@ -2501,11 +2436,11 @@ impl AppReleaseMutationArgs {
                     .map(|request| (&request.bundle, &request.precondition)),
             )?;
         }
-        let app_infra_response = run_app_infra_mutation(
+        let (app_infra_response, inrou_revisions) = run_app_infra_mutation(
             mode,
             &app_infra_request,
             &torii_url,
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
             receipt,
         )
@@ -2547,6 +2482,7 @@ impl AppReleaseMutationArgs {
             synced_manifests,
             app_infra_manifest_hash: Some(app_infra_manifest_hash),
             app_infra_response,
+            inrou_revisions,
             services,
             routes,
             notes,
@@ -2566,10 +2502,15 @@ define_torii_args! {
 }
 impl AppStatusArgs {
     fn run(self) -> Result<AppStatusOutput> {
-        self.run_with_expected_generation(None)
+        self.run_for_release(None)
     }
 
-    fn run_with_expected_generation(self, generation: Option<u64>) -> Result<AppStatusOutput> {
+    /// Require the exact hosted revisions of one submission. A later restart or
+    /// release cannot confirm it.
+    fn run_for_release(
+        self,
+        submitted: Option<&[readiness::ExpectedInrouRevision]>,
+    ) -> Result<AppStatusOutput> {
         let manifest_path = self.manifest.clone();
         let manifest_dir = manifest_path
             .parent()
@@ -2690,7 +2631,7 @@ impl AppStatusArgs {
                     "service `{service_name}` is declared in the app manifest but no matching Torii control-plane entry was returned"
                 )),
                 Some(status) if is_hosted_http => {
-                    readiness::app_blocker(&service, &app.manifest, status, generation)
+                    readiness::app_blocker(&service, &app.manifest, status, submitted)
                 }
                 Some(_) => None,
             };
@@ -3149,16 +3090,143 @@ struct InrouPreseedQualificationOutput {
     status: String,
     receipt_path: String,
     receipt: Option<OperatorPreseedSessionReceiptV1>,
+    /// The guest that each service boots, by service and architecture.
+    guests: Vec<PreseedGuestOutput>,
+    notes: Vec<String>,
+}
+
+/// One guest image that every selected host with this architecture must trust.
+#[derive(Clone, Debug, JsonSerialize)]
+struct PreseedGuestOutput {
+    service_name: String,
+    guest_isa: String,
+    manifest_digest_hex: String,
+    content_cid: String,
+    /// The deployed revision already uses this artifact, so the plan does not carry it again.
+    kept_from_deployed_revision: bool,
+    /// Exact lines for the configuration file of each host.
+    host_config: String,
+}
+
+impl From<&InrouGuestImageArtifactPublishOutput> for PreseedGuestOutput {
+    fn from(guest: &InrouGuestImageArtifactPublishOutput) -> Self {
+        Self {
+            service_name: guest.service_name.clone(),
+            guest_isa: guest.guest_isa.clone(),
+            manifest_digest_hex: guest.manifest_digest_hex.clone(),
+            content_cid: guest.content_cid.clone(),
+            kept_from_deployed_revision: guest.kept_from_deployed_revision,
+            host_config: format!(
+                "[soracloud_runtime.inrou]\ntrusted_guest_manifest_digest_hex = \"{}\"\ntrusted_guest_content_cid = \"{}\"\n",
+                guest.manifest_digest_hex, guest.content_cid
+            ),
+        }
+    }
+}
+
+/// The network that a preseed plan is checked against.
+#[derive(clap::Args, Debug)]
+struct PreseedNetworkArgs {
+    /// Torii of the running network. Required to preseed an upgrade: the plan then keeps the
+    /// deployed guest image. It also checks that the selected hosts can hold every replica.
+    #[arg(long, value_name = "URL")]
+    torii_url: Option<String>,
+    /// Read x-api-token from a private file of at most 65536 bytes.
+    /// Supply visible ASCII without spaces and at most one final LF.
+    #[arg(long, value_name = "PATH", requires = "torii_url")]
+    api_token_file: Option<PathBuf>,
+}
+
+/// Committed status that one preseed plan is checked against.
+struct PreseedNetwork {
+    status: json::Value,
+    snapshot: NetworkControlPlaneSnapshotV1,
+}
+
+impl PreseedNetworkArgs {
+    fn read(&self, timeout_secs: u64) -> Result<Option<PreseedNetwork>> {
+        let Some(torii_url) = self.torii_url.as_deref() else {
+            return Ok(None);
+        };
+        with_api_token(None, self.api_token_file.as_deref(), |api_token| {
+            let (_, status) =
+                fetch_torii_soracloud_status(torii_url, None, api_token, timeout_secs)?;
+            let (_, snapshot) = decode_network_control_plane_snapshot(&status)?;
+            Ok(Some(PreseedNetwork { status, snapshot }))
+        })
+    }
+}
+
+impl PreseedNetwork {
+    /// Check one workspace. Returns the guest platform to keep if the service is deployed.
+    fn check_revision(
+        &self,
+        bundle: &UnpublishedDeploymentBundleV1,
+    ) -> Result<Option<&SoraInrouManifestV1>> {
+        let Some(deployed) =
+            revision::Deployed::find(&self.snapshot, &bundle.service.service_name)?
+        else {
+            return Ok(None);
+        };
+        validate_inrou_upgrade_budget(MutationMode::Upgrade, bundle)?;
+        deployed.check(bundle)?;
+        Ok(deployed.guest_platform())
+    }
+
+    /// Check that the selected hosts can hold every replica of the packaged services.
+    fn check_hosts(
+        &self,
+        targets: &BTreeSet<SoraInrouPlacementTargetV1>,
+        bundles: &[&SoraDeploymentBundleV1],
+    ) -> Result<()> {
+        let mut candidates = Vec::with_capacity(bundles.len());
+        for bundle in bundles {
+            let service = &bundle.service;
+            let mode = if revision::Deployed::find(&self.snapshot, &service.service_name)?.is_some()
+            {
+                MutationMode::Upgrade
+            } else {
+                MutationMode::Deploy
+            };
+            candidates.push(derive_service_mutation_precondition(
+                &self.status,
+                service.service_name.as_ref(),
+                &service.service_version,
+                mode,
+                "Inrou preseed",
+            )?);
+        }
+        availability::preflight(
+            availability::Stage::Preseed,
+            targets,
+            &self.snapshot,
+            bundles.iter().copied().zip(&candidates),
+        )
+        .wrap_err("the selected hosts cannot run this release")
+    }
+}
+
+/// State the limits of a plan that was not compared with a running network.
+fn preseed_notes(network: Option<&PreseedNetwork>) -> Vec<String> {
+    let mut notes = vec![
+        "Every selected host must set the two `[soracloud_runtime.inrou]` keys in `host_config` for its architecture before it starts".to_owned(),
+    ];
+    if network.is_none() {
+        notes.push(
+            "This plan was not compared with a running network. Pass --torii-url to check host capacity, and always for an upgrade, which must keep the deployed guest artifact".to_owned(),
+        );
+    }
+    notes
 }
 
 /// Arguments for the `soracloud service preseed` phase.
 #[derive(clap::Args, Debug)]
 pub struct InrouServicePreseedArgs {
     /// Path to an unpublished Soracloud container workspace JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
+    #[arg(long, value_name = "PATH")]
     container: PathBuf,
     /// Path to a `SoraServiceManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
+    #[arg(long, value_name = "PATH")]
     service: PathBuf,
     /// Canonical service bundle bytes to qualify in every target store.
     #[arg(long, value_name = "PATH")]
@@ -3186,6 +3254,8 @@ pub struct InrouServicePreseedArgs {
     /// Absolute owner-only receipt file, or a fresh output directory for a portable plan.
     #[arg(long = "receipt-out", value_name = "PATH")]
     receipt_out: PathBuf,
+    #[command(flatten)]
+    network: PreseedNetworkArgs,
     /// Positive helper readiness/release timeout.
     #[arg(
         long,
@@ -3214,6 +3284,7 @@ impl InrouServicePreseedArgs {
             self.inrou_preseed_helper.as_deref(),
             self.inrou_preseed_helper_sha256.as_deref(),
         )?;
+        config.check_output(&self.receipt_out)?;
         bind_exact_inrou_placement_targets(&mut bundle.service, &config.placement_targets())?;
         let workspace_dir = direct_service_artifact_workspace_dir(
             &self.container,
@@ -3222,10 +3293,17 @@ impl InrouServicePreseedArgs {
         );
         validate_unpublished_deployment_source(&bundle)?;
         validate_local_inrou_guest_image_sources(workspace_dir.as_deref(), &bundle)?;
+        let network = self.network.read(self.timeout_secs)?;
+        let guest_platform = network
+            .as_ref()
+            .map(|network| network.check_revision(&bundle))
+            .transpose()?
+            .flatten();
         let mut prepared = prepare_service_artifacts(
             &self.bundle_file,
             workspace_dir.as_deref(),
             bundle,
+            guest_platform,
             key_pair,
             release_identity,
         )?;
@@ -3237,13 +3315,19 @@ impl InrouServicePreseedArgs {
             )?;
             prepared.artifacts.push(discovery);
         }
+        if let Some(network) = network.as_ref() {
+            network.check_hosts(&config.placement_targets(), &[&prepared.admitted_bundle])?;
+        }
         let artifact_refs = distinct_prepared_sorafs_artifacts(prepared.artifacts.iter());
-        config.finish(
+        let mut output = config.finish(
             &artifact_refs,
             &self.receipt_out,
             self.timeout_secs,
             key_pair,
-        )
+        )?;
+        output.guests = prepared.inrou_guest_images.iter().map(Into::into).collect();
+        output.notes = preseed_notes(network.as_ref());
+        Ok(output)
     }
 }
 
@@ -3276,6 +3360,8 @@ pub struct InrouAppPreseedArgs {
     /// Absolute owner-only receipt file, or a fresh output directory for a portable plan.
     #[arg(long = "receipt-out", value_name = "PATH")]
     receipt_out: PathBuf,
+    #[command(flatten)]
+    network: PreseedNetworkArgs,
     /// Positive helper readiness/release timeout.
     #[arg(
         long,
@@ -3337,8 +3423,31 @@ impl InrouAppPreseedArgs {
             self.inrou_preseed_helper.as_deref(),
             self.inrou_preseed_helper_sha256.as_deref(),
         )?;
+        config.check_output(&self.receipt_out)?;
         let placement_targets = config.placement_targets();
+        let network = self.network.read(self.timeout_secs)?;
+        if let Some(network) = network.as_ref() {
+            // One app release either deploys all of its services or upgrades all of them.
+            let (mut absent, mut present) = (Vec::new(), Vec::new());
+            for (service, _, _, bundle) in &bundles {
+                let name = &bundle.service.service_name;
+                if revision::Deployed::find(&network.snapshot, name)?.is_some() {
+                    present.push(service.service_name.as_str());
+                } else {
+                    absent.push(service.service_name.as_str());
+                }
+            }
+            if !absent.is_empty() && !present.is_empty() {
+                return Err(eyre!(
+                    "an app release cannot mix new and deployed services; deployed: {}; not deployed: {}",
+                    present.join(", "),
+                    absent.join(", ")
+                ));
+            }
+        }
         let mut artifacts = Vec::new();
+        let mut guests = Vec::new();
+        let mut admitted_bundles = Vec::new();
         for (service, container_path, service_path, mut bundle) in bundles {
             if bundle.service.execution_plane != SoraServiceExecutionPlaneV1::HttpService
                 || bundle.container.runtime != SoraContainerRuntimeV1::Inrou
@@ -3349,6 +3458,11 @@ impl InrouAppPreseedArgs {
             let workspace_dir = app_service_workspace_dir(&container_path, &service_path);
             validate_unpublished_deployment_source(&bundle)?;
             validate_local_inrou_guest_image_sources(workspace_dir.as_deref(), &bundle)?;
+            let guest_platform = network
+                .as_ref()
+                .map(|network| network.check_revision(&bundle))
+                .transpose()?
+                .flatten();
             let bundle_file = service
                 .bundle_file
                 .as_deref()
@@ -3363,6 +3477,7 @@ impl InrouAppPreseedArgs {
                 &bundle_file,
                 workspace_dir.as_deref(),
                 bundle,
+                guest_platform,
                 key_pair,
                 release_identity,
             )?;
@@ -3375,77 +3490,79 @@ impl InrouAppPreseedArgs {
                 prepared.artifacts.push(discovery);
             }
             artifacts.extend(prepared.artifacts);
+            guests.extend(prepared.inrou_guest_images.iter().map(Into::into));
+            admitted_bundles.push(prepared.admitted_bundle);
+        }
+        if let Some(network) = network.as_ref() {
+            network.check_hosts(
+                &placement_targets,
+                &admitted_bundles.iter().collect::<Vec<_>>(),
+            )?;
         }
         let artifact_refs = distinct_prepared_sorafs_artifacts(artifacts.iter());
-        config.finish(
+        let mut output = config.finish(
             &artifact_refs,
             &self.receipt_out,
             self.timeout_secs,
             key_pair,
-        )
+        )?;
+        output.guests = guests;
+        output.notes = preseed_notes(network.as_ref());
+        Ok(output)
     }
 }
 
-/// Arguments for `soracloud app release`.
+/// Arguments for `soracloud app release` and `soracloud app upgrade`.
 #[derive(clap::Args, Debug)]
 pub struct AppReleaseArgs {
-    /// Path to a `SoracloudAppManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = "app_manifest.json")]
-    manifest: PathBuf,
-    /// Exact Unix-second retention boundary embedded in every `SoraFS` manifest in this release.
-    /// Reuse the same value for every retry; it must remain ahead of consensus time.
-    #[arg(long = "sorafs-retention-epoch", value_name = "UNIX_SECONDS")]
-    sorafs_retention_epoch: NonZeroU64,
-    /// Torii base URL for the canonical app-infra release mutation.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// Positive timeout for Torii requests.
-    #[arg(
-        long,
-        value_name = "SECS",
-        default_value_t = 10,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    timeout_secs: u64,
+    #[command(flatten)]
+    mutation: AppReleaseMutationArgs,
     /// Print the resolved release plan without executing it.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "receipt_out")]
     dry_run: bool,
-    /// Absolute owner-only ingest qualification from `soracloud app preseed`.
-    #[arg(long = "inrou-preseed-receipt", value_name = "PATH")]
-    inrou_preseed_receipt: Option<PathBuf>,
-    /// One signed validator receipt per planned host, in any order.
-    #[arg(
-        long = "inrou-host-receipt",
-        value_name = "PATH",
-        conflicts_with = "inrou_preseed_receipt"
-    )]
-    inrou_host_receipts: Vec<PathBuf>,
-    /// Save the committed Inrou release for `soracloud wait` in a new absolute owner-only file.
-    #[arg(long, value_name = "PATH", conflicts_with = "dry_run")]
-    receipt_out: Option<PathBuf>,
 }
 impl AppReleaseArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<AppReleaseOutput> {
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-        let uses_api_token = self.api_token.is_some();
+    fn run(
+        self,
+        mode: MutationMode,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<AppReleaseOutput> {
+        with_api_token(
+            self.mutation.api_token.as_deref(),
+            self.mutation.api_token_file.as_deref(),
+            |api_token| self.release(mode, api_token, authority, key_pair),
+        )
+    }
+    fn release(
+        &self,
+        mode: MutationMode,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<AppReleaseOutput> {
+        let manifest_path = &self.mutation.manifest;
+        let torii_url = require_torii_url(self.mutation.torii_url.as_deref())?.to_owned();
+        let uses_api_token = self.mutation.uses_api_token();
+        let timeout_secs = self.mutation.timeout_secs;
+        let saved_receipt = self.mutation.receipt_out.is_some();
+        let release_mode = mode.label_lowercase().to_owned();
         let mut notes = Vec::new();
         notes.push(
-            "release composes the manifest-adjacent build-and-sync path with one explicit deploy through one canonical app-infra submission"
-                .to_owned(),
+            format!(
+                "release composes the manifest-adjacent build-and-sync path with one explicit {release_mode} through one canonical app-infra submission"
+            ),
         );
         if uses_api_token {
             notes.push("API token will be forwarded to the Torii control plane".to_owned());
         }
         let build_and_sync = AppBuildAndSyncArgs {
-            manifest: self.manifest.clone(),
+            manifest: manifest_path.clone(),
             dry_run: self.dry_run,
         }
         .run()?;
-        let plan = build_app_local_plan_output(self.manifest.as_path())?;
-        let live_verification_targets = app_live_verification_targets(self.manifest.as_path())?;
+        let plan = build_app_local_plan_output(manifest_path)?;
+        let live_verification_targets = app_live_verification_targets(manifest_path)?;
         notes.push(format!(
             "release requires {} exact live route/health verification target(s)",
             live_verification_targets.len()
@@ -3466,14 +3583,24 @@ impl AppReleaseArgs {
                     skipped_app_phase("status", "dry-run does not query live status"),
                     skipped_app_phase("verify", "dry-run reports the planned release only"),
                 ],
-                AppReportInfrastructure { app_infra_manifest_hash: None, routes: plan.routes.clone(), services: app_report_services_from_plan(&plan.services), static_site: None },
-                vec!["dry-run did not build, publish, submit, reconcile, or live-verify the release".to_owned()],
-                "Run `iroha soracloud app simulate` for a local non-mutating readiness report or `iroha soracloud app release` without --dry-run to deploy.".to_owned(),
+                AppReportInfrastructure {
+                    app_infra_manifest_hash: None,
+                    routes: plan.routes.clone(),
+                    services: app_report_services_from_plan(&plan.services),
+                    static_site: None,
+                },
+                vec![
+                    "dry-run did not build, publish, submit, reconcile, or live-verify the release"
+                        .to_owned(),
+                ],
+                format!(
+                    "Run `iroha soracloud app simulate` for a local non-mutating readiness report or rerun without --dry-run to {release_mode}."
+                ),
             );
             return Ok(AppReleaseOutput {
                 report,
                 mode: "dry_run".to_owned(),
-                release_mode: "deploy".to_owned(),
+                release_mode,
                 torii_url,
                 uses_api_token,
                 plan,
@@ -3485,7 +3612,7 @@ impl AppReleaseArgs {
             });
         }
         let doctor = AppDoctorArgs {
-            manifest: self.manifest.clone(),
+            manifest: manifest_path.clone(),
         }
         .run()?;
         if !doctor.ok {
@@ -3494,28 +3621,17 @@ impl AppReleaseArgs {
                 doctor.report.blockers.join(", ")
             ));
         }
-        let saved_receipt = self.receipt_out.is_some();
-        let mutation_args = AppReleaseMutationArgs {
-            manifest: self.manifest.clone(),
-            sorafs_retention_epoch: self.sorafs_retention_epoch,
-            inrou_preseed_receipt: self.inrou_preseed_receipt.clone(),
-            inrou_host_receipts: self.inrou_host_receipts.clone(),
-            receipt_out: self.receipt_out,
-            torii_url: Some(torii_url.clone()),
-            api_token: self.api_token.clone(),
-            timeout_secs: self.timeout_secs,
-        };
-        let release_response = mutation_args.run(MutationMode::Deploy, authority, key_pair)?;
-        let release_mode = "Deploy".to_owned();
+        let release_response = self
+            .mutation
+            .release(mode, api_token, authority, key_pair)?;
         notes.extend(release_response.notes.iter().cloned());
         let status_response = AppStatusArgs {
-            manifest: self.manifest.clone(),
+            manifest: manifest_path.clone(),
             torii_url: Some(torii_url.clone()),
-            api_token: self.api_token.clone(),
-            timeout_secs: self.timeout_secs,
+            api_token: api_token.map(str::to_owned),
+            timeout_secs,
         }
-        // App release submits a deploy. A later restart cannot confirm that initial process.
-        .run_with_expected_generation(Some(readiness::INITIAL_PROCESS_GENERATION))
+        .run_for_release(Some(&release_response.inrou_revisions))
         .wrap_err(if saved_receipt {
             "app submission succeeded but status could not confirm the revision. Use `soracloud wait` with the saved receipt"
         } else {
@@ -3531,7 +3647,7 @@ impl AppReleaseArgs {
         }
         let ready = committed && status_response.report.ok;
         let live_verifications = if ready {
-            let results = verify_app_live_targets(&live_verification_targets, self.timeout_secs)
+            let results = verify_app_live_targets(&live_verification_targets, timeout_secs)
                 .wrap_err("the app revision is committed but live verification failed. Check app status before retrying")?;
             notes.push(format!(
                 "verified {} live route/health target(s) with exact 2xx responses",
@@ -3929,126 +4045,6 @@ impl AppBuildAndSyncArgs {
         })
     }
 }
-/// Arguments for `soracloud app release`.
-#[cfg(test)]
-#[derive(clap::Args, Debug)]
-pub struct AppReleaseWorkspaceArgs {
-    /// Path to a `SoracloudAppManifestV1` JSON document.
-    #[arg(long, value_name = "PATH", default_value = "app_manifest.json")]
-    manifest: PathBuf,
-    /// Torii base URL forwarded to the workspace entrypoint through `TORII_URL`.
-    #[arg(long, value_name = "URL")]
-    torii_url: Option<String>,
-    /// Optional API token forwarded to the workspace entrypoint through `API_TOKEN`.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// HTTP timeout forwarded to the underlying release command.
-    #[arg(long, value_name = "SECS", default_value_t = 10)]
-    timeout_secs: u64,
-    /// Print the resolved release command plan without executing it.
-    #[arg(long, default_value_t = false)]
-    dry_run: bool,
-}
-#[cfg(test)]
-impl AppReleaseWorkspaceArgs {
-    fn run(self) -> Result<AppReleaseWorkspaceScriptOutput> {
-        let plan = build_app_local_plan_output(self.manifest.as_path())?;
-        let script_path = resolve_app_root_script(self.manifest.as_path(), "release.sh")?;
-        let working_dir = script_path
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-        let command = build_app_release_workspace_command(self.timeout_secs);
-        let mut notes = plan.notes;
-        notes.push(
-            "release will run through the manifest-adjacent root script after exporting TORII_URL"
-                .to_owned(),
-        );
-        if self.api_token.is_some() {
-            notes.push(
-                "API token will be forwarded through API_TOKEN instead of the command line"
-                    .to_owned(),
-            );
-        }
-        if self.dry_run {
-            return Ok(AppReleaseWorkspaceScriptOutput {
-                app_name: plan.app_name,
-                public_url: plan.public_url,
-                hostname: plan.hostname.clone(),
-                manifest_path: self.manifest.to_string_lossy().into_owned(),
-                workspace_dir: plan.workspace_dir.clone(),
-                workspace_scripts: plan.workspace_scripts.clone(),
-                working_dir: working_dir.to_string_lossy().into_owned(),
-                script_path: script_path.to_string_lossy().into_owned(),
-                script_name: "release.sh".to_owned(),
-                mode: "dry_run".to_owned(),
-                torii_url,
-                uses_api_token: self.api_token.is_some(),
-                has_mixed_planes: plan.has_mixed_planes,
-                hosted_http_service_count: plan.hosted_http_service_count,
-                deterministic_service_count: plan.deterministic_service_count,
-                frontend: plan.frontend.clone(),
-                services: plan.services.clone(),
-                routes: plan.routes.clone(),
-                command,
-                exit_status: None,
-                notes,
-            });
-        }
-        let mut process = ProcessCommand::new(&script_path);
-        process
-            .current_dir(&working_dir)
-            .env("TORII_URL", &torii_url);
-        if let Some(api_token) = self.api_token.as_deref() {
-            process.env("API_TOKEN", api_token);
-        }
-        process
-            .arg("--timeout-secs")
-            .arg(self.timeout_secs.to_string());
-        let status = process.status().wrap_err_with(|| {
-            format!(
-                "failed to run release script `{}` resolved from `{}`",
-                script_path.display(),
-                self.manifest.display()
-            )
-        })?;
-        let exit_status = status.code();
-        if !status.success() {
-            let rendered_status = exit_status.map_or_else(
-                || "terminated by signal".to_owned(),
-                |code| code.to_string(),
-            );
-            return Err(eyre!(
-                "release script `{}` exited with status {rendered_status}",
-                script_path.display()
-            ));
-        }
-        notes.push("release completed through the manifest-adjacent root script".to_owned());
-        Ok(AppReleaseWorkspaceScriptOutput {
-            app_name: plan.app_name,
-            public_url: plan.public_url,
-            hostname: plan.hostname.clone(),
-            manifest_path: self.manifest.to_string_lossy().into_owned(),
-            workspace_dir: plan.workspace_dir.clone(),
-            workspace_scripts: plan.workspace_scripts.clone(),
-            working_dir: working_dir.to_string_lossy().into_owned(),
-            script_path: script_path.to_string_lossy().into_owned(),
-            script_name: "release.sh".to_owned(),
-            mode: "completed".to_owned(),
-            torii_url,
-            uses_api_token: self.api_token.is_some(),
-            has_mixed_planes: plan.has_mixed_planes,
-            hosted_http_service_count: plan.hosted_http_service_count,
-            deterministic_service_count: plan.deterministic_service_count,
-            frontend: plan.frontend.clone(),
-            services: plan.services.clone(),
-            routes: plan.routes.clone(),
-            command,
-            exit_status,
-            notes,
-        })
-    }
-}
 fn resolve_app_root_script(manifest_path: &Path, script_name: &str) -> Result<PathBuf> {
     let manifest_dir = manifest_path
         .parent()
@@ -4067,22 +4063,6 @@ fn resolve_app_root_script(manifest_path: &Path, script_name: &str) -> Result<Pa
             script_path.display()
         )
     })
-}
-fn canonicalize_cli_arg_path(path: Option<&Path>, flag_name: &str) -> Result<Option<PathBuf>> {
-    let Some(path) = path else {
-        return Ok(None);
-    };
-    let canonical = fs::canonicalize(path)
-        .wrap_err_with(|| format!("failed to resolve {flag_name} path `{}`", path.display()))?;
-    Ok(Some(canonical))
-}
-#[cfg(test)]
-fn build_app_release_workspace_command(timeout_secs: u64) -> Vec<String> {
-    vec![
-        "./release.sh".to_owned(),
-        "--timeout-secs".to_owned(),
-        timeout_secs.to_string(),
-    ]
 }
 fn resolve_optional_workspace_service_name(
     service_name: Option<String>,
@@ -4763,28 +4743,28 @@ macro_rules! post_live_mutation {
     };
 }
 define_torii_args! {
-    " Torii base URL to execute deploy against authoritative control-plane APIs.",
-    " Optional API token sent as `x-api-token` when mutating live control-plane APIs.",
-    " Positive timeout for each Torii request; the durable Inrou qualification is reread before online side effects.";
-    /// Arguments for `soracloud service deploy`.
-    pub struct DeployArgs {
+    " Torii base URL of the authoritative control plane.",
+    " Optional API token sent as `x-api-token`. Prefer --api-token-file, because local users can read command arguments.",
+    " Positive timeout for each Torii request, including artifact transfer and each pin approval wait.";
+    /// Arguments shared by every `soracloud service` deploy and upgrade command.
+    pub struct ServiceReleaseArgs {
         /// Path to an unpublished Soracloud container workspace JSON document.
-        #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
+        #[arg(long, value_name = "PATH")]
         container: PathBuf,
         /// Path to a `SoraServiceManifestV1` JSON document.
-        #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
+        #[arg(long, value_name = "PATH")]
         service: PathBuf,
-        /// Canonical service bundle bytes to publish before submitting the deployment.
+        /// Canonical service bundle bytes to publish before submitting the release.
         #[arg(long, value_name = "PATH")]
         bundle_file: PathBuf,
         /// Exact Unix-second retention boundary embedded in every `SoraFS` manifest in this release.
         /// Reuse the same value for every retry; it must remain ahead of consensus time.
         #[arg(long = "sorafs-retention-epoch", value_name = "UNIX_SECONDS")]
         sorafs_retention_epoch: NonZeroU64,
-        /// Optional JSON file containing a map of inline config values committed atomically with deploy.
+        /// Optional JSON file containing a map of inline config values committed atomically with the release.
         #[arg(long, value_name = "PATH")]
         initial_configs: Option<PathBuf>,
-        /// Optional JSON file containing a map of inline secret envelopes committed atomically with deploy.
+        /// Optional JSON file containing a map of inline secret envelopes committed atomically with the release.
         #[arg(long, value_name = "PATH")]
         initial_secrets: Option<PathBuf>,
         /// Absolute owner-only ingest qualification produced by `soracloud service preseed`.
@@ -4796,235 +4776,205 @@ define_torii_args! {
         /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
         #[arg(long, value_name = "PATH")]
         receipt_out: Option<PathBuf>,
+        /// Read x-api-token from a private file of at most 65536 bytes.
+        /// Supply visible ASCII without spaces and at most one final LF.
+        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
+        api_token_file: Option<PathBuf>,
     }
 }
-macro_rules! impl_service_bundle_mutation {
-    ($args:ty) => {
-        impl $args {
-            fn run(
-                self,
-                mode: MutationMode,
-                authority: &AccountId,
-                key_pair: &KeyPair,
-            ) -> Result<ServiceMutationOutput> {
-                let release_identity = SorafsReleaseIdentityV1::new(self.sorafs_retention_epoch);
-                let mut plan = build_service_workspace_plan(&self.container, &self.service)?;
-                let container: UnpublishedContainerManifestV1 = load_json(&self.container)?;
-                let service: SoraServiceManifestV1 = load_json(&self.service)?;
-                let mut bundle = UnpublishedDeploymentBundleV1 { container, service };
-                validate_inrou_upgrade_budget(mode, &bundle)?;
-                let workspace_dir = direct_service_artifact_workspace_dir(
-                    &self.container,
-                    &self.service,
-                    &self.bundle_file,
-                );
-                validate_inrou_preseed_artifact_count([&bundle])?;
-                let required_stores = required_inrou_preseed_store_count([&bundle])?;
-                let receipt = wait::ReceiptOutput::prepare(
-                    self.receipt_out.as_deref(),
-                    required_stores.is_some(),
-                )?;
-                let preseed_qualification = load_publication_qualification(
-                    required_stores,
-                    self.inrou_preseed_receipt.as_deref(),
-                    &self.inrou_host_receipts,
-                    key_pair.public_key(),
-                )?;
-                if let Some(qualification) = preseed_qualification.as_ref() {
-                    bind_exact_inrou_placement_targets(
-                        &mut bundle.service,
-                        &qualification.placement_targets(),
-                    )?;
-                }
-                validate_unpublished_deployment_source(&bundle)?;
-                validate_local_inrou_guest_image_sources(workspace_dir.as_deref(), &bundle)?;
-                let mut initial_service_configs =
-                    load_initial_service_configs(self.initial_configs.as_deref())?;
-                let initial_service_secrets =
-                    load_initial_service_secrets(self.initial_secrets.as_deref())?;
-                let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
-                let service_name = bundle.service.service_name.to_string();
-                let (_, preflight_status) = fetch_torii_soracloud_status(
-                    &torii_url,
-                    Some(&service_name),
-                    self.api_token.as_deref(),
-                    self.timeout_secs,
-                )?;
-                let precondition = derive_service_mutation_precondition(
-                    &preflight_status,
-                    &service_name,
-                    &bundle.service.service_version,
-                    mode,
-                    "Soracloud service",
-                )?;
-                preflight_service_upgrade_identity(
-                    &preflight_status,
-                    &bundle.service,
-                    bundle.container.runtime,
-                    mode,
-                    "Soracloud service",
-                )?;
-                let prepared_artifacts = prepare_service_artifacts(
-                    &self.bundle_file,
-                    workspace_dir.as_deref(),
-                    bundle,
-                    key_pair,
-                    release_identity,
-                )?;
-                let prepared_public_discovery = prepare_public_service_discovery_config(
-                    &prepared_artifacts.admitted_bundle,
-                    &initial_service_configs,
-                    &torii_url,
-                    self.api_token.as_deref(),
-                    self.timeout_secs,
-                    key_pair,
-                    release_identity,
-                )?;
-                let mut inrou_artifacts = Vec::new();
-                if preseed_qualification.is_some() {
-                    inrou_artifacts.extend(prepared_artifacts.artifacts.iter());
-                    if let Some(discovery) = prepared_public_discovery.as_ref() {
-                        inrou_artifacts.push(&discovery.artifact);
-                    }
-                }
-                let inrou_artifacts = distinct_prepared_sorafs_artifacts(inrou_artifacts);
-                if let Some(qualification) = preseed_qualification.as_ref() {
-                    qualification.require_exact_artifacts(&inrou_artifacts)?;
-                    qualification.revalidate()?;
-                    let (_, current_host_status) = fetch_torii_soracloud_status(
-                        &torii_url,
-                        None,
-                        self.api_token.as_deref(),
-                        self.timeout_secs,
-                    )?;
-                    let (_, current_host_status) =
-                        decode_network_control_plane_snapshot(&current_host_status)?;
-                    availability::preflight(
-                        &qualification.placement_targets(),
-                        &current_host_status,
-                        [(&prepared_artifacts.admitted_bundle, &precondition)],
-                    )?;
-                }
-                register_prepared_sorafs_artifacts(
-                    prepared_artifacts.artifacts.iter(),
-                    &torii_url,
-                    authority,
-                    key_pair,
-                    self.timeout_secs,
-                )?;
-                if let Some(discovery) = prepared_public_discovery.as_ref() {
-                    register_prepared_sorafs_artifact(
-                        &discovery.artifact,
-                        &torii_url,
-                        authority,
-                        key_pair,
-                        self.timeout_secs,
-                    )?;
-                }
-                let PreparedServiceArtifacts {
-                    admitted_bundle: bundle,
-                    published_bundle,
-                    inrou_guest_images,
-                    artifacts: _,
-                } = prepared_artifacts;
-                let published_public_discovery = attach_prepared_public_service_discovery_config(
-                    &mut initial_service_configs,
-                    prepared_public_discovery,
-                )?;
-                if let Some(qualification) = preseed_qualification.as_ref() {
-                    qualification.revalidate()?;
-                    let (_, current_status) = fetch_torii_soracloud_status(
-                        &torii_url,
-                        None,
-                        self.api_token.as_deref(),
-                        self.timeout_secs,
-                    )?;
-                    let (_, current_status) =
-                        decode_network_control_plane_snapshot(&current_status)?;
-                    availability::preflight(
-                        &qualification.placement_targets(),
-                        &current_status,
-                        [(&bundle, &precondition)],
-                    )?;
-                }
-                let response = run_service_bundle_mutation(
-                    mode,
-                    bundle,
-                    initial_service_configs,
-                    initial_service_secrets,
-                    precondition,
-                    SoracloudMutationTarget {
-                        receipt,
-                        torii_url: &torii_url,
-                        api_token: self.api_token.as_deref(),
-                        timeout_secs: self.timeout_secs,
-                        authority,
-                        key_pair,
-                    },
-                )?;
-                if self.receipt_out.is_some() {
-                    plan.notes.push(
-                        "Use `iroha soracloud wait --receipt PATH --torii-url URL` with the saved release receipt to check readiness without submitting again.".to_owned(),
-                    );
-                }
-                Ok(build_direct_service_mutation_output(
-                    ServiceManifestPaths {
-                        container_manifest: &self.container,
-                        service_manifest: &self.service,
-                    },
-                    plan,
-                    mode,
-                    &torii_url,
-                    self.api_token.is_some(),
-                    ServiceMutationPublication {
-                        public_discovery: published_public_discovery,
-                        bundle: published_bundle,
-                        inrou_guest_images,
-                    },
-                    response,
-                ))
+impl ServiceReleaseArgs {
+    fn uses_api_token(&self) -> bool {
+        self.api_token.is_some() || self.api_token_file.is_some()
+    }
+    fn run(
+        &self,
+        mode: MutationMode,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<ServiceMutationOutput> {
+        with_api_token(
+            self.api_token.as_deref(),
+            self.api_token_file.as_deref(),
+            |api_token| self.release(mode, api_token, authority, key_pair),
+        )
+    }
+    fn release(
+        &self,
+        mode: MutationMode,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<ServiceMutationOutput> {
+        let release_identity = SorafsReleaseIdentityV1::new(self.sorafs_retention_epoch);
+        let mut plan = build_service_workspace_plan(&self.container, &self.service)?;
+        let container: UnpublishedContainerManifestV1 = load_json(&self.container)?;
+        let service: SoraServiceManifestV1 = load_json(&self.service)?;
+        let mut bundle = UnpublishedDeploymentBundleV1 { container, service };
+        validate_inrou_upgrade_budget(mode, &bundle)?;
+        let workspace_dir = direct_service_artifact_workspace_dir(
+            &self.container,
+            &self.service,
+            &self.bundle_file,
+        );
+        validate_inrou_preseed_artifact_count([&bundle])?;
+        let required_stores = required_inrou_preseed_store_count([&bundle])?;
+        let receipt =
+            wait::ReceiptOutput::prepare(self.receipt_out.as_deref(), required_stores.is_some())?;
+        let preseed_qualification = load_publication_qualification(
+            required_stores,
+            self.inrou_preseed_receipt.as_deref(),
+            &self.inrou_host_receipts,
+            key_pair.public_key(),
+        )?;
+        if let Some(qualification) = preseed_qualification.as_ref() {
+            bind_exact_inrou_placement_targets(
+                &mut bundle.service,
+                &qualification.placement_targets(),
+            )?;
+        }
+        validate_unpublished_deployment_source(&bundle)?;
+        validate_local_inrou_guest_image_sources(workspace_dir.as_deref(), &bundle)?;
+        let mut initial_service_configs =
+            load_initial_service_configs(self.initial_configs.as_deref())?;
+        let initial_service_secrets =
+            load_initial_service_secrets(self.initial_secrets.as_deref())?;
+        let torii_url = require_torii_url(self.torii_url.as_deref())?.to_owned();
+        let service_name = bundle.service.service_name.to_string();
+        let (_, preflight_status) = fetch_torii_soracloud_status(
+            &torii_url,
+            Some(&service_name),
+            api_token,
+            self.timeout_secs,
+        )?;
+        let ReleasePreflight {
+            precondition,
+            guest_platform,
+        } = preflight_service_release(
+            &preflight_status,
+            &bundle,
+            &revision::Materials {
+                configs: &initial_service_configs,
+                secrets: &initial_service_secrets,
+            },
+            mode,
+            (&torii_url, api_token, self.timeout_secs),
+            "Soracloud service",
+        )?;
+        let prepared_artifacts = prepare_service_artifacts(
+            &self.bundle_file,
+            workspace_dir.as_deref(),
+            bundle,
+            guest_platform.as_ref(),
+            key_pair,
+            release_identity,
+        )?;
+        let prepared_public_discovery = prepare_public_service_discovery_config(
+            &prepared_artifacts.admitted_bundle,
+            &initial_service_configs,
+            &torii_url,
+            api_token,
+            self.timeout_secs,
+            key_pair,
+            release_identity,
+        )?;
+        let mut inrou_artifacts = Vec::new();
+        if preseed_qualification.is_some() {
+            inrou_artifacts.extend(prepared_artifacts.artifacts.iter());
+            if let Some(discovery) = prepared_public_discovery.as_ref() {
+                inrou_artifacts.push(&discovery.artifact);
             }
         }
-    };
-}
-impl_service_bundle_mutation!(DeployArgs);
-define_torii_args! {
-    " Torii base URL to execute upgrade against authoritative control-plane APIs.",
-    " Optional API token sent as `x-api-token` when mutating live control-plane APIs.",
-    " Positive timeout for each Torii request; the durable Inrou qualification is reread before online side effects.";
-    /// Arguments for `soracloud service upgrade`.
-    pub struct UpgradeArgs {
-        /// Path to an unpublished Soracloud container workspace JSON document.
-        #[arg(long, value_name = "PATH", default_value = DEFAULT_CONTAINER_MANIFEST)]
-        container: PathBuf,
-        /// Path to a `SoraServiceManifestV1` JSON document.
-        #[arg(long, value_name = "PATH", default_value = DEFAULT_SERVICE_MANIFEST)]
-        service: PathBuf,
-        /// Canonical service bundle bytes to publish before submitting the upgrade.
-        #[arg(long, value_name = "PATH")]
-        bundle_file: PathBuf,
-        /// Exact Unix-second retention boundary embedded in every `SoraFS` manifest in this release.
-        /// Reuse the same value for every retry; it must remain ahead of consensus time.
-        #[arg(long = "sorafs-retention-epoch", value_name = "UNIX_SECONDS")]
-        sorafs_retention_epoch: NonZeroU64,
-        /// Optional JSON file containing a map of inline config values committed atomically with upgrade.
-        #[arg(long, value_name = "PATH")]
-        initial_configs: Option<PathBuf>,
-        /// Optional JSON file containing a map of inline secret envelopes committed atomically with upgrade.
-        #[arg(long, value_name = "PATH")]
-        initial_secrets: Option<PathBuf>,
-        /// Absolute owner-only ingest qualification produced by `soracloud service preseed`.
-        #[arg(long = "inrou-preseed-receipt", value_name = "PATH")]
-        inrou_preseed_receipt: Option<PathBuf>,
-        /// One signed validator receipt per planned host, in any order.
-        #[arg(long = "inrou-host-receipt", value_name = "PATH", conflicts_with = "inrou_preseed_receipt")]
-        inrou_host_receipts: Vec<PathBuf>,
-        /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
-        #[arg(long, value_name = "PATH")]
-        receipt_out: Option<PathBuf>,
+        let inrou_artifacts = distinct_prepared_sorafs_artifacts(inrou_artifacts);
+        if let Some(qualification) = preseed_qualification.as_ref() {
+            qualification.require_exact_artifacts(&inrou_artifacts)?;
+            qualification.revalidate()?;
+            let (_, current_host_status) =
+                fetch_torii_soracloud_status(&torii_url, None, api_token, self.timeout_secs)?;
+            let (_, current_host_status) =
+                decode_network_control_plane_snapshot(&current_host_status)?;
+            availability::preflight(
+                availability::Stage::Publish,
+                &qualification.placement_targets(),
+                &current_host_status,
+                [(&prepared_artifacts.admitted_bundle, &precondition)],
+            )?;
+        }
+        register_prepared_sorafs_artifacts(
+            prepared_artifacts.artifacts.iter(),
+            &torii_url,
+            authority,
+            key_pair,
+            self.timeout_secs,
+        )?;
+        if let Some(discovery) = prepared_public_discovery.as_ref() {
+            register_prepared_sorafs_artifact(
+                &discovery.artifact,
+                &torii_url,
+                authority,
+                key_pair,
+                self.timeout_secs,
+            )?;
+        }
+        let PreparedServiceArtifacts {
+            admitted_bundle: bundle,
+            published_bundle,
+            inrou_guest_images,
+            artifacts: _,
+        } = prepared_artifacts;
+        let published_public_discovery = attach_prepared_public_service_discovery_config(
+            &mut initial_service_configs,
+            prepared_public_discovery,
+        )?;
+        if let Some(qualification) = preseed_qualification.as_ref() {
+            qualification.revalidate()?;
+            let (_, current_status) =
+                fetch_torii_soracloud_status(&torii_url, None, api_token, self.timeout_secs)?;
+            let (_, current_status) = decode_network_control_plane_snapshot(&current_status)?;
+            availability::preflight(
+                availability::Stage::Publish,
+                &qualification.placement_targets(),
+                &current_status,
+                [(&bundle, &precondition)],
+            )?;
+        }
+        let response = run_service_bundle_mutation(
+            mode,
+            bundle,
+            initial_service_configs,
+            initial_service_secrets,
+            precondition,
+            SoracloudMutationTarget {
+                receipt,
+                torii_url: &torii_url,
+                api_token,
+                timeout_secs: self.timeout_secs,
+                authority,
+                key_pair,
+            },
+        )?;
+        if self.receipt_out.is_some() {
+            plan.notes.push(
+                "Use `iroha soracloud wait --receipt PATH --torii-url URL` with the saved release receipt to check readiness without submitting again.".to_owned(),
+            );
+        }
+        Ok(build_direct_service_mutation_output(
+            ServiceManifestPaths {
+                container_manifest: &self.container,
+                service_manifest: &self.service,
+            },
+            plan,
+            mode,
+            &torii_url,
+            api_token.is_some(),
+            ServiceMutationPublication {
+                public_discovery: published_public_discovery,
+                bundle: published_bundle,
+                inrou_guest_images,
+            },
+            response,
+        ))
     }
 }
-impl_service_bundle_mutation!(UpgradeArgs);
 /// Arguments for `soracloud service status`.
 #[derive(clap::Args, Debug)]
 pub struct StatusArgs {
@@ -5102,10 +5052,10 @@ define_live_mutation_args! {
 }
 
 /// Total file size, including the optional line terminator.
-const MAX_CONFIG_API_TOKEN_FILE_BYTES: usize = 65_536;
+const MAX_API_TOKEN_FILE_BYTES: usize = 65_536;
 
 /// Borrow exactly one header value from the zeroizing file buffer.
-fn config_api_token(bytes: &[u8]) -> Result<&str> {
+fn parse_api_token(bytes: &[u8]) -> Result<&str> {
     let token = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     if token.is_empty() || !token.iter().all(u8::is_ascii_graphic) {
         return Err(eyre!("invalid --api-token-file contents"));
@@ -5113,24 +5063,59 @@ fn config_api_token(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(token).map_err(|_| eyre!("invalid --api-token-file contents"))
 }
 
-/// Submit only after the selected credential has been read and validated.
-/// A Torii error body can echo request headers. Discard the entire error
-/// chain for file credentials and drop the zeroizing buffer after the POST.
+/// Run one command after its credential has been read and validated.
+/// A Torii error body can echo request headers, so a file credential is removed
+/// from the error text. The zeroizing buffer is dropped when the command returns.
+fn with_api_token<T>(
+    inline: Option<&str>,
+    path: Option<&Path>,
+    run: impl FnOnce(Option<&str>) -> Result<T>,
+) -> Result<T> {
+    match (inline, path) {
+        (Some(_), Some(_)) => Err(eyre!("--api-token and --api-token-file conflict")),
+        (None, Some(path)) => {
+            let bytes = iroha_fs::read_private(path, MAX_API_TOKEN_FILE_BYTES)
+                .map_err(|_| eyre!("failed to read private --api-token-file"))?;
+            let token = parse_api_token(&bytes)?;
+            run(Some(token)).map_err(|error| redact_api_token(error, token))
+        }
+        (token, None) => run(token),
+    }
+}
+
+/// Keep the original error unless its rendered chain contains the credential.
+fn redact_api_token(error: eyre::Report, token: &str) -> eyre::Report {
+    let rendered = format!("{error:#}\n{error:?}");
+    if redact_token_text(&rendered, token) == rendered {
+        error
+    } else {
+        eyre!("{}", redact_token_text(&format!("{error:#}"), token))
+    }
+}
+
+/// Replace the credential, including its spelling inside a JSON string.
+fn redact_token_text(text: &str, token: &str) -> String {
+    // A JSON error body escapes quotes and backslashes inside the echoed header.
+    let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+    text.replace(&escaped, "[redacted x-api-token]")
+        .replace(token, "[redacted x-api-token]")
+}
+
+/// `config-set` can carry private values, so its file-credential errors stay generic.
 fn with_config_api_token<T>(
     inline: Option<&str>,
     path: Option<&Path>,
     post: impl FnOnce(Option<&str>) -> Result<T>,
 ) -> Result<T> {
-    match (inline, path) {
-        (Some(_), Some(_)) => Err(eyre!("--api-token and --api-token-file conflict")),
-        (None, Some(path)) => {
-            let bytes = iroha_fs::read_private(path, MAX_CONFIG_API_TOKEN_FILE_BYTES)
-                .map_err(|_| eyre!("failed to read private --api-token-file"))?;
-            let token = config_api_token(&bytes)?;
-            post(Some(token)).map_err(|_| eyre!("Soracloud service config-set submission failed"))
-        }
-        (token, None) => post(token),
-    }
+    with_api_token(inline, path, |token| {
+        post(token).map_err(|error| {
+            if path.is_some() {
+                eyre!("Soracloud service config-set submission failed")
+            } else {
+                error
+            }
+        })
+    })
 }
 
 impl ConfigSetArgs {
@@ -5415,10 +5400,28 @@ define_torii_args! {
         /// Already-admitted target version to restore.
         #[arg(long, value_name = "VERSION")]
         target_version: String,
+        /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
+        #[arg(long, value_name = "PATH")]
+        receipt_out: Option<PathBuf>,
+        /// Read x-api-token from a private file of at most 65536 bytes.
+        /// Supply visible ASCII without spaces and at most one final LF.
+        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
+        api_token_file: Option<PathBuf>,
     }
 }
 impl RollbackArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
+        with_api_token(
+            self.api_token.as_deref(),
+            self.api_token_file.as_deref(),
+            |api_token| self.roll_back(api_token, key_pair),
+        )
+    }
+    fn roll_back(
+        &self,
+        api_token: Option<&str>,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan = match (self.container.as_deref(), self.service.as_deref()) {
             (Some(container_manifest), Some(service_manifest)) => Some(
                 build_service_local_plan_output(container_manifest, service_manifest)?,
@@ -5426,27 +5429,44 @@ impl RollbackArgs {
             _ => None,
         };
         let service_name = resolve_required_workspace_service_name(
-            self.service_name,
+            self.service_name.clone(),
             self.container.as_deref(),
             self.service.as_deref(),
             "iroha soracloud service rollback",
         )?;
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let request = signed_rollback_request(
-            &service_name,
-            &self.target_version,
-            Some(authority),
-            key_pair,
-        )?;
-        let (_, payload) = post_live_mutation!(self, torii_url, "v1/soracloud/rollback", &request)?;
-        let (_, status_payload) = fetch_torii_soracloud_status(
+        // Bind the rollback to the revision that the operator can see. A concurrent release
+        // then fails this transaction instead of being rolled back unnoticed.
+        let (_, status) = fetch_torii_soracloud_status(
             torii_url,
             Some(&service_name),
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
-        let mut output =
-            build_service_mutation_output(&payload, &status_payload, &service_name, "Rollback")?;
+        let (_, snapshot) = decode_network_control_plane_snapshot(&status)?;
+        let deployed = revision::Deployed::find(&snapshot, &service_name.parse()?)?
+            .ok_or_else(|| eyre!("cannot roll back `{service_name}`: it is not deployed"))?;
+        let current = deployed.precondition();
+        if current.service_version == self.target_version {
+            return Err(eyre!(
+                "service `{service_name}` already runs version `{}`",
+                self.target_version
+            ));
+        }
+        let expected = deployed.inrou_rollback(&self.target_version)?;
+        let receipt =
+            wait::ReceiptOutput::prepare(self.receipt_out.as_deref(), expected.is_some())?;
+        let request =
+            signed_rollback_request(&service_name, &self.target_version, current, key_pair)?;
+        let mut output = submit_service_mutation(
+            "Rollback",
+            &service_name,
+            "v1/soracloud/rollback",
+            &request,
+            expected,
+            receipt,
+            (torii_url, api_token, self.timeout_secs),
+        )?;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
     }
@@ -5481,7 +5501,7 @@ define_torii_args! {
     }
 }
 impl RolloutArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan = match (self.container.as_deref(), self.service.as_deref()) {
             (Some(container_manifest), Some(service_manifest)) => Some(
                 build_service_local_plan_output(container_manifest, service_manifest)?,
@@ -5503,13 +5523,31 @@ impl RolloutArgs {
             "iroha soracloud service rollout",
         )?;
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
+        // Continue the exact rollout state that status reports. A step that another operator
+        // already took makes this transaction fail instead of advancing the rollout twice.
+        let (_, status) = fetch_torii_soracloud_status(
+            torii_url,
+            Some(&service_name),
+            self.api_token.as_deref(),
+            self.timeout_secs,
+        )?;
+        let expected_updated_sequence = control_plane_service_from_status(&status, &service_name)?
+            .active_rollout
+            .filter(|rollout| rollout.rollout_handle == self.rollout_handle)
+            .ok_or_else(|| {
+                eyre!(
+                    "service `{service_name}` has no active rollout `{}`",
+                    self.rollout_handle
+                )
+            })?
+            .updated_sequence;
         let request = signed_rollout_request(
             &service_name,
             &self.rollout_handle,
+            expected_updated_sequence,
             self.health.is_healthy(),
             self.promote_to_percent,
             self.governance_tx_hash,
-            Some(authority),
             key_pair,
         )?;
         let (_, payload) = post_live_mutation!(self, torii_url, "v1/soracloud/rollout", &request)?;
@@ -5530,7 +5568,7 @@ define_live_mutation_args! {
     /// Arguments for `iroha soracloud agent deploy`.
     pub struct AgentDeployArgs {
         /// Path to an `AgentApartmentManifestV1` JSON document.
-        #[arg(long, value_name = "PATH", default_value = DEFAULT_AGENT_APARTMENT_MANIFEST)]
+        #[arg(long, value_name = "PATH")]
         manifest: PathBuf,
         /// Lease length, measured in committed blocks.
         #[arg(long, value_name = "BLOCKS", default_value_t = 120)]
@@ -7008,10 +7046,10 @@ impl MutationMode {
             Self::Upgrade => "upgrade",
         }
     }
-    const fn workspace_script_name(self) -> &'static str {
+    const fn action(self) -> &'static str {
         match self {
-            Self::Deploy => "deploy.sh",
-            Self::Upgrade => "upgrade.sh",
+            Self::Deploy => "Deploy",
+            Self::Upgrade => "Upgrade",
         }
     }
 }
@@ -7451,6 +7489,49 @@ fn set_taira_stage_permissions(path: &Path, mode: u32) -> Result<()> {
 fn set_taira_stage_permissions(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
+/// Write a complete private directory or none. An interrupted run leaves only a hidden
+/// staging directory, which never blocks the next run.
+fn publish_private_directory(
+    directory: &Path,
+    description: &str,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let name = directory
+        .file_name()
+        .ok_or_else(|| eyre!("{description} must name one concrete directory"))?;
+    let mut stage_name = std::ffi::OsString::from(".");
+    stage_name.push(name);
+    stage_name.push(format!(".{:016x}.partial", rand::random::<u64>()));
+    let stage = directory.with_file_name(stage_name);
+    create_taira_owner_only_directory(&stage, description)?;
+    let publish = || -> Result<()> {
+        write(&stage)?;
+        #[cfg(unix)]
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &stage,
+            rustix::fs::CWD,
+            directory,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .wrap_err_with(|| format!("publish {description} {}", directory.display()))?;
+        #[cfg(not(unix))]
+        fs::rename(&stage, directory)
+            .wrap_err_with(|| format!("publish {description} {}", directory.display()))?;
+        #[cfg(unix)]
+        if let Some(parent) = directory.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    };
+    let published = publish();
+    if published.is_err() && fs::symlink_metadata(&stage).is_ok() {
+        // Report the original failure. A leftover staging directory is private and unused.
+        let _ = fs::remove_dir_all(&stage);
+    }
+    published
+}
+
 #[cfg(not(windows))]
 fn create_taira_owner_only_directory(path: &Path, description: &str) -> Result<()> {
     if path.as_os_str().is_empty() || path.file_name().is_none() {
@@ -9026,6 +9107,9 @@ fn expected_taira_inrou_validator_config(
             defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES,
         start_grace: Duration::from_millis(defaults::soracloud_runtime::INROU_START_GRACE_MS),
         stop_grace: Duration::from_millis(defaults::soracloud_runtime::INROU_STOP_GRACE_MS),
+        ended_lease_retention: Duration::from_millis(
+            defaults::soracloud_runtime::INROU_ENDED_LEASE_RETENTION_MS,
+        ),
     })
 }
 
@@ -10742,9 +10826,6 @@ fn derive_app_infra_mutation_precondition(
     }
 }
 
-fn status_tagged_enum_name<'a>(value: &'a json::Value, field: &str) -> Option<&'a str> {
-    value.as_object()?.get(field)?.as_str()
-}
 fn validate_inrou_upgrade_budget(
     mode: MutationMode,
     bundle: &UnpublishedDeploymentBundleV1,
@@ -10764,101 +10845,142 @@ fn validate_inrou_upgrade_budget(
     Ok(())
 }
 
-fn preflight_service_upgrade_identity(
-    status: &json::Value,
-    service_manifest: &SoraServiceManifestV1,
-    container_runtime: SoraContainerRuntimeV1,
+/// Fail before packaging and paid SoraFS pins when the signer may not release the service.
+///
+/// Admission checks the permission last. Torii answers this signed read only for an account
+/// that manages Soracloud or holds a grant for the service, whether or not it is deployed.
+fn check_release_permission(
+    service: &Name,
     mode: MutationMode,
-    context: &str,
+    (torii_url, api_token, timeout_secs): (&str, Option<&str>, u64),
 ) -> Result<()> {
-    if mode == MutationMode::Deploy {
+    let endpoint = torii_soracloud_service_config_status_url(torii_url, service.as_ref(), None)?;
+    let context = "Soracloud release permission";
+    let (_, status, _, body) = send_torii_soracloud_authenticated_get(
+        endpoint,
+        api_token,
+        Duration::from_secs(timeout_secs.max(1)),
+        context,
+    )?;
+    if status != reqwest::StatusCode::FORBIDDEN {
         return Ok(());
     }
-    let service_name = service_manifest.service_name.as_ref();
-    let service = status
-        .get("control_plane")
-        .and_then(json::Value::as_object)
-        .and_then(|control_plane| control_plane.get("services"))
-        .and_then(json::Value::as_array)
-        .and_then(|services| {
-            services.iter().find(|service| {
-                service.get("service_name").and_then(json::Value::as_str) == Some(service_name)
-            })
-        })
-        .ok_or_else(|| {
-            eyre!(
-                "{context} upgrade preflight found no authoritative service identity for `{service_name}`"
-            )
-        })?;
-    let revision = service
-        .get("latest_revision")
-        .and_then(json::Value::as_object)
-        .ok_or_else(|| {
-            eyre!(
-                "{context} upgrade preflight found no authoritative route identity for service `{service_name}`"
-            )
-        })?;
-    let expected_execution_plane = format!("{:?}", service_manifest.execution_plane);
-    let expected_runtime = format!("{container_runtime:?}");
-    let execution_identity_matches = revision
-        .get("execution_plane")
-        .and_then(|value| status_tagged_enum_name(value, "execution_plane"))
-        == Some(expected_execution_plane.as_str())
-        && revision
-            .get("runtime")
-            .and_then(|value| status_tagged_enum_name(value, "runtime"))
-            == Some(expected_runtime.as_str());
-    let route_identity_matches = service_manifest.route.as_ref().map_or_else(
-        || {
-            [
-                "route_host",
-                "route_path_prefix",
-                "route_service_port",
-                "route_visibility",
-                "route_tls_mode",
-            ]
-            .iter()
-            .all(|field| {
-                revision
-                    .get(*field)
-                    .is_none_or(|value| matches!(value, json::Value::Null))
-            })
-        },
-        |route| {
-            let expected_visibility = format!("{:?}", route.visibility);
-            let expected_tls_mode = format!("{:?}", route.tls_mode);
-            revision.get("route_host").and_then(json::Value::as_str) == Some(route.host.as_str())
-                && revision
-                    .get("route_path_prefix")
-                    .and_then(json::Value::as_str)
-                    == Some(route.path_prefix.as_str())
-                && revision
-                    .get("route_service_port")
-                    .and_then(json::Value::as_u64)
-                    == Some(u64::from(route.service_port.get()))
-                && revision
-                    .get("route_visibility")
-                    .and_then(json::Value::as_str)
-                    == Some(expected_visibility.as_str())
-                && revision.get("route_tls_mode").and_then(json::Value::as_str)
-                    == Some(expected_tls_mode.as_str())
-        },
-    );
-    if !execution_identity_matches || !route_identity_matches {
-        return Err(eyre!(
-            "{context} upgrade cannot change route identity, execution plane, or container runtime for service `{service_name}` before artifact publication"
-        ));
-    }
-    Ok(())
+    let account = soracloud_submission_config()?.account;
+    let grant = match mode {
+        MutationMode::Deploy => "",
+        MutationMode::Upgrade => " or a release grant for this service",
+    };
+    Err(eyre!(
+        "account `{account}` may not release `{service}`: it needs the `CanManageSoracloud` permission{grant}. Torii answered: {}",
+        String::from_utf8_lossy(&body[..body.len().min(512)])
+    ))
 }
 
-fn preflight_taira_inrou_mutation_target(
+/// Facts about the committed service that a release signs or keeps.
+struct ReleasePreflight {
+    precondition: SoraServiceMutationPreconditionV1,
+    /// The deployed guest platform. An upgrade reuses its published images.
+    guest_platform: Option<SoraInrouManifestV1>,
+}
+
+/// Reject a release that admission would refuse, before packaging and SoraFS publication.
+fn preflight_service_release(
     status: &json::Value,
-    service_name: &str,
-    service_version: &str,
+    bundle: &UnpublishedDeploymentBundleV1,
+    materials: &revision::Materials<'_>,
+    mode: MutationMode,
+    (torii_url, api_token, timeout_secs): (&str, Option<&str>, u64),
+    context: &str,
+) -> Result<ReleasePreflight> {
+    let service = &bundle.service.service_name;
+    let (_, snapshot) = decode_network_control_plane_snapshot(status)?;
+    let deployed = revision::Deployed::find(&snapshot, service)?;
+    let precondition = derive_service_mutation_precondition(
+        status,
+        service.as_ref(),
+        &bundle.service.service_version,
+        mode,
+        context,
+    )?;
+    let guest_platform = match mode {
+        MutationMode::Deploy => None,
+        MutationMode::Upgrade => {
+            let deployed = deployed
+                .ok_or_else(|| eyre!("{context} upgrade requires a deployed `{service}`"))?;
+            deployed.check(bundle)?;
+            deployed.guest_platform().cloned()
+        }
+    };
+    check_release_permission(service, mode, (torii_url, api_token, timeout_secs))?;
+    let deployed = mode == MutationMode::Upgrade;
+    materials.check(
+        &bundle.container,
+        || {
+            if !deployed {
+                return Ok(BTreeSet::new());
+            }
+            let (_, status) = fetch_torii_soracloud_service_config_status(
+                torii_url,
+                service.as_ref(),
+                None,
+                api_token,
+                timeout_secs,
+            )?;
+            Ok(decode_service_config_status(&status)?
+                .configs
+                .into_iter()
+                .map(|entry| entry.config_name)
+                .collect())
+        },
+        || {
+            if !deployed {
+                return Ok(BTreeSet::new());
+            }
+            let (_, status) = fetch_torii_soracloud_service_secret_status(
+                torii_url,
+                service.as_ref(),
+                None,
+                api_token,
+                timeout_secs,
+            )?;
+            Ok(decode_service_secret_status(&status)?
+                .secrets
+                .into_iter()
+                .map(|entry| entry.secret_name)
+                .collect())
+        },
+    )?;
+    Ok(ReleasePreflight {
+        precondition,
+        guest_platform,
+    })
+}
+
+/// Check committed status before the first paid operation of a canary, and again before each next.
+fn preflight_taira_inrou_canary(
+    bundle: &SoraDeploymentBundleV1,
+    torii_url: &str,
+    api_token: Option<&str>,
+    timeout_secs: u64,
     mode: MutationMode,
 ) -> Result<SoraServiceMutationPreconditionV1> {
-    derive_service_mutation_precondition(status, service_name, service_version, mode, "Taira Inrou")
+    let service_name = bundle.service.service_name.to_string();
+    let (_, status) =
+        fetch_torii_soracloud_status(torii_url, Some(&service_name), api_token, timeout_secs)?;
+    let precondition = derive_service_mutation_precondition(
+        &status,
+        &service_name,
+        &bundle.service.service_version,
+        mode,
+        "Taira Inrou",
+    )?;
+    if mode == MutationMode::Upgrade {
+        let (_, snapshot) = decode_network_control_plane_snapshot(&status)?;
+        revision::Deployed::find(&snapshot, &bundle.service.service_name)?
+            .ok_or_else(|| eyre!("Taira Inrou upgrade requires a deployed `{service_name}`"))?
+            .check_admitted(bundle)?;
+    }
+    Ok(precondition)
 }
 
 /// One exact ledger mutation in the ordered Taira Inrou canary protocol.
@@ -11162,6 +11284,9 @@ pub fn prepare_taira_inrou_canary_operation(
     }
     let mode = MutationMode::from(requested_mode);
     let staged = load_verified_taira_inrou_stage(stage_dir, &config.key_pair, mode)?;
+    // Each pin is a paid transaction, so a network that would refuse the release is found first.
+    let precondition =
+        preflight_taira_inrou_canary(&staged.bundle, torii_url, api_token, timeout_secs, mode)?;
     match operation {
         TairaInrouCanaryPreparedOperationV1::BundlePin => {
             return prepare_built_sorafs_manifest_registration(
@@ -11208,22 +11333,6 @@ pub fn prepare_taira_inrou_canary_operation(
             taira_inrou_canary_public_discovery_config_value(&staged.discovery)?,
         ),
     ]);
-    let service_name = staged.bundle.service.service_name.to_string();
-    let (_, status) =
-        fetch_torii_soracloud_status(torii_url, Some(&service_name), api_token, timeout_secs)?;
-    let precondition = preflight_taira_inrou_mutation_target(
-        &status,
-        &service_name,
-        &staged.receipt.service_version,
-        mode,
-    )?;
-    preflight_service_upgrade_identity(
-        &status,
-        &staged.bundle.service,
-        staged.bundle.container.runtime,
-        mode,
-        "Taira Inrou",
-    )?;
     let request = signed_bundle_request(
         staged.bundle,
         initial_service_configs,
@@ -11524,11 +11633,11 @@ struct ServiceStatusOutput {
     public_discovery_cid_host_url: Option<String>,
     #[norito(required)]
     latest_revision: Option<ControlPlaneServiceRevision>,
-    #[norito(default, skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     inrou_readiness: Option<InrouReadiness>,
-    #[norito(default, skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     inrou_requirements: Option<InrouRequirements>,
-    #[norito(default, skip_serializing_if = "Option::is_none")]
+    #[norito(required)]
     inrou_placement: Option<SoraInrouServicePlacementRecordV1>,
     #[norito(required)]
     active_rollout: Option<RolloutRuntimeState>,
@@ -11550,6 +11659,7 @@ struct NetworkControlPlaneSnapshotV1 {
     audit_event_count: u32,
     active_inrou_hosts: Vec<SoraInrouHostCapabilityRecordV1>,
     services: Vec<ServiceStatusOutput>,
+    service_errors: Vec<iroha_torii_shared::soracloud_status::ControlPlaneServiceError>,
     recent_audit_events: Vec<NetworkControlPlaneAuditEventV1>,
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
@@ -13249,6 +13359,8 @@ struct AppMutationOutput {
     app_infra_manifest_hash: Option<Hash>,
     #[norito(required)]
     app_infra_response: Option<norito::json::Value>,
+    /// Exact hosted revisions that this submission commits.
+    inrou_revisions: Vec<readiness::ExpectedInrouRevision>,
     services: Vec<AppServiceMutationOutput>,
     routes: Vec<AppLocalRoutePlanOutput>,
     notes: Vec<String>,
@@ -13276,45 +13388,48 @@ struct AppServiceMutationOutput {
     response: norito::json::Value,
     notes: Vec<String>,
 }
-macro_rules! define_service_workspace_output {
-    ($name:ident, [$($network:tt)*]) => {
-        #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-        #[norito(deny_unknown_fields)]
-        struct $name {
-            service_name: String,
-            container_manifest_path: String,
-            service_manifest_path: String,
-            working_dir: String,
-            script_path: String,
-            script_name: String,
-            mode: String,
-            execution_plane: String,
-            runtime: String,
-            workspace_scripts: ServiceWorkspaceScriptsOutput,
-            #[norito(required)]
-            route_host: Option<String>,
-            #[norito(required)]
-            route_path_prefix: Option<String>,
-            #[norito(required)]
-            route_visibility: Option<String>,
-            replica_count: u16,
-            state_binding_count: u32,
-            lease_volume_count: u32,
-            handler_count: u32,
-            routes: Vec<ServiceLocalRouteOutput>,
-            $($network)*
-            command: Vec<String>,
-            #[norito(required)]
-            exit_status: Option<i32>,
-            notes: Vec<String>,
-        }
-    };
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+struct ServiceWorkspaceScriptOutput {
+    service_name: String,
+    container_manifest_path: String,
+    service_manifest_path: String,
+    working_dir: String,
+    script_path: String,
+    script_name: String,
+    mode: String,
+    execution_plane: String,
+    runtime: String,
+    workspace_scripts: ServiceWorkspaceScriptsOutput,
+    #[norito(required)]
+    route_host: Option<String>,
+    #[norito(required)]
+    route_path_prefix: Option<String>,
+    #[norito(required)]
+    route_visibility: Option<String>,
+    replica_count: u16,
+    state_binding_count: u32,
+    lease_volume_count: u32,
+    handler_count: u32,
+    routes: Vec<ServiceLocalRouteOutput>,
+    command: Vec<String>,
+    #[norito(required)]
+    exit_status: Option<i32>,
+    notes: Vec<String>,
 }
-define_service_workspace_output!(ServiceWorkspaceScriptOutput, []);
-define_service_workspace_output!(
-    ServiceWorkspaceMutationScriptOutput,
-    [torii_url: String, uses_api_token: bool,]
-);
+#[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+struct ServiceWorkspaceReleaseOutput {
+    /// `dry_run` or `submitted`. Readiness is reported in `release`.
+    mode: String,
+    release_mode: String,
+    torii_url: String,
+    uses_api_token: bool,
+    build_and_sync: ServiceWorkspaceScriptOutput,
+    #[norito(required)]
+    release: Option<ServiceMutationOutput>,
+    notes: Vec<String>,
+}
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 struct ServiceMutationOutput {
@@ -13543,8 +13658,7 @@ struct AppLocalWorkspaceScriptsOutput {
     release: Option<String>,
 }
 macro_rules! define_app_workspace_output {
-    ($(#[$meta:meta])* $name:ident, [$($before_mode:tt)*], [$($after_mode:tt)*]) => {
-        $(#[$meta])*
+    ($name:ident) => {
         #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
         #[norito(deny_unknown_fields)]
         struct $name {
@@ -13556,9 +13670,7 @@ macro_rules! define_app_workspace_output {
             workspace_scripts: AppLocalWorkspaceScriptsOutput,
             working_dir: String,
             script_path: String,
-            $($before_mode)*
             mode: String,
-            $($after_mode)*
             has_mixed_planes: bool,
             hosted_http_service_count: u32,
             deterministic_service_count: u32,
@@ -13573,14 +13685,8 @@ macro_rules! define_app_workspace_output {
         }
     };
 }
-define_app_workspace_output!(AppLocalDevOutput, [], []);
-define_app_workspace_output!(AppBuildAndSyncOutput, [], []);
-define_app_workspace_output!(
-    #[cfg(test)]
-    AppReleaseWorkspaceScriptOutput,
-    [script_name: String,],
-    [torii_url: String, uses_api_token: bool,]
-);
+define_app_workspace_output!(AppLocalDevOutput);
+define_app_workspace_output!(AppBuildAndSyncOutput);
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 struct AppLocalFrontendPlanOutput {
@@ -13674,6 +13780,8 @@ struct InrouGuestImageArtifactPublishOutput {
     member_paths: Vec<String>,
     content_cid: String,
     manifest_digest_hex: String,
+    /// The release reuses the guest artifact of the deployed revision.
+    kept_from_deployed_revision: bool,
     note: String,
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
@@ -13978,6 +14086,7 @@ struct SignedAppInfraRequest {
 struct RollbackPayload {
     service_name: String,
     target_version: String,
+    precondition: SoraServiceMutationPreconditionV1,
 }
 #[derive(
     Clone,
@@ -13991,6 +14100,7 @@ struct RollbackPayload {
 struct RolloutAdvancePayload {
     service_name: String,
     rollout_handle: String,
+    expected_updated_sequence: u64,
     healthy: bool,
     #[norito(required)]
     promote_to_percent: Option<u8>,
@@ -14480,25 +14590,43 @@ fn run_signed_service_bundle_mutation(
     let expected = (request.bundle.container.runtime == SoraContainerRuntimeV1::Inrou)
         .then(|| readiness::ExpectedInrouRevision::new(&request.bundle, &request.precondition))
         .transpose()?;
-    let (_, payload) =
-        post_torii_soracloud_mutation(torii_url, endpoint_path, request, api_token, timeout_secs)?;
-    if let Some(receipt) = receipt {
-        receipt.save(&payload, None, expected.iter().cloned().collect())?;
-    }
+    submit_service_mutation(
+        mode.action(),
+        &service_name,
+        endpoint_path,
+        request,
+        expected,
+        receipt,
+        (torii_url, api_token, timeout_secs),
+    )
+}
+
+/// Submit one signed service mutation, save its receipt and report the committed revision.
+/// `expected` names the Inrou revision that must become ready. Other runtimes have none.
+fn submit_service_mutation<T>(
+    action: &str,
+    service_name: &str,
+    endpoint_path: &str,
+    request: &T,
+    expected: Option<readiness::ExpectedInrouRevision>,
+    receipt: Option<wait::ReceiptOutput>,
+    (torii_url, api_token, timeout_secs): (&str, Option<&str>, u64),
+) -> Result<norito::json::Value>
+where
+    T: JsonSerialize + ?Sized,
+{
+    let submitted =
+        post_torii_soracloud_mutation(torii_url, endpoint_path, request, api_token, timeout_secs);
+    let (_, payload) = wait::save_receipt(receipt, submitted, None, expected.as_slice())?;
     let (_, status_payload) =
-        fetch_torii_soracloud_status(torii_url, Some(&service_name), api_token, timeout_secs)
+        fetch_torii_soracloud_status(torii_url, Some(service_name), api_token, timeout_secs)
             .wrap_err_with(|| {
                 let submitted = payload.get("submitted_tx_hash").and_then(json::Value::as_str).unwrap_or_default();
                 format!("service transaction `{submitted}` was submitted but status could not confirm it. Check service status before retrying")
             })?;
-    let action = match mode {
-        MutationMode::Deploy => "Deploy",
-        MutationMode::Upgrade => "Upgrade",
-    };
-    let inrou = expected.is_some();
     // The validated, service-filtered snapshot may still precede a new deployment.
     // Keep the receipt without fabricating a current revision or a health report.
-    let mut output = if inrou
+    let mut output = if expected.is_some()
         && status_payload
             .pointer("/control_plane/service_count")
             .and_then(json::Value::as_u64)
@@ -14508,7 +14636,7 @@ fn run_signed_service_bundle_mutation(
         merge_submission_metadata(&mut output, &payload)?;
         output
     } else {
-        build_service_mutation_output(&payload, &status_payload, &service_name, action)?
+        build_service_mutation_output(&payload, &status_payload, service_name, action)?
     };
     if let Some(expected) = expected {
         let state = expected.deployment_status(&output)?;
@@ -14526,7 +14654,7 @@ fn run_app_infra_mutation(
     api_token: Option<&str>,
     timeout_secs: u64,
     receipt: Option<wait::ReceiptOutput>,
-) -> Result<norito::json::Value> {
+) -> Result<(norito::json::Value, Vec<readiness::ExpectedInrouRevision>)> {
     let endpoint_path = match mode {
         MutationMode::Deploy => "v1/soracloud/apps/deploy",
         MutationMode::Upgrade => "v1/soracloud/apps/upgrade",
@@ -14540,17 +14668,19 @@ fn run_app_infra_mutation(
             readiness::ExpectedInrouRevision::new(&service.bundle, &service.precondition)
         })
         .collect::<Result<Vec<_>>>()?;
+    let submitted =
+        post_torii_soracloud_mutation(torii_url, endpoint_path, request, api_token, timeout_secs);
     let (endpoint, payload) =
-        post_torii_soracloud_mutation(torii_url, endpoint_path, request, api_token, timeout_secs)?;
+        wait::save_receipt(receipt, submitted, Some(&request.manifest), &expected)?;
     decode_soracloud_submission_receipt(&payload)?;
-    if let Some(receipt) = receipt {
-        receipt.save(&payload, Some(&request.manifest), expected)?;
-    }
-    Ok(norito::json!({
-        "app_infra_endpoint": endpoint,
-        "app_infra_manifest_hash": (request.manifest.manifest_hash()),
-        "submission": payload,
-    }))
+    Ok((
+        norito::json!({
+            "app_infra_endpoint": endpoint,
+            "app_infra_manifest_hash": (request.manifest.manifest_hash()),
+            "submission": payload,
+        }),
+        expected,
+    ))
 }
 fn build_app_static_site_binding_value(
     app_name: &str,
@@ -14662,15 +14792,16 @@ fn normalize_app_public_origin_url(public_url: &str, manifest_path: &Path) -> Re
     }
     Ok(public_origin)
 }
+/// The public path that reaches `route_path` of a service. The gateway serves the root of a
+/// service at its prefix, without a trailing slash.
 fn join_service_route_path(path_prefix: &str, route_path: &str) -> String {
-    if route_path == "/" {
-        return format!("{}/", path_prefix.trim_end_matches('/'));
+    let prefix = path_prefix.trim_end_matches('/');
+    let route_path = route_path.trim_start_matches('/');
+    match (prefix.is_empty(), route_path.is_empty()) {
+        (_, false) => format!("{prefix}/{route_path}"),
+        (false, true) => prefix.to_owned(),
+        (true, true) => "/".to_owned(),
     }
-    let trimmed_prefix = path_prefix.trim_end_matches('/');
-    if trimmed_prefix.is_empty() {
-        return route_path.to_owned();
-    }
-    format!("{trimmed_prefix}/{}", route_path.trim_start_matches('/'))
 }
 
 #[derive(Clone, Debug)]
@@ -14868,15 +14999,11 @@ fn fetch_existing_public_service_discovery_registry(
     timeout_secs: u64,
 ) -> Result<Option<SoracloudPublicServiceDiscoveryRegistryV1>> {
     let service_name = parse_exact_name_arg("--service-name", service_name)?;
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/service/config/status")
-        .wrap_err("failed to derive /v1/soracloud/service/config/status URL from --torii-url")?;
-    {
-        let mut query = endpoint.query_pairs_mut();
-        query.append_pair("service_name", service_name.as_str());
-        query.append_pair("config_name", PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME);
-    }
+    let endpoint = torii_soracloud_service_config_status_url(
+        torii_url,
+        &service_name,
+        Some(PUBLIC_SERVICE_DISCOVERY_CONFIG_NAME),
+    )?;
     let (_, status, content_type, body) = send_torii_soracloud_authenticated_get(
         endpoint,
         api_token,
@@ -15021,10 +15148,10 @@ enum SorafsPinManifestReadiness {
 }
 
 fn expected_sorafs_pin_manifest(
-    args: iroha::client::SorafsPinRegisterArgs<'_>,
+    manifest_payload: &[u8],
     manifest_digest_hex: &str,
 ) -> Result<ExpectedSorafsPinManifest> {
-    let manifest = sorafs_manifest::decode_manifest_v1_canonical(args.manifest_payload)
+    let manifest = sorafs_manifest::decode_manifest_v1_canonical(manifest_payload)
         .wrap_err("failed to decode the exact SoraFS manifest before pin registration")?;
     let digest = ManifestDigest::from_manifest(&manifest)
         .wrap_err("failed to derive the exact SoraFS manifest digest before pin registration")?;
@@ -15136,14 +15263,7 @@ pub fn taira_inrou_canary_pin_readiness_v1(
             ));
         }
     };
-    let expected = expected_sorafs_pin_manifest(
-        iroha::client::SorafsPinRegisterArgs {
-            manifest_payload: &built.bytes,
-            alias: None,
-            successor_of: None,
-        },
-        &built.digest_hex,
-    )?;
+    let expected = expected_sorafs_pin_manifest(&built.bytes, &built.digest_hex)?;
     if request_timeout.is_zero() {
         return Ok(TairaInrouCanaryPinReadinessV1::Missing);
     }
@@ -15170,16 +15290,20 @@ fn wait_for_sorafs_pin_manifest(
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let deadline = Instant::now() + timeout;
     loop {
-        if matches!(
-            sorafs_pin_manifest_readiness(client, expected)?,
-            SorafsPinManifestReadiness::Approved(_)
-        ) {
+        let readiness = sorafs_pin_manifest_readiness(client, expected)?;
+        if matches!(readiness, SorafsPinManifestReadiness::Approved(_)) {
             return Ok(());
         }
         let now = Instant::now();
         if now >= deadline {
+            let state = if readiness == SorafsPinManifestReadiness::Pending {
+                "it is Pending until the SoraFS council approves it"
+            } else {
+                "Torii does not show a finalized registration yet"
+            };
             return Err(eyre!(
-                "timed out waiting for {description} pin registry record {manifest_digest_hex} to reach Approved"
+                "timed out after {} s waiting for {description} pin registry record {manifest_digest_hex} to reach Approved: {state}. Run the same command again, with a larger --timeout-secs if approval takes longer; a registration that Torii already shows is not submitted again",
+                timeout.as_secs()
             ));
         }
         std::thread::sleep((deadline - now).min(Duration::from_secs(2)));
@@ -15192,7 +15316,7 @@ fn register_sorafs_pin_manifest_and_wait(
     description: &str,
     timeout_secs: u64,
 ) -> Result<()> {
-    let expected = expected_sorafs_pin_manifest(args, manifest_digest_hex)?;
+    let expected = expected_sorafs_pin_manifest(args.manifest_payload, manifest_digest_hex)?;
     match sorafs_pin_manifest_readiness(client, expected)? {
         SorafsPinManifestReadiness::Approved(_) => return Ok(()),
         SorafsPinManifestReadiness::Pending => {}
@@ -16152,7 +16276,7 @@ impl LoadedInrouPreseedQualification {
         )?;
         if self.receipt != expected {
             return Err(eyre!(
-                "durable Inrou preseed qualification does not bind the exact prepared targets, capacity, and artifacts"
+                "durable Inrou preseed qualification does not bind the exact prepared targets, capacity, and artifacts. {PRESEED_MISMATCH_HELP}"
             ));
         }
         Ok(())
@@ -16338,10 +16462,10 @@ fn load_inrou_preseed_qualification(
     }))
 }
 
-fn write_inrou_preseed_qualification_file(
-    destination: &Path,
-    receipt: &impl JsonSerialize,
-) -> Result<(PathBuf, Vec<u8>)> {
+/// Return the private parent of a new receipt, or explain why the receipt cannot go there.
+///
+/// Commands also call this before the long store import that produces the receipt.
+fn inrou_preseed_qualification_output_directory(destination: &Path) -> Result<&Path> {
     if !destination.is_absolute() {
         return Err(eyre!(
             "--receipt-out must be an absolute path, got `{}`",
@@ -16352,6 +16476,23 @@ fn write_inrou_preseed_qualification_file(
         .parent()
         .ok_or_else(|| eyre!("--receipt-out must have a parent directory"))?;
     validate_taira_stage_owned_entry(parent, true, "Inrou qualification output directory")?;
+    if fs::symlink_metadata(destination).is_ok() {
+        // A repeated import may confirm the same receipt. Anything else must stay untouched.
+        read_inrou_preseed_qualification_file(destination).wrap_err_with(|| {
+            format!(
+                "--receipt-out `{}` exists and is not a private receipt",
+                destination.display()
+            )
+        })?;
+    }
+    Ok(parent)
+}
+
+fn write_inrou_preseed_qualification_file(
+    destination: &Path,
+    receipt: &impl JsonSerialize,
+) -> Result<(PathBuf, Vec<u8>)> {
+    let parent = inrou_preseed_qualification_output_directory(destination)?;
     let bytes = json::to_vec(receipt).wrap_err("encode canonical Inrou preseed qualification")?;
     if bytes.len() as u64 > INROU_PRESEED_RECEIPT_MAX_BYTES {
         return Err(eyre!(
@@ -16933,10 +17074,12 @@ fn register_built_sorafs_manifest(
     config.torii_request_timeout = Duration::from_secs(timeout_secs.max(1));
     config.account = authority.clone();
     config.key_pair = key_pair.clone();
+    let fee_payment = soracloud_fee_payment()?;
     register_sorafs_pin_manifest_and_wait(
         &Client::new(config).wrap_err("failed to initialize blocking SoraFS client")?,
         iroha::client::SorafsPinRegisterArgs {
             manifest_payload: &built.bytes,
+            fee_payment: &fee_payment,
             alias: None,
             successor_of: None,
         },
@@ -17527,7 +17670,23 @@ fn validate_local_inrou_guest_image_sources(
         validate_local_inrou_member(&inrou_dir, &image.rootfs_image_path)?;
         if let Some(initrd_image_path) = image.initrd_image_path.as_deref() {
             validate_local_inrou_member(&inrou_dir, initrd_image_path)?;
+        } else {
+            reject_unreferenced_initrd(&inrou_dir, &image.kernel_image_path)?;
         }
+    }
+    Ok(())
+}
+/// A guest boots only the members its manifest names. Refuse an initrd that would be left out.
+fn reject_unreferenced_initrd(inrou_dir: &Path, kernel_image_path: &str) -> Result<()> {
+    let kernel = inrou_member_path(kernel_image_path)?;
+    let image_dir = Path::new(&kernel).parent().unwrap_or_else(|| Path::new(""));
+    let staged = image_dir.join("initrd.img");
+    if fs::symlink_metadata(inrou_dir.join(&staged)).is_ok() {
+        return Err(eyre!(
+            "`{}` is staged, but the container manifest does not use it, so the guest would boot without it. Set `initrd_image_path` next to `{kernel_image_path}` to `/inrou/{}` and run sync-manifests, or remove the file",
+            inrou_dir.join(&staged).display(),
+            staged.display()
+        ));
     }
     Ok(())
 }
@@ -17555,6 +17714,7 @@ fn prepare_service_artifacts(
     bundle_file: &Path,
     service_workspace_dir: Option<&Path>,
     bundle: UnpublishedDeploymentBundleV1,
+    deployed_guest_platform: Option<&SoraInrouManifestV1>,
     key_pair: &KeyPair,
     release_identity: SorafsReleaseIdentityV1,
 ) -> Result<PreparedServiceArtifacts> {
@@ -17586,6 +17746,7 @@ fn prepare_service_artifacts(
         prepare_inrou_guest_image_artifacts(
             service_workspace_dir,
             &bundle,
+            deployed_guest_platform,
             key_pair,
             release_identity,
         )?;
@@ -17605,9 +17766,13 @@ type PreparedInrouGuestImageArtifacts = (
     BTreeMap<SoraInrouGuestIsaV1, SoraPublishedInrouGuestImageArtifactV1>,
     Vec<PreparedSorafsArtifact>,
 );
+/// Package every staged guest image. A guest that the service already runs keeps its published
+/// reference: the reference also covers the retention epoch and publisher, and Core and the
+/// hosts accept only the deployed one. Such a guest is neither pinned nor preseeded again.
 fn prepare_inrou_guest_image_artifacts(
     service_workspace_dir: Option<&Path>,
     bundle: &UnpublishedDeploymentBundleV1,
+    deployed_guest_platform: Option<&SoraInrouManifestV1>,
     key_pair: &KeyPair,
     release_identity: SorafsReleaseIdentityV1,
 ) -> Result<PreparedInrouGuestImageArtifacts> {
@@ -17679,11 +17844,34 @@ fn prepare_inrou_guest_image_artifacts(
             key_pair,
             release_identity,
         )?;
-        let artifact = SoraPublishedInrouGuestImageArtifactV1 {
-            manifest_digest_hex: published.manifest_digest_hex.clone(),
-            content_cid: published.content_cid.clone(),
-        };
-        if published_artifacts.insert(guest_isa, artifact).is_some() {
+        let source_dir = inrou_dir
+            .join(guest_isa.as_str())
+            .to_string_lossy()
+            .into_owned();
+        let deployed = deployed_guest_platform
+            .and_then(|platform| platform.guest_images.get(&guest_isa))
+            .map(|image| &image.published_artifact);
+        if let Some(deployed) = deployed
+            && deployed.content_cid != published.content_cid
+        {
+            return Err(eyre!(
+                "an upgrade of `{service_name}` must keep its {} guest image. The files in `{source_dir}` have content CID {}, and the deployed image has {}. Restore the deployed image files, or deploy the new image as a service with another name",
+                guest_isa.as_str(),
+                published.content_cid,
+                deployed.content_cid
+            ));
+        }
+        let artifact =
+            deployed
+                .cloned()
+                .unwrap_or_else(|| SoraPublishedInrouGuestImageArtifactV1 {
+                    manifest_digest_hex: published.manifest_digest_hex,
+                    content_cid: published.content_cid,
+                });
+        if published_artifacts
+            .insert(guest_isa, artifact.clone())
+            .is_some()
+        {
             return Err(eyre!(
                 "unpublished Inrou workspace repeats guest ISA `{}`",
                 guest_isa.as_str()
@@ -17692,14 +17880,22 @@ fn prepare_inrou_guest_image_artifacts(
         outputs.push(InrouGuestImageArtifactPublishOutput {
             service_name: service_name.clone(),
             guest_isa: guest_isa.as_str().to_owned(),
-            source_dir: inrou_dir.join(guest_isa.as_str()).to_string_lossy().into_owned(),
+            source_dir,
             hydrate_mount_path: "/inrou".to_owned(),
             member_paths,
-            content_cid: published.content_cid.clone(),
-            manifest_digest_hex: published.manifest_digest_hex.clone(),
-            note: "hosts hydrate these members from the exact authenticated SoraFS artifact reference in the admitted manifest".to_owned(),
+            content_cid: artifact.content_cid,
+            manifest_digest_hex: artifact.manifest_digest_hex,
+            kept_from_deployed_revision: deployed.is_some(),
+            note: if deployed.is_some() {
+                "the staged image matches the deployed one, so the release keeps its published SoraFS artifact and original retention epoch"
+            } else {
+                "hosts hydrate these members from the exact authenticated SoraFS artifact reference in the admitted manifest"
+            }
+            .to_owned(),
         });
-        prepared_artifacts.push(prepared);
+        if deployed.is_none() {
+            prepared_artifacts.push(prepared);
+        }
     }
     Ok((outputs, published_artifacts, prepared_artifacts))
 }
@@ -17921,23 +18117,8 @@ fn app_service_shard_label(container: &SoraContainerManifestV1) -> Option<String
     }
 }
 fn parse_service_material_name_arg(flag_name: &str, value: &str) -> Result<String> {
-    if value.is_empty() {
-        return Err(eyre!("{flag_name} must not be empty"));
-    }
-    if value.trim() != value {
-        return Err(eyre!("{flag_name} must not contain surrounding whitespace"));
-    }
-    if value.len() > 256 {
-        return Err(eyre!("{flag_name} exceeds max bytes (256)"));
-    }
-    if value.starts_with('/') || value.contains("..") {
-        return Err(eyre!(
-            "{flag_name} must not contain leading `/` or parent path segments"
-        ));
-    }
-    if value.chars().any(char::is_control) {
-        return Err(eyre!("{flag_name} must not contain control characters"));
-    }
+    iroha::data_model::soracloud::check_sora_service_material_name_v1(value)
+        .map_err(|reason| eyre!("{flag_name} {reason}"))?;
     Ok(value.to_owned())
 }
 fn parse_exact_name_arg(flag_name: &str, value: &str) -> Result<String> {
@@ -18121,7 +18302,7 @@ fn signed_service_secret_delete_request(
 fn signed_rollback_request(
     service_name: &str,
     target_version: &str,
-    _authority: Option<&AccountId>,
+    current: SoraServiceExactCurrentRevisionPreconditionV1,
     key_pair: &KeyPair,
 ) -> Result<SignedRollbackRequest> {
     let service_name = parse_exact_name_arg("--service-name", service_name)?;
@@ -18129,6 +18310,7 @@ fn signed_rollback_request(
     let payload = RollbackPayload {
         service_name,
         target_version,
+        precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(current),
     };
     let encoded = encode_rollback_signature_payload(&payload)
         .wrap_err("failed to encode rollback payload for signing")?;
@@ -18141,16 +18323,17 @@ fn encode_rollback_signature_payload(payload: &RollbackPayload) -> Result<Vec<u8
     encode_rollback_provenance_payload(
         payload.service_name.as_str(),
         payload.target_version.as_str(),
+        &payload.precondition,
     )
     .wrap_err("failed to encode rollback signature payload tuple")
 }
 fn signed_rollout_request(
     service_name: &str,
     rollout_handle: &str,
+    expected_updated_sequence: u64,
     healthy: bool,
     promote_to_percent: Option<u8>,
     governance_tx_hash: Hash,
-    _authority: Option<&AccountId>,
     key_pair: &KeyPair,
 ) -> Result<SignedRolloutAdvanceRequest> {
     let service_name = parse_exact_name_arg("--service-name", service_name)?;
@@ -18170,6 +18353,7 @@ fn signed_rollout_request(
     let payload = RolloutAdvancePayload {
         service_name,
         rollout_handle,
+        expected_updated_sequence,
         healthy,
         promote_to_percent,
         governance_tx_hash,
@@ -18983,6 +19167,7 @@ fn encode_rollout_signature_payload(payload: &RolloutAdvancePayload) -> Result<V
     encode_rollout_provenance_payload(
         payload.service_name.as_str(),
         payload.rollout_handle.as_str(),
+        payload.expected_updated_sequence,
         payload.healthy,
         payload.promote_to_percent,
         payload.governance_tx_hash,
@@ -19510,6 +19695,10 @@ fn decode_soracloud_submission_receipt(
     receipt.validate()?;
     Ok(receipt)
 }
+/// Decode the instructions that Torii drafted for one mutation.
+///
+/// The caller signs them with its account key. An endpoint that returns any other kind of
+/// instruction, such as a transfer, must not obtain that signature.
 fn decode_soracloud_tx_instructions(
     draft: &SoracloudMutationDraftResponse,
 ) -> Result<Vec<InstructionBox>> {
@@ -19518,6 +19707,16 @@ fn decode_soracloud_tx_instructions(
         .map_err(|error| eyre!("invalid Soracloud mutation draft response: {error}"))?;
     let mut decoded = Vec::with_capacity(draft.tx_instructions.len());
     for entry in &draft.tx_instructions {
+        let wire_id = entry.wire_id.as_str();
+        if !wire_id
+            .strip_prefix("iroha.instruction.v1::")
+            .unwrap_or(wire_id)
+            .starts_with("soracloud::")
+        {
+            return Err(eyre!(
+                "Torii asked this account to sign `{wire_id}`, which is not a Soracloud instruction. No transaction was signed"
+            ));
+        }
         let payload_bytes = hex::decode(&entry.payload_hex)
             .wrap_err("failed to decode Soracloud tx instruction hex payload")?;
         let instruction = decode_instruction_from_pair(&entry.wire_id, &payload_bytes)
@@ -19966,8 +20165,10 @@ fn submit_soracloud_draft_transaction(
     instructions: Vec<InstructionBox>,
 ) -> Result<Hash> {
     #[cfg(test)]
-    if let Some(hash) = SORACLOUD_TEST_SUBMITTED_TX_HASH.with(|slot| *slot.borrow()) {
-        return Ok(hash);
+    if let Some(outcome) = SORACLOUD_TEST_SUBMISSION.with(|slot| *slot.borrow()) {
+        return outcome.map_err(|hash| {
+            eyre!("confirmation timed out").wrap_err(UnconfirmedTransaction(hash))
+        });
     }
     let config = soracloud_submission_config()?;
     let client = soracloud_transaction_client(&config, torii_url, timeout_secs)?;
@@ -20001,7 +20202,44 @@ fn submit_soracloud_draft_transaction(
     client
         .submit_transaction_and_wait(&transaction)
         .map(Into::into)
-        .wrap_err("failed to submit Soracloud mutation transaction")
+        .map_err(|error| {
+            let unconfirmed = error
+                .chain()
+                .find_map(|cause| {
+                    cause.downcast_ref::<iroha::client::TransactionDispatchOutcomeUnknownError>()
+                })
+                .map(|error| UnconfirmedTransaction(Hash::from(*error.signed_transaction_hash())));
+            match unconfirmed {
+                Some(unconfirmed) => error.wrap_err(unconfirmed),
+                None => error.wrap_err("failed to submit Soracloud mutation transaction"),
+            }
+        })
+}
+
+/// A dispatched transaction without a confirmed outcome. It may still commit.
+#[derive(Clone, Copy, Debug)]
+struct UnconfirmedTransaction(Hash);
+
+impl std::fmt::Display for UnconfirmedTransaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "transaction `{}` was sent, but its outcome is unknown and it may still commit",
+            self.0
+        )
+    }
+}
+
+/// The submission receipt of a transaction without a confirmed outcome.
+#[derive(Debug)]
+struct UnconfirmedSubmission {
+    payload: json::Value,
+}
+
+impl std::fmt::Display for UnconfirmedSubmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the Soracloud mutation has no confirmed result")
+    }
 }
 fn single_torii_content_type(headers: &reqwest::header::HeaderMap) -> Result<Option<HeaderValue>> {
     let mut values = headers.get_all(header::CONTENT_TYPE).iter();
@@ -20167,19 +20405,26 @@ where
         timeout_secs,
     )?;
     let instructions = decode_soracloud_tx_instructions(&requested.draft)?;
-    let submitted_tx_hash =
-        submit_soracloud_draft_transaction(torii_url, timeout_secs, instructions)?;
-    let receipt = SoracloudMutationSubmissionReceiptV1 {
-        schema_version: SORACLOUD_MUTATION_SUBMISSION_RECEIPT_VERSION_V1,
-        authority: requested.draft.authority,
-        signed_by: requested.draft.signed_by,
-        instruction_count: requested.instruction_count,
-        submitted_tx_hash,
+    let submitted = submit_soracloud_draft_transaction(torii_url, timeout_secs, instructions);
+    let receipt = |submitted_tx_hash| {
+        json::to_value(&SoracloudMutationSubmissionReceiptV1 {
+            schema_version: SORACLOUD_MUTATION_SUBMISSION_RECEIPT_VERSION_V1,
+            authority: requested.draft.authority.clone(),
+            signed_by: requested.draft.signed_by.clone(),
+            instruction_count: requested.instruction_count,
+            submitted_tx_hash,
+        })
+        .wrap_err("failed to encode Soracloud submission receipt")
     };
-    Ok((
-        requested.endpoint,
-        json::to_value(&receipt).wrap_err("failed to encode Soracloud submission receipt")?,
-    ))
+    match submitted {
+        Ok(hash) => Ok((requested.endpoint.clone(), receipt(hash)?)),
+        Err(error) => match error.downcast_ref::<UnconfirmedTransaction>().copied() {
+            Some(transaction) => Err(error.wrap_err(UnconfirmedSubmission {
+                payload: receipt(transaction.0)?,
+            })),
+            None => Err(error),
+        },
+    }
 }
 fn merge_submission_metadata(
     target: &mut json::Value,
@@ -20613,7 +20858,35 @@ fn filter_soracloud_status_payload(
             .and_then(norito::json::Value::as_str)
             == Some(service_name.as_str())
     });
+    let service_errors = control_plane_map
+        .get_mut("service_errors")
+        .and_then(norito::json::Value::as_array_mut)
+        .ok_or_else(|| eyre!("Soracloud control-plane status is missing `service_errors`"))?;
+    service_errors.retain(|entry| {
+        entry
+            .get("service_name")
+            .and_then(norito::json::Value::as_str)
+            == Some(service_name.as_str())
+    });
     Ok(())
+}
+fn torii_soracloud_service_config_status_url(
+    torii_url: &str,
+    service_name: &str,
+    config_name: Option<&str>,
+) -> Result<reqwest::Url> {
+    let mut endpoint = reqwest::Url::parse(torii_url)
+        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
+        .join("v1/soracloud/service/config/status")
+        .wrap_err("failed to derive /v1/soracloud/service/config/status URL from --torii-url")?;
+    {
+        let mut query = endpoint.query_pairs_mut();
+        query.append_pair("service_name", service_name);
+        if let Some(config_name) = config_name {
+            query.append_pair("config_name", config_name);
+        }
+    }
+    Ok(endpoint)
 }
 fn fetch_torii_soracloud_service_config_status(
     torii_url: &str,
@@ -20626,17 +20899,11 @@ fn fetch_torii_soracloud_service_config_status(
     let config_name = config_name
         .map(|value| parse_service_material_name_arg("--config-name", value))
         .transpose()?;
-    let mut endpoint = reqwest::Url::parse(torii_url)
-        .wrap_err_with(|| format!("invalid --torii-url `{torii_url}`"))?
-        .join("v1/soracloud/service/config/status")
-        .wrap_err("failed to derive /v1/soracloud/service/config/status URL from --torii-url")?;
-    {
-        let mut query = endpoint.query_pairs_mut();
-        query.append_pair("service_name", service_name.as_str());
-        if let Some(config_name) = config_name.as_deref() {
-            query.append_pair("config_name", config_name);
-        }
-    }
+    let endpoint = torii_soracloud_service_config_status_url(
+        torii_url,
+        &service_name,
+        config_name.as_deref(),
+    )?;
     let (endpoint, payload) = fetch_torii_soracloud_authenticated_json(
         endpoint,
         api_token,
@@ -21130,8 +21397,16 @@ fn sync_manifest_pair(
         bundle_file,
         service_name_override,
     )?;
-    write_json(container_path, &bundle.container)?;
-    write_json(service_path, &bundle.service)?;
+    write_json_files(&[
+        (
+            container_path.to_path_buf(),
+            json_file_bytes(&bundle.container)?,
+        ),
+        (
+            service_path.to_path_buf(),
+            json_file_bytes(&bundle.service)?,
+        ),
+    ])?;
     Ok(entry)
 }
 fn project_sync_manifest_pair(
@@ -21208,21 +21483,20 @@ fn sync_app_manifest_service_refs(
     manifest: &SoracloudAppManifestV1,
     manifest_dir: &Path,
 ) -> Result<Vec<SyncManifestEntryOutput>> {
-    let mut outputs = Vec::with_capacity(manifest.services.len());
-    for service in &manifest.services {
-        let container_path = resolve_manifest_path(manifest_dir, &service.container_manifest);
-        let service_path = resolve_manifest_path(manifest_dir, &service.service_manifest);
-        let bundle_file = service
-            .bundle_file
-            .as_deref()
-            .map(|path| resolve_manifest_path(manifest_dir, path));
-        outputs.push(sync_manifest_pair(
-            &container_path,
-            &service_path,
-            bundle_file.as_deref(),
-            Some(&service.service_name),
-        )?);
+    // Check every service before the first write, so an error leaves the whole app unchanged.
+    let (outputs, bundles) = project_app_manifest_service_refs(manifest, manifest_dir)?;
+    let mut files = Vec::with_capacity(bundles.len() * 2);
+    for (service, bundle) in manifest.services.iter().zip(&bundles) {
+        files.push((
+            resolve_manifest_path(manifest_dir, &service.container_manifest),
+            json_file_bytes(&bundle.container)?,
+        ));
+        files.push((
+            resolve_manifest_path(manifest_dir, &service.service_manifest),
+            json_file_bytes(&bundle.service)?,
+        ));
     }
+    write_json_files(&files)?;
     Ok(outputs)
 }
 fn load_json<T>(path: &Path) -> Result<T>
@@ -21235,18 +21509,53 @@ where
         .wrap_err_with(|| format!("failed to decode {} as UTF-8", path.display()))?;
     json::from_str(&text).wrap_err_with(|| format!("failed to decode {}", path.display()))
 }
+fn json_file_bytes<T: JsonSerialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    json::to_vec_pretty(value).wrap_err("failed to encode JSON")
+}
 fn write_json<T>(path: &Path, value: &T) -> Result<()>
 where
     T: JsonSerialize + ?Sized,
 {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .wrap_err_with(|| format!("failed to create directory {}", parent.display()))?;
+    write_json_files(&[(path.to_path_buf(), json_file_bytes(value)?)])
+}
+/// Replace workspace files. Every file is staged beside its target first, so a full disk or
+/// an unwritable directory changes none of them, and no reader sees half a file.
+fn write_json_files(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    let mut staged = Vec::with_capacity(files.len());
+    for (path, bytes) in files {
+        // Keep a symbolic link and replace the file that it names.
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stage = || -> io::Result<tempfile::NamedTempFile> {
+            fs::create_dir_all(parent)?;
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".soracloud-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                // The process umask applies, as for every other generated workspace file.
+                builder.permissions(fs::Permissions::from_mode(0o666));
+            }
+            let mut file = builder.tempfile_in(parent)?;
+            if let Ok(existing) = fs::metadata(&path) {
+                file.as_file().set_permissions(existing.permissions())?;
+            }
+            file.write_all(bytes)?;
+            file.as_file().sync_all()?;
+            Ok(file)
+        };
+        let file = stage().wrap_err_with(|| format!("failed to write {}", path.display()))?;
+        staged.push((path, file));
     }
-    let bytes = json::to_vec_pretty(value).wrap_err("failed to encode JSON")?;
-    fs::write(path, bytes).wrap_err_with(|| format!("failed to write {}", path.display()))
+    for (path, file) in staged {
+        file.persist(&path)
+            .map_err(|error| error.error)
+            .wrap_err_with(|| format!("failed to replace {}", path.display()))?;
+    }
+    Ok(())
 }
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22159,11 +22468,13 @@ fn ensure_can_write(path: &Path, overwrite: bool) -> Result<()> {
     }
     Ok(())
 }
-fn workspace_fixture(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(path)
+fn scaffold_container_manifest() -> Result<SoraContainerManifestV1> {
+    json::from_str(SCAFFOLD_CONTAINER_MANIFEST_JSON)
+        .wrap_err("decode the embedded scaffold container manifest")
+}
+fn scaffold_service_manifest() -> Result<SoraServiceManifestV1> {
+    json::from_str(SCAFFOLD_SERVICE_MANIFEST_JSON)
+        .wrap_err("decode the embedded scaffold service manifest")
 }
 fn service_handler(
     handler_name: &str,
@@ -22324,13 +22635,9 @@ fn build_split_app_live_service_bundle(
     host: &str,
     app_version: &str,
 ) -> Result<UnpublishedDeploymentBundleV1> {
-    let mut container = UnpublishedContainerManifestV1::from_non_inrou_manifest(load_json::<
-        SoraContainerManifestV1,
-    >(
-        &workspace_fixture(DEFAULT_CONTAINER_MANIFEST),
-    )?)?;
-    let mut service =
-        load_json::<SoraServiceManifestV1>(&workspace_fixture(DEFAULT_SERVICE_MANIFEST))?;
+    let mut container =
+        UnpublishedContainerManifestV1::from_non_inrou_manifest(scaffold_container_manifest()?)?;
+    let mut service = scaffold_service_manifest()?;
     let service_name: Name = format!("{app_name}_live")
         .parse()
         .wrap_err("invalid split-app live service name")?;
@@ -22377,10 +22684,8 @@ fn build_split_app_vault_service_bundle(
     host: &str,
     app_version: &str,
 ) -> Result<SoraDeploymentBundleV1> {
-    let mut container =
-        load_json::<SoraContainerManifestV1>(&workspace_fixture(DEFAULT_CONTAINER_MANIFEST))?;
-    let mut service =
-        load_json::<SoraServiceManifestV1>(&workspace_fixture(DEFAULT_SERVICE_MANIFEST))?;
+    let mut container = scaffold_container_manifest()?;
+    let mut service = scaffold_service_manifest()?;
     let service_name: Name = format!("{app_name}_vault")
         .parse()
         .wrap_err("invalid split-app vault service name")?;
@@ -22601,7 +22906,7 @@ fn apply_init_template_defaults(
             container.lifecycle.healthcheck_path = Some("/healthz".to_owned());
             service.route = Some(SoraRouteTargetV1 {
                 host,
-                path_prefix: "/".to_owned(),
+                path_prefix: "/api/site".to_owned(),
                 service_port: NonZeroU16::new(8080).expect("nonzero literal"),
                 visibility: SoraRouteVisibilityV1::Public,
                 tls_mode: SoraTlsModeV1::Required,
@@ -22725,10 +23030,10 @@ fn apply_init_template_defaults(
                 )]);
             container.capabilities.allow_state_writes = true;
             container.capabilities.allow_model_training = false;
-            container.lifecycle.healthcheck_path = Some("/pii/api/healthz".to_owned());
+            container.lifecycle.healthcheck_path = Some("/api/pii/healthz".to_owned());
             service.route = Some(SoraRouteTargetV1 {
                 host,
-                path_prefix: "/pii/api".to_owned(),
+                path_prefix: "/api/pii".to_owned(),
                 service_port: NonZeroU16::new(8788).expect("nonzero literal"),
                 visibility: SoraRouteVisibilityV1::Public,
                 tls_mode: SoraTlsModeV1::Required,
@@ -23130,8 +23435,8 @@ fn scaffold_single_api_app_template(
             output_dir.join("build-and-sync.sh"),
             single_api_build_and_sync_sh(),
         ),
-        (output_dir.join("doctor.sh"), single_api_doctor_sh()),
-        (output_dir.join("release.sh"), single_api_release_sh()),
+        (output_dir.join("doctor.sh"), app_doctor_sh()),
+        (output_dir.join("release.sh"), app_release_sh()),
         (
             output_dir.join(".gitignore"),
             "web/node_modules/\nweb/dist/\nservices/api/build/\nservices/api/tmp/\n".to_owned(),
@@ -23159,7 +23464,10 @@ fn scaffold_http_service_template(
             project_dir.join("inrou/README.md"),
             http_service_inrou_assets_readme(),
         ),
-        (project_dir.join("dev.sh"), http_service_dev_sh().to_owned()),
+        (
+            project_dir.join("dev.sh"),
+            http_service_dev_sh("../service_manifest.json"),
+        ),
         (
             project_dir.join("build.sh"),
             http_service_build_sh("http-service.tgz"),
@@ -23360,7 +23668,10 @@ fn scaffold_split_app_template(
         ),
         (live_dir.join("inrou/x86_64/.gitkeep"), String::new()),
         (live_dir.join("inrou/aarch64/.gitkeep"), String::new()),
-        (live_dir.join("dev.sh"), http_service_dev_sh().to_owned()),
+        (
+            live_dir.join("dev.sh"),
+            http_service_dev_sh("service_manifest.json"),
+        ),
         (
             live_dir.join("build.sh"),
             http_service_build_sh("live-api.tgz"),
@@ -23394,8 +23705,8 @@ fn scaffold_split_app_template(
             output_dir.join("build-and-sync.sh"),
             split_app_build_and_sync_sh(),
         ),
-        (output_dir.join("doctor.sh"), split_app_doctor_sh()),
-        (output_dir.join("release.sh"), split_app_release_sh()),
+        (output_dir.join("doctor.sh"), app_doctor_sh()),
+        (output_dir.join("release.sh"), app_release_sh()),
         (
             output_dir.join(".gitignore"),
             "frontend/node_modules/\nfrontend/dist/\nservices/live/build/\nservices/live/tmp/\nservices/vault/build/\nservices/vault/tmp/\n"
@@ -23418,8 +23729,8 @@ fn scaffold_split_app_existing_repo_template(
             output_dir.join("build-and-sync.sh"),
             split_app_existing_repo_build_and_sync_sh(),
         ),
-        (output_dir.join("doctor.sh"), split_app_doctor_sh()),
-        (output_dir.join("release.sh"), split_app_release_sh()),
+        (output_dir.join("doctor.sh"), app_doctor_sh()),
+        (output_dir.join("release.sh"), app_release_sh()),
         (
             output_dir.join(".gitignore"),
             "services/live/build/\nservices/live/tmp/\nservices/vault/build/\nservices/vault/tmp/\n"
@@ -23684,14 +23995,25 @@ fn http_service_build_sh(bundle_name: &str) -> String {
         ],
     )
 }
-fn http_service_dev_sh() -> &'static str {
+/// `service_manifest` is relative to the directory that contains the script.
+fn http_service_dev_sh(service_manifest: &str) -> String {
     include_str!("soracloud/templates/v1/http_service_dev.sh")
+        .replace("{service_manifest}", service_manifest)
 }
 fn http_service_local_dev_sh() -> &'static str {
     include_str!("soracloud/templates/v1/http_service_local_dev.sh")
 }
 fn iroha_shell_command_prelude() -> &'static str {
     include_str!("soracloud/templates/v1/iroha_shell_command_prelude.sh")
+}
+/// Render a publishing script. Its signer, fee payer and target are checked before it builds.
+fn publisher_script(template: &str) -> String {
+    template
+        .replace("{prelude}", iroha_shell_command_prelude())
+        .replace(
+            "{publisher}",
+            include_str!("soracloud/templates/v1/soracloud_publisher_prelude.sh"),
+        )
 }
 fn http_service_build_and_sync_sh(bundle_name: &str) -> String {
     let prelude = iroha_shell_command_prelude();
@@ -23709,19 +24031,19 @@ fn http_service_doctor_sh() -> String {
         .replace("{prelude}", prelude)
 }
 fn http_service_release_sh() -> String {
-    let prelude = iroha_shell_command_prelude();
-    include_str!("soracloud/templates/v1/static/http_service_release.sh")
-        .replace("{prelude}", prelude)
+    publisher_script(include_str!(
+        "soracloud/templates/v1/static/http_service_release.sh"
+    ))
 }
 fn http_service_deploy_sh() -> String {
-    let prelude = iroha_shell_command_prelude();
-    include_str!("soracloud/templates/v1/static/http_service_deploy.sh")
-        .replace("{prelude}", prelude)
+    publisher_script(include_str!(
+        "soracloud/templates/v1/static/http_service_deploy.sh"
+    ))
 }
 fn http_service_upgrade_sh() -> String {
-    let prelude = iroha_shell_command_prelude();
-    include_str!("soracloud/templates/v1/static/http_service_upgrade.sh")
-        .replace("{prelude}", prelude)
+    publisher_script(include_str!(
+        "soracloud/templates/v1/static/http_service_upgrade.sh"
+    ))
 }
 fn http_service_server_mjs(service_name: &str) -> String {
     const HEALTH_ANCHOR: &str = "      service: SERVICE_NAME,\n      runtime: \"Inrou\",";
@@ -23838,13 +24160,12 @@ fn split_app_existing_repo_build_and_sync_sh() -> String {
     include_str!("soracloud/templates/v1/static/split_app_existing_repo_build_and_sync.sh")
         .replace("{prelude}", prelude)
 }
-fn split_app_doctor_sh() -> String {
+fn app_doctor_sh() -> String {
     let prelude = iroha_shell_command_prelude();
-    include_str!("soracloud/templates/v1/static/split_app_doctor.sh").replace("{prelude}", prelude)
+    include_str!("soracloud/templates/v1/static/app_doctor.sh").replace("{prelude}", prelude)
 }
-fn split_app_release_sh() -> String {
-    let prelude = iroha_shell_command_prelude();
-    include_str!("soracloud/templates/v1/static/split_app_release.sh").replace("{prelude}", prelude)
+fn app_release_sh() -> String {
+    publisher_script(include_str!("soracloud/templates/v1/static/app_release.sh"))
 }
 fn split_app_readme(app_name: &str, package_name: &str) -> String {
     render_template(
@@ -23891,15 +24212,6 @@ fn single_api_local_dev_sh() -> &'static str {
 fn single_api_build_and_sync_sh() -> String {
     let prelude = iroha_shell_command_prelude();
     include_str!("soracloud/templates/v1/static/single_api_build_and_sync.sh")
-        .replace("{prelude}", prelude)
-}
-fn single_api_doctor_sh() -> String {
-    let prelude = iroha_shell_command_prelude();
-    include_str!("soracloud/templates/v1/static/single_api_doctor.sh").replace("{prelude}", prelude)
-}
-fn single_api_release_sh() -> String {
-    let prelude = iroha_shell_command_prelude();
-    include_str!("soracloud/templates/v1/static/single_api_release.sh")
         .replace("{prelude}", prelude)
 }
 fn single_api_app_readme(app_name: &str, package_name: &str) -> String {

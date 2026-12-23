@@ -28,14 +28,15 @@ use crate::state::{State, StateBlock};
 #[derive(Debug, PartialEq, Eq)]
 enum Recipe {
     Child(ChildRuntimeFoundationV1),
-    PrivateSwap(SelectionId),
+    /// One compiled universal foundation, named by the signed parameter.
+    Global(SelectionId),
 }
 
 impl Recipe {
     fn selection(&self) -> SelectionId {
         match self {
             Self::Child(child) => child.selection,
-            Self::PrivateSwap(selection) => *selection,
+            Self::Global(selection) => *selection,
         }
     }
 }
@@ -167,10 +168,7 @@ impl AuthenticatedGenesisOutputSource {
                 let Parameter::Custom(custom) = set.inner() else {
                     continue;
                 };
-                if custom.id() != ChildRuntimeFoundationV1::parameter_id()
-                    && custom.id().name().as_ref()
-                        != crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
-                {
+                if !crate::runtime::catalog::has_foundation_form(custom.id()) {
                     continue;
                 }
                 if selected.is_some() {
@@ -195,14 +193,14 @@ impl AuthenticatedGenesisOutputSource {
             )
         } else {
             let foundation = crate::runtime::release_catalog()
-                .and_then(|catalog| catalog.private_swap_foundation())
+                .and_then(|catalog| catalog.global_foundation(parameter.id()))
                 .map_err(|error| invalid(error.to_string()))?;
             if scope != SumeragiRootScope::Global || parameter != &foundation.parameter {
                 return Err(invalid(
-                    "private swap requires the exact signed global foundation",
+                    "a global foundation requires its exact signed selection and global scope",
                 ));
             }
-            Recipe::PrivateSwap(foundation.identity)
+            Recipe::Global(foundation.identity)
         };
         Ok(Some(GenesisRuntimeFoundation {
             header: block.header(),
@@ -236,14 +234,14 @@ impl GenesisRuntimeFoundation {
         }
         let Recipe::Child(recipe) = &self.recipe else {
             let foundation = crate::runtime::release_catalog()
-                .and_then(|catalog| catalog.private_swap_foundation())
+                .and_then(|catalog| catalog.global_foundation(self.parameter.id()))
                 .map_err(|e| e.to_string())?;
             if state.network_id != NetworkId::from_genesis_hash(self.header.hash())
                 || state.world.runtime_child_admin_state.get().is_some()
                 || state.world.runtime_selection.get() != &foundation.selection
                 || parameter != &foundation.parameter
             {
-                return Err("private swap foundation lost its installed selection".into());
+                return Err("global foundation lost its installed selection".into());
             }
             return Ok(());
         };
@@ -355,13 +353,13 @@ impl GenesisRuntimeFoundation {
                 authority.validate().map_err(child_admin_error)?;
                 (selection, definitions, Some(authority))
             }
-            Recipe::PrivateSwap(_) => {
+            Recipe::Global(_) => {
                 let foundation = catalog
-                    .private_swap_foundation()
+                    .global_foundation(self.parameter.id())
                     .map_err(|error| invalid(error.to_string()))?;
                 if self.scope != SumeragiRootScope::Global || self.parameter != foundation.parameter
                 {
-                    return Err(invalid("wrong scope or private swap selection"));
+                    return Err(invalid("wrong scope or global foundation selection"));
                 }
                 (
                     foundation.selection.clone(),
@@ -393,7 +391,7 @@ impl GenesisRuntimeFoundation {
                 policy: child.policy.clone(),
                 next_nonce: 0,
             }),
-            Recipe::PrivateSwap(_) => None,
+            Recipe::Global(_) => None,
         };
         if state._curr_block != self.header
             || selection_identity(state.world.runtime_selection.get())? != self.recipe.selection()

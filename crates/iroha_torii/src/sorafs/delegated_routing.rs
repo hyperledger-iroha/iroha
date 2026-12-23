@@ -26,14 +26,20 @@ use axum::{
 };
 use iroha_core::{
     query::{
-        provider_admission::with_finalized_provider_admission_records,
+        provider_admission::{ProviderAdmissionErrorV1, with_finalized_provider_admission_records},
         signer_finality::certified_block_v1,
     },
     state::{State as CoreState, StateReadOnly, StateView, WorldReadOnly},
     sumeragi::certified_chain::CertifiedChain,
 };
-use iroha_data_model::sorafs::{capacity::ProviderId, pin_registry::ManifestRootCid};
-use iroha_logger::warn;
+use iroha_data_model::sorafs::{
+    capacity::ProviderId,
+    pin_registry::{
+        ManifestDigest, ManifestRootCid, PinManifestRecord, ReplicationOrderId,
+        ReplicationOrderRecord,
+    },
+};
+use iroha_logger::{debug, warn};
 use mv::storage::StorageReadOnly;
 use norito::json::{self, Map, Value};
 use sorafs_manifest::{
@@ -41,12 +47,11 @@ use sorafs_manifest::{
 };
 pub(crate) use sorafs_orchestrator::routing_authority::RoutingAuthorityCache;
 use sorafs_orchestrator::routing_authority::{
-    FinalizedStateIdentityV1, RoutingAuthorityError, RoutingAuthorityProjection,
-    RoutingAuthoritySource, build_routing_authority_projection,
+    FinalizedStateIdentityV1, RoutingAuthorityError, RoutingLedger,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 use time::{Month, OffsetDateTime, Weekday};
 use tokio::sync::RwLock;
@@ -124,14 +129,6 @@ enum Lookup {
 }
 
 impl Lookup {
-    fn providers(self, authority: &RoutingAuthorityProjection) -> Option<&BTreeMap<[u8; 32], u64>> {
-        match self {
-            Self::Providers(cid) => authority.providers_for_content(&cid),
-            Self::Peer(Some(_)) => Some(authority.all_providers()),
-            Self::Peer(None) => None,
-        }
-    }
-
     fn matches(self, advert: &ProviderAdvertV1) -> bool {
         match self {
             Self::Providers(_) => true,
@@ -141,18 +138,27 @@ impl Lookup {
     }
 }
 
-/// Keep one fingerprint and the exact grant expiry per relevant admitted identity. Neither complete advert bytes nor
-/// the full projection need to survive the worker or a suspension of the request task.
+/// The providers that the certified ledger lets one lookup offer, and the exclusive expiry of
+/// each grant. A peer lookup also names the providers it found no current copy for, with a
+/// grant that expired at the epoch.
+type Grants = BTreeMap<[u8; 32], u64>;
+
+/// Keep one fingerprint and the exact grant expiry per relevant admitted identity. Complete
+/// advert bytes need not survive the worker or a suspension of the request task.
 type AdvertSelection = BTreeMap<[u8; 32], ([u8; super::discovery::FINGERPRINT_LEN], u64)>;
 
 struct RoutedResponse {
     response: Response,
-    authority: Weak<RoutingAuthorityProjection>,
+    identity: FinalizedStateIdentityV1,
+    grants: Grants,
     lookup: Lookup,
     selected: AdvertSelection,
     checked_at: u64,
     expires_at: Option<u64>,
 }
+
+/// Answers computed for one request while the routing state keeps changing under them.
+const LOOKUP_ATTEMPTS: usize = 3;
 
 async fn serve_lookup(
     state: SharedAppState,
@@ -160,85 +166,147 @@ async fn serve_lookup(
     filters: RoutingFilters,
     representation: Representation,
 ) -> Response {
-    let Some(cache) = state.sorafs_cache() else {
-        return routing_error_response(RoutingError::DiscoveryUnavailable);
-    };
-    let Ok(permit) = crate::acquire_query_admission(state.as_ref(), true).await else {
-        return routing_error_response(RoutingError::AuthorityCapacityExceeded);
-    };
+    repeat_while_state_changes(|| answer_lookup(&state, lookup, filters.clone(), representation))
+        .await
+        .unwrap_or_else(routing_error_response)
+}
+
+/// Answer again when a block or an advert arrived before the answer was ready. Blocks commit
+/// all the time, so a client must not see an error for each one that overlaps its request.
+async fn repeat_while_state_changes<T, Fut>(
+    mut answer: impl FnMut() -> Fut,
+) -> Result<T, RoutingError>
+where
+    Fut: Future<Output = Result<T, RoutingError>>,
+{
+    let mut attempt = 1;
+    loop {
+        match answer().await {
+            Err(RoutingError::StateChanged) if attempt < LOOKUP_ATTEMPTS => attempt += 1,
+            result => return result,
+        }
+    }
+}
+
+async fn answer_lookup(
+    state: &SharedAppState,
+    lookup: Lookup,
+    filters: RoutingFilters,
+    representation: Representation,
+) -> Result<Response, RoutingError> {
+    let cache = state
+        .sorafs_cache()
+        .ok_or(RoutingError::DiscoveryUnavailable)?;
+    let permit = crate::acquire_query_admission(state.as_ref(), true)
+        .await
+        .map_err(|_| RoutingError::QueryCapacityExhausted)?;
     let worker = state.clone();
     let adverts = cache.clone();
     let task = crate::panic_recovery::spawn_blocking_recoverable(move || {
         // Retain admission for physical work, including after request cancellation.
         let _permit = permit;
-        let (authority, outcome) = worker
-            .sorafs_routing_authority_cache
-            .get_or_rebuild(|| CommittedRoutingAuthoritySource::new(worker.state.view()));
-        worker
-            .telemetry
-            .with_metrics(|metrics| metrics.inc_sorafs_routing_authority_cache(outcome.label()));
-        let authority = authority.map_err(map_authority_error)?;
+        let (identity, grants) = resolve_grants(&worker, lookup, &adverts)?;
         let wrapper = match lookup {
             Lookup::Providers(_) => "Providers",
             Lookup::Peer(_) => "Peers",
         };
         let (mut peers, selected, checked_at) =
-            resolve_authorized_peers(&worker.state, &authority, lookup, &adverts, &filters)?;
+            resolve_authorized_peers(&worker.state, identity, &grants, lookup, &adverts, &filters)?;
         peers.truncate(representation.result_limit());
         let expires_at = peers.iter().map(|peer| peer.expires_at).min();
         let response = routing_success_response(wrapper, peers, representation, checked_at);
         // Admission verification and encoding may have overlapped a revocation, a
         // supplemental order or loss of durable history. Reopen the exact certified cut.
-        let tip = authority.identity();
         let ledger_seconds =
-            require_current_cut(&worker.state, tip).map_err(map_authority_error)?;
+            require_current_cut(&worker.state, identity).map_err(map_authority_error)?;
         if expires_at.is_some_and(|expiry| ledger_seconds >= expiry) {
             return Err(RoutingError::DiscoveryUnavailable);
         }
         Ok(RoutedResponse {
             response,
-            authority: Arc::downgrade(&authority),
+            identity,
+            grants,
             lookup,
             selected,
             checked_at,
             expires_at,
         })
     });
-    let routed = match crate::panic_recovery::join_recoverable(task).await {
-        Ok(Ok(routed)) => routed,
-        Ok(Err(error)) => return routing_error_response(error),
-        Err(_) => return routing_error_response(RoutingError::AuthorityCorrupt),
-    };
+    let routed = crate::panic_recovery::join_recoverable(task)
+        .await
+        .map_err(|_| RoutingError::AuthorityCorrupt)??;
     // No await, disk access or admission walk after the last freshness check.
-    let Some(authority) = routed.authority.upgrade() else {
-        return routing_error_response(RoutingError::DiscoveryUnavailable);
-    };
+    let guard = cache.try_read().map_err(|_| RoutingError::StateChanged)?;
+    if !guard.can_project_routes(&state.state) {
+        return Err(RoutingError::DiscoveryUnavailable);
+    }
     // Compare the whole matching set, including any newly arrived duplicate
     // key. A change to an unrelated peer cannot stale a peer-specific lookup.
-    let current = cache.try_read().is_ok_and(|guard| {
-        guard.can_project_routes(&state.state)
-            && selected_adverts(&guard, &authority, routed.lookup)
-                .is_ok_and(|selection| selection == routed.selected)
-    });
-    if !current || !routed.is_current(&state.state, unix_now_secs()) {
-        return routing_error_response(RoutingError::DiscoveryUnavailable);
+    if selected_adverts(&guard, &routed.grants, routed.lookup)? != routed.selected
+        || !routed.is_current(&state.state, unix_now_secs())
+    {
+        return Err(RoutingError::StateChanged);
     }
-    routed.response
+    Ok(routed.response)
 }
 
 impl RoutedResponse {
     fn is_current(&self, state: &CoreState, now: u64) -> bool {
         now >= self.checked_at
             && self.expires_at.is_none_or(|expiry| now < expiry)
-            && self.authority.upgrade().is_some_and(|authority| {
-                state.latest_block_hash_fast().map(|hash| *hash.as_ref())
-                    == authority.identity().block_hash()
-            })
+            && state.latest_block_hash_fast().map(|hash| *hash.as_ref())
+                == self.identity.block_hash()
     }
 }
 
+/// Ask the certified ledger which providers this lookup may offer.
+fn resolve_grants(
+    app: &SharedAppState,
+    lookup: Lookup,
+    adverts: &RwLock<ProviderAdvertCache>,
+) -> Result<(FinalizedStateIdentityV1, Grants), RoutingError> {
+    // Wait for the adverts only before opening the State view. A peer lookup names a key, and
+    // only the adverts say which provider signs with it.
+    let named: Vec<_> = match lookup {
+        Lookup::Peer(Some(_)) => adverts
+            .blocking_read()
+            .records()
+            .map(|record| record.advert())
+            .filter(|advert| lookup.matches(advert))
+            .map(|advert| advert.body.provider_id)
+            .collect(),
+        Lookup::Peer(None) | Lookup::Providers(_) => Vec::new(),
+    };
+    let (view, outcome) = app
+        .sorafs_routing_authority_cache
+        .open(|| CommittedRoutingLedger(app.state.view()));
+    app.telemetry
+        .with_metrics(|metrics| metrics.inc_sorafs_routing_authority_cache(outcome.label()));
+    let view = view.map_err(map_authority_error)?;
+    let grants = match lookup {
+        Lookup::Providers(content) => {
+            let found = view
+                .providers_for_content(&content)
+                .map_err(map_authority_error)?;
+            if found.refused_pins > 0 {
+                debug!(
+                    pins = found.refused_pins,
+                    "SoraFS routing skipped pins with inconsistent ledger records"
+                );
+            }
+            found.providers
+        }
+        Lookup::Peer(_) => named
+            .into_iter()
+            .map(|id| Ok((id, view.provider_retention(&id)?.unwrap_or(0))))
+            .collect::<Result<_, RoutingAuthorityError>>()
+            .map_err(map_authority_error)?,
+    };
+    Ok((view.identity(), grants))
+}
+
 /// Membership in the ordered block hashes is sufficient for older completion anchors.
-/// Authenticate the tip itself from Kura on each request, including projection cache hits.
+/// Authenticate the tip itself from Kura on each request, including index cache hits.
 fn certified_cut(
     view: &StateView<'_>,
 ) -> Result<(FinalizedStateIdentityV1, u64), RoutingAuthorityError> {
@@ -246,12 +314,23 @@ fn certified_cut(
     let height = u64::try_from(view.height()).map_err(|_| unavailable)?;
     let hash = *view.latest_block_hash().ok_or(unavailable)?.as_ref();
     let identity = FinalizedStateIdentityV1::new(height, Some(hash))?;
-    let chain = CertifiedChain::new(view).map_err(|_| unavailable)?;
-    let block = certified_block_v1(&chain, height, hash).map_err(|_| unavailable)?;
+    let chain = CertifiedChain::new(view).map_err(unread_cut)?;
+    let block = certified_block_v1(&chain, height, hash).map_err(unread_cut)?;
     if view.authenticated_query_ledger_time_ms() != Some(block.block_time_ms()) {
         return Err(unavailable);
     }
     Ok((identity, block.block_time_ms() / 1_000))
+}
+
+/// Keep a refusal of this node, such as a full memory budget, apart from an uncertified tip.
+///
+/// A failed read of the block store is still reported as an uncertified tip.
+fn unread_cut(error: impl Into<ProviderAdmissionErrorV1>) -> RoutingAuthorityError {
+    let error: ProviderAdmissionErrorV1 = error.into();
+    match error {
+        ProviderAdmissionErrorV1::Rejected => RoutingAuthorityError::InvalidFinalizedIdentity,
+        ProviderAdmissionErrorV1::Deferred => RoutingAuthorityError::Unavailable,
+    }
 }
 
 fn require_current_cut(
@@ -274,68 +353,63 @@ pub fn certified_providers_for_content_for_testing(
     state: &CoreState,
     content: &ManifestRootCid,
 ) -> Result<BTreeSet<[u8; 32]>, RoutingAuthorityError> {
-    let (authority, _) = RoutingAuthorityCache::default()
-        .get_or_rebuild(|| CommittedRoutingAuthoritySource::new(state.view()));
-    let authority = authority?;
-    let now = require_current_cut(state, authority.identity())?.max(unix_now_secs());
-    Ok(authority
-        .providers_for_content(content)
+    let (view, _) = RoutingAuthorityCache::default().open(|| CommittedRoutingLedger(state.view()));
+    let view = view?;
+    let identity = view.identity();
+    let grants = view.providers_for_content(content)?.providers;
+    drop(view);
+    let now = require_current_cut(state, identity)?.max(unix_now_secs());
+    Ok(grants
         .into_iter()
-        .flatten()
-        .filter_map(|(id, until)| (*until > now).then_some(*id))
+        .filter_map(|(id, until)| (until > now).then_some(id))
         .collect())
 }
 
-struct CommittedRoutingAuthoritySource<'state> {
-    state_view: StateView<'state>,
-}
-impl<'state> CommittedRoutingAuthoritySource<'state> {
-    fn new(state_view: StateView<'state>) -> Self {
-        Self { state_view }
+/// The pin registry of one committed State view.
+struct CommittedRoutingLedger<'state>(StateView<'state>);
+
+impl RoutingLedger for CommittedRoutingLedger<'_> {
+    fn certified_cut(&self) -> Result<(FinalizedStateIdentityV1, u64), RoutingAuthorityError> {
+        certified_cut(&self.0)
     }
-}
-impl RoutingAuthoritySource for CommittedRoutingAuthoritySource<'_> {
-    fn finalized_identity(&self) -> Result<FinalizedStateIdentityV1, RoutingAuthorityError> {
-        certified_cut(&self.state_view).map(|(tip, _)| tip)
+
+    fn pins(&self) -> impl Iterator<Item = (&ManifestDigest, &PinManifestRecord)> {
+        self.0.world().pin_manifests().iter()
     }
-    fn build_projection(
+
+    fn orders(&self) -> impl Iterator<Item = (&ReplicationOrderId, &ReplicationOrderRecord)> {
+        self.0.world().replication_orders().iter()
+    }
+
+    fn pin(&self, digest: &ManifestDigest) -> Option<&PinManifestRecord> {
+        self.0.world().pin_manifests().get(digest)
+    }
+
+    fn order(&self, id: &ReplicationOrderId) -> Option<&ReplicationOrderRecord> {
+        self.0.world().replication_orders().get(id)
+    }
+
+    fn block_hash_at(&self, height: u64) -> Option<[u8; 32]> {
+        let index = usize::try_from(height.checked_sub(1)?).ok()?;
+        self.0.block_hashes().get(index).map(|hash| *hash.as_ref())
+    }
+
+    fn resolve_loss(
         &self,
-        identity: FinalizedStateIdentityV1,
-    ) -> Result<
-        sorafs_orchestrator::routing_authority::RoutingAuthorityProjection,
-        RoutingAuthorityError,
-    > {
-        build_routing_authority_projection(
-            identity,
-            self.state_view
-                .authenticated_query_ledger_time_ms()
-                .ok_or(RoutingAuthorityError::InvalidFinalizedIdentity)?
-                / 1_000,
-            self.state_view.world().pin_manifests().iter(),
-            self.state_view.world().replication_orders().iter(),
-            |height| {
-                let index = usize::try_from(height.checked_sub(1)?).ok()?;
-                self.state_view
-                    .block_hashes()
-                    .get(index)
-                    .map(|hash| *hash.as_ref())
-            },
-            |pin, order| {
-                iroha_core::smartcontracts::isi::sorafs::routing_loss(
-                    self.state_view.world(),
-                    pin,
-                    order,
-                )
-                .map_err(|_| RoutingAuthorityError::Corrupt)
-            },
-        )
+        pin: &PinManifestRecord,
+        order: &ReplicationOrderRecord,
+    ) -> Result<[u8; 32], RoutingAuthorityError> {
+        iroha_core::smartcontracts::isi::sorafs::routing_loss(self.0.world(), pin, order)
+            .map_err(|_| RoutingAuthorityError::Corrupt)
     }
 }
+
 const fn map_authority_error(error: RoutingAuthorityError) -> RoutingError {
     match error {
         RoutingAuthorityError::CapacityExceeded => RoutingError::AuthorityCapacityExceeded,
+        RoutingAuthorityError::StaleFinalizedIdentity => RoutingError::StateChanged,
+        RoutingAuthorityError::Unavailable => RoutingError::DiscoveryUnavailable,
         RoutingAuthorityError::InvalidFinalizedIdentity
-        | RoutingAuthorityError::StaleFinalizedIdentity
         | RoutingAuthorityError::FinalizedFork
         | RoutingAuthorityError::Corrupt => RoutingError::AuthorityCorrupt,
     }
@@ -638,14 +712,11 @@ impl RoutingPeer {
 }
 fn selected_adverts(
     cache: &ProviderAdvertCache,
-    authority: &RoutingAuthorityProjection,
+    grants: &Grants,
     lookup: Lookup,
 ) -> Result<AdvertSelection, RoutingError> {
-    let Some(providers) = lookup.providers(authority) else {
-        return Ok(AdvertSelection::new());
-    };
     select_fingerprints(
-        providers,
+        grants,
         lookup,
         cache
             .records()
@@ -655,8 +726,11 @@ fn selected_adverts(
 
 /// Scan the bounded advert set once. The public key filters work only. Every
 /// matching provider still needs its own signature and current native admission.
+///
+/// The ledger was asked about every provider that a peer lookup named. An advert that names
+/// another one arrived since then, and the lookup must start again.
 fn select_fingerprints<'a>(
-    providers: &BTreeMap<[u8; 32], u64>,
+    grants: &Grants,
     lookup: Lookup,
     records: impl IntoIterator<
         Item = (
@@ -670,11 +744,16 @@ fn select_fingerprints<'a>(
         if index >= super::admission::MAX_ADMISSION_ENVELOPES {
             return Err(RoutingError::AdvertCapacityExceeded);
         }
+        if !lookup.matches(advert) {
+            continue;
+        }
         let id = advert.body.provider_id;
-        if lookup.matches(advert)
-            && let Some(&until) = providers.get(&id)
-            && selected.insert(id, (fingerprint, until)).is_some()
-        {
+        let until = match (grants.get(&id), lookup) {
+            (Some(&until), _) => until,
+            (None, Lookup::Peer(_)) => return Err(RoutingError::StateChanged),
+            (None, Lookup::Providers(_)) => continue,
+        };
+        if selected.insert(id, (fingerprint, until)).is_some() {
             return Err(RoutingError::AdvertCorrupt);
         }
     }
@@ -683,7 +762,8 @@ fn select_fingerprints<'a>(
 
 fn resolve_authorized_peers(
     state: &Arc<CoreState>,
-    authority: &RoutingAuthorityProjection,
+    identity: FinalizedStateIdentityV1,
+    grants: &Grants,
     lookup: Lookup,
     cache: &RwLock<ProviderAdvertCache>,
     filters: &RoutingFilters,
@@ -696,7 +776,7 @@ fn resolve_authorized_peers(
             return Err(RoutingError::DiscoveryUnavailable);
         }
         (
-            selected_adverts(&guard, authority, lookup)?,
+            selected_adverts(&guard, grants, lookup)?,
             guard.validation_policy(),
         )
     };
@@ -708,10 +788,10 @@ fn resolve_authorized_peers(
         return Ok((Vec::new(), selection, now));
     }
     let view = state.view();
-    if view.latest_block_hash().map(|hash| *hash.as_ref()) != authority.identity().block_hash()
-        || u64::try_from(view.height()).ok() != Some(authority.identity().height())
+    if view.latest_block_hash().map(|hash| *hash.as_ref()) != identity.block_hash()
+        || u64::try_from(view.height()).ok() != Some(identity.height())
     {
-        return Err(RoutingError::DiscoveryUnavailable);
+        return Err(RoutingError::StateChanged);
     }
     let peers = admitted_peers(&view, &selection, &policy, cache, now, filters)?;
     Ok((peers, selection, now))
@@ -738,13 +818,12 @@ fn admitted_peers(
                     return Ok(None);
                 }
                 let advert = {
-                    let guard = cache
-                        .try_read()
-                        .map_err(|_| RoutingError::DiscoveryUnavailable)?;
+                    // A writer at work, or an advert it replaced, only ends this attempt.
+                    let guard = cache.try_read().map_err(|_| RoutingError::StateChanged)?;
                     let record = guard
                         .unverified_record_for_native_proof(&id)
                         .filter(|record| record.fingerprint() == fingerprint)
-                        .ok_or(RoutingError::DiscoveryUnavailable)?;
+                        .ok_or(RoutingError::StateChanged)?;
                     record.advert().clone()
                 };
                 if advert.issued_at > now || expiry_time >= advert.expires_at {
@@ -987,6 +1066,9 @@ enum RoutingError {
     InvalidAccept,
     NotAcceptable,
     DiscoveryUnavailable,
+    /// A block or an advert arrived while the answer was computed. Asking again is enough.
+    StateChanged,
+    QueryCapacityExhausted,
     AuthorityCapacityExceeded,
     AuthorityCorrupt,
     AdvertCapacityExceeded,
@@ -1013,6 +1095,8 @@ impl RoutingError {
             | Self::InvalidAccept => StatusCode::UNPROCESSABLE_ENTITY,
             Self::NotAcceptable => StatusCode::NOT_ACCEPTABLE,
             Self::DiscoveryUnavailable
+            | Self::StateChanged
+            | Self::QueryCapacityExhausted
             | Self::AuthorityCapacityExceeded
             | Self::AuthorityCorrupt
             | Self::AdvertCapacityExceeded
@@ -1039,6 +1123,8 @@ impl RoutingError {
             Self::InvalidAccept => "invalid_accept",
             Self::NotAcceptable => "not_acceptable",
             Self::DiscoveryUnavailable => "discovery_unavailable",
+            Self::StateChanged => "state_changed",
+            Self::QueryCapacityExhausted => "query_capacity_exhausted",
             Self::AuthorityCapacityExceeded => "authority_capacity_exceeded",
             Self::AuthorityCorrupt => "authority_corrupt",
             Self::AdvertCapacityExceeded => "advert_capacity_exceeded",
@@ -1069,6 +1155,8 @@ impl RoutingError {
             Self::InvalidAccept => "Accept header is malformed or exceeds its size limit",
             Self::NotAcceptable => "requested response media type is not supported",
             Self::DiscoveryUnavailable => "SoraFS provider discovery is unavailable",
+            Self::StateChanged => "routing state changed during the lookup; repeat the request",
+            Self::QueryCapacityExhausted => "node is already serving its maximum number of queries",
             Self::AuthorityCapacityExceeded => "routing authority snapshot exceeds safety limits",
             Self::AuthorityCorrupt => "routing authority snapshot failed canonical validation",
             Self::AdvertCapacityExceeded => "provider advert exceeds routing safety limits",
@@ -2117,6 +2205,22 @@ mod tests {
         );
     }
     #[test]
+    fn a_read_that_this_node_refuses_is_not_reported_as_corruption() {
+        for (cause, expected) in [
+            (
+                ProviderAdmissionErrorV1::Rejected,
+                RoutingError::AuthorityCorrupt,
+            ),
+            (
+                ProviderAdmissionErrorV1::Deferred,
+                RoutingError::DiscoveryUnavailable,
+            ),
+        ] {
+            assert_eq!(map_authority_error(unread_cut(cause)), expected);
+        }
+    }
+
+    #[test]
     fn cached_authority_requires_durable_finality_and_recovers_after_read_failure() {
         use iroha_core::{
             kura::Kura,
@@ -2130,7 +2234,8 @@ mod tests {
             .expect("certified fixture");
         let cache = RoutingAuthorityCache::default();
         let project = |state: &CoreState| {
-            cache.get_or_rebuild(|| CommittedRoutingAuthoritySource::new(state.view()))
+            let (view, outcome) = cache.open(|| CommittedRoutingLedger(state.view()));
+            (view.map(|view| view.identity()), outcome)
         };
         assert_eq!(
             project(chain.state()).0,
@@ -2154,8 +2259,8 @@ mod tests {
             project(&unavailable).0,
             Err(RoutingAuthorityError::InvalidFinalizedIdentity)
         );
-        let (projection, outcome) = project(chain.state());
-        let projection = projection.unwrap();
+        let (tip, outcome) = project(chain.state());
+        let tip = tip.unwrap();
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::Rebuild);
         assert_eq!(
             project(&unavailable).0,
@@ -2163,8 +2268,7 @@ mod tests {
         );
         let (restored, outcome) = project(chain.state());
         assert_eq!(outcome, RoutingAuthorityCacheOutcome::Hit);
-        assert!(Arc::ptr_eq(&projection, &restored.unwrap()));
-        let tip = projection.identity();
+        assert_eq!(restored, Ok(tip));
         assert!(require_current_cut(&unavailable, tip).is_err());
         assert!(require_current_cut(chain.state(), tip).is_ok());
         #[cfg(feature = "test-fixtures")]
@@ -2185,7 +2289,8 @@ mod tests {
                 Representation::Json,
                 NOW,
             ),
-            authority: Arc::downgrade(&projection),
+            identity: tip,
+            grants: Grants::new(),
             lookup: Lookup::Providers(sample_cid(5)),
             selected: AdvertSelection::new(),
             checked_at: NOW,
@@ -2195,7 +2300,7 @@ mod tests {
         assert!(!pending.is_current(chain.state(), NOW - 1));
         assert!(!pending.is_current(chain.state(), NOW + 5));
         assert!(
-            selected_adverts(&adverts, &projection, pending.lookup)
+            selected_adverts(&adverts, &pending.grants, pending.lookup)
                 .unwrap()
                 .is_empty()
         );
@@ -2211,23 +2316,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_lookup_overtaken_by_a_block_is_answered_again_a_bounded_number_of_times() {
+        let run = |results: Vec<Result<u8, RoutingError>>| async move {
+            let mut results = results.into_iter();
+            let mut calls = 0;
+            let result = repeat_while_state_changes(|| {
+                calls += 1;
+                std::future::ready(results.next().expect("no further attempt"))
+            })
+            .await;
+            (result, calls)
+        };
+        let moved = || {
+            Err(map_authority_error(
+                RoutingAuthorityError::StaleFinalizedIdentity,
+            ))
+        };
+        assert_eq!(run(vec![Ok(7)]).await, (Ok(7), 1));
+        assert_eq!(run(vec![moved(), Ok(7)]).await, (Ok(7), 2));
+        assert_eq!(
+            run(vec![moved(), moved(), moved()]).await,
+            (Err(RoutingError::StateChanged), LOOKUP_ATTEMPTS)
+        );
+        // Only a changed state is worth another try.
+        for error in [
+            RoutingError::AuthorityCorrupt,
+            RoutingError::DiscoveryUnavailable,
+            RoutingError::QueryCapacityExhausted,
+        ] {
+            assert_eq!(run(vec![Err(error)]).await, (Err(error), 1));
+        }
+        assert_eq!(
+            RoutingError::StateChanged.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     #[test]
     fn peer_prefilter_checks_every_matching_identity_and_nothing_else() {
         let a = sample_advert([1; 32], 5, false);
         let other = sample_advert([2; 32], 6, false);
         let collision = sample_advert([3; 32], 5, false);
-        let unrelated_pin = sample_advert([4; 32], 5, false);
+        let unasked = sample_advert([4; 32], 5, false);
         let providers = BTreeMap::from([[1; 32], [2; 32], [3; 32]].map(|id| (id, NOW + 10)));
         let lookup = Lookup::Peer(parse_peer_id(&peer_id_from_ed25519_key([5; 32])).unwrap());
         let selected = |other_fingerprint, a_fingerprint| {
             select_fingerprints(
                 &providers,
                 lookup,
-                [
-                    (&other, other_fingerprint),
-                    (&a, a_fingerprint),
-                    (&unrelated_pin, [4; 32]),
-                ],
+                [(&other, other_fingerprint), (&a, a_fingerprint)],
             )
             .unwrap()
         };
@@ -2235,6 +2373,16 @@ mod tests {
         assert_eq!(original, BTreeMap::from([([1; 32], ([8; 32], NOW + 10))]));
         assert_eq!(original, selected([7; 32], [8; 32]));
         assert_ne!(original, selected([9; 32], [7; 32]));
+        // The ledger was not asked about this provider. Only a content lookup may ignore it.
+        let late = [(&a, [8; 32]), (&unasked, [4; 32])];
+        assert_eq!(
+            select_fingerprints(&providers, lookup, late),
+            Err(RoutingError::StateChanged)
+        );
+        assert_eq!(
+            select_fingerprints(&providers, Lookup::Providers(sample_cid(3)), late),
+            Ok(original.clone())
+        );
         let duplicates = select_fingerprints(
             &providers,
             lookup,
@@ -2346,14 +2494,15 @@ mod tests {
         );
         assert!(resolve(&fixture, &short_pin, now + 2).unwrap().is_empty());
         let changed = AdvertSelection::from([(provider, ([0; 32], now + 2))]);
+        // A newer advert, or a cache write under way, is worth another try.
         assert_eq!(
             resolve(&fixture, &changed, now),
-            Err(RoutingError::DiscoveryUnavailable)
+            Err(RoutingError::StateChanged)
         );
         let guard = cache.try_write().unwrap();
         assert_eq!(
             resolve(&fixture, &selected, now),
-            Err(RoutingError::DiscoveryUnavailable)
+            Err(RoutingError::StateChanged)
         );
         drop(guard);
         fixture.revoke();

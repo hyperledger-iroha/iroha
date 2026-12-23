@@ -686,7 +686,10 @@ class PrivateSettlementRealProcessHarnessTests(unittest.TestCase):
         self.assertIn("private_settlement_committee_proof_v1", harness)
         self.assertIn("impl Drop for ProcessResourceSampler", harness)
         self.assertIn("impl Drop for TransparentControlAtomicityObserver", harness)
-        self.assertIn("classify_transparent_control_values", harness)
+        # Each observation is one commitment over rows of one State view, not joined reads.
+        self.assertIn("fn classify_transparent_control_commitment(", harness)
+        self.assertIn(".private_settlement_test_network_transparent_balance_commitment_v1(&ids)?", harness)
+        self.assertNotIn("classify_transparent_control_values", harness)
         self.assertIn("atomicity_clients.len() == shape.process_count()", harness)
         self.assertIn("atomicity_observer.begin()", harness)
         self.assertIn("atomicity_observer.finish(3)", harness)

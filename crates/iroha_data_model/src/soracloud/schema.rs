@@ -1164,6 +1164,38 @@ impl SoraContainerManifestV1 {
         validate_bundle_absolute_path("sora container manifest", "entrypoint", entrypoint)
     }
 
+    /// Refuse service materials that no first-release host delivers to an Inrou guest.
+    ///
+    /// The guest receives its environment, including environment config exports. It receives
+    /// neither secret envelopes nor exported config files, so a service that requires them would
+    /// start without them.
+    ///
+    /// # Errors
+    /// Returns [`SoracloudManifestError`] for a required secret or a file config export.
+    pub fn validate_inrou_material_delivery(
+        required_secret_names: &[String],
+        config_exports: &[SoraConfigExportV1],
+    ) -> Result<(), SoracloudManifestError> {
+        if !required_secret_names.is_empty() {
+            return Err(invalid_field(
+                "sora container manifest",
+                "required_secret_names",
+                "must be empty for Inrou V1, which does not deliver service secrets to the guest",
+            ));
+        }
+        if config_exports
+            .iter()
+            .any(|export| matches!(export.target, SoraConfigExportTargetV1::File(_)))
+        {
+            return Err(invalid_field(
+                "sora container manifest",
+                "config_exports",
+                "must use environment targets for Inrou V1, which does not deliver exported files to the guest",
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate schema version and deterministic constraints.
     ///
     /// # Errors
@@ -1177,7 +1209,7 @@ impl SoraContainerManifestV1 {
             SORA_CONTAINER_MANIFEST_VERSION_V1,
         )?;
         validate_soracloud_digest_hash("sora container manifest", "bundle_hash", self.bundle_hash)?;
-        validate_nonblank_field("sora container manifest", "bundle_path", &self.bundle_path)?;
+        validate_artifact_path("sora container manifest", "bundle_path", &self.bundle_path)?;
         validate_nonblank_field("sora container manifest", "entrypoint", &self.entrypoint)?;
         for name in self.env.keys() {
             validate_environment_variable_name("env", name)?;
@@ -1210,6 +1242,10 @@ impl SoraContainerManifestV1 {
             };
             inrou.validate()?;
             self.capabilities.network.validate_for_inrou()?;
+            Self::validate_inrou_material_delivery(
+                &self.required_secret_names,
+                &self.config_exports,
+            )?;
         } else if self.inrou.is_some() {
             return Err(invalid_field(
                 "sora container manifest",
@@ -1290,14 +1326,23 @@ impl SoraContainerManifestV1 {
                 }
             }
         }
-        if let Some(path) = self.lifecycle.healthcheck_path.as_ref()
-            && !path.starts_with('/')
-        {
-            return Err(invalid_field(
+        for (field, names) in [
+            ("required_config_names", &required_configs),
+            ("required_secret_names", &required_secrets),
+            ("config_exports", &config_export_file_targets),
+        ] {
+            validate_service_material_layout(
+                "sora container manifest",
+                field,
+                names.iter().map(String::as_str),
+            )?;
+        }
+        if let Some(path) = self.lifecycle.healthcheck_path.as_ref() {
+            validate_http_path(
                 "sora container manifest",
                 "lifecycle.healthcheck_path",
-                "must start with '/'",
-            ));
+                path,
+            )?;
         }
         Ok(())
     }
@@ -1751,7 +1796,7 @@ pub enum SoraServiceLeaseClockV1 {
     /// Canonical committed block height.
     ///
     /// Wire index `4` is deliberate: the retired implicit-clock layout placed
-    /// [`SoraServiceLeaseStatusV1`] here, whose complete tag range is `0..=3`.
+    /// [`SoraServiceLeaseStatusV1`] here, whose complete tag range is `0..=2`.
     /// Keeping the domains disjoint makes every such binary payload fail
     /// before any following field can be reinterpreted.
     #[default]
@@ -1784,8 +1829,6 @@ pub enum SoraServiceLeaseStatusV1 {
     Expired,
     /// Prepaid runtime balance is exhausted.
     Exhausted,
-    /// Lease was suspended by policy and must fail closed.
-    Suspended,
 }
 /// Maximum authenticated reporter identities retained in one reporting epoch.
 ///
@@ -2547,9 +2590,6 @@ impl SoraServiceLeaseStateV1 {
         current_height: u64,
         accounted_storage_bytes: u64,
     ) -> Result<SoraServiceLeaseStatusV1, NumericOperationError> {
-        if self.status == SoraServiceLeaseStatusV1::Suspended {
-            return Ok(SoraServiceLeaseStatusV1::Suspended);
-        }
         if current_height >= self.lease_expires_height {
             return Ok(SoraServiceLeaseStatusV1::Expired);
         }
@@ -2974,15 +3014,7 @@ impl SoraArtifactRefV1 {
     /// Returns [`SoracloudManifestError`] when path fields are empty or contain control characters.
     pub fn validate(&self) -> Result<(), SoracloudManifestError> {
         validate_soracloud_digest_hash("sora artifact ref", "artifact_hash", self.artifact_hash)?;
-        validate_nonblank_field("sora artifact ref", "artifact_path", &self.artifact_path)?;
-        if self.artifact_path.chars().any(char::is_control) {
-            return Err(invalid_field(
-                "sora artifact ref",
-                "artifact_path",
-                "must not contain control characters",
-            ));
-        }
-        Ok(())
+        validate_artifact_path("sora artifact ref", "artifact_path", &self.artifact_path)
     }
 }
 /// Ordered mailbox contract attached to replicated service handlers.
@@ -3066,14 +3098,7 @@ impl SoraServiceHandlerV1 {
     pub fn validate(&self) -> Result<(), SoracloudManifestError> {
         validate_nonblank_field("sora service handler", "entrypoint", &self.entrypoint)?;
         if let Some(route_path) = self.route_path.as_ref() {
-            validate_nonblank_field("sora service handler", "route_path", route_path)?;
-            if !route_path.starts_with('/') {
-                return Err(invalid_field(
-                    "sora service handler",
-                    "route_path",
-                    "must start with '/'",
-                ));
-            }
+            validate_http_path("sora service handler", "route_path", route_path)?;
         }
         match self.class {
             SoraServiceHandlerClassV1::Asset | SoraServiceHandlerClassV1::Query => {
@@ -3288,19 +3313,7 @@ impl SoraServiceManifestV1 {
     }
     fn validate_route(&self) -> Result<(), SoracloudManifestError> {
         if let Some(route) = self.route.as_ref() {
-            validate_nonblank_field("sora service manifest", "route.host", &route.host)?;
-            validate_nonblank_field(
-                "sora service manifest",
-                "route.path_prefix",
-                &route.path_prefix,
-            )?;
-            if !route.path_prefix.starts_with('/') {
-                return Err(invalid_field(
-                    "sora service manifest",
-                    "route.path_prefix",
-                    "must start with '/'",
-                ));
-            }
+            validate_route_target(route)?;
         }
         Ok(())
     }

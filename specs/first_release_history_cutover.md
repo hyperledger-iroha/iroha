@@ -143,7 +143,7 @@ capture was produced while those retained cells were absent from the schema;
 even their default values change its empty predecessor and complete World root.
 This declares `fresh_genesis` for `state_layout` and `execution_root` relative to
 that local capture. The restored schema and empty predecessor remain pinned by
-`retained_taira_world_schema_and_empty_predecessor_are_unchanged`; this fixture
+`current_world_schema_and_empty_predecessor_match_the_canonical_inventory`; this fixture
 refresh does not redefine them or change the retained Taira evidence. The
 four-validator exporter replaces the local history, and strict replay still
 requires exact equality with every original certified result. No live network

@@ -26,6 +26,10 @@ mod kaigi_authorization_v1;
 mod kaigi_proof_v1;
 mod kaigi_usage_v1;
 pub use kaigi_authorization_v1::{JsKaigiAuthorizationProofV1, build_kaigi_authorization_proof_v1};
+pub use kaigi_proof_v1::{
+    kaigi_media_key_id_v1, kaigi_voucher_digest_v1, kaigi_voucher_public_key_v1,
+    sign_kaigi_voucher_v1, verify_kaigi_proof_v1, verify_kaigi_voucher_v1,
+};
 pub use kaigi_usage_v1::{JsKaigiUsageProofV1, build_kaigi_usage_proof_v1};
 mod native_payment_workflow;
 pub use native_payment_workflow::{
@@ -4123,14 +4127,11 @@ fn apply_gateway_options(
     options: &JsGatewayFetchOptions,
 ) -> napi::Result<Option<usize>> {
     if let Some(budget) = options.retry_budget {
-        if budget == 0 {
-            config.fetch.per_chunk_retry_limit = None;
-        } else {
-            let limit = usize::try_from(budget).map_err(|_| {
-                invalid_arg("retryBudget exceeds supported range (must fit within usize)")
-            })?;
-            config.fetch.per_chunk_retry_limit = Some(limit);
-        }
+        // The orchestrator refuses zero and anything above its own limit.
+        let limit = usize::try_from(budget).map_err(|_| {
+            invalid_arg("retryBudget exceeds supported range (must fit within usize)")
+        })?;
+        config.fetch.per_chunk_retry_limit = Some(limit);
     }
     let max_peers = if let Some(limit) = options.max_peers {
         let limit = usize::try_from(limit.max(1))
@@ -10394,12 +10395,12 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         );
     }
     #[test]
-    fn gateway_retry_budget_zero_disables_cap() {
+    fn gateway_retry_budget_zero_is_left_for_the_orchestrator_to_refuse() {
         let mut config = OrchestratorConfig::default();
         let mut opts = empty_gateway_options();
         opts.retry_budget = Some(0);
         apply_gateway_options(&mut config, &opts).expect("apply retry budget");
-        assert!(config.fetch.per_chunk_retry_limit.is_none());
+        assert_eq!(config.fetch.per_chunk_retry_limit, Some(0));
     }
     #[test]
     fn gateway_retry_budget_sets_positive_limit() {
@@ -10411,20 +10412,21 @@ seiyaku Privacy { permission CanCommitPrivateInput;
     }
     #[test]
     fn gateway_strict_admission_precedes_plan_and_scoreboard_access() {
-        for (policy, requested, mode) in [
-            ("soranet-strict", "direct-only", "read-only"),
-            ("direct-only", "soranet-strict", "read-only"),
-            ("direct-only", "direct-only", "upload-pq-only"),
-        ] {
+        let fixture: Value = json::from_str(include_str!(
+            "../../../fixtures/sdk/sorafs_transport_admission_v1.json"
+        ))
+        .expect("shared transport admission fixture");
+        let refusal = fixture["refusal"].as_str().expect("refusal text");
+        let fetch = |policy: Option<&str>, requested: Option<&str>, mode: Option<&str>| {
             let mut opts = empty_gateway_options();
-            opts.transport_policy = Some(policy.into());
-            opts.policy_override = Some(JsGatewayPolicyOverride {
+            opts.transport_policy = policy.map(str::to_owned);
+            opts.policy_override = requested.map(|requested| JsGatewayPolicyOverride {
                 transport_policy: Some(requested.into()),
                 anonymity_policy: None,
             });
-            opts.write_mode = Some(mode.into());
+            opts.write_mode = mode.map(str::to_owned);
             opts.scoreboard_out_path = Some(String::new());
-            let error = sorafs_gateway_fetch(
+            sorafs_gateway_fetch(
                 String::new(),
                 String::new(),
                 String::new(),
@@ -10432,12 +10434,35 @@ seiyaku Privacy { permission CanCommitPrivateInput;
                 Some(opts),
             )
             .err()
-            .expect("direct native gateway must refuse strict transport");
-            assert!(
-                error
-                    .reason
-                    .contains("requires an established SoraNet route")
+            .expect("an empty provider list must fail")
+            .reason
+        };
+        for case in fixture["cases"].as_array().expect("cases") {
+            let field = |name: &str| case.get(name).and_then(Value::as_str);
+            let reason = fetch(
+                field("transport_policy"),
+                field("transport_policy_override"),
+                field("write_mode"),
             );
+            if case["admitted"].as_bool().expect("admitted") {
+                assert!(reason.contains("providers list"), "{case:?}: {reason}");
+            } else {
+                assert!(reason.contains(refusal), "{case:?}: {reason}");
+            }
+        }
+        for (name, is_mode) in [
+            ("invalid_transport_policies", false),
+            ("invalid_write_modes", true),
+        ] {
+            for label in fixture[name].as_array().expect("labels") {
+                let label = label.as_str().expect("label");
+                let reason = if is_mode {
+                    fetch(None, None, Some(label))
+                } else {
+                    fetch(Some(label), None, None)
+                };
+                assert!(!reason.contains("providers list"), "{label:?}: {reason}");
+            }
         }
     }
     #[test]

@@ -217,7 +217,7 @@ captures the key points so implementers can line them up with the codec spec.
 - Shipping streaming QUIC is temporarily fail-closed before endpoint creation.
   `StreamingServer::bind` and `StreamingClient::connect` return a transport
   configuration error pending complete qualification of locked quinn-proto
-  0.11.18. This dependency fixes the known memory and panic paths; local
+  0.11.19. This dependency fixes the known memory and panic paths; local
   DATAGRAM and stream tests remain component requalification evidence.
 - Streaming QUIC is fail-closed on server identity. `StreamingServer` exposes
   the fingerprint of its self-signed leaf certificate, and callers must
@@ -281,7 +281,7 @@ captures the key points so implementers can line them up with the codec spec.
   lock, so frames cannot cross the policy transition under a stale limit. A
   continuously drained, count-and-byte-bounded application inbox bounds frames
   once the pump receives them. That implementation and its DATAGRAM-on tests
-  exercise private requalification. Locked `quinn-proto` 0.11.18 charges
+  exercise private requalification. Locked `quinn-proto` 0.11.19 charges
   the dependency-owned queues by payload plus fixed per-entry overhead. Private
   DATAGRAM transport requires receive and send buffers large enough for a
   maximum payload plus one entry; incomplete or out-of-range geometry fails.
@@ -417,11 +417,10 @@ lists.
 
 Kaigi records meeting rights and usage reports. The [authorization and
 retained-state contract](kaigi_privacy_design.md) defines admission, proof
-inputs, time bounds and relay checks. The Rust SDK supports encrypted
-pairwise and group frames over an application-supplied transport.
-[Membership and media keys](soranet/kaigi_over_soranet.md#membership-and-media-keys)
-describes the trusted state inputs and sender key distribution.
-[SoraNet exit routing](soranet/kaigi_over_soranet.md) remains disabled.
+inputs, time bounds and relay checks. [Typed calls](kaigi_sessions.md) add
+certified membership, media keys and payment for acknowledged service. The Rust SDK
+encrypts their [media](soranet/kaigi_over_soranet.md#media-keys-and-rooms) and can carry it
+over a [SoraNet relay and hub](soranet/kaigi_over_soranet.md) or any other transport.
 
 - `CreateKaigi` fixes the host, reporting rate, room policy and capacity. The
   call expires 24 hours after creation. A scheduled start is advisory.
@@ -461,7 +460,8 @@ iroha --config host.toml app kaigi end --domain streaming.universal --call-name 
 The host uses `revoke` with the same arguments as `invite` to withdraw a grant
 or evict a member. For a proof-bearing private action supply the signer's own
 `--secret-file`. A first private join also needs the original host via `--host`.
-The authoritative record lives under `kaigi__<name>` in protected domain metadata.
+The same commands work for both kinds of call. A baseline record lives under
+`kaigi__<name>` in protected domain metadata, and a typed call in `world.kaigi_calls`.
 
 ## Tests
 

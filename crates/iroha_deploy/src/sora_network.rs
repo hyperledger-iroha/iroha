@@ -831,6 +831,7 @@ pub fn generate_network_with_chain<T: Write>(
         chain_id,
         configured_discriminant,
         FaucetSigner::NetworkDefault,
+        None,
     )
 }
 
@@ -846,6 +847,9 @@ pub enum FaucetSigner {
 #[allow(clippy::too_many_lines)]
 /// Generate a Sora network with an explicit client and faucet signing policy.
 ///
+/// `runtime_foundation` is the genesis parameter of one compiled runtime addition. Without it
+/// the network starts on the baseline alone.
+///
 /// # Errors
 /// Rejects a signing override on public chains and non-Nexus profiles before creating
 /// any output. Otherwise returns the same errors as [`generate_network_with_chain`].
@@ -855,6 +859,7 @@ pub fn generate_network_with_faucet<T: Write>(
     chain_id: Option<&str>,
     configured_discriminant: Option<u16>,
     faucet_signer: FaucetSigner,
+    runtime_foundation: Option<CustomParameter>,
 ) -> Result<()> {
     init_instruction_registry();
     let chain_id = resolve_network_chain_id(chain_id)?;
@@ -1013,6 +1018,12 @@ pub fn generate_network_with_faucet<T: Write>(
     } else {
         None
     };
+    if let Some(foundation) = runtime_foundation {
+        genesis = genesis
+            .into_builder()
+            .append_parameter(Parameter::Custom(foundation))
+            .build_raw()?;
+    }
     genesis = validate_localnet_crypto_policy(genesis, Algorithm::BlsNormal)?;
     let alias_setup_request =
         localnet_alias_setup_request(&genesis_account_id, &client_identity.account_id, taira)?;
@@ -2189,22 +2200,6 @@ fn render_peer_config(
         submission.insert("fee_payer".into(), Value::String("authority".to_owned()));
         submission.insert("signer".into(), Value::Table(signer));
         soracloud_runtime.insert("submission".into(), Value::Table(submission));
-
-        let mut egress = Table::new();
-        egress.insert("default_allow".into(), Value::Boolean(false));
-        egress.insert("allowed_hosts".into(), Value::Array(Vec::new()));
-        egress.insert(
-            "rate_per_minute".into(),
-            Value::Integer(i64::from(taira_defaults::INROU_EGRESS_RATE_PER_MINUTE)),
-        );
-        egress.insert(
-            "max_bytes_per_minute".into(),
-            Value::Integer(
-                i64::try_from(taira_defaults::INROU_EGRESS_MAX_BYTES_PER_MINUTE)
-                    .expect("Taira Inrou egress byte budget fits i64"),
-            ),
-        );
-        soracloud_runtime.insert("egress".into(), Value::Table(egress));
     }
     root.insert("soracloud_runtime".into(), Value::Table(soracloud_runtime));
     let mut tiered_state = Table::new();
@@ -4393,15 +4388,6 @@ fn generated_config_parameter_name(id: &iroha_config::base::ParameterId) -> Opti
             &["soracloud_runtime", "submission"],
             &["fee_payer", "signer"],
         ),
-        (
-            &["soracloud_runtime", "egress"],
-            &[
-                "default_allow",
-                "allowed_hosts",
-                "rate_per_minute",
-                "max_bytes_per_minute",
-            ],
-        ),
         (&["tiered_state"], &["cold_store_root", "da_store_root"]),
         (&["sumeragi"], &["role", "records_dir", "installation_log"]),
         (&["sumeragi", "keys"], &["allowed_algorithms"]),
@@ -6330,10 +6316,14 @@ def _unlink_record(path, expected):
     finally:
         os.close(directory)
 
+# A hosting validator first stops its guest: the default 10 s guest grace, then
+# at most 60 s to force and prove the stop. The wait ends when the process exits.
+_GRACEFUL_STOP_SECONDS = 90.0
+
 def _terminate_pidfd(descriptor):
     if not _pidfd_signal(descriptor, signal.SIGTERM):
         return
-    if _pidfd_wait(descriptor, 10.0):
+    if _pidfd_wait(descriptor, _GRACEFUL_STOP_SECONDS):
         return
     if not _pidfd_signal(descriptor, signal.SIGKILL):
         return

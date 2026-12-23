@@ -1,19 +1,16 @@
-//! Minimal VPN tunnel adapter plumbing.
-//!
-//! This adapter will evolve to bridge a TUN-like source into SoraNet cells. For now it
-//! accepts opaque ingress/egress byte counts so the metrics and billing hooks can be
-//! tested without a full tunnel implementation.
+//! Cells of one VPN circuit: framing, sequence numbers, pacing, cover and traffic metrics.
 use crate::vpn::{
-    CoverFrameMeta, PaddedCell, VpnFrameBuildError, VpnFrameIoError, VpnOverlay, VpnSession,
-    VpnSessionStateError, read_frame as read_padded_frame, read_frame_into, schedule_frames,
-    send_scheduled_frames_with_adapter, write_frame as write_padded_frame,
+    CoverFrameMeta, PaddedCell, ScheduledFrame, VpnFrameBuildError, VpnFrameIoError, VpnOverlay,
+    VpnPacer, VpnSession, VpnSessionStateError, read_frame as read_padded_frame, read_frame_into,
+    schedule_frames, send_scheduled_frames, write_frame as write_padded_frame,
 };
 use iroha_data_model::soranet::vpn::{
-    VpnCellClassV1, VpnCellFlagsV1, VpnCellV1, VpnCellViewV1, VpnFlowLabelV1, VpnPaddedCellV1,
+    VPN_CELL_LEN, VpnCellClassV1, VpnCellFlagsV1, VpnCellV1, VpnCellViewV1, VpnFlowLabelV1,
+    VpnPaddedCellV1,
 };
 use rand::{TryRng as _, rngs::SysRng};
 use std::{fmt, sync::Arc};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 /// Batch parameters for building data-class VPN frames.
 #[derive(Clone)]
 pub struct VpnDataFrameBatch<'a> {
@@ -94,16 +91,6 @@ impl VpnAdapter {
     /// failed or abandoned write cannot become billable usage.
     pub fn encode_egress_cell(&self, cell: VpnCellV1) -> Result<PaddedCell, VpnFrameBuildError> {
         self.overlay.pad_cell(cell)
-    }
-    /// Finalize the session into a receipt for billing/telemetry.
-    pub fn finish_receipt(
-        &self,
-        session_id: [u8; 16],
-        exit_class: iroha_data_model::soranet::vpn::VpnExitClassV1,
-        meter_hash: [u8; 32],
-    ) -> iroha_data_model::soranet::vpn::VpnSessionReceiptV1 {
-        self.session
-            .finish_receipt(session_id, exit_class, meter_hash)
     }
     /// Build and pad a data cell without mutating sequence or accounting state.
     pub fn encapsulate_data_cell(
@@ -248,6 +235,7 @@ pub struct VpnBridge {
     flags: VpnCellFlagsV1,
     cover_flags: VpnCellFlagsV1,
     cover_seed: [u8; 32],
+    pacer: VpnPacer,
 }
 fn random_cover_seed() -> Result<[u8; 32], VpnFrameBuildError> {
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
@@ -300,6 +288,8 @@ impl VpnBridge {
         circuit_id: [u8; 16],
         flow_label: VpnFlowLabelV1,
     ) -> Result<Self, VpnFrameBuildError> {
+        let config = adapter.overlay().config();
+        let pacer = VpnPacer::new(config.egress_rate_bytes_per_sec, config.egress_burst_bytes);
         Ok(Self {
             adapter,
             circuit_id,
@@ -309,6 +299,7 @@ impl VpnBridge {
             flags: VpnCellFlagsV1::new(false, false, false, false),
             cover_flags: VpnCellFlagsV1::new(true, false, false, false),
             cover_seed: random_cover_seed()?,
+            pacer,
         })
     }
     /// Update the ACK value propagated on subsequent frames.
@@ -348,6 +339,66 @@ impl VpnBridge {
         self.send_chunks(writer, payloads.iter().map(Vec::as_slice))
             .await
     }
+    fn cover_meta(&self) -> CoverFrameMeta {
+        CoverFrameMeta {
+            circuit_id: self.circuit_id,
+            flow_label: self.flow_label,
+            ack: self.ack,
+            flags: self.cover_flags,
+            start_sequence: self.next_sequence,
+        }
+    }
+    /// Reserve the next sequence before any I/O, so that a failed write never frees it again.
+    fn take_sequence(&mut self) -> Result<u64, VpnFrameBuildError> {
+        let sequence = self.next_sequence;
+        self.next_sequence = sequence
+            .checked_add(1)
+            .ok_or(VpnFrameBuildError::SequenceExhausted)?;
+        Ok(sequence)
+    }
+    /// Send one control cell.
+    ///
+    /// # Errors
+    /// Returns an error when the payload does not fit one cell or the write fails.
+    pub async fn send_control<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        payload: Vec<u8>,
+    ) -> Result<(), VpnFrameIoError> {
+        let mut cell = self.adapter.overlay().data_cell(
+            self.circuit_id,
+            self.flow_label,
+            self.next_sequence,
+            self.ack,
+            self.flags,
+            payload,
+        )?;
+        cell.header.class = VpnCellClassV1::Control;
+        self.take_sequence()?;
+        self.pacer.admit(VPN_CELL_LEN as u64).await;
+        self.adapter.write_egress_frame(writer, cell).await
+    }
+    /// Send one cover cell.
+    ///
+    /// # Errors
+    /// Returns an error when the sequence is exhausted or the write fails.
+    pub async fn send_cover<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+    ) -> Result<(), VpnFrameIoError> {
+        let meta = self.cover_meta();
+        let frame = self
+            .adapter
+            .overlay()
+            .cover_frame(&meta, meta.start_sequence)?;
+        let schedule = [ScheduledFrame {
+            frame: frame.frame,
+            payload_len: frame.payload_len,
+            sequence: self.take_sequence()?,
+            is_cover: true,
+        }];
+        send_scheduled_frames(&schedule, writer, self.adapter.session(), &mut self.pacer).await
+    }
     /// Fragment and send a single buffer as one or more data frames.
     pub async fn send_buffer<W: AsyncWrite + Unpin>(
         &mut self,
@@ -382,17 +433,7 @@ impl VpnBridge {
                 chunk.to_vec(),
             )?);
         }
-        let mut cover_flags = self.cover_flags;
-        if !cover_flags.is_cover() {
-            cover_flags = VpnCellFlagsV1::from_bits(cover_flags.bits() | VpnCellFlagsV1::COVER);
-        }
-        let cover_meta = CoverFrameMeta {
-            circuit_id: self.circuit_id,
-            flow_label: self.flow_label,
-            ack: self.ack,
-            flags: cover_flags,
-            start_sequence,
-        };
+        let cover_meta = self.cover_meta();
         let mut batch_seed = derive_cover_batch_seed(
             &self.cover_seed,
             &self.circuit_id,
@@ -414,73 +455,11 @@ impl VpnBridge {
         // ambiguous about how much reached the peer, so retrying from the old
         // sequence would violate the direction-wide replay invariant.
         self.next_sequence = next_sequence;
-        send_scheduled_frames_with_adapter(
-            &schedule,
-            writer,
-            Some(&self.adapter),
-            Some(self.adapter.session()),
-        )
-        .await?;
+        send_scheduled_frames(&schedule, writer, self.adapter.session(), &mut self.pacer).await?;
         Ok(VpnBridgeSendOutcome {
             data_frames,
             cover_frames,
         })
-    }
-    /// Pump bytes from a TUN-like reader into VPN frames written to `vpn_writer`.
-    pub async fn pump_tun_to_vpn<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-        &mut self,
-        tun_reader: &mut R,
-        vpn_writer: &mut W,
-        mtu: usize,
-    ) -> Result<VpnBridgeSendOutcome, VpnFrameIoError> {
-        let max_payload = mtu.min(self.max_payload_len()).max(1);
-        let mut buffer = vec![0u8; max_payload];
-        let mut total_outcome = VpnBridgeSendOutcome {
-            data_frames: 0,
-            cover_frames: 0,
-        };
-        loop {
-            let read = tun_reader
-                .read(&mut buffer)
-                .await
-                .map_err(VpnFrameIoError::Io)?;
-            if read == 0 {
-                break;
-            }
-            let outcome = self.send_buffer(vpn_writer, &buffer[..read]).await?;
-            total_outcome.data_frames = total_outcome
-                .data_frames
-                .saturating_add(outcome.data_frames);
-            total_outcome.cover_frames = total_outcome
-                .cover_frames
-                .saturating_add(outcome.cover_frames);
-        }
-        Ok(total_outcome)
-    }
-    /// Parse a single ingress cell from `vpn_reader` and write data payloads to the TUN writer.
-    pub async fn forward_vpn_to_tun<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-        &self,
-        vpn_reader: &mut R,
-        tun_writer: &mut W,
-    ) -> Result<(), VpnFrameIoError> {
-        let mut frame = VpnPaddedCellV1::zeroed();
-        match self
-            .adapter
-            .read_bound_ingress_into(vpn_reader, &mut frame, self.circuit_id, self.flow_label)
-            .await
-        {
-            Ok(cell) => match cell.header.class {
-                VpnCellClassV1::Data => tun_writer
-                    .write_all(cell.payload)
-                    .await
-                    .map_err(VpnFrameIoError::Io),
-                VpnCellClassV1::Cover | VpnCellClassV1::KeepAlive | VpnCellClassV1::Control => {
-                    Ok(())
-                }
-            },
-            Err(VpnFrameIoError::FrameLength { actual: 0, .. }) => Ok(()),
-            Err(err) => Err(err),
-        }
     }
 }
 impl Drop for VpnBridge {
@@ -606,6 +585,53 @@ mod tests {
             VpnFrameIoError::Build(VpnFrameBuildError::SequenceExhausted)
         ));
         assert_eq!(u64::MAX, bridge.next_sequence);
+    }
+
+    #[tokio::test]
+    async fn control_and_cover_cells_share_the_direction_wide_sequence() {
+        let metrics = Arc::new(Metrics::new());
+        let overlay = VpnOverlay::from_config(Default::default());
+        let session = VpnSession::from_parts(Arc::clone(&metrics));
+        let adapter = VpnAdapter::new(session, overlay);
+        let flow_label = VpnFlowLabelV1::from_u32(1).expect("flow label");
+        let mut bridge =
+            VpnBridge::new(adapter, [0xA5; 16], flow_label).expect("random cover seed");
+        let mut wire = Vec::new();
+        bridge
+            .send_control(&mut wire, b"terms".to_vec())
+            .await
+            .expect("control cell");
+        bridge.send_cover(&mut wire).await.expect("cover cell");
+        bridge
+            .send_buffer(&mut wire, b"packet")
+            .await
+            .expect("data cell");
+        let cells: Vec<_> = wire
+            .chunks(VPN_CELL_LEN)
+            .map(|frame| bridge.adapter().overlay().parse_frame(frame).expect("cell"))
+            .collect();
+        assert_eq!(
+            cells
+                .iter()
+                .map(|cell| (
+                    cell.header.class,
+                    cell.header.sequence,
+                    cell.payload.as_slice()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (VpnCellClassV1::Control, 0, b"terms".as_slice()),
+                (VpnCellClassV1::Cover, 1, b"".as_slice()),
+                (VpnCellClassV1::Data, 2, b"packet".as_slice()),
+            ]
+        );
+        assert_eq!(metrics.snapshot().vpn_data_egress_bytes, 6);
+        let oversized = vec![0; VpnCellV1::max_payload_len() + 1];
+        assert!(bridge.send_control(&mut wire, oversized).await.is_err());
+        assert_eq!(
+            bridge.next_sequence, 3,
+            "a refused payload uses no sequence"
+        );
     }
 
     #[tokio::test]

@@ -11,6 +11,13 @@ namespace Iroha.Isi.Soracloud.Hf
 
 def refundedRow (m : Member) (t now : Nat) : Member := { m with refunded := t, updatedAt := now }
 
+/-- A member's row accepts every refund. Later joiners pay it, so what the member itself paid sets
+no limit, and no history of joins can close the window to a new member. -/
+theorem refundedRow_valid {m : Member} {t now : Nat} (hm : m.valid = true) (hn : m.joinedAt ≤ now) :
+    (refundedRow m t now).valid = true := by
+  simp only [Member.valid, refundedRow, Bool.and_eq_true, decide_eq_true_eq] at hm ⊢
+  exact ⟨⟨hm.1.1, hn⟩, hm.2⟩
+
 /-- Pay and record each refund in order. -/
 def refundAll (a : AccountId) (d : AssetDefId) : List (Member × Nat) → Prog State Unit
   | [] => pure ()

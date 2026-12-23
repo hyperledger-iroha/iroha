@@ -31,9 +31,11 @@ impl Participant {
         seat: u8,
     ) -> Result<Self, StorageError> {
         home.revalidate()?;
+        // List the round before its first key exists. A retired round stops here.
+        retention::enroll(home, round, seat)?;
         let keys = home.open_child("keys")?;
         let records = home.open_child("deliveries")?;
-        let name = format!("recipient-{}-{seat:02}.norito", hex::encode(round.slot()));
+        let name = storage::registration_name(round.slot(), seat);
         let original = records.read_optional(&name, ceremony::MAX_RECIPIENT_BYTES)?;
         let (dealer, recipient) = storage::role_keys(&keys, round, seat, original.is_none())?;
         let registration = if let Some(bytes) = original {

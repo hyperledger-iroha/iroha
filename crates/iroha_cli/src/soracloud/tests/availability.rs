@@ -65,6 +65,7 @@ pub(super) fn advertise_fixture(
     let (_, guests, _) = prepare_inrou_guest_image_artifacts(
         Some(&images),
         &source,
+        None,
         key,
         SorafsReleaseIdentityV1::new(test_sorafs_retention_epoch()),
     )
@@ -144,7 +145,7 @@ fn availability_accounts_for_guest_trust_vmm_overhead_storage_and_spares() {
     }
     let request = [(&bundle, &SoraServiceMutationPreconditionV1::ServiceAbsent)];
     let check = |snapshot: &NetworkControlPlaneSnapshotV1| {
-        availability::preflight(&targets, snapshot, request)
+        availability::preflight(availability::Stage::Publish, &targets, snapshot, request)
     };
     assert!(
         check(&snapshot)
@@ -200,8 +201,15 @@ fn availability_accounts_for_guest_trust_vmm_overhead_storage_and_spares() {
     let mut other = bundle.clone();
     other.service.service_name = "another".parse().unwrap();
     let second = (&other, &SoraServiceMutationPreconditionV1::ServiceAbsent);
-    let error = availability::preflight(&targets, &snapshot, [request[0], second]).unwrap_err();
+    let error = availability::preflight(
+        availability::Stage::Publish,
+        &targets,
+        &snapshot,
+        [request[0], second],
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("reserved by"));
+    snapshot.active_inrou_hosts[1].advertised_at_ms = 100_000;
     snapshot.active_inrou_hosts[1].heartbeat_expires_at_ms = 100_001;
     assert!(
         check(&snapshot)
@@ -229,7 +237,12 @@ fn availability_requires_exact_current_slots_and_allows_recovering_hosts() {
     .unwrap();
     let (_, mut snapshot) = decode_network_control_plane_snapshot(&status).unwrap();
     let check = |s: &NetworkControlPlaneSnapshotV1| {
-        availability::preflight(targets, s, [(&bundle, &expected)])
+        availability::preflight(
+            availability::Stage::Publish,
+            targets,
+            s,
+            [(&bundle, &expected)],
+        )
     };
     let mut changed = snapshot.clone();
     changed.services[0].config_generation += 1;
@@ -251,7 +264,12 @@ fn availability_requires_exact_current_slots_and_allows_recovering_hosts() {
             _ => unreachable!(),
         }
         let error = check(&changed).unwrap_err();
-        assert!(error.to_string().contains("service route"), "{error}");
+        let expected = if coordinate < 3 {
+            "cannot change route identity"
+        } else {
+            "unknown deployed route"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
     }
     let mut changed = snapshot.clone();
     changed.services[0].inrou_requirements = None;
@@ -298,7 +316,8 @@ fn availability_requires_exact_current_slots_and_allows_recovering_hosts() {
     let slot = &mut service.inrou_placement.as_mut().unwrap().placements[0];
     slot.host_availability = SoraInrouReplicaHostAvailabilityV1::Unavailable;
     check(&snapshot).expect("current advert supports the candidate despite prior unavailability");
-    let err = availability::preflight(targets, &snapshot, deploy).unwrap_err();
+    let err = availability::preflight(availability::Stage::Publish, targets, &snapshot, deploy)
+        .unwrap_err();
     assert!(err.to_string().contains("reserved by `echo_console`"));
     let mut changed = snapshot.clone();
     let record = changed.services[0].inrou_placement.as_mut().unwrap();
@@ -362,6 +381,7 @@ fn availability_projects_competing_leases_at_the_earliest_inclusion_height() {
     candidate.service.replicas = NonZeroU16::new(u16::try_from(targets.len()).unwrap()).unwrap();
     let check = |s: &NetworkControlPlaneSnapshotV1, bundle: &SoraDeploymentBundleV1| {
         availability::preflight(
+            availability::Stage::Publish,
             targets,
             s,
             [(bundle, &SoraServiceMutationPreconditionV1::ServiceAbsent)],
@@ -370,7 +390,6 @@ fn availability_projects_competing_leases_at_the_earliest_inclusion_height() {
     for (placed, status) in [
         (false, SoraServiceLeaseStatusV1::Active),
         (true, SoraServiceLeaseStatusV1::Active),
-        (true, SoraServiceLeaseStatusV1::Suspended),
         (true, SoraServiceLeaseStatusV1::Exhausted),
     ] {
         let mut view = snapshot.clone();
@@ -434,7 +453,12 @@ fn availability_reconciles_unfilled_services_in_name_order_after_each_request() 
     candidate.service.replicas = NonZeroU16::new(3).unwrap();
     candidate.service.service_name = "zzz".parse().unwrap();
     let check = |s: &NetworkControlPlaneSnapshotV1, bundle: &SoraDeploymentBundleV1| {
-        availability::preflight(&targets, s, [(bundle, &absent)])
+        availability::preflight(
+            availability::Stage::Publish,
+            &targets,
+            s,
+            [(bundle, &absent)],
+        )
     };
     let error = check(&snapshot, &candidate).unwrap_err();
     assert!(
@@ -443,9 +467,9 @@ fn availability_reconciles_unfilled_services_in_name_order_after_each_request() 
     );
     let mut inactive = snapshot.clone();
     let lease = inactive.services[0].service_lease.as_mut().unwrap();
-    lease.effective_status = SoraServiceLeaseStatusV1::Suspended;
-    lease.authoritative_state.status = SoraServiceLeaseStatusV1::Suspended;
-    check(&inactive, &candidate).expect("a suspended service cannot claim missing slots");
+    lease.effective_status = SoraServiceLeaseStatusV1::Exhausted;
+    lease.authoritative_state.status = SoraServiceLeaseStatusV1::Exhausted;
+    check(&inactive, &candidate).expect("an exhausted service cannot claim missing slots");
     let mut too_large = snapshot.clone();
     too_large.services[0]
         .latest_revision
@@ -461,13 +485,15 @@ fn availability_reconciles_unfilled_services_in_name_order_after_each_request() 
     second.service.service_name = "bbb".parse().unwrap();
     second.service.replicas = NonZeroU16::new(2).unwrap();
     let requests = [(&candidate, &absent), (&second, &absent)];
-    let error = availability::preflight(&targets, &snapshot, requests).unwrap_err();
+    let error =
+        availability::preflight(availability::Stage::Publish, &targets, &snapshot, requests)
+            .unwrap_err();
     assert!(error.to_string().contains("deployment `bbb`"), "{error}");
     assert!(
         error.to_string().contains("reserved by `echo_console`"),
         "{error}"
     );
-    availability::preflight(&targets, &inactive, requests)
+    availability::preflight(availability::Stage::Publish, &targets, &inactive, requests)
         .expect("both requests fit without competition");
     fs::remove_dir_all(dir).unwrap();
 }
@@ -509,7 +535,7 @@ fn deploy_rechecks_eligibility_before_pinning_and_before_submission() {
     let key = soracloud_fixture_key_pair(0x20);
     let authority = AccountId::new(key.public_key().clone());
     install_mock_submission_config(&authority, &key);
-    let receipt = qualify_test_inrou_service(&dir, &bundle_file, &key, "deploy");
+    let receipt = qualify_test_inrou_service(&dir, &bundle_file, &key, "deploy", None);
     let invalid = mock_control_plane_status_payload(&[]);
     let mut valid = invalid.clone();
     advertise_fixture(&dir, &key, &mut valid);
@@ -534,7 +560,7 @@ fn deploy_rechecks_eligibility_before_pinning_and_before_submission() {
             )]),
             Some(pin_path.to_owned()),
         );
-        let error = DeployArgs {
+        let error = ServiceReleaseArgs {
             container: dir.join("container_manifest.json"),
             service: dir.join("service_manifest.json"),
             bundle_file: bundle_file.clone(),
@@ -546,6 +572,7 @@ fn deploy_rechecks_eligibility_before_pinning_and_before_submission() {
             inrou_host_receipts: Vec::new(),
             torii_url: Some(server.base_url.clone()),
             api_token: Some("token".to_owned()),
+            api_token_file: None,
             timeout_secs: 5,
         }
         .run(MutationMode::Deploy, &authority, &key)

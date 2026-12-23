@@ -83,6 +83,32 @@ from .kaigi import (
     encode_report_kaigi_relay_health_instruction_v1,
     encode_set_kaigi_relay_manifest_instruction_v1,
 )
+from .kaigi_participation import KaigiCallViewV1, KaigiDepositV1, KaigiParticipationV1
+from .kaigi_private import (
+    KAIGI_STALE_ROSTER_ROOT_ERROR_V1,
+    KAIGI_STALE_USAGE_CONTEXT_ERROR_V1,
+    KaigiBlindingV1,
+    KaigiCallStateV1,
+    KaigiPrivateCallsV1,
+    KaigiProofArtifactsV1,
+    KaigiProofErrorCodeV1,
+    KaigiProofErrorV1,
+    KaigiProofOutputsV1,
+    KaigiProofsV1,
+    KaigiStaleStateV1,
+    KaigiStatementV1,
+)
+from .kaigi_session import (
+    KAIGI_CLAIM_WINDOW_MAX_MS_V1,
+    KAIGI_CLAIM_WINDOW_MIN_MS_V1,
+    KaigiCallInstanceV1,
+    KaigiMediaKeyIdV1,
+    KaigiSessionCallsV1,
+    KaigiTariffV1,
+    KaigiUsageVoucherBodyV1,
+    KaigiUsageVoucherV1,
+    KaigiVoucherKeyV1,
+)
 from .privacy_wallet_worker import (
     IronwoodRecipientV1,
     PRIVACY_WORKER_OPERATION_SCHEMAS_V1,
@@ -607,6 +633,30 @@ _BASE_EXPORTS = [
     "encode_unregister_kaigi_relay_instruction_v1",
     "encode_report_kaigi_relay_health_instruction_v1",
     "encode_set_kaigi_relay_manifest_instruction_v1",
+    "KAIGI_STALE_ROSTER_ROOT_ERROR_V1",
+    "KAIGI_STALE_USAGE_CONTEXT_ERROR_V1",
+    "KaigiBlindingV1",
+    "KaigiCallStateV1",
+    "KaigiCallViewV1",
+    "KaigiDepositV1",
+    "KaigiParticipationV1",
+    "KaigiPrivateCallsV1",
+    "KaigiProofArtifactsV1",
+    "KaigiProofErrorCodeV1",
+    "KaigiProofErrorV1",
+    "KaigiProofOutputsV1",
+    "KaigiProofsV1",
+    "KaigiStaleStateV1",
+    "KaigiStatementV1",
+    "KAIGI_CLAIM_WINDOW_MAX_MS_V1",
+    "KAIGI_CLAIM_WINDOW_MIN_MS_V1",
+    "KaigiCallInstanceV1",
+    "KaigiMediaKeyIdV1",
+    "KaigiSessionCallsV1",
+    "KaigiTariffV1",
+    "KaigiUsageVoucherBodyV1",
+    "KaigiUsageVoucherV1",
+    "KaigiVoucherKeyV1",
     "AccountOnboardingCurrentStateV1",
     "ToriiClient",
     "SorafsOrderbookSubmissionAmbiguousError",
@@ -1545,6 +1595,19 @@ __all__ += ["StakingPrepareRegistrationV1", "StakingPrepareBondV1", "StakingPrep
     "StakingPrepareClaimV1", "StakingPreparationOperationV1", "StakingPreparationRequestV1",
     "StakingPreparationBalanceV1", "StakingPreparationV1", "encode_staking_preparation_frame_v1",
     "decode_staking_preparation_frame_v1", "validate_staking_preparation_v1"]
+
+from .staking_instructions import (
+    StakingDelegationTermsV1, StakingInstructionV1,
+    build_bond_public_lane_stake_instruction,
+    build_claim_public_lane_rewards_instruction,
+    build_finalize_public_lane_unbond_instruction,
+    build_register_public_lane_validator_instruction,
+)
+__all__ += ["StakingDelegationTermsV1", "StakingInstructionV1",
+    "build_bond_public_lane_stake_instruction",
+    "build_claim_public_lane_rewards_instruction",
+    "build_finalize_public_lane_unbond_instruction",
+    "build_register_public_lane_validator_instruction"]
 
 # Keep named and star imports compatible while loading each Torii owner on first use.
 _TYPED_TORII_OWNERS = {

@@ -1496,7 +1496,7 @@ whatever their order.
 | L2 | **Liability anchor.** A forgery against generation `g` uses `ConsensusSlashLiability::Root(start_height(g))`. A retained lot counts only if its liability began by `start_height(g)`. A lot moved to a pending request also requires `slashable_through_height ≥ start_height(g)`. Later top-ups cannot back an earlier generation. |
 | L3 | **Release gate.** For a pending unbond of validator `v`, let `F` be the earliest start among its surviving lots and `H` its inclusive `slashable_through_height`. For every retained generation that names the original registration and satisfies `F ≤ start_height(g) ≤ H`, `FinalizePublicLaneUnbond` is refused with `SccpLiabilityActive` while `liable(g)`, or with `SccpPenaltyPending` while that generation's recorded forgery penalty for `v` awaits application. Pruning an exited zero-custody validator and replacing that registration require both checks across **all** its retained generations. This gate supplements the `unbond_liability_release_height` check. |
 | L4 | **Exit and release.** SCCP liability does not prevent `ExitPublicLaneValidator`. A serving validator remains responsible until an election actually releases its current and already scheduled seats. L3 may retain the stake beyond that boundary. |
-| L5 | **Destination-progress gate.** In the post-execution hook, after pruning, Core visits at most 64 retained, ended generations with `dest_cleared_lc = None`, in ascending order through the committed pending-generation index (so previously cleared history is not traversed), and sets `dest_cleared_lc = lc(h)` iff, for every network that has a non-`Retired` route revision, the network's active inbound light client has a finalized checkpoint with `source_time_ms > deadline_ms(g)`; it then emits `SccpGenerationDestinationCleared { generation, lc }`. A network with such a revision but no active light client blocks the clearance. With no such network, as before launch, clearance is immediate. |
+| L5 | **Destination-progress gate.** In the post-execution hook, after pruning, Core visits at most 64 retained, ended generations with `dest_cleared_lc = None`, in ascending order through the committed pending-generation index (so previously cleared history is not traversed), and sets `dest_cleared_lc = lc(h)` iff, for every network that has a non-`Retired` route revision, the network's active inbound light client has a finalized checkpoint with `source_time_ms > deadline_ms(g)`; it then emits `SccpGenerationDestinationCleared { generation, lc }`. A network with such a revision but no active light client blocks the clearance. With no such network, as before launch, clearance is immediate. A clearance speaks only for the deployments that existed when it was granted, so registering a revision pinned at generation `p` removes `dest_cleared_lc` from every retained ended generation `g ≥ p`. |
 
 The index is derived from generation records, updated in the same transaction when a generation ends or clears, and rebuilt from both current and exact predecessor records on snapshot restore. It has no independent authority. Its keyed insertions and deletions are bound by the canonical SCCP write set and the merge execution witness.
 
@@ -1935,7 +1935,9 @@ word.
 New enrollments must fall within the protocol grace bounds measured from
 the block's liability clock. An enrolled proof keeps its original unlock
 time across retries. Its fee due can only increase and stays below face.
-The highest accepted source height cannot fall. Restore decodes the original burns discharged in the latest block
+The highest accepted source height falls only when a governed replacement
+client discards unvetted data, and then to that client's finalized height at
+the least (§4.10 R2). Restore decodes the original burns discharged in the latest block
 and recomputes their payouts at face or at the rate fixed before transactions.
 The increase in settled face must include every priced burn, even one that
 rounds to zero. Only a release can record a zero payout.
@@ -1998,7 +2000,7 @@ counter. `⊖` is saturating subtraction.
 | # | Requirement |
 |---|---|
 | R1 | **Held and Reconciling.** Quarantine holds settlement on `r`. Eligible burn and void proofs can still enter during enrollment. Burns remain `Pending` and voids remain `Voided` with a refund reason. |
-| R2 | **Enrollment.** The single `OpenSccpReconciliation` sets a minimum window. The first due check waits for both `opened_at_ms + window_ms` and `max(opened_at_ms, latest_deadline_ms) + 1 day`. A usable light client must have finalized at least that second timestamp and reached every previously verified event height. Once both clocks reach the target, a later proof beyond both the retained head and the highest earlier proof requires a light-client advance first. Pin that source point and allow one full `forgery_evidence_grace_ms` in liability time to present proofs through its height. At the cutoff height require the exact hash and timestamp. An earlier event or client head cannot postdate the cut, and a later head cannot predate it. Any retained checkpoint at the pinned height must match the original hash and timestamp even after the client advances. Admission checks the signed advances and proof as one overlay. A contradictory checkpoint blocks enrollment and restarts grace. For TON compare the registering masterchain block even when a fresh tip authenticates it by backlink. For BSC use the full Parlia timestamp for this comparison. An unusable client reschedules a check after one hour. A light-client governance revision change restarts grace without enlarging the prefix. `closes_at_ms` is the next check. Only the actual close ends enrollment. |
+| R2 | **Enrollment.** The single `OpenSccpReconciliation` sets a minimum window. The first due check waits for both `opened_at_ms + window_ms` and `max(opened_at_ms, latest_deadline_ms) + 1 day`. A usable light client must have finalized at least that second timestamp and reached every previously verified event height. Once both clocks reach the target, a later proof beyond both the retained head and the highest earlier proof requires a light-client advance first. Pin that source point and allow one full `forgery_evidence_grace_ms` in liability time to present proofs through its height. At the cutoff height require the exact hash and timestamp. An earlier event or client head cannot postdate the cut, and a later head cannot predate it. Any retained checkpoint at the pinned height must match the original hash and timestamp even after the client advances. Admission checks the signed advances and proof as one overlay. A contradictory checkpoint blocks enrollment and restarts grace. For TON compare the registering masterchain block even when a fresh tip authenticates it by backlink. For BSC use the full Parlia timestamp for this comparison. An unusable client reschedules a check after one hour. A light-client governance revision change restarts grace without enlarging the prefix. The one exception is a cut that the replacement client contradicts, by its head or by a retained checkpoint at the pinned height: no proof could ever match that cut, so the replacement's own head becomes the cut and grace restarts. Only a later governed revision can overrule a cut, never the client that pinned it. A replacement enacted with `DiscardUnvetted` also lowers the highest earlier proof height of an open enrollment to its own finalized height, because a forged height that the chain never reaches would otherwise keep the first due check waiting for ever. `closes_at_ms` is the next check. Only the actual close ends enrollment. |
 | R3 | **Pricing.** The rank-three due item closes the population in constant work. Let `L` be remaining liability, `R` pending refund face and `P` total pending burn face. Fix `rho = (min(L ⊖ R, P), max(P, 1))`. Refunds have priority. If `L < R`, fix their separate ratio `(L, R)`. A distinct authenticated forged mint contributes once to evidence total `F`. Unburned mints do not enlarge the denominator. New claims, voids and mint evidence are refused once closed. |
 | R4 | **Settlement.** A registered claim of face `a` receives `floor(a × backing / denominator)` with exact 256-bit intermediates, independent of retries and settlement order. A missing reserve is an invariant error. Registered refunds use their priority rate, or full face if covered. A zero payout completes without credit, fee or bounce. Only terminal outcomes advance settled face. Normal enabled, pause, fee, release and bounce rules still apply. |
 | R5 | **Residuals.** Once both pending populations and their amounts are zero, move unused backing, including rounding dust, to the route's stranded reserve. Only then may the reconciled revision retire under the ordinary retirement checks. No late claimant receives this residual. |
@@ -2053,6 +2055,8 @@ or unavailable owner is never an empty pending set.
   `g` with `g < sccp_committee_current`, `¬liable(g)` and no `Pending` SCCP
   forgery record naming `g`. Gaps are allowed; nothing assumes that a successor
   outlives its predecessor.
+  A visit reads the scalar fields of a record only. Construction and restore
+  validate its committee keys, which never change afterwards.
 - **Anchor chunk roots.** Delete at most 8 chunk roots whose last height is
   strictly below the smallest retained `start_height` minus one. Preserve
   the handoff immediately preceding that start even at a chunk boundary.
@@ -2145,6 +2149,17 @@ Validation:
    way. A reservation reaches the block only when its transaction commits. A
    transaction carries at most one inbound or void proof, preceded by any
    number of `AdvanceSccpLightClientV1` instructions within the work limits.
+   A transaction refused by a block limit still commits as a failure, so a
+   proposer estimates the same work while it selects transactions and leaves
+   those that no longer fit in the queue for the next block. Later
+   source-chain work waits behind the first one left out, so that small proofs
+   cannot pass a large one for ever. One transaction's worth of each limit
+   except the proof count is kept for exempt keeper advances, which queue on
+   their own. Paid proofs could otherwise fill the blocks and let a light client
+   age out of its window. A block limit below twice the transaction limit keeps
+   only what lies above the transaction limit. Work that exceeds a limit on its
+   own is not held back: it fails for its own reason. This selection is local
+   packing policy and no part of block validity.
 
 Effect: insert `sccp_inbound_messages[message_id] = SccpInboundRecordV1 {
 network, revision, payload, source_locator, proven_at_height, fee_due, status:
@@ -2350,7 +2365,14 @@ sccp_light_client_profiles:    (SccpNetworkV1, u32 version) → SccpLcProfileAct
                                        // append-only; absent = version 1 (§4.13.2)
 ```
 
-- **Sets** are retained until 180 days after they are superseded.
+- **Sets** are retained for `set_retention_ms` after they are superseded: 28
+  days for Ethereum, 10 for BSC and 7 for TON by default. Every signature check
+  refuses a stale set (§4.13.2), so a superseded set serves no purpose after
+  `ws_bound_ms`, and params with `set_retention_ms < ws_bound_ms` are invalid.
+  The defaults keep sets longer for diagnosis: twice the bound for Ethereum and
+  BSC, and several times the derived bound for TON. BSC changes its validator
+  set at almost every epoch (about 192 a day), so every further month would
+  keep about 5,800 sets that no proof could use.
 - **Checkpoints** are written idempotently by every accepted advance, proof and
   backfill.
 - **Checkpoint retention.** A checkpoint at source height `s` is kept
@@ -2436,7 +2458,9 @@ blocks and replays historical blocks unchanged; mixed releases agree until an
 activation. The profile hash covers profile fields and fixed bounds, not
 verifier code, so a release that changes what an already-numbered version
 accepts must append a new version instead of editing the verifier under the old
-number. Height-independent identities (the p2p handshake, genesis signing and
+number. This binds from the first release that a running network selects: the
+version 1 verifier in this repository, which takes a receipt of any number of
+logs within the proof bounds, must be final before then. Height-independent identities (the p2p handshake, genesis signing and
 snapshot identities) bind the version-1 hashes rather than the active ones, so
 peers at different heights still connect across an activation. Before
 Parliament can request a post-genesis version, the committee-supported
@@ -2486,6 +2510,23 @@ evidence record, must announce the newest set, so every transition is learned
 in order. The bootstrap carries the trusted checkpoint and the checkpoint one
 epoch earlier, whose set size and turn length fix the new set's first covered
 height. Proofs name sets from `GET /v1/sccp/light-clients/{network}/sets`.
+
+**EVM proof bounds.** An Ethereum or BSC proof opens one receipt of the event
+block, and its last trie node holds that receipt whole. Taira verifies the node,
+so its size is a consensus cost:
+
+| Bound | Value | Why |
+|---|---|---|
+| Bytes of one trie node | 1 MiB | The transaction of a larger receipt spends over 8.3 million gas on log data alone |
+| Bytes and nodes of one trie path | 4 MiB, 64 nodes | Above any indexed trie: a path has at most one leaf and one branch per key nibble |
+| Bytes of one source-proof frame | `max_proof_bytes`, 1 MiB by default | Governed per light client; binds first at the default |
+
+The number of logs has no bound of its own. The verifier validates every log
+but walks them inside the authenticated node, so unrelated logs cost no memory.
+The bounds matter only to a contract that burns for many recipients in one
+transaction: about 1,500 burns fill 1 MiB, and none of the burns in a larger
+receipt can be claimed. Such a contract MUST split its batch. A wallet sends
+one burn per transaction.
 
 **TON profiles.** The masterchain and shard headers must carry the selected
 profile's signed global id. Each TON profile commits its global id, zerostate
@@ -2550,8 +2591,10 @@ looks for a new key block once the head is an hour old, backing off while there
 is none (§4.13.4).
 
 Approximate advance traffic to stay fresh: Ethereum, one update per sync period
-(~27 h, ~25 KB). BSC, one skipping advance per validator-set change (about
-daily, ~3 KB) and one re-announcement step per keeper interval (a few headers).
+(~27 h, ~25 KB). BSC, one step per validator-set change. On 2026-12-22 all of
+11 consecutive mainnet epochs changed the set (blocks 140 835 000 to
+140 846 000, 21 validators, two to six new members each), which gives about 192
+steps a day, carried by the keeper's hourly advances at about eight a time.
 TON, one key-block hop per validator round (~18 h, ~20–60 KB).
 
 **Builders.** The `iroha_sccp_rpc` builders (§8) that the keeper, the CLI and
@@ -2583,10 +2626,19 @@ verify the deployment before the vote (§4.14.4).
   registration and no funding: every transaction it submits is fee-exempt on
   success (§4.19). It has three duties, each polled independently:
   - **Light-client advances.** It reads each light client from local state.
-    When `now − head.last_progress_taira_ms ≥ advance_after_ms` (default
-    `ws_bound_ms / 4`), or when the light client's finalized source time lags
-    the deadline of a retained, ended generation that L5 has not cleared
-    (§4.8), it builds proof-carrying advances from its public RPC endpoints
+    An advance is due when the light client's age reaches `advance_after_ms`
+    (default: `ws_bound_ms / 4` for Ethereum and one hour for BSC; always one
+    hour for TON). The age of an Ethereum
+    or BSC client counts from the earlier of its finalized source time and its
+    last progress, so an advance that `max_advance_bytes` cut short is followed
+    by the next one at once. A TON client's age counts from its last progress.
+    BSC needs the short default because each epoch of 1,000 blocks (about 450
+    seconds) usually has a new validator set and one advance carries at most 16
+    of them, about two hours. An advance is also due when the finalized source
+    time has not passed the deadline of a retained, ended generation that L5
+    has not cleared (§4.8), once that deadline is 20 minutes old: earlier, no
+    source chain could have finalized a later block. The keeper then builds
+    proof-carrying advances from its public RPC endpoints
     with the same `iroha_sccp_rpc` builders that wallets use (§8) and submits
     them as exempt `KeeperAdvance` transactions. Admission keeps at most one
     pending exempt advance per `(authority, network)`, and the proposer
@@ -2605,14 +2657,46 @@ verify the deployment before the vote (§4.14.4).
     witness from local Kura, and submits it. It alerts before both the last
     safe send time and expiry (§7.4). Watching is a node-local duty.
 
-    On EVM, a poll inspects one recent range and then at most one older
-    range. A first read or failover below the saved range starts at the
-    reported tip. The recent range must pass inspection before the keeper
+    On EVM, a poll first reads recent ranges up to the reported tip and
+    then older ranges. Each direction reads at least one range. Beyond that a
+    poll starts a range only within the first half of its remaining time and
+    while it has read fewer than 64. A provider can refuse a range as too
+    wide in many ways, so any refusal that does not name another reason (a
+    rate limit, a missing method, a missing block) halves the range. The
+    next one starts at the width that was served and doubles after each
+    full answer. A keeper whose endpoints serve 8 blocks at a time therefore
+    still keeps up with BSC, which makes about 133 blocks between polls. The
+    keeper warns (`sccp_watch_behind`) while 2,048 or more blocks at the tip
+    are uninspected. TON pages of 16 transactions follow the same rule, first
+    from the tip back to the retained history and then towards the
+    deployment. A TON position is a transaction that a liteserver named, so a
+    hostile one could name a transaction that no other server has. A server
+    denies the retained position when it does not have it, or serves a lower
+    tip or a history that does not link to it; a server that times out or
+    cancels a query denies nothing. After three consecutive polls with a
+    denial the keeper forgets the position, warns (`sccp_watch_restarted`) and
+    reads the history from the tip again. The observed generation and expiry
+    return to the registered ones, because the same server may have invented
+    them. An EVM endpoint can likewise report a head below the inspected
+    range, because it lags or lies. One such head moves nothing and the next
+    poll asks the next endpoint. After three in a row the keeper starts over
+    in the same way. The recent range must pass inspection before the keeper
     publishes its bounds or updates the observed committee deadline. A catch-up
     range ending below the tip advances to the next block and keeps the
     previous deadline. At the tip the next poll rechecks up to 64 blocks
-    of the completed range. Older ranges walk down toward genesis. A failed
-    backfill preserves completed recent work.
+    of the completed range, however narrow the ranges of the catch-up were.
+    Older ranges walk down and end a day before Taira's oldest retained
+    generation started (or the deployment's initial one, if later): no
+    older certificate could be compared with anything. The time of a block is
+    not authenticated here and one lie would hide the rest of the history for
+    good, so two endpoints must serve the same block, if two are configured.
+    A TON walk ends at the account's first transaction. A failed range
+    preserves every range completed before it. Public endpoints often do not
+    keep old logs or transactions, so when the source of an older range fails
+    or the poll ends, the keeper only warns (`sccp_watch_backfill_held`) and
+    asks again. That neither fails the poll nor delays the next one. A failure
+    of the node itself, such as evidence it cannot submit, fails the poll in
+    either direction.
 
     Each range can use up to four receipt pages for one busy block under
     the original poll deadline. The first page selects up to 16 matching
@@ -2633,7 +2717,8 @@ verify the deployment before the vote (§4.14.4).
 
     The transport handles RPC failover. When a deadline interrupts a
     round, the next poll starts at the first untried endpoint. The watch
-    rotates the endpoint once if its own checks reject served data.
+    moves to the next endpoint once if its own checks reject served data, or
+    if the destination it reads is not the one it read before.
     A busy local State or refused allocation leaves the endpoint choice
     unchanged. Shutdown signals the workers and expires their RPC budgets.
     Workers check the original poll deadline before publishing page
@@ -2651,28 +2736,42 @@ verify the deployment before the vote (§4.14.4).
   client's advance is built on a blocking worker under a wall-clock budget
   (`poll_budget_ms`) shared by all of its requests; a build still running after
   1.25 × that budget counts as a failed poll, and the network starts no other
-  poll until it returns. A build that fails on the data it was served
-  (malformed, inconsistent or incomplete) moves that network's clients to their
-  next endpoints. A network is polled again `poll_interval_ms` later plus up to
-  25 % jitter seeded per node and network; each consecutive failed poll (an
+  poll until it returns. A build reads several endpoint lists, and its
+  requests move between endpoints by themselves, so a failure does not show
+  which endpoint caused it. Each build therefore starts from a numbered
+  selection, one endpoint of every list. After a build that fails, panics or
+  ends too late, the next one starts at the following selection, or where the
+  requests of a failed build already moved past failing endpoints. An advance
+  that Taira refuses because of its source data also moves it on. If one
+  endpoint of each list serves a whole build, some attempt starts at exactly
+  those. An advance of several steps (BSC epochs, TON key blocks) that fails
+  part-way submits the verified steps before the failure. The TON masterchain
+  creates a key block for each validator round (65,536 seconds on mainnet), so
+  a due TON advance that finds no newer key block waits without failing until
+  the stored one is a round old. A network is polled
+  again `poll_interval_ms` later plus up to 25 % jitter seeded per node and
+  network; each consecutive failed poll (an
   endpoint or build failure, an over-budget build, an oversized advance or a
-  refused submission) doubles that wait, up to 64 × `poll_interval_ms`, and a
+  refused submission) doubles that wait, up to 64 × `poll_interval_ms`, and
+  each consecutive waiting one up to 8 ×. A
   poll that needs no RPC or submits an advance resets it.
 
   The existing telemetry registry exports `sccp_keeper_unconfigured` for a
   local keeper-key failure, `sccp_keeper_needs_recovery{network}` for a frozen
   or aged inbound light client, and `sccp_keeper_poll_success{network,duty}`
-  for the latest remote attempt (`1` success, `0` refusal). The duty labels
+  for the latest remote attempt (`1` success, `0` refusal). A held backfill and
+  a wait for a TON key block count as success. The duty labels
   are `advance` and `watch`; no poll sample exists before the first attempt.
   Labels never include endpoints or revision identifiers. These node-local
   observations do not authorize recovery or protocol effects.
 
   A hostile or broken endpoint can cost a node bounded time and memory only
-  (§8, `iroha_sccp_rpc` RPC hygiene): every attempt has one wall-clock deadline
-  (`request_timeout_ms`) for connecting, sending and reading the whole answer;
-  every answer is bounded by its route's byte cap and parsed under JSON value,
-  depth and allocation limits derived from that cap (a TON answer by its
-  query's cap), and an answer over a limit fails over to the next endpoint. The
+  (§8, `iroha_sccp_rpc` RPC hygiene): an attempt has `request_timeout_ms` for
+  connecting, sending and reading the whole answer, which only a streamed
+  receipt answer extends, by the rate at which it arrives; every other answer
+  is bounded by its route's byte cap and parsed under JSON value, depth and
+  allocation limits derived from that cap (a TON answer by its query's cap),
+  and an answer over a limit fails over to the next endpoint. The
   keeper's lists start at an index seeded per node, so validators sharing the
   compiled lists spread over them, and an endpoint that answers a request with
   HTTP 404, an error object or malformed data has its answer returned while the
@@ -2697,9 +2796,9 @@ verify the deployment before the vote (§4.14.4).
 
   [sccp.light_client_keeper]
   enabled = true                  # default true
-  advance_after_ms = 0            # 0 = ws_bound_ms / 4 of each light client
+  advance_after_ms = 0            # 0 = ws_bound_ms / 4 for Ethereum, one hour for BSC (TON: always one hour)
   poll_interval_ms = 60000        # per-network cadence (+ up to 25 % jitter; doubles per failed poll up to 64 ×)
-  request_timeout_ms = 10000      # total per RPC attempt (connect, send, whole answer), then failover
+  request_timeout_ms = 10000      # per RPC attempt (connect, send, whole answer; a streamed receipt answer extends it), then failover
   poll_budget_ms = 120000         # wall-clock budget of one network's poll
   max_advance_bytes = 262144      # advances are stepped to fit; ≤ the on-chain per-ISI bounds
 
@@ -2754,8 +2853,8 @@ the claim submits each in its own transaction before the proof.
 
 | Chain | Window of the shipped builders | Beyond it |
 |---|---|---|
-| Ethereum | 1. Latest finality update `E`, when Taira stores the committee of its signature period: `SameBlock`; `HeaderChain` for `E − B ≤ 8`; `HistoryContract` for `E − B ≤ 8 191` when the endpoint serves the state of `E` (≈ 27 h); `HeaderChain` for `E − B ≤ 256` otherwise. 2. Stored checkpoint `C`, under the same rules (`HistoryContract` at `C` needs an endpoint that serves the state of `C`, usually an archive node). 3. Backfill from `C` down to `C − B ≤ 256`, then `HeaderChain`. In all: `C − B ≤ 16 576`. Advances record a checkpoint in every sync period, so `C − B` stays below about two periods (16 384 blocks) while the light client is advanced through every period | `InstallTrustedCheckpoint` within 16 576 blocks above `B` |
-| BSC | 1. A vote attestation within 256 headers of `B`, under the stored set covering it: until 5 d after the set's successor checkpoint (the newest set: 5 d after the newest finalized epoch checkpoint that re-announces it, `head.latest_finalized`). 2. Headers `B ..= C` for `C − B ≤ 255`. 3. Backfill from `C`. In all: `C − B ≤ 16 575` | `InstallTrustedCheckpoint` within 16 575 blocks above `B` |
+| Ethereum | 1. Latest finality update `E`, when Taira stores the committee of its signature period: `SameBlock`; `HeaderChain` for `E − B ≤ 8`; `HistoryContract` for `E − B ≤ 8 191` when the endpoint serves the state of `E` (≈ 27 h); `HeaderChain` for `E − B ≤ 256` otherwise. 2. Stored checkpoint `C`, under the same rules (`HistoryContract` at `C` needs an endpoint that serves the state of `C`, usually an archive node). 3. Backfill from `C` down to `C − B ≤ 256`, then `HeaderChain`. In all: `C − B ≤ 16 576`. Advances record a checkpoint in every sync period, so for the first 30 days `C − B` stays below about two periods (16 384 blocks) while the light client is advanced through every period. Afterwards only the lowest checkpoint of each 8 192-block stride remains, and `C − B` can reach about three periods (24 576 blocks) | `iroha sccp light-client backfill`, one paid segment of 255 blocks at a time from `C` down, until a retained checkpoint lies within 16 576 blocks above `B`; or `InstallTrustedCheckpoint` there |
+| BSC | 1. A vote attestation within 256 headers of `B`, under the stored set covering it: until 5 d after the set's successor checkpoint (the newest set: 5 d after the newest finalized epoch checkpoint that re-announces it, `head.latest_finalized`). 2. Headers `B ..= C` for `C − B ≤ 255`. 3. Backfill from `C`. In all: `C − B ≤ 16 575`, which the retained strides meet while the keeper advances hourly (`C − B` then stays below about 16 200: one 8 192-block stride and one hour of blocks) | `iroha sccp light-client backfill` as for Ethereum, or `InstallTrustedCheckpoint` within 16 575 blocks above `B` |
 | TON | 1. The masterchain block `T` that registers the burn's shard block, signed by the epoch its `prev_key_block_seqno` names: while Taira stores that epoch and it is fresh (until `(utime_until + stake_held_for) · 1000 − 1 h`), across later key-block hops. 2. An `OldMcBlocksInfo` back link to `T` from the first block after the newest stored key block. With the light client kept fresh, the window is unlimited while liteservers serve the blocks (archive liteservers for old blocks) | Advance the light client first when `T`'s epoch is newer than the newest stored key block |
 
 ### 4.14 Route registry and governance
@@ -2834,7 +2933,9 @@ if the revision remains `InboundOnly`.
   supply on a captured deployment. Late proofs are refused explicitly.
   Minted messages keep status `Recorded` because Taira never observes mints.
 - A proven frozen void (§4.16) sets `destination_frozen` and moves `r` from
-  `Bidirectional` or `Paused` to `InboundOnly` automatically.
+  `Bidirectional` to `InboundOnly` automatically. A `Paused` revision stays
+  paused: anyone can prove a frozen void, and only the Parliament may lift its
+  own pause. Its resume moves the frozen revision to `InboundOnly`.
 - The hold never writes `activation`. Proofs, voids, inbound proving and
   governance continue while a revision is held.
 - The Taira side and the destination side are independent: `Paused` and the
@@ -3161,8 +3262,8 @@ time `T`):
   a `Bidirectional` revision becomes `Paused`, and if the route has a `Paused`
   revision or none that is `Bidirectional` or `Paused` (for example after a
   frozen void), nothing changes. With `paused = false`, a `Paused` revision
-  becomes `Bidirectional`, otherwise nothing changes, and the lift rule
-  (§4.14.7) is applied to the Taira part of the network's active fast pause. It
+  becomes `Bidirectional`, or `InboundOnly` if its destination is frozen
+  (§4.16), otherwise nothing changes, and the lift rule (§4.14.7) is applied to the Taira part of the network's active fast pause. It
   never fails at enactment.
 - `SetDestinationPaused`: if `r` exists and is not `Retired`, it sets
   `destination_paused(r) = paused`, applies the lift rule (§4.14.7) to `r`'s
@@ -4030,8 +4131,8 @@ Taira observing an absence.
   within the same limits. Strands and holds move no value and are not limited,
   so a full 512-nonce frozen void still completes in one transaction.
 
-  A `Frozen` void also sets `destination_frozen` and moves `r` to
-  `InboundOnly` after the inline attempts. This freeze persists across
+  A `Frozen` void also sets `destination_frozen` and moves a `Bidirectional`
+  `r` to `InboundOnly` after the inline attempts (§4.14.2). This freeze persists across
   light-client changes. While enrollment remains open, a replacement client
   may verify the same frozen void once to refresh the proof required for
   progress review. Only `Recorded` nonces can acquire a refund, so this
@@ -4187,8 +4288,10 @@ changed. Deleted: `SubjectCreated`, `AttestationSigned`, `BlockAttested`,
 KeeperAdvance { network }, SelfClaim }`. Each block includes at most
 `max_exempt_transactions_per_block` exempt SCCP transactions, with the
 deterministic quotas `Keepalive` 1, `ForgeryEvidence` 1, `KeeperAdvance` 1 per
-external network, and `SelfClaim` the rest. The quotas count included
-transactions by content, whatever their outcome. Besides the generic
+external network, and `SelfClaim` the rest. `SelfClaim` gets the cap less the
+sum of the fixed quotas, whether or not a block uses them, so no backlog of
+claims can keep a keepalive, evidence or an advance out. The quotas count
+included transactions by content, whatever their outcome. Besides the generic
 `Register<Account>(self)` rule that an unregistered self-claim uses (§4.12.4),
 unregistered authorities are admitted only for `Keepalive`, `ForgeryEvidence`
 and `KeeperAdvance`.
@@ -5829,19 +5932,79 @@ through `iroha_operation_journal`, keyed by `NetworkId`, before submitting
 anything, so it resumes after a crash. A resumed command uses the retained
 original intent and signed bytes. `--rebroadcast` first reconciles the original
 operation, then may resend only those identical bytes; `--retry` cannot replace
-an unknown outcome. Confirmation derives the control nonce, checkpoint target,
+an unknown outcome. Everything that can refuse a dispatch is checked before its
+marker is written: a marked transfer closes only on proof, so a marker for bytes
+that were never sent would leave it open for good. Confirmation derives the control nonce, checkpoint target,
 recovery baseline and deployment pin from the exact locked journal step selected
 by the driver. A cached deployment outcome must match that retained pin before
 printing its address or registration action. Concurrent selection cannot refresh
-the original authority or replace signed bytes. TON discovery retains a bounded, non-authoritative history
-cursor. Expiry or absence alone never proves execution or failure. Even after
-a destination effect is observed, native TON finality must authenticate a higher
-sequence in the exact original basechain wallet's state before the journal
-permits another action. The proof binds the signed masterchain anchor, registered
+the original authority or replace signed bytes. TON discovery reads the account's history from the
+chain's head down to ten minutes before the step was signed. It keeps a
+bounded, non-authoritative cursor, so an interrupted search continues where it
+stopped, reads new history first and never reports absence before it has
+covered that whole range. A liteserver may lag or keep less than another, so the
+command drops the position and reads the range again only after three denials in
+a row, and a timed-out query is no denial. Expiry or absence alone never proves execution or failure.
+A finalize or void looks for the settlement of its nonce, by whichever sender
+and, for a void, of either kind: a nonce settles once, so a settlement the other
+way means that the wanted one can never come. The bucket rejects a repeat
+without an event. If there is no settlement, the authenticated recovery book of the
+minter decides: a row that covers the nonce can still mint it, void it or give
+it back, so the step stays open and the command names that operation for `iroha
+sccp ton-retry`. The effect is absent only when neither the history nor the book
+has the nonce, the book is from at least ten minutes after the original's
+`valid_until`, and the history reaches the minter's last transaction in the
+proven state of the book. An older book, or none that a liteserver proves,
+leaves the step open. A history that ends earlier comes from a server that lags,
+and the next one is asked.
+Even after a destination effect is observed, native TON finality must authenticate, in the
+exact original basechain wallet's state, a higher sequence or a time at or after
+the original's `valid_until` before the journal permits another action. The proof binds the signed masterchain anchor, registered
 shard block, state-update root, exact account dictionary key, immutable standard
 v5r1 code hash, wallet id and data sequence. A getter response, expiry or missing
 proof cannot retire that envelope. Missing evidence leaves the original pending
-and permits only exact-byte rebroadcast. Control, checkpoint, deployment and
+and permits only exact-byte rebroadcast.
+
+A step whose original can no longer execute is closed as failed under one
+rule, so that `--retry` can replace it:
+
+- **Repeat-safe steps.** Every action except `Record` and `Burn` is refused or
+  ignored by the protocol when it repeats (a consumed nonce, an installed
+  checkpoint, an applied control, a proven message). Such a step closes when
+  its original has lapsed: for Taira, a certified cut later than the signed
+  expiry does not contain it; for EVM, the account's finalized nonce has passed
+  the original and no receipt exists; for TON, the finalized wallet state used
+  the original's sequence, is at least ten minutes later than its
+  `valid_until`, and the effect is absent. If the observation was wrong,
+  the replacement is only a refused repeat.
+- **Unused TON sequence.** The wallet refuses a message from the second of its
+  `valid_until` on. A finalized wallet state at or after that second that has
+  not used the original's sequence therefore proves that the original can never
+  execute, and closes every kind of step.
+- **`Record` and `Burn`.** A repeat would be a second transfer. A step that was
+  never dispatched closes on lapse like a repeat-safe one. A dispatched one
+  closes only on proof: an authenticated receipt that failed, or an unused TON
+  sequence. A dispatched transfer with neither stays unresolved, and the command says which evidence is
+  missing. A new `--flow-id` is a second transfer, never a recovery.
+- A Taira transaction whose signed lifetime has ended, or a TON external
+  message whose `valid_until` has passed, is not sent, and no dispatch marker is
+  written. A rerun closes the undispatched step.
+- A TON wallet message is not signed when it could only use up the sequence:
+  when the wallet's balance does not cover the attached values plus the fees of
+  importing and forwarding them, or when the newest block's time and the local
+  clock differ by a minute or more, half the lifetime of the message. A finalize
+  or void whose nonce is already consumed is refused before any checkpoint or
+  control is paid for. The refusal names the transaction that settled the nonce,
+  if a liteserver shows it within a minute, and for a void the
+  `refund` arguments that prove it.
+- A settlement on Taira that finds the message held or deferred is confirmed and
+  records why the message waits. It repeats with `--retry`.
+- An EVM transaction whose fee is too low can only be rebroadcast, or replaced
+  from the wallet itself. Its spent nonce then closes a repeat-safe step.
+- A process that stops between the outcome and the final observation of a step
+  completes that observation from the evidence already in the journal.
+
+Control, checkpoint, deployment and
 recovery progress require the same native account proof of the locked minter's
 storage; getters cannot complete a step. Recovery-row absence follows a complete
 bounded dictionary traversal and the monotonic operation-id frontier. A retry
@@ -5869,7 +6032,16 @@ also requires its exact authenticated World record, including the original route
 when deriving stranded state. A transaction beyond the selected cut remains
 pending; resume the same flow with a newer authenticated `--at-height` or
 `--world-snapshot`. `settle` therefore requires the original-authority arguments
-too. All network requests in each confirmation loop share one absolute deadline.
+too. `iroha sccp export-cut` saves such a cut. The World root of a network that has
+not adopted keyed State commits to every element at once, so no single record has
+a proof of its own. Torii serves the complete cut over HTTPS only to an account
+that holds `CanReadCertifiedOriginals` or `CanReadAllLedgerData`. The command takes the same signed genesis and schema
+anchor as the other commands, plus a height read from other validators. It
+refuses a cut below that height or more than 64 blocks above it, verifies every
+certificate from genesis to the cut, recomputes the World root, and only then
+writes a new owner-only file. The frame holds key and value hashes, no ledger
+values. An export grants no authority: each command verifies the saved cut again.
+All network requests in each confirmation loop share one absolute deadline.
 Deadlines anchored at certified Taira
 time can fire up to `2·max_clock_drift_ms` early relative to an individual
 clock (§4.3), so wallets submit at least that plus inclusion latency before a
@@ -6007,12 +6179,23 @@ the control step of step 5.
 2. **Burn.** EVM: read `transferNonces(sender)`, then call
    `transferToTaira(recipient, amount, expectedNonce)` with canonical ABI
    encoding, refused above the `[sccp.fee_caps]` caps (§7.1 step 7). TON:
-   jetton `burn` with `sccp_burn_to_taira`.
+   jetton `burn` with `sccp_burn_to_taira`, refused unless the jetton wallet's
+   state holds at least the amount and the paying wallet holds enough TON (§8).
+   A TON wallet sequence is consumed even when the wallet cannot pay for the
+   burn or the jetton wallet bounces it, which would leave a dispatched step
+   with no effect to observe.
 3. **Collect and journal evidence** from public RPC as soon as the source block
-   is final:
-   - **ETH:** `eth_getTransactionReceipt`, `eth_getBlockReceipts(B)` (rebuild
-     the receipt trie), `eth_getBlockByNumber(B)` (re-encode the header and
-     check the hash), beacon `/eth/v1/beacon/light_client/finality_update`. For
+   is final. A transaction can burn more than once. `iroha sccp claim` takes the
+   only burn, and lists all of them when there are several; `--log-index` (the
+   position within the receipt) names the one to claim. On TON the claim looks
+   for the burn at the minter of every revision that still settles (not `Staged`
+   or `Retired`), newest first, because a burn on an `InboundOnly` revision
+   stays claimable after a switch. A burn that is not final
+   yet is refused before its proof is built:
+   - **ETH:** `eth_getTransactionReceipt`, `eth_getBlockReceipts(B)` or every
+     receipt of `B` one by one (rebuild the receipt trie),
+     `eth_getBlockByNumber(B)` (re-encode the header and check the hash), beacon
+     `/eth/v1/beacon/light_client/finality_update`. For
      ancestry, either `eth_getBlockByNumber(B+1..E)` for `HeaderChain`, or
      `eth_getProof(0x0000F90827F1C53a10cb7A02335B175320002935, [B mod 8191],
      E)` for `HistoryContract` (state at `E` must still be available).
@@ -6047,7 +6230,9 @@ the control step of step 5.
      recipient key (§4.12.4). Admission verifies the ordered bundled advances
      and proof under the original allocation and work budgets; a qualifying
      bundle is fee-exempt on success. Separate keeper advances remain useful
-     when catch-up exceeds one transaction's limits.
+     when catch-up exceeds one transaction's limits. The bundle carries a
+     limited number of advances, so every source selection is asked for a whole
+     one before a shorter one that a failing source cut off is accepted.
    - Otherwise the user submits the same instructions from any funded account.
 6. If the record is `Pending` (revision paused or held, SCCP disabled), retry
    later with `SettleSccpV1::Inbound(message_id)`.
@@ -6065,8 +6250,12 @@ the control step of step 5.
    or the TON `sccp_voided` external-out), and submit
    `SubmitSccpOutboundVoidV1`. The same builders and anchors apply, so void
    evidence ages like a burn: the §4.13.5 windows hold, and an older void is
-   proven from a checkpoint with backfills. A `Voided` record carries the
-   reason its refund is waiting. Retry with `SettleSccpV1::Refund`.
+   proven from a checkpoint with backfills. Anyone's void of the nonce serves,
+   including a frozen TON range that covers it: Taira then voids every
+   `Recorded` nonce of the range. The proof refunds the first eight at once.
+   `iroha sccp refund` settles a later one, or any record that is `Voided`
+   already, with `SettleSccpV1::Refund`, also when a transaction hash is given.
+   A `Voided` record carries the reason its refund is waiting.
 
 ### 7.4 Destination upkeep, deployment and registration
 
@@ -6118,10 +6307,13 @@ the control step of step 5.
     transaction hashes and streams up to eight receipts per page. The CLI
     keeps up to 16 matching events plus an adjacent rotation so that a
     checkpoint and its rotation stay together. It checks every log's
-    position, including unrelated events, the receipt status and gas
-    progression, and the final gas total. The reader processes the entire
-    receipt even when it exceeds 64 MiB. It retains up to 4,096 data
-    bytes per selected event. A larger matching event fails inspection.
+    position, including unrelated events, and that each receipt's gas adds
+    up with the one before it. The block's `gasUsed` is no check for the
+    last receipt, because EIP-7778 and EIP-8037 let a block count gas that
+    no receipt reports. The reader processes the entire receipt whatever
+    its size. It retains up to 4,096 data bytes per selected event, which
+    exceeds the fixed length of every SCCP event. A larger matching event
+    fails inspection.
     For a larger unrelated event, the reader checks its encoding and
     binds its length and digest to the continuation, even if the emitter
     and topics follow the data. Missing or inconsistent receipts,
@@ -6275,20 +6467,39 @@ the control step of step 5.
   - RPC hygiene, because every endpoint is untrusted and validators share the
     compiled lists:
     - one wall-clock deadline per attempt for connecting, sending and reading
-      the whole answer (a body that trickles in is cut off at the deadline, not
-      merely between reads), and an optional per-poll budget (`PollBudget`)
-      past which no attempt starts and no backoff sleeps;
+      a whole buffered answer (a body that trickles in is cut off at the
+      deadline, not merely between reads), and an optional per-poll budget
+      (`PollBudget`) past which no attempt starts and no backoff sleeps;
     - a byte cap per buffered route sized to its real answers (beacon light-client
-      updates scale with the requested count; `eth_getBlockReceipts` uses the
-      64 MiB transport ceiling), and per TON query kind, checked against the
-      announced size before reading;
-    - individual EVM receipt reads stream under the same deadlines. By
-      default their wire length is independent of the 64 MiB buffer budget.
-      An explicit `HttpConfig::max_response_bytes` also bounds the stream,
-      with or without `Content-Length`. Typed reads charge retained log
-      storage. Receipt proofs charge one canonical RLP spool at a time and
-      release unrelated receipts after hashing. The selected receipt and
-      proof path remain subject to their original proof limits;
+      updates scale with the requested count), and per TON query kind, checked
+      against the announced size before reading;
+    - EVM receipts and signed transactions are streamed, one by one or as a
+      whole block. Their wire length has no default limit. A streamed attempt
+      outlives the request timeout only while its body averages 128 KiB/s, for
+      at most 30 timeouts. A silence of one timeout ends it. These limits and
+      the poll budget are checked as data arrives, so a stream can outlast the
+      budget by one silence. The body of an error answer earns no time. An
+      explicit `HttpConfig::max_response_bytes` also bounds the stream, with or
+      without `Content-Length`;
+    - a receipt or transaction proof rebuilds the block's trie and must end at
+      the root in its header. It keeps a 32-byte reference per unrelated value
+      and holds one value at a time: at most 4 MiB of a receipt's encoded logs,
+      which any transaction under the EIP-7825 gas cap fits, and at most 10 MiB
+      of a transaction, the EIP-7934 size of a whole block. The hash of a
+      larger, older receipt is computed in a second read whose lengths and
+      digest must repeat the first. The selected value and its path remain
+      subject to the native proof limits (§4.13.5), and the selected value is
+      read first, so one that cannot be proven costs one read;
+    - a proof build asks for all receipts of the block once per endpoint and
+      reads what is missing one by one. A value that an endpoint lacks or
+      serves malformed is asked of the next, and finished leaves are kept.
+      Values that do not rebuild the root cannot be attributed to one receipt,
+      so the build starts over at the next selection, at most once for each
+      (for Ethereum every pair of an execution and a beacon endpoint);
+    - header ranges and signed transactions are read in JSON-RPC batches of up
+      to 100. Providers cap batches by calls, size or cost and report it in
+      many ways, so a failed batch is halved, down to single calls. Later
+      batches keep the size that was served and double it after 16 answers;
     - buffered JSON admitted by an allocation-free lexical preflight (at most one value
       per 8 bytes of the cap, nesting depth 32) and then built under a Norito
       decode budget of 6 × the cap. All limits derive from the cap alone, so
@@ -6297,10 +6508,10 @@ the control step of step 5.
     - typed decoding inside the attempt. A non-failover answer about the
       request (HTTP 404 or another client status, a JSON-RPC or API error,
       malformed data, a non-failover `liteServer.error`) is returned, and the
-      next request starts at the next endpoint. Callers whose build fails on
-      served data, or whose verification rejects it, rotate explicitly
-      (`rotate_preferred`, or a builder's `rotate_endpoints`, which the keeper
-      calls after such a failed build);
+      next request starts at the next endpoint. A caller whose build fails, or
+      whose verification rejects it, chooses the next start itself
+      (`SourceSelection`, §4.13.4). `build_verified` tries every selection
+      once, unless the failure cannot depend on the endpoint;
     - start indices seeded per caller (`endpoint_seed` derives a seed from
       bytes such as the peer id), so the keepers of different validators start
       at different endpoints. Explicit CLI and wallet lists keep their order;
@@ -7447,7 +7658,8 @@ after the caller recomputes its matching StateInit address. HC495 makes the
 §4.15 balanced-entry guard accept a transition whose escrow balance and
 recorded backing changed differently. HC496 makes §4.9 step 7 call evidence
 with no new slashable signer a duplicate before any record names its
-generation. These are
+generation. HC1060 keeps a source cut that a governed replacement client
+contradicts (§4.10 R2). These are
 source-owned hooks, not aliases for every open SC row.
 
 Format pins owned by `iroha_data_model` and `iroha_crypto` are enforced by the

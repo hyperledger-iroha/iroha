@@ -17,7 +17,7 @@ import org.hyperledger.iroha.android.numeric.NumericV1;
 /** Minimal JSON parser for Sora VPN Torii responses. */
 public final class VpnJsonParser {
 
-  private static final int VPN_HELPER_TICKET_HEX_LENGTH = 1576;
+  private static final int VPN_HELPER_TICKET_HEX_LENGTH = 1578;
   private static final int RELAY_MLDSA65_PUBLIC_KEY_HEX_LENGTH = 3904;
   private static final long U32_MAX = 4_294_967_295L;
   private static final Set<String> EXIT_CLASSES =

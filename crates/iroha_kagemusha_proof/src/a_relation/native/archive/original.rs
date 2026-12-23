@@ -1,15 +1,8 @@
 //! Strict one-at-a-time original Archive PK intake against every compiled owner.
 
 use super::*;
-use ff::Field;
-use iroha_plonk::{Protocol, frontend::Circuit, keys::pk::artifact::ReadConfig};
-
-fn original_bounds(original: &[u8], rows: usize, config: ReadConfig) -> Result<(), Error> {
-    if original.is_empty() || original.len() > config.maximum_bytes || rows > config.maximum_rows {
-        return Err(Error::Artifact);
-    }
-    Ok(())
-}
+use crate::a_relation::native::support::{original_bounds, wrapper_source};
+use iroha_plonk::keys::pk::artifact::ReadConfig;
 
 impl Prover {
     /// Import one original A PK using this fixed owner's unknown source.
@@ -78,7 +71,7 @@ impl Prover {
         admission: crate::original_admission::OriginalAdmission,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceAdmissionSealV2<Eq>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let artifact = self.a.get(stage).ok_or(Error::Artifact)?;
         original_bounds(original, artifact.binding().n(), config)?;
         let source = self.plan.source_circuit(
@@ -87,23 +80,15 @@ impl Prover {
                 .checked_sub(1)
                 .map(|previous| self.wrappers[previous].clone()),
         )?;
-        let key = admission
-            .admit(
-                original,
-                artifact.binding(),
-                artifact.key(),
-                &self.plan.vesta,
-                &source,
-                config,
-                cancellation,
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Artifact
-                }
-            })?;
+        let key = admission.admit(
+            original,
+            artifact.binding(),
+            artifact.key(),
+            &self.plan.vesta,
+            &source,
+            config,
+            cancellation,
+        )?;
         artifact
             .require_source_bound(&key.view())
             .map_err(|_| Error::Artifact)?;
@@ -177,28 +162,20 @@ impl Prover {
         admission: crate::original_admission::OriginalAdmission,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceAdmissionSealV2<Ep>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let artifact = self.w.get(stage).ok_or(Error::Artifact)?;
         original_bounds(original, artifact.binding().n(), config)?;
         let a = &self.a[stage];
         let circuit = self.plan.wrapper_source(stage, a.binding(), a.key())?;
-        let key = admission
-            .admit(
-                original,
-                artifact.binding(),
-                artifact.key(),
-                &self.plan.pallas,
-                &circuit,
-                config,
-                cancellation,
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Artifact
-                }
-            })?;
+        let key = admission.admit(
+            original,
+            artifact.binding(),
+            artifact.key(),
+            &self.plan.pallas,
+            &circuit,
+            config,
+            cancellation,
+        )?;
         artifact
             .require_source_bound(&key.view())
             .map_err(|_| Error::Artifact)?;
@@ -218,36 +195,14 @@ impl Plan {
         binding: &DescriptorBinding,
         key: &VerifyingKey<Eq>,
     ) -> Result<WCircuit, Error> {
-        if stage >= self.context().stage_count().saturating_sub(1)
-            || binding
-                != &crate::a_relation::native::artifact::source_descriptor::<StageCircuit>(
-                    INTERNAL_RANGE_BUSES,
-                )
-                .ok_or(Error::Artifact)?
-        {
-            return Err(Error::Artifact);
-        }
-        let allowed = key.kagemusha_digest(binding).map_err(|_| Error::Artifact)?;
-        let length = Protocol::new(binding.descriptor())
-            .map_err(|_| Error::Artifact)?
-            .proof_length();
-        let circuit = WCircuit::new(
+        wrapper_source::<StageCircuit>(
             self.context(),
+            &self.vesta,
+            INTERNAL_RANGE_BUSES,
             stage,
-            binding.clone(),
-            self.vesta.clone(),
-            vec![allowed],
-            OmegaWitness {
-                key: key.clone(),
-                instances: vec![Fp::ZERO; 69],
-                proof: vec![0; length],
-                length: u32::try_from(length).map_err(|_| Error::Artifact)?,
-                fold: crate::private_fold::PrivateFoldBytes::unknown(),
-            },
+            binding,
+            key,
         )
-        .map_err(|_| Error::Artifact)?
-        .without_witnesses();
-        Ok(circuit)
     }
 
     /// Reconstruct one exact unknown owner source for sequential artifact tooling.
@@ -291,31 +246,5 @@ impl Plan {
                 known: false,
             },
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn original_bounds_reject_empty_oversized_and_over_domain_inputs() {
-        let config = ReadConfig {
-            maximum_bytes: 16,
-            maximum_rows: 1 << 16,
-            coset_cache: iroha_plonk::keys::CosetCachePolicy::OnDemand,
-            msm_budget: MemoryBudget::DEFAULT,
-        };
-        assert_eq!(original_bounds(&[], 1 << 16, config), Err(Error::Artifact));
-        assert_eq!(
-            original_bounds(&[0; 17], 1 << 16, config),
-            Err(Error::Artifact)
-        );
-        assert_eq!(
-            original_bounds(&[0; 16], (1 << 16) + 1, config),
-            Err(Error::Artifact)
-        );
-        assert_eq!(original_bounds(&[0; 16], 1 << 16, config), Ok(()));
-        // Passing an envelope check does not parse or authenticate these dummy bytes.
     }
 }

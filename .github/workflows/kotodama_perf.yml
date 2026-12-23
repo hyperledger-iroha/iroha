@@ -15,6 +15,7 @@ on:
       - "crates/iroha_data_model_derive/**"
       - "crates/norito/**"
       - "crates/norito_derive/**"
+      - "crates/norito_derive_syntax/**"
       - "crates/kotodama_lang/Cargo.toml"
       - "crates/kotodama_lang/src/**"
       - "crates/kotodama_surface/Cargo.toml"

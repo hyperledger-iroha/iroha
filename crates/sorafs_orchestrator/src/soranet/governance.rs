@@ -1,13 +1,20 @@
 //! Bind a snapshot and topology to a parameter from independently verified State.
 use super::*;
+mod evidence;
 mod store;
-use iroha_crypto::soranet::directory::GUARD_DIRECTORY_MAX_RELAYS_V1;
+pub use evidence::{
+    ArchiveVersion, DirectoryArchive, DirectoryEvidence, MAX_DIRECTORY_EVIDENCE_BYTES,
+};
+use iroha_crypto::soranet::{
+    certificate::RelayCertificateV2, directory::GUARD_DIRECTORY_MAX_RELAYS_V1,
+};
 use iroha_data_model::{
     NetworkId,
     parameter::{CustomParameter, CustomParameterId, Parameters},
     sumeragi_finality::{VerifiedSumeragiBlock, VerifiedWorldStateSnapshotV1},
 };
 use iroha_primitives::json::Json;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub use store::DirectoryStore;
 
 /// Independently reviewed control and hosting evidence.
@@ -61,6 +68,14 @@ pub enum DirectoryError {
     /// Skipped or repeated publication.
     #[error("SoraNet directory continuity check failed")]
     Continuity,
+    /// The approved relays cannot form one independent three-hop path.
+    #[error("SoraNet directory leaves no usable three-hop path")]
+    NoPath,
+    /// The profile exists without a checkpoint. Enrollment was interrupted or the file is lost.
+    #[error(
+        "SoraNet directory profile has no checkpoint: remove the profile directory to enroll again"
+    )]
+    NotEnrolled,
     /// Refused local checkpoint custody or encoding.
     #[error("SoraNet directory checkpoint unavailable: {0}")]
     Checkpoint(#[from] std::io::Error),
@@ -126,84 +141,169 @@ pub(super) struct Publication {
     policy: DirectoryPolicy,
     shared: HashSet<(RelayId, RelayId)>,
 }
-// SRCv2 validates canonical hosts, ports and transports. Rust formats IPv4-mapped
-// IPv6 addresses as ::ffff:a.b.c.d, so comparing the suffix keeps the signed
-// port in the comparison and needs no address parsing in the pairwise loop.
-fn endpoints_overlap(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    fn ipv4(address: &str) -> Option<&str> {
-        address
-            .strip_prefix("/ip4/")
-            .or_else(|| address.strip_prefix("/ip6/::ffff:"))
-    }
-    if let Some(socket) = ipv4(a) {
-        return ipv4(b) == Some(socket);
-    }
-    // A generic DNS name can select either address family.
-    match (a.strip_prefix("/dns/"), b.strip_prefix("/dns/")) {
-        (Some(address), _) => {
-            b.strip_prefix("/dns4/")
-                .or_else(|| b.strip_prefix("/dns6/"))
-                == Some(address)
-        }
-        (_, Some(address)) => {
-            a.strip_prefix("/dns4/")
-                .or_else(|| a.strip_prefix("/dns6/"))
-                == Some(address)
-        }
-        _ => false,
+/// Signed evidence that one party can observe or act for a relay.
+#[derive(PartialEq, Eq, Hash)]
+enum Authority<'a> {
+    Network(IpAddr),
+    Name(&'a str),
+    TlsKey(&'a [u8; 32]),
+    Identity(&'a [u8]),
+}
+// Networks smaller than an IPv4 /24 or IPv6 /48 are not routed between autonomous
+// systems. Two relays in one of them that name different ones contradict themselves.
+fn network(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V4(address) => Ipv4Addr::from_bits(address.to_bits() & (u32::MAX << 8)).into(),
+        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() & (u128::MAX << 80)).into(),
     }
 }
-#[test]
-fn signed_socket_overlap_respects_the_transport_port_and_dns_family() {
-    let v4 = "/ip4/8.8.8.8/udp/443/quic";
-    let mapped = "/ip6/::ffff:8.8.8.8/udp/443/quic";
-    assert!(endpoints_overlap(v4, mapped));
-    assert!(endpoints_overlap(mapped, v4));
-    assert!(!endpoints_overlap(v4, "/ip6/::ffff:8.8.8.8/udp/444/quic"));
-    assert!(!endpoints_overlap(v4, "/ip6/::ffff:8.8.4.4/udp/443/quic"));
-    let dns4 = "/dns4/relay.example/udp/443/quic";
-    let dns6 = "/dns6/relay.example/udp/443/quic";
-    assert!(!endpoints_overlap(dns4, dns6));
-    assert!(endpoints_overlap(dns6, "/dns/relay.example/udp/443/quic"));
+// SRCv2 has validated every multiaddr. A port or address family does not
+// separate two services on one host, and a TLS name identifies its holder. Names
+// are not resolved, so only literal addresses reveal a common network.
+fn authorities(certificate: &RelayCertificateV2) -> impl Iterator<Item = Authority<'_>> {
+    let identities = [
+        &certificate.identity_ed25519[..],
+        &certificate.identity_mldsa65[..],
+    ];
+    let endpoints = certificate.endpoints.iter().flat_map(|endpoint| {
+        let host = endpoint.quic_multiaddr.split('/').nth(2).unwrap_or("");
+        [
+            host.parse()
+                .map_or(Authority::Name(host), |ip| Authority::Network(network(ip))),
+            Authority::Name(&endpoint.tls_server_name),
+            Authority::TlsKey(&endpoint.tls_spki_sha256),
+        ]
+    });
+    identities
+        .into_iter()
+        .map(Authority::Identity)
+        .chain(endpoints)
 }
 /// Compare signed material once at admission. Governance labels cannot override
-/// direct evidence that two hops share an identity key or transport endpoint.
+/// direct evidence that two relays share a key, network, host or TLS name.
 fn shared_authorities(
     entries: &[RelayDescriptor],
 ) -> Result<HashSet<(RelayId, RelayId)>, DirectoryError> {
+    let mut holders = HashMap::<Authority<'_>, Vec<RelayId>>::new();
     let mut shared = HashSet::new();
-    for (index, left) in entries.iter().enumerate() {
-        let a = &left
-            .certificate()
-            .ok_or(DirectoryError::Policy)?
-            .certificate;
-        for right in &entries[..index] {
-            let b = &right
-                .certificate()
-                .ok_or(DirectoryError::Policy)?
-                .certificate;
-            if a.identity_mldsa65 == b.identity_mldsa65
-                || a.endpoints.iter().any(|x| {
-                    b.endpoints.iter().any(|y| {
-                        x.tls_spki_sha256 == y.tls_spki_sha256
-                            || endpoints_overlap(&x.quic_multiaddr, &y.quic_multiaddr)
-                    })
-                })
-            {
-                shared.insert((left.relay_id, right.relay_id));
-                shared.insert((right.relay_id, left.relay_id));
+    for relay in entries {
+        let bundle = relay.certificate().ok_or(DirectoryError::Policy)?;
+        for authority in authorities(&bundle.certificate) {
+            let others = holders.entry(authority).or_default();
+            for other in others.iter().filter(|other| **other != relay.relay_id) {
+                shared.insert((relay.relay_id, *other));
+                shared.insert((*other, relay.relay_id));
             }
+            others.push(relay.relay_id);
         }
     }
     Ok(shared)
+}
+#[test]
+fn a_shared_network_host_key_or_tls_name_links_two_relays() {
+    use iroha_crypto::soranet::certificate::{RelayEndpointV2, RelayRolesV2};
+    let certificate = |id: u8, address: &str, name: &str, spki: u8| RelayCertificateV2 {
+        relay_id: [id; 32],
+        identity_ed25519: [id; 32],
+        identity_mldsa65: vec![id; 1952],
+        descriptor_commit: [1; 32],
+        roles: RelayRolesV2 {
+            entry: true,
+            middle: true,
+            exit: true,
+        },
+        guard_weight: 1,
+        bandwidth_bytes_per_sec: 1,
+        reputation_weight: 1,
+        endpoints: vec![RelayEndpointV2 {
+            quic_multiaddr: address.into(),
+            tls_server_name: name.into(),
+            tls_spki_sha256: [spki; 32],
+            priority: 0,
+            tags: Vec::new(),
+        }],
+        capability_flags: Default::default(),
+        handshake_suites: Vec::new(),
+        published_at: 0,
+        valid_after: 0,
+        valid_until: 1,
+        directory_hash: [1; 32],
+        issuer_fingerprint: [1; 32],
+    };
+    let linked = |a: &RelayCertificateV2, b: &RelayCertificateV2| {
+        let left = authorities(a).collect::<HashSet<_>>();
+        authorities(b).any(|authority| left.contains(&authority))
+    };
+    let base = certificate(1, "/ip4/8.8.8.8/udp/443/quic", "a.example", 1);
+    let named = certificate(1, "/dns4/a.example/udp/443/quic", "a.example", 1);
+    for (relay, address, name, spki) in [
+        (&base, "/ip4/8.8.8.8/udp/444/quic", "b.example", 2),
+        (&base, "/ip6/::ffff:8.8.8.8/udp/444/quic", "b.example", 2),
+        (&base, "/ip4/8.8.4.4/udp/443/quic", "a.example", 2),
+        (&base, "/dns/a.example/udp/443/quic", "b.example", 2),
+        (&base, "/ip4/8.8.4.4/udp/443/quic", "b.example", 1),
+        (&named, "/dns6/a.example/udp/8443/quic", "b.example", 2),
+    ] {
+        let other = certificate(2, address, name, spki);
+        assert!(linked(relay, &other) && linked(&other, relay), "{address}");
+    }
+    // Both sides of each prefix boundary, and one network in both address forms.
+    for (left, right, expected) in [
+        ("/ip4/8.8.8.0", "/ip4/8.8.8.255", true),
+        ("/ip4/8.8.8.255", "/ip4/8.8.9.0", false),
+        ("/ip4/8.8.8.0", "/ip4/8.8.7.255", false),
+        ("/ip4/8.8.8.1", "/ip6/::ffff:8.8.8.254", true),
+        ("/ip6/::ffff:8.8.8.1", "/ip6/::ffff:8.8.9.1", false),
+        (
+            "/ip6/2a00:1:2::",
+            "/ip6/2a00:1:2:ffff:ffff:ffff:ffff:ffff",
+            true,
+        ),
+        (
+            "/ip6/2a00:1:2:ffff:ffff:ffff:ffff:ffff",
+            "/ip6/2a00:1:3::",
+            false,
+        ),
+        (
+            "/ip6/2a00:1:2::",
+            "/ip6/2a00:1:1:ffff:ffff:ffff:ffff:ffff",
+            false,
+        ),
+    ] {
+        let relay = |id, host| {
+            certificate(
+                id,
+                &format!("{host}/udp/443/quic"),
+                &format!("relay{id}.example"),
+                id,
+            )
+        };
+        assert_eq!(
+            linked(&relay(1, left), &relay(2, right)),
+            expected,
+            "{left} {right}"
+        );
+    }
+    let other = certificate(2, "/ip4/8.8.4.4/udp/443/quic", "b.example", 2);
+    assert!(!linked(&base, &other));
+    for same in [
+        RelayCertificateV2 {
+            identity_mldsa65: base.identity_mldsa65.clone(),
+            ..other.clone()
+        },
+        RelayCertificateV2 {
+            identity_ed25519: base.identity_ed25519,
+            ..other
+        },
+    ] {
+        assert!(linked(&base, &same));
+    }
 }
 /// Current chain-specific publication.
 #[derive(Debug)]
 pub struct DirectoryChain {
     checkpoint: Checkpoint,
+    previous: [u8; 32],
     directory: RelayDirectory,
 }
 
@@ -212,7 +312,6 @@ pub struct DirectoryChain {
 struct Checkpoint {
     network: [u8; 32],
     chain: [u8; 32],
-    schema: [u8; 32],
     height: u64,
     context: [u8; 32],
     epoch: u64,
@@ -220,6 +319,8 @@ struct Checkpoint {
     published: i64,
 }
 impl Checkpoint {
+    // The World schema is absent on purpose: a governed catalog change gives the next
+    // World another reviewed schema, and each proof authenticates its own.
     fn verify_next(
         &self,
         next: &Self,
@@ -235,11 +336,7 @@ impl Checkpoint {
             && previous == self.digest
             && next.height > self.height
             && next.published > self.published;
-        if self.network != next.network
-            || self.chain != next.chain
-            || self.schema != next.schema
-            || !(same || successor)
-        {
+        if self.network != next.network || self.chain != next.chain || !(same || successor) {
             return Err(DirectoryError::Continuity);
         }
         Ok(())
@@ -278,7 +375,6 @@ impl DirectoryHead {
             || relays.len() > GUARD_DIRECTORY_MAX_RELAYS_V1
             || self.policy.bonds.minimum_exit_bond.is_zero()
             || self.policy.bonds.uptime_floor_is_strict()
-            || self.policy.bonds.slash_penalty_basis_points > 10_000
             || relays.windows(2).any(|pair| pair[0].relay >= pair[1].relay)
             || relays.iter().any(|r| {
                 r.relay == [0; 32]
@@ -295,6 +391,78 @@ impl DirectoryHead {
         h.update(b"iroha.soranet.directory.head.v1");
         h.update(&bytes);
         Ok(*h.finalize().as_bytes())
+    }
+
+    /// Check a proposal and its exact snapshot by the rules every client applies
+    /// after certification. This does not confer finality.
+    ///
+    /// # Errors
+    /// Rejects malformed evidence and heads that leave no usable three-hop path.
+    pub fn check(&self, bytes: &[u8], now: i64) -> Result<RelayDirectory, DirectoryError> {
+        let at = u64::try_from(now).map_err(|_| DirectoryError::Policy)?;
+        let (directory, _) = self.clone().admit(self.commitment()?, bytes, at, now)?;
+        if !directory.entries.iter().any(|entry| {
+            entry.roles.entry
+                && entry.is_pq_capable_at(at)
+                && !entry.endpoints.is_empty()
+                && directory.has_path_for(&entry.relay_id, at)
+        }) {
+            return Err(DirectoryError::NoPath);
+        }
+        Ok(directory)
+    }
+
+    // `digest` is this head's commitment, already approved or merely proposed.
+    fn admit(
+        self,
+        digest: [u8; 32],
+        bytes: &[u8],
+        certified_at: u64,
+        now: i64,
+    ) -> Result<(RelayDirectory, i64), DirectoryError> {
+        let mut directory =
+            RelayDirectory::from_guard_directory_bytes_at(bytes, self.snapshot, now)?;
+        let now = u64::try_from(now).map_err(|_| DirectoryError::Policy)?;
+        directory
+            .active_valid_until_at(certified_at)
+            .map_err(|_| DirectoryError::Policy)?;
+        let published = directory.published_at().ok_or(DirectoryError::Policy)?;
+        let bond_cut = u64::try_from(published).map_err(|_| DirectoryError::Policy)?;
+        let relays = &self.policy.relays;
+        if bond_cut > certified_at.min(now) || directory.entries.len() != relays.len() {
+            return Err(DirectoryError::Policy);
+        }
+        let mut members = HashSet::new();
+        for relay in &mut directory.entries {
+            let index = relays
+                .binary_search_by_key(&relay.relay_id, |r| r.relay)
+                .map_err(|_| DirectoryError::Policy)?;
+            if !members.insert(relay.relay_id) {
+                return Err(DirectoryError::Policy);
+            }
+            // A relay that was not usable at certification waits for a later
+            // certified tip. It does not withhold the other relays.
+            if !relay.is_pq_capable_at(certified_at) {
+                relay.roles = RelayRoles::new(false, false, false);
+            }
+            relay.path_metadata.asn = Some(relays[index].asn);
+        }
+        // A same-head refresh can never age a bond into eligibility.
+        directory.enforce_exit_bond_policy(
+            &self.policy.bonds,
+            relays.iter().filter_map(|r| {
+                r.bond
+                    .as_ref()
+                    .filter(|b| b.bonded_since_unix <= bond_cut)
+                    .map(|b| (&r.relay, b))
+            }),
+        );
+        directory.governed = Some(Publication {
+            shared: shared_authorities(&directory.entries)?,
+            digest,
+            policy: self.policy,
+        });
+        Ok((directory, published))
     }
 
     /// Prepare a governed publication proposal. This does not confer finality.
@@ -336,59 +504,22 @@ impl DirectoryChain {
     ) -> Result<Self, DirectoryError> {
         proof.verify(&head)?;
         let digest = head.commitment()?;
-        let mut directory =
-            RelayDirectory::from_guard_directory_bytes_at(bytes, head.snapshot, now)?;
-        let now = u64::try_from(now).map_err(|_| DirectoryError::Policy)?;
+        let previous = head.previous;
+        let (network, epoch) = (head.network, head.epoch);
         let certified_at = proof.world.block_time_ms() / 1000;
-        directory
-            .active_valid_until_at(certified_at)
-            .map_err(|_| DirectoryError::Policy)?;
-        let published = directory.published_at().ok_or(DirectoryError::Policy)?;
-        let bond_cut = u64::try_from(published).map_err(|_| DirectoryError::Policy)?;
-        let relays = &head.policy.relays;
-        if bond_cut > certified_at.min(now) || directory.entries.len() != relays.len() {
-            return Err(DirectoryError::Policy);
-        }
-        let mut members = HashSet::new();
-        for relay in &mut directory.entries {
-            let index = relays
-                .binary_search_by_key(&relay.relay_id, |r| r.relay)
-                .map_err(|_| DirectoryError::Policy)?;
-            if !members.insert(relay.relay_id)
-                || !relay.is_pq_capable_at(now)
-                || !relay.is_pq_capable_at(certified_at)
-            {
-                return Err(DirectoryError::Policy);
-            }
-            relay.path_metadata.asn = Some(relays[index].asn);
-        }
-        // A same-head refresh can never age a bond into eligibility.
-        directory.enforce_exit_bond_policy(
-            &head.policy.bonds,
-            relays.iter().filter_map(|r| {
-                r.bond
-                    .as_ref()
-                    .filter(|b| b.bonded_since_unix <= bond_cut)
-                    .map(|b| (&r.relay, b))
-            }),
-        );
-        directory.governed = Some(Publication {
-            shared: shared_authorities(&directory.entries)?,
-            digest,
-            policy: head.policy,
-        });
+        let (directory, published) = head.admit(digest, bytes, certified_at, now)?;
         let checkpoint = Checkpoint {
-            network: head.network,
+            network,
             height: proof.tip.height(),
             context: *proof.tip.context_id().as_ref(),
-            schema: *proof.schema.as_ref(),
             chain: *blake3::hash(proof.chain.as_bytes()).as_bytes(),
-            epoch: head.epoch,
+            epoch,
             digest,
             published,
         };
         Ok(Self {
             checkpoint,
+            previous,
             directory,
         })
     }
@@ -417,6 +548,17 @@ impl DirectoryChain {
     /// Current commitment.
     pub fn commitment(&self) -> [u8; 32] {
         self.checkpoint.digest
+    }
+    /// Current publication number.
+    pub fn epoch(&self) -> u64 {
+        self.checkpoint.epoch
+    }
+    /// Whether this publication directly follows `other` on the same chain.
+    pub fn succeeds(&self, other: &Self) -> bool {
+        other
+            .checkpoint
+            .verify_next(&self.checkpoint, self.previous, false)
+            .is_ok()
     }
     /// Authenticated directory for path selection.
     pub fn directory(&self) -> &RelayDirectory {

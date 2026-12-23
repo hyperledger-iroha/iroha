@@ -561,6 +561,8 @@ mod physical_catalog_addition_tests {
 
 const LIVE_SHARED_DATASPACE_STAKING_OWNER_CHANGE_REASON: &str =
     "it contains live shared-dataspace staking state across a canonical owner reset or change";
+const ENACTED_REWARD_LANE_STAKING_OWNER_REASON: &str =
+    "an enacted fee conversion policy requires this lane's staking owner";
 const LIVE_LANE_STAKING_CUSTODY_REASON: &str =
     "it retains active validator state or bonded or pending-unbond stake custody";
 
@@ -649,6 +651,19 @@ fn ensure_live_shared_dataspace_staking_owner_is_not_reset(
             lane,
             reason: "automatic staking reward obligations remain unsettled",
         });
+    }
+    // Custody fixes this lane in every later conversion policy, and each block records its
+    // validator service before any transaction. No following block could start without an owner.
+    if let Some(binding) = crate::validation_fee::retained_payout_custody_binding(world)? {
+        let owner = |nexus: &iroha_config::parameters::actual::Nexus| {
+            nexus_staking_authority_lane_at_height(binding.validator_lane_id, nexus, block_height)
+        };
+        if owner(nexus).is_some() && owner(prospective_nexus).is_none() {
+            return Err(LaneLifecycleError::UnsafeRetirement {
+                lane: binding.validator_lane_id,
+                reason: ENACTED_REWARD_LANE_STAKING_OWNER_REASON,
+            });
+        }
     }
 
     let dataspaces = nexus
@@ -752,4 +767,50 @@ fn ensure_pending_autoscale_lifecycle_staking_is_safe(
         &pending.catalog_update.lanes_to_reset,
         block_height,
     )
+}
+
+#[cfg(test)]
+mod enacted_reward_lane_tests {
+    use super::*;
+    use iroha_config::parameters::actual::LaneValidatorMode;
+
+    /// The lane owes no reward yet, so only its enacted policy protects the staking owner.
+    #[test]
+    fn enacted_conversion_policy_keeps_its_lane_staking_owner() {
+        let (chain, binding) =
+            crate::validation_fee::tests::signed_payout_lifecycle_registry_fixture();
+        chain.setup_world_at(2_678_400_000, |stx| {
+            let nexus = stx.nexus.clone();
+            let mut ownerless = nexus.clone();
+            ownerless.staking.public_validator_mode = LaneValidatorMode::AdminManaged;
+            let height = stx.block_height();
+            let owner = |nexus| {
+                nexus_staking_authority_lane_at_height(binding.validator_lane_id, nexus, height)
+            };
+            assert!(owner(&nexus).is_some() && owner(&ownerless).is_none());
+            let check = |world: &WorldTransaction<'_, '_>, next| {
+                ensure_live_shared_dataspace_staking_owner_is_not_reset(
+                    world,
+                    &nexus,
+                    next,
+                    &BTreeSet::new(),
+                    height,
+                )
+            };
+            let enacted_policy_refused = |result: Result<(), LaneLifecycleError>| {
+                matches!(
+                    result,
+                    Err(LaneLifecycleError::UnsafeRetirement { lane, reason })
+                        if lane == binding.validator_lane_id
+                            && reason == ENACTED_REWARD_LANE_STAKING_OWNER_REASON
+                )
+            };
+            assert!(!enacted_policy_refused(check(&stx.world, &ownerless)));
+            let registry =
+                crate::validation_fee::tests::policy_registry(&[], std::slice::from_ref(&binding));
+            crate::validation_fee::tests::install_policy_registry_fixture(&registry, stx);
+            assert!(enacted_policy_refused(check(&stx.world, &ownerless)));
+            check(&stx.world, &nexus).expect("an unchanged catalog keeps the owner");
+        });
+    }
 }

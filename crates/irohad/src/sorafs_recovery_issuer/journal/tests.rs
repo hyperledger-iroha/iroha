@@ -318,3 +318,58 @@ fn corrupted_or_out_of_order_evidence_never_enables_dispatch() {
         assert!(Slot::open(root.path(), &scope).is_err(), "{name}");
     }
 }
+
+#[test]
+fn a_successor_is_bound_to_the_exact_attempt_it_replaces() {
+    let (_temp, root, scope, attempt) = fixture();
+    let mut attempts = Attempts::open(&root, &scope).unwrap();
+    assert!(attempts.succeed(&root).is_err(), "nothing to replace");
+    attempts.current().store(&attempt).unwrap();
+    assert!(attempts.current().mark_dispatch(&attempt).unwrap());
+    let next = attempts.succeed(&root).unwrap();
+    assert!(next.read().unwrap().is_none());
+    assert!(next.mark_dispatch(&attempt).is_err());
+    // Holding the chain excludes another issuer from every attempt in it.
+    assert!(Attempts::open(&root, &scope).is_err());
+    drop(attempts);
+
+    // A crash between publication and signing leaves the empty successor current.
+    let attempts = Attempts::open(&root, &scope).unwrap();
+    assert_eq!(attempts.count(), 2);
+    assert!(attempts.current().read().unwrap().is_none());
+    attempts.current().store(&attempt).unwrap();
+    assert!(!attempts.current().dispatched(&attempt).unwrap());
+    assert!(attempts.slots[0].dispatched(&attempt).unwrap());
+    let first = attempts.slots[0].journal.path().to_path_buf();
+    drop(attempts);
+
+    // Losing or substituting the replaced attempt breaks the chain closed.
+    let bytes = std::fs::read(first.join("operation.json")).unwrap();
+    std::fs::remove_file(first.join("submission.json")).unwrap();
+    std::fs::remove_file(first.join("operation.json")).unwrap();
+    assert!(Attempts::open(&root, &scope).is_err());
+    let directory = root.open_child(first.file_name().unwrap()).unwrap();
+    directory
+        .write_atomic("operation.json", &bytes, PublishMode::CreateNew)
+        .unwrap();
+    assert_eq!(Attempts::open(&root, &scope).unwrap().count(), 2);
+}
+
+#[test]
+fn a_copy_has_a_finite_chain_of_attempts() {
+    let (_temp, root, scope, attempt) = fixture();
+    let mut attempts = Attempts::open(&root, &scope).unwrap();
+    for count in 1..usize::from(MAX_ATTEMPTS) {
+        assert_eq!(attempts.count(), count);
+        assert!(!attempts.exhausted());
+        attempts.current().store(&attempt).unwrap();
+        attempts.succeed(&root).unwrap();
+    }
+    attempts.current().store(&attempt).unwrap();
+    assert!(attempts.exhausted());
+    assert!(attempts.succeed(&root).is_err());
+    drop(attempts);
+    let attempts = Attempts::open(&root, &scope).unwrap();
+    assert_eq!(attempts.count(), usize::from(MAX_ATTEMPTS));
+    assert!(attempts.exhausted());
+}

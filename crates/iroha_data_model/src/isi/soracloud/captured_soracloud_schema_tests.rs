@@ -127,9 +127,6 @@ const CASES: &[crate::captured_schema_tests::Case] = &[
     crate::captured_schema_tests::Case::bidirectional::<super::AdvanceSoracloudRollout>(
         "iroha_data_model::isi::soracloud::AdvanceSoracloudRollout",
     ),
-    crate::captured_schema_tests::Case::bidirectional::<super::SetSoracloudRuntimeState>(
-        "iroha_data_model::isi::soracloud::SetSoracloudRuntimeState",
-    ),
     crate::captured_schema_tests::Case::bidirectional::<super::SetSoracloudInrouReplicaRuntimeState>(
         "iroha_data_model::isi::soracloud::SetSoracloudInrouReplicaRuntimeState",
     ),

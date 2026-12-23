@@ -36,6 +36,7 @@ pub(crate) fn native_ingest_for_testing(
         node,
         Arc::clone(&state),
         Duration::from_millis(config.source_operation_timeout_ms),
+        ShutdownSignal::new(),
     );
     config.native_source_origins = origins;
     config.completion_signer_public_key = key.public_key().clone();
@@ -45,6 +46,7 @@ pub(crate) fn native_ingest_for_testing(
         completion_signer: AccountId::new(key.public_key().clone()),
         key: Arc::new(key),
         state: Arc::new(OnceLock::from(state)),
+        shutdown: Arc::new(OnceLock::new()),
     });
     (NativeAssignedSourceV1::new(resolver).unwrap(), storage)
 }
@@ -95,6 +97,7 @@ impl NativeProducerV1 {
             provider,
             key: Arc::new(key),
             state: Arc::new(OnceLock::new()),
+            shutdown: Arc::new(OnceLock::new()),
             completion_signer: AccountId::new(config.completion_signer_public_key.clone()),
         });
         let attestation = config
@@ -123,7 +126,11 @@ impl NativeProducerV1 {
             source: Arc::new(NativeAssignedSourceV1::new(resolver)?),
         })
     }
-    pub(crate) fn bind_state(&self, state: Arc<State>) -> Result<()> {
+    pub(crate) fn bind_state(&self, state: Arc<State>, shutdown: ShutdownSignal) -> Result<()> {
+        self.resolver
+            .shutdown
+            .set(shutdown)
+            .map_err(|_| eyre::eyre!("native completion shutdown was already bound"))?;
         self.resolver
             .state
             .set(state)
@@ -154,8 +161,13 @@ pub(super) struct NativeResolverV1 {
     pub(super) key: Arc<KeyPair>,
     pub(super) completion_signer: AccountId,
     pub(super) state: Arc<OnceLock<Arc<State>>>,
+    pub(super) shutdown: Arc<OnceLock<ShutdownSignal>>,
 }
 impl NativeResolverV1 {
+    /// Whether the node is stopping, so a source transfer must not wait any longer.
+    pub(super) fn is_stopping(&self) -> bool {
+        self.shutdown.get().is_some_and(ShutdownSignal::is_sent)
+    }
     pub(super) fn state(
         &self,
     ) -> std::result::Result<&Arc<State>, ProviderIngestCompletionSignerErrorV1> {

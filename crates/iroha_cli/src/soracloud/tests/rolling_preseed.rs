@@ -368,7 +368,7 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
         "encode deploy response",
     );
     let release = wait_tests::receipt_path(&dir);
-    let result = DeployArgs {
+    let result = ServiceReleaseArgs {
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         bundle_file,
@@ -380,6 +380,7 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
         inrou_host_receipts: mixed,
         torii_url: Some(server.base_url.clone()),
         api_token: Some("token".to_owned()),
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &publisher)

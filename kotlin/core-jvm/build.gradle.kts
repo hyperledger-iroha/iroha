@@ -101,6 +101,14 @@ tasks.test {
             .file("fixtures/norito_rpc/transaction_fixtures.dense.json"),
     )
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/musubi/sdk_v1.json"))
+    // Kaigi proofs, typed-call instructions, vouchers and refusals shared by every SDK.
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kaigi/private_proofs_v1.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/kaigi/session_instructions_v1.json"))
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .file("fixtures/sdk/sorafs_transport_admission_v1.json"),
+    )
     inputs.file(
         rootProject.layout.projectDirectory
             .dir("..")

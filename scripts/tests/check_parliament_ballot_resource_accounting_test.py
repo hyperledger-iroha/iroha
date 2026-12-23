@@ -642,3 +642,97 @@ def test_load_comparison_retains_failed_calls_and_paired_positions():
     assert sum(r[-1] >= cold.LIMIT_NS for r in matched) == 1
     assert misses == study["misses"] == 13
     assert len(rows) + sum(r["samples"] for r in runs) == study["observations"] == 1178
+
+
+def test_rebuilt_workers_preserve_all_timing_misses_and_proof_identities():
+    """A pass at every previously missed position cannot hide a new miss."""
+    import check_parliament_ballot_cold as cold
+
+    folder = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222"
+    previous = (folder / "cold.json").read_bytes()
+    before = json.loads(previous)
+    recheck = json.loads((folder / "recheck/timing.json").read_bytes())
+    assert recheck["compared"] == hashlib.sha256(previous).hexdigest()
+    assert recheck["proof_manifest_sha256"] == before["standalone_case_manifest_sha256"]
+    assert recheck["fixtures"] == before["fixtures"]
+    assert recheck["limit_exclusive_ns"] == cold.LIMIT_NS
+    assert not any(recheck[key] for key in ("independent_review", "complete_workspace_certificate",
+                                           "strict_time_pass", "production_qualified"))
+    canonical = recheck["canonical_cases"]
+    assert [x[0] for x in canonical] == list(cold.FULL) * 31
+    assert all(0 < verify <= wall for _, verify, wall in canonical)
+    assert cold.distribution([x[1] for x in canonical]) == recheck["canonical"]["cold_verification_ns"]
+    assert cold.distribution([x[2] for x in canonical]) == recheck["canonical"]["supervised_ns"]
+    charged = recheck["charged"]
+    assert not charged["qualified"] and len(charged["times_ns"]) == 248
+    assert cold.distribution(charged["times_ns"])["misses"] == sum(x["ge250ms"] for x in charged["samples"])
+    runs = recheck["runs"]
+    assert [r["name"] for r in runs] == ["accelerated", "deploy", "rep-2", "rep-3"]
+    assert len({r["binary"] for r in runs[1:]}) == 1
+    times = [x[1] for x in canonical] + charged["times_ns"]
+    for run in runs:
+        assert set(run["cases"]) == {"registration", "vote3", "vote500", "vote1000"}
+        elapsed, failed = [], []
+        for case, phases in run["cases"].items():
+            assert set(phases) == {"cold_input_valid", "cold_input_late_invalid"}
+            for phase, series in phases.items():
+                assert len(series) == 31 and min(series) > 0
+                elapsed.extend(series)
+                failed.extend([case, phase, j, ns] for j, ns in enumerate(series) if ns >= cold.LIMIT_NS)
+        assert len(elapsed) == run["sample_count"] == 248 and max(elapsed) == run["maximum_ns"]
+        assert sorted(failed) == sorted(run["misses"])
+        times.extend(elapsed)
+    positions = [row + [runs[row[0]]["cases"][row[1]][row[2]][row[3]]]
+                 for row in before["previous_deploy_misses_replayed"]]
+    assert positions == recheck["positions"] and len(positions) == 14
+    assert max(row[-1] for row in positions) == 190_610_875 < cold.LIMIT_NS
+    assert runs[2]["misses"] == [["registration", "cold_input_late_invalid", 2, 297_246_500]]
+    assert len(times) == recheck["observations"] == 1426
+    assert cold.distribution(times)["misses"] == recheck["misses"] == 1
+
+
+def test_rebuilt_images_match_their_own_timing_and_work_receipts():
+    """The recheck uses different native images and the same logical schedules."""
+    root = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222"
+    folder = root / "recheck"
+    timing = json.loads((folder / "timing.json").read_bytes())
+    model = json.loads((root / "model-update.json").read_bytes())
+    assert timing["model_sha256"] == model["logical_accounting_sha256"]
+    raw = (folder / "charged-peaks.json").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == timing["charged_peaks_sha256"]
+    charged = json.loads(raw)
+    assert charged["campaign_pairs"] == 60 and charged["campaign_observations"] == 120
+    assert not charged["complete_workspace_certificate"] and not charged["profile_qualified"]
+    images = {}
+    for mode in ("accel", "portable"):
+        build = timing["builds"][mode]
+        assert build["controls"] == 55 and build["build"]["head"] == timing["head"]
+        assert not build["build"]["qualification"]
+        images["canonical/" + mode] = build["build"]["worker_sha256"]
+        images["charged/" + mode] = charged["workers"][mode]["charged_binary_sha256"]
+    assert images["charged/accel"] == timing["charged"]["worker_sha256"]
+    assert charged["workers"]["accel"]["timing_binary_sha256"] == timing["runs"][0]["binary"]
+    assert len(set(images.values())) == 4
+    assert set(timing["workers_sha256"]) == {"provider", "exceptions", "routing", "registration", "tls", "expansion"}
+    for name, expected in timing["workers_sha256"].items():
+        raw = (folder / f"worker-{name}.json").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == expected
+        record = json.loads(raw)
+        for tool, sha in record["tool_sha256"].items():
+            assert hashlib.sha256((SCRIPT.parent / tool).read_bytes()).hexdigest() == sha
+        for flag in ("worker_executed", "complete_workspace_certificate", "complete_native_cost_certificate",
+                     "production_qualified", "independent_review"):
+            assert record[flag] is False
+        if name == "registration":
+            assert set(record["workers"]) == {"accel", "portable"}
+            for mode, case in record["workers"].items():
+                assert case["binary_sha256"] == images["canonical/" + mode]
+            continue
+        assert set(record["workers"]) == set(images)
+        for key, image in images.items():
+            assert record["workers"][key]["binary_sha256"] == image
+        if name in ("provider", "expansion"):
+            original = json.loads((root / f"worker-{name}.json").read_bytes())
+            assert record["proof_and_provider_sha256"] == charged["source_sha256"]
+            for key, worker in record["workers"].items():
+                assert worker["ordinary_case_ceilings"] == original["workers"][key]["ordinary_case_ceilings"]

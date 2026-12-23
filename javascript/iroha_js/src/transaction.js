@@ -17,6 +17,7 @@ import {
   exactPublicPlainBallotJson,
   exactRegisterDataspaceAssetDefinitionJson,
 } from "./norito.js";
+import { exactStakingInstructionJson, isStakingInstruction } from "./noritoStakingCodecs.js";
 import { networkIdBytes } from "./networkId.js";
 import { KotodamaQuantity, NumericV1, NumericV1Error } from "./numericV1.js";
 import { parseStrictLosslessJson } from "./strictLosslessJson.js";
@@ -205,7 +206,7 @@ function serializeInstructionPayloads(instructions, context) {
     if (instruction && typeof instruction === "object") {
       return exactFinalizeElectionTallyJson(instruction)
         ?? exactPublicPlainBallotJson(instruction)
-        ?? exactRegisterDataspaceAssetDefinitionJson(instruction)
+        ?? exactU64InstructionJson(instruction)
         ?? JSON.stringify(instruction);
     }
     throw new TypeError(
@@ -214,14 +215,20 @@ function serializeInstructionPayloads(instructions, context) {
   });
 }
 
+// Instructions whose u64 fields travel as exact integer tokens instead of rounded numbers.
+function exactU64InstructionJson(instruction) {
+  return exactRegisterDataspaceAssetDefinitionJson(instruction) ?? exactStakingInstructionJson(instruction);
+}
+
 // Visit only Native instruction positions, never similarly named metadata keys.
-function directDataspaceInstructionSlots(payload) {
+function exactU64InstructionSlots(payload) {
   const executable = payload?.instructions;
   const slots = [];
   const add = (parent, key) => {
     const instruction = parent?.[key];
-    if (instruction && typeof instruction === "object" &&
-        Object.prototype.hasOwnProperty.call(instruction, "RegisterDataspaceAssetDefinition")) {
+    if (instruction && typeof instruction === "object" && (
+      Object.prototype.hasOwnProperty.call(instruction, "RegisterDataspaceAssetDefinition")
+      || isStakingInstruction(instruction))) {
       slots.push({ parent, key, instruction });
     }
   };
@@ -236,45 +243,45 @@ function directDataspaceInstructionSlots(payload) {
 
 function parseTransactionPayloadJson(json, signed = false) {
   const parsed = JSON.parse(json);
-  const slots = directDataspaceInstructionSlots(signed ? parsed?.payload : parsed);
+  const slots = exactU64InstructionSlots(signed ? parsed?.payload : parsed);
   if (slots.length === 0) return parsed;
   // Native owns this schema. Read its original numeric tokens, then replace
-  // only direct instruction views; all other public projections stay unchanged.
+  // only the exact-u64 instruction views; all other public projections stay unchanged.
   const exact = parseStrictLosslessJson(`{"transaction":${json}}`, "Native transaction JSON", {
     floatingPointPaths: [["transaction"]],
   }).transaction;
-  const exactSlots = directDataspaceInstructionSlots(signed ? exact?.payload : exact);
+  const exactSlots = exactU64InstructionSlots(signed ? exact?.payload : exact);
   slots.forEach(({ parent, key }, index) => {
     const instruction = exactSlots[index].instruction;
-    exactRegisterDataspaceAssetDefinitionJson(instruction);
+    exactU64InstructionJson(instruction);
     parent[key] = instruction;
   });
   return parsed;
 }
 
 function serializeTransactionPayloadJson(payload) {
-  const slots = directDataspaceInstructionSlots(payload);
+  const slots = exactU64InstructionSlots(payload);
   if (slots.length === 0) return JSON.stringify(payload);
   const replacements = new Map();
   const exact = slots.map(({ parent, key, instruction }, index) => {
     const fields = replacements.get(parent) ?? new Map();
-    fields.set(String(key), `__iroha-direct-dataspace-instruction-${index}__`);
+    fields.set(String(key), `__iroha-exact-u64-instruction-${index}__`);
     replacements.set(parent, fields);
-    return exactRegisterDataspaceAssetDefinitionJson(instruction);
+    return exactU64InstructionJson(instruction);
   });
   const seen = new Uint8Array(slots.length);
   const json = JSON.stringify(payload, function (key, value) {
     return replacements.get(this)?.get(key) ?? value;
-  }).replace(/"__iroha-direct-dataspace-instruction-(\d+)__"/gu, (_token, indexText) => {
+  }).replace(/"__iroha-exact-u64-instruction-(\d+)__"/gu, (_token, indexText) => {
     const index = Number(indexText);
     if (!Number.isSafeInteger(index) || index >= exact.length || seen[index] !== 0) {
-      throw new TypeError("direct-dataspace instruction exact-number marker collision");
+      throw new TypeError("instruction exact-number marker collision");
     }
     seen[index] = 1;
     return exact[index];
   });
   if (seen.some((count) => count !== 1)) {
-    throw new TypeError("direct-dataspace instruction exact-number marker collision");
+    throw new TypeError("instruction exact-number marker collision");
   }
   return json;
 }

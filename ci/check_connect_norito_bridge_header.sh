@@ -16,6 +16,8 @@ MODE="${1:-}"
 SELF_TESTS=(
   --self-test-missing-parliament-jni-symbol
   --self-test-bad-parliament-handle-width
+  --self-test-missing-kaigi-jni-symbol
+  --self-test-bad-kaigi-blinding-width
   --self-test-missing-payment-jni-symbol
   --self-test-bad-payment-receipt-width
   --self-test-missing-wallet-jni-symbol
@@ -124,6 +126,7 @@ rust += "\n" + Path(sys.argv[6]).read_text(encoding="utf-8")
 jni_path = Path(sys.argv[7])
 rust += "\n" + (Path(sys.argv[1]).parent / "native_payment_ffi/mod.rs").read_text(encoding="utf-8")
 rust += "\n" + (jni_path.parent / "parliament_wallet.rs").read_text(encoding="utf-8")
+rust += "\n" + (jni_path.parent / "kaigi_proof.rs").read_text(encoding="utf-8")
 rust += "\n" + (jni_path.parent / "privacy_construction.rs").read_text(encoding="utf-8")
 rust += "\n" + (jni_path.parent / "transaction_layout.rs").read_text(encoding="utf-8")
 wallet_exports_path = jni_path.parent / "kagemusha_wallet_ffi/exports.rs"
@@ -689,6 +692,23 @@ exact("C Parliament wallet", PARLIAMENT_WALLET_EXPORTS, header_exports(parliamen
 exact("JNI Parliament wallet", {
     parliament_jni_prefix + method for method in parliament_calls | {"registrationFrame"}
 }, {name for name in native_jni_exports if name.startswith(parliament_jni_prefix)})
+kaigi_prefix = "connect_norito_kaigi_"
+kaigi_jni_prefix = "Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_"
+KAIGI_PROOF_EXPORTS = {
+    kaigi_prefix + method + "_v1"
+    for method in ("proof_revision", "blinding_generate", "verifying_key_hashes", "derive", "prove", "verify",
+                   "media_key_id", "voucher_key", "voucher_digest", "voucher_sign", "voucher_verify")
+}
+exact("Rust Kaigi proofs", KAIGI_PROOF_EXPORTS, {
+    name for name in native_c_exports if name.startswith(kaigi_prefix)
+})
+exact("C Kaigi proofs", KAIGI_PROOF_EXPORTS, header_exports(kaigi_prefix))
+exact("JNI Kaigi proofs", {
+    kaigi_jni_prefix + method
+    for method in ("revision", "generateBlinding", "verifyingKeyHashes", "derive", "prove", "verify",
+                   "mediaKeyId", "voucherPublicKey", "voucherDigest", "signVoucher", "verifyVoucher")
+}, {name for name in native_jni_exports if name.startswith(kaigi_jni_prefix)})
+require_signature_parity(KAIGI_PROOF_EXPORTS)
 exact("Rust native payments", NATIVE_PAYMENT_EXPORTS, {
     name for name in native_c_exports if name.startswith("connect_norito_native_payment_")
 })
@@ -995,6 +1015,8 @@ make_negative_workspace() {
   cp -R "${ROOT_DIR}/crates/connect_norito_bridge/src/native_payment_ffi" "${tmp}/native_payment_ffi"
   cp "${ROOT_DIR}/crates/connect_norito_bridge/src/parliament_wallet.rs" "${tmp}/parliament_wallet.rs"
   cp -R "${ROOT_DIR}/crates/connect_norito_bridge/src/parliament_wallet" "${tmp}/parliament_wallet"
+  cp "${ROOT_DIR}/crates/connect_norito_bridge/src/kaigi_proof.rs" "${tmp}/kaigi_proof.rs"
+  cp -R "${ROOT_DIR}/crates/connect_norito_bridge/src/kaigi_proof" "${tmp}/kaigi_proof"
   cp "${PRIVATE_SETTLEMENT_RUST}" "${tmp}/private_settlement_ffi.rs"
   cp "${PLATFORM_JNI_RUST}" "${tmp}/platform_jni.rs"
   cp "${ROOT_DIR}/crates/connect_norito_bridge/src/transaction_layout.rs" "${tmp}/transaction_layout.rs"
@@ -1082,6 +1104,18 @@ if [[ "${MODE}" == --self-test-* ]]; then
         "connect_norito_parliament_wallet_finish_v1(int64_t job," \
         "connect_norito_parliament_wallet_finish_v1(int32_t job,"
       expected_diagnostic="Rust/C FFI signature mismatch for connect_norito_parliament_wallet_finish_v1"
+      ;;
+    --self-test-missing-kaigi-jni-symbol)
+      replace_once "${tmp}/kaigi_proof/java.rs" \
+        "fn Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_verify(" \
+        "fn removed_kaigi_verify("
+      expected_diagnostic="JNI Kaigi proofs inventory mismatch"
+      ;;
+    --self-test-bad-kaigi-blinding-width)
+      replace_once "${tmp_header}" \
+        "connect_norito_kaigi_blinding_generate_v1(uint8_t* out, size_t out_len)" \
+        "connect_norito_kaigi_blinding_generate_v1(uint8_t* out, uint32_t out_len)"
+      expected_diagnostic="Rust/C FFI signature mismatch for connect_norito_kaigi_blinding_generate_v1"
       ;;
     --self-test-missing-payment-jni-symbol)
       replace_once "${tmp}/platform_jni/native_payment.rs" \

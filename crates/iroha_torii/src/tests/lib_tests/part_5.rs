@@ -278,10 +278,11 @@ async fn soracloud_signed_mutation_middleware_applies_one_body_cap_before_auth()
     async fn probe() -> axum::response::Response {
         StatusCode::OK.into_response()
     }
-    let account_id = checked_torii_test_account_id(
+    let key_pair = checked_torii_test_ed25519_keypair(
         0x40,
         "derive Soracloud signed mutation body-cap fixture key",
     );
+    let account_id = AccountId::new(key_pair.public_key().clone());
     let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world(
         crate::tests_runtime_handlers::world_with_account(&account_id),
     );
@@ -296,12 +297,15 @@ async fn soracloud_signed_mutation_middleware_applies_one_body_cap_before_auth()
         ))
         .with_state(app);
     let body = vec![b'x'; 32];
-    let oversized = axum::http::Request::builder()
-        .method(axum::http::Method::POST)
-        .uri("/v1/soracloud/test")
-        .body(Body::from(body.clone()))
-        .expect("request");
-    let oversized_response = router.clone().oneshot(oversized).await.expect("response");
+    // The signature covers no such body, so a request that passed the cap would be forbidden.
+    let oversized = |path: &'static str| {
+        request_with_unverified_signature((&account_id, &key_pair), path, Body::from(body.clone()))
+    };
+    let oversized_response = router
+        .clone()
+        .oneshot(oversized("/v1/soracloud/test"))
+        .await
+        .expect("response");
     assert_eq!(oversized_response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let oversized_body = oversized_response
         .into_body()
@@ -310,13 +314,285 @@ async fn soracloud_signed_mutation_middleware_applies_one_body_cap_before_auth()
         .expect("body")
         .to_bytes();
     assert!(String::from_utf8_lossy(&oversized_body).contains("mutation request body exceeds"));
-    let upload = axum::http::Request::builder()
-        .method(axum::http::Method::POST)
-        .uri("/v1/soracloud/model/upload/register")
-        .body(Body::from(body))
-        .expect("request");
-    let upload_response = router.oneshot(upload).await.expect("response");
+    let upload_response = router
+        .oneshot(oversized("/v1/soracloud/model/upload/register"))
+        .await
+        .expect("response");
     assert_eq!(upload_response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+/// Build a POST with a complete set of authentication headers that do not match its body.
+fn request_with_unverified_signature(
+    (account_id, key_pair): (&AccountId, &KeyPair),
+    path: &'static str,
+    body: Body,
+) -> axum::http::Request<Body> {
+    let method = axum::http::Method::POST;
+    let uri = axum::http::Uri::from_static(path);
+    let headers = crate::tests_runtime_handlers::signed_app_headers(
+        account_id,
+        key_pair,
+        &method,
+        &uri,
+        b"another body",
+    );
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(body)
+        .expect("request");
+    request.headers_mut().extend(headers);
+    request
+}
+/// Mount both middlewares that read a body before they can check its signature.
+fn unverified_body_router(app: &SharedAppState) -> axum::Router {
+    use axum::routing::post;
+    async fn accepted() -> StatusCode {
+        StatusCode::OK
+    }
+    axum::Router::new()
+        .route("/v1/soracloud/test", post(accepted))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            enforce_soracloud_signed_mutation_request,
+        ))
+        .merge(
+            axum::Router::new()
+                .route("/v1/account/test", post(accepted))
+                .layer(axum::middleware::from_fn_with_state(
+                    CanonicalAccountBodyAuthState {
+                        app: app.clone(),
+                        max_body_bytes: 1024,
+                        missing_auth_code: "canonical_authentication_required",
+                        missing_auth_message: "canonical account request authentication is required",
+                    },
+                    enforce_canonical_account_body_authentication,
+                )),
+        )
+}
+#[tokio::test]
+async fn unsigned_requests_are_refused_without_reading_their_body() {
+    use tower::ServiceExt as _;
+    let router = unverified_body_router(&crate::tests_runtime_handlers::mk_app_state_for_tests());
+    for (path, status) in [
+        ("/v1/soracloud/test", StatusCode::FORBIDDEN),
+        ("/v1/account/test", StatusCode::UNAUTHORIZED),
+    ] {
+        let unread = Body::from_stream(futures::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<Bytes, std::convert::Infallible>>> {
+                panic!("an unsigned request must not cost a body read")
+            },
+        ));
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri(path)
+                    .body(unread)
+                    .expect("unsigned request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), status, "{path}");
+    }
+}
+#[tokio::test]
+async fn stalled_uploads_do_not_block_signed_requests() {
+    use futures::StreamExt as _;
+    use tower::ServiceExt as _;
+    let _guard = crate::tests_runtime_handlers::app_auth_test_guard(
+        crate::app_auth::CanonicalRequestAuthConfig::default(),
+    );
+    let key_pair = checked_torii_test_ed25519_keypair(0x41, "derive stalled upload fixture key");
+    let account_id = AccountId::new(key_pair.public_key().clone());
+    let app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world(
+        crate::tests_runtime_handlers::world_with_account(&account_id),
+    );
+    let router = unverified_body_router(&app);
+    let (polled, mut stalled) = tokio::sync::mpsc::unbounded_channel();
+    let uploads = (0..32)
+        .map(|index| {
+            let polled = polled.clone();
+            let body = Body::from_stream(
+                futures::stream::once(async move {
+                    polled.send(()).expect("test is running");
+                    Ok::<_, std::convert::Infallible>(Bytes::from_static(b"{"))
+                })
+                .chain(futures::stream::pending()),
+            );
+            let path = if index % 2 == 0 {
+                "/v1/soracloud/test"
+            } else {
+                "/v1/account/test"
+            };
+            tokio::spawn(router.clone().oneshot(request_with_unverified_signature(
+                (&account_id, &key_pair),
+                path,
+                body,
+            )))
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..uploads.len() {
+        stalled.recv().await.expect("every upload has started");
+    }
+    let body = br#"{"op":"signed"}"#;
+    for path in ["/v1/soracloud/test", "/v1/account/test"] {
+        let method = axum::http::Method::POST;
+        let uri = axum::http::Uri::from_static(path);
+        let headers = crate::tests_runtime_handlers::signed_app_headers(
+            &account_id,
+            &key_pair,
+            &method,
+            &uri,
+            body,
+        );
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::from(body.to_vec()))
+            .expect("signed request");
+        request.headers_mut().extend(headers);
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), router.clone().oneshot(request))
+                .await
+                .expect("stalled uploads must not hold authentication capacity")
+                .expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    for upload in uploads {
+        assert!(!upload.is_finished(), "the uploads are still open");
+        upload.abort();
+    }
+}
+#[tokio::test]
+async fn one_address_cannot_hold_the_whole_upload_pool() {
+    use futures::StreamExt as _;
+    use tower::ServiceExt as _;
+    let key_pair = checked_torii_test_ed25519_keypair(0x43, "derive upload share fixture key");
+    let account_id = AccountId::new(key_pair.public_key().clone());
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let app_state = Arc::get_mut(&mut app).expect("test owns app state");
+    app_state.unverified_body_shares = shares::Shares::new(8);
+    let router = unverified_body_router(&app);
+    let request = |address: &'static str, body: Body| {
+        let mut request =
+            request_with_unverified_signature((&account_id, &key_pair), "/v1/soracloud/test", body);
+        request.headers_mut().insert(
+            limits::REMOTE_ADDR_HEADER,
+            HeaderValue::from_static(address),
+        );
+        request
+    };
+    let (polled, mut stalled) = tokio::sync::mpsc::unbounded_channel();
+    let upload = tokio::spawn(
+        router.clone().oneshot(request(
+            "192.0.2.1",
+            Body::from_stream(
+                futures::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                    b"{       ",
+                ))])
+                .chain(
+                    futures::stream::once(async move {
+                        polled.send(()).expect("test is running");
+                        Ok(Bytes::new())
+                    })
+                    .chain(futures::stream::pending()),
+                ),
+            ),
+        )),
+    );
+    stalled.recv().await.expect("the pool holds the first part");
+    let code = |response: &Response| {
+        response
+            .headers()
+            .get("x-iroha-reject-code")
+            .and_then(|code| code.to_str().ok())
+            .map(ToOwned::to_owned)
+    };
+    for (address, refused) in [("192.0.2.1", true), ("192.0.2.2", false)] {
+        let response = router
+            .clone()
+            .oneshot(request(address, Body::from("{}")))
+            .await
+            .expect("response");
+        assert_eq!(
+            code(&response).as_deref() == Some("request_body_capacity"),
+            refused,
+            "{address}: {:?}",
+            code(&response)
+        );
+    }
+    upload.abort();
+    let _ = upload.await;
+    assert_eq!(app.unverified_body_shares.held("192.0.2.1"), 0);
+}
+#[tokio::test]
+async fn incomplete_bodies_are_reported_for_what_they_are() {
+    use futures::StreamExt as _;
+    use tower::ServiceExt as _;
+    let key_pair = checked_torii_test_ed25519_keypair(0x42, "derive incomplete body fixture key");
+    let account_id = AccountId::new(key_pair.public_key().clone());
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let app_state = Arc::get_mut(&mut app).expect("test owns app state");
+    app_state.app_api_routed_read_body_read_timeout = Duration::from_millis(50);
+    app_state.unverified_body_memory = ByteWeightedMemoryPool::new(16).expect("small pool");
+    let router = unverified_body_router(&app);
+    let part = || futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"{"))]);
+    let bodies: [(fn() -> Body, StatusCode, &str); 3] = [
+        (
+            || {
+                Body::from_stream(futures::stream::iter([Err::<Bytes, _>(
+                    std::io::Error::other("the client disconnected"),
+                )]))
+            },
+            StatusCode::BAD_REQUEST,
+            "request_body_incomplete",
+        ),
+        (
+            || Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>()),
+            StatusCode::REQUEST_TIMEOUT,
+            "request_body_timeout",
+        ),
+        (
+            || Body::from(vec![b' '; 17]),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "request_body_capacity",
+        ),
+    ];
+    for path in ["/v1/soracloud/test", "/v1/account/test"] {
+        for (body, status, code) in bodies {
+            let response = router
+                .clone()
+                .oneshot(request_with_unverified_signature(
+                    (&account_id, &key_pair),
+                    path,
+                    body(),
+                ))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), status, "{path} {code}");
+            assert_eq!(
+                response.headers().get("x-iroha-reject-code"),
+                Some(&HeaderValue::from_static(code)),
+                "{path}"
+            );
+        }
+        // A disconnect after some data is the same failure, and it returns the memory.
+        let body = Body::from_stream(part().chain(futures::stream::iter([Err(
+            std::io::Error::other("the client disconnected"),
+        )])));
+        let response = router
+            .clone()
+            .oneshot(request_with_unverified_signature(
+                (&account_id, &key_pair),
+                path,
+                body,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+    assert!(app.unverified_body_memory.try_acquire_parts([16]).is_some());
 }
 #[tokio::test]
 async fn soracloud_signed_mutation_middleware_rate_limits_account_across_caller_origins() {
@@ -485,37 +761,42 @@ async fn soracloud_public_runtime_rate_and_inflight_limits_fail_closed() {
         axum::http::header::HOST,
         HeaderValue::from_static("portal.sora.test"),
     );
-    let first = super::execute_soracloud_public_runtime_request(
+    let first = super::hosted_http::execute_soracloud_public_runtime_request(
         app.clone(),
         method.clone(),
         uri.clone(),
         headers.clone(),
         remote_ip,
-        Bytes::new(),
+        Body::empty(),
     )
     .await;
     assert_eq!(first.status(), StatusCode::NOT_FOUND);
-    let second = super::execute_soracloud_public_runtime_request(
+    let second = super::hosted_http::execute_soracloud_public_runtime_request(
         app.clone(),
         method.clone(),
         uri.clone(),
         headers.clone(),
         remote_ip,
-        Bytes::new(),
+        Body::empty(),
     )
     .await;
     assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
     let mut busy_app = crate::tests_runtime_handlers::mk_app_state_for_tests();
     let busy_state = Arc::get_mut(&mut busy_app).expect("test owns app state");
     busy_state.soracloud_public_rate_limiter = limits::RateLimiter::new(None, None);
-    busy_state.soracloud_public_inflight = Arc::new(tokio::sync::Semaphore::new(0));
-    let busy = super::execute_soracloud_public_runtime_request(
+    busy_state.soracloud_public_lane =
+        super::tenant_lane::TenantLane::new(super::tenant_lane::LaneLimits {
+            total: 0,
+            per_service: 1,
+            per_remote: 1,
+        });
+    let busy = super::hosted_http::execute_soracloud_public_runtime_request(
         busy_app,
         method,
         uri,
         headers,
         remote_ip,
-        Bytes::new(),
+        Body::empty(),
     )
     .await;
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -739,6 +1020,8 @@ async fn oversized_retail_fee_quote_keeps_canonical_account_private_cache_header
         panic!("oversized retail fee quote must be rejected before handler dispatch")
     }
 
+    let key_pair = checked_torii_test_ed25519_keypair(0x43, "derive oversized quote fixture key");
+    let account_id = AccountId::new(key_pair.public_key().clone());
     let app = crate::tests_runtime_handlers::mk_app_state_for_tests();
     let max_body_bytes = 256 * 1024;
     let router = Router::new()
@@ -753,13 +1036,11 @@ async fn oversized_retail_fee_quote_keeps_canonical_account_private_cache_header
             enforce_canonical_account_body_authentication,
         ));
     let response = router
-        .oneshot(
-            axum::http::Request::builder()
-                .method(axum::http::Method::POST)
-                .uri("/v1/validation-fee/quote")
-                .body(Body::from(vec![0_u8; max_body_bytes + 1]))
-                .expect("oversized retail fee quote request"),
-        )
+        .oneshot(request_with_unverified_signature(
+            (&account_id, &key_pair),
+            "/v1/validation-fee/quote",
+            Body::from(vec![0_u8; max_body_bytes + 1]),
+        ))
         .await
         .expect("oversized retail fee quote response");
 

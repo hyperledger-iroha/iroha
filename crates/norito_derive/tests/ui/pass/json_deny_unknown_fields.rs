@@ -22,10 +22,4 @@ enum StrictEnum {
 struct StrictFastStruct {
     id: u32,
 }
-#[derive(norito::derive::FastJson)]
-#[norito(tag = "kind", content = "payload", deny_unknown_fields)]
-enum StrictFastEnum {
-    Unit,
-    Record { id: u32 },
-}
 fn main() {}

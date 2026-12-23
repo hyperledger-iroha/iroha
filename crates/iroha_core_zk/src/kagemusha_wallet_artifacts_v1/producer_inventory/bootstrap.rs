@@ -2,7 +2,7 @@
 
 use iroha_kagemusha_proof::a_relation::{
     AProofPlan, QProofPlan,
-    native::{artifact::KeyArtifact, bootstrap as native},
+    native::{Error as NativeError, artifact::KeyArtifact, bootstrap as native},
 };
 use iroha_plonk::{keys::pk::artifact::ReadConfig, pcs::ipa::PinnedParams};
 use iroha_plonk_recursion::verifier::VerifierPlan;
@@ -21,7 +21,7 @@ pub enum BootstrapQualificationErrorV1 {
     Source,
     /// Strict native original source/key import failed.
     #[error(transparent)]
-    Native(#[from] native::Error),
+    Native(#[from] NativeError),
 }
 
 /// The strictly imported terminal Bootstrap A source for one authenticated program.

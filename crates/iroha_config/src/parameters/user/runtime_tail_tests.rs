@@ -79,12 +79,6 @@ fn soracloud_runtime_json_deserialize_applies_explicit_overrides() {
                 "bundle_archive_max_total_file_bytes":30000,
                 "start_grace_ms":7500,
                 "stop_grace_ms":9500
-            },
-            "egress":{
-                "default_allow":true,
-                "allowed_hosts":["cdn.sora.test"],
-                "rate_per_minute":120,
-                "max_bytes_per_minute":262144
             }
         }"#;
     let parsed: SoracloudRuntime =
@@ -112,7 +106,6 @@ fn soracloud_runtime_json_deserialize_applies_explicit_overrides() {
         parsed.inrou.bundle_archive_max_total_file_bytes.get(),
         30_000
     );
-    assert!(parsed.egress.default_allow);
 }
 #[test]
 fn soracloud_runtime_parse_rejects_removed_legacy_runtime_section() {
@@ -133,8 +126,8 @@ fn soracloud_runtime_parse_rejects_removed_legacy_runtime_section() {
 }
 #[test]
 fn soracloud_runtime_json_deserialize_rejects_removed_legacy_runtime_field() {
-    let removed_field = ["native", "process"].join("_");
-    let json = r#"{
+    for removed_field in ["native_process", "egress"] {
+        let json = r#"{
             "state_dir":"./runtime/json",
             "reconcile_interval_ms":2500,
             "hydration_concurrency":7,
@@ -151,19 +144,13 @@ fn soracloud_runtime_json_deserialize_rejects_removed_legacy_runtime_field() {
             "inrou":{
                 "start_grace_ms":7500,
                 "stop_grace_ms":9500
-            },
-            "egress":{
-                "default_allow":true,
-                "allowed_hosts":["cdn.sora.test"]
             }
         }"#
-    .replace(
-        "\"__REMOVED_FIELD__\":{}",
-        &format!("\"{removed_field}\":{{}}"),
-    );
-    let error = norito::json::from_json::<SoracloudRuntime>(&json)
-        .expect_err("removed legacy runtime JSON field must be rejected");
-    assert!(error.to_string().contains(&removed_field));
+        .replace("__REMOVED_FIELD__", removed_field);
+        let error = norito::json::from_json::<SoracloudRuntime>(&json)
+            .expect_err("removed legacy runtime JSON field must be rejected");
+        assert!(error.to_string().contains(removed_field));
+    }
 }
 #[test]
 fn nexus_hf_shared_leases_defaults_apply() {

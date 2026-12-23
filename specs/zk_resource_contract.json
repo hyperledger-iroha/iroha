@@ -21177,7 +21177,7 @@
         ]
       },
       {
-        "reason": "The Kaigi conferencing product: relay manifest, registry, participant, nullifier, commitment and metadata bounds of its records, the identity frame of its authorization, and the proof-size bound its client writes into the two governed Kaigi verifying-key records (64 KiB, which the Kaigi verifier enforces below the native PIPA-R ceilings proof.config_pipa_r_max_proof_bytes and proof.native_max_proof_bytes). A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached.",
+        "reason": "The Kaigi conferencing product: relay manifest, registry, participant, nullifier, commitment and metadata bounds of its records, the identity frame of its authorization, and the proof-size bound its client writes into the two governed Kaigi verifying-key records (64 KiB, which the Kaigi verifier enforces below the native PIPA-R ceilings proof.config_pipa_r_max_proof_bytes and proof.native_max_proof_bytes). A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. Typed calls add the page, retained-seat, open-deposit and profile limits of their State rows, the seat rows one removal step takes, the retention of a closed call and the two ends of the claim window. They follow from committed State and block time alone, and no proof is involved. The bounds of route credentials, revocations, frames, payloads, sessions and times belong to the SoraNet media transport outside consensus. The shared SDK prover bounds its statements, outputs and artifacts, a member's public key and a usage voucher before it reads them.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/kaigi/authorization.rs",
@@ -21229,6 +21229,87 @@
             ],
             "exprs": {
               "KAIGI_MAX_PROOF_BYTES_V1": "64 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/kaigi/session.rs",
+            "symbols": [
+              "KAIGI_ROSTER_PAGE_SEATS_V1",
+              "KAIGI_ROSTER_MAX_PAGES_V1",
+              "KAIGI_RETAINED_SEATS_MAX_V1",
+              "KAIGI_OPEN_DEPOSITS_MAX_V1",
+              "KAIGI_CALL_PROFILE_MAX_BYTES_V1",
+              "KAIGI_PRUNE_SEATS_V1",
+              "KAIGI_CLOSED_RETENTION_MS_V1",
+              "KAIGI_CLAIM_WINDOW_MIN_MS_V1",
+              "KAIGI_CLAIM_WINDOW_MAX_MS_V1"
+            ],
+            "exprs": {
+              "KAIGI_ROSTER_PAGE_SEATS_V1": "256",
+              "KAIGI_ROSTER_MAX_PAGES_V1": "KAIGI_MAX_PARTICIPANTS_V1 / KAIGI_ROSTER_PAGE_SEATS_V1",
+              "KAIGI_RETAINED_SEATS_MAX_V1": "65_536",
+              "KAIGI_OPEN_DEPOSITS_MAX_V1": "65_536",
+              "KAIGI_CALL_PROFILE_MAX_BYTES_V1": "8 * 1_024",
+              "KAIGI_PRUNE_SEATS_V1": "256",
+              "KAIGI_CLOSED_RETENTION_MS_V1": "7 * 24 * 60 * 60 * 1_000",
+              "KAIGI_CLAIM_WINDOW_MIN_MS_V1": "10 * 60 * 1_000",
+              "KAIGI_CLAIM_WINDOW_MAX_MS_V1": "24 * 60 * 60 * 1_000"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/soranet/kaigi_route.rs",
+            "symbols": [
+              "KAIGI_ROUTE_OPEN_WINDOW_MAX_MS_V1",
+              "KAIGI_ROUTE_SESSION_MAX_MS_V1",
+              "KAIGI_ROUTE_GRANT_MAX_MS_V1",
+              "KAIGI_ROUTE_MAX_SESSIONS_V1",
+              "KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1",
+              "KAIGI_ROUTE_CREDENTIAL_MAX_BYTES_V1",
+              "KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1",
+              "KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1",
+              "KAIGI_ROUTE_FRAME_MAX_BYTES_V1",
+              "KAIGI_ROUTE_HUB_MESSAGE_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "KAIGI_ROUTE_OPEN_WINDOW_MAX_MS_V1": "2 * 60 * 1_000",
+              "KAIGI_ROUTE_SESSION_MAX_MS_V1": "15 * 60 * 1_000",
+              "KAIGI_ROUTE_GRANT_MAX_MS_V1": "25 * 60 * 60 * 1_000",
+              "KAIGI_ROUTE_MAX_SESSIONS_V1": "2 * 4_097",
+              "KAIGI_ROUTE_REVOKED_SESSIONS_MAX_V1": "1_024",
+              "KAIGI_ROUTE_CREDENTIAL_MAX_BYTES_V1": "4 * 1_024",
+              "KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1": "72 * 1_024",
+              "KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1": "64 * 1_024",
+              "KAIGI_ROUTE_FRAME_MAX_BYTES_V1": "KAIGI_ROUTE_PAYLOAD_MAX_BYTES_V1 + 1_024",
+              "KAIGI_ROUTE_HUB_MESSAGE_MAX_BYTES_V1": "1 + if KAIGI_ROUTE_FRAME_MAX_BYTES_V1 > KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1 { KAIGI_ROUTE_FRAME_MAX_BYTES_V1 } else { KAIGI_ROUTE_REVOCATION_MAX_BYTES_V1 }"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/kaigi_client_v1/session.rs",
+            "symbols": [
+              "KAIGI_PUBLIC_KEY_MAX_BYTES_V1",
+              "KAIGI_VOUCHER_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "KAIGI_PUBLIC_KEY_MAX_BYTES_V1": "8 * 1024",
+              "KAIGI_VOUCHER_MAX_BYTES_V1": "1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs",
+            "symbols": [
+              "KAIGI_STATEMENT_MAX_BYTES_V1",
+              "KAIGI_OUTPUTS_BYTES_V1",
+              "KAIGI_ARTIFACTS_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "KAIGI_STATEMENT_MAX_BYTES_V1": "4 * 1024",
+              "KAIGI_OUTPUTS_BYTES_V1": "96",
+              "KAIGI_ARTIFACTS_MAX_BYTES_V1": "KAIGI_OUTPUTS_BYTES_V1 + super::KAIGI_MAX_PROOF_BYTES_V1 as usize"
+            },
+            "term_of": {
+              "KAIGI_OUTPUTS_BYTES_V1": [
+                "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs: KAIGI_ARTIFACTS_MAX_BYTES_V1"
+              ]
             }
           }
         ]
@@ -22312,7 +22393,7 @@
         }
       },
       {
-        "reason": "Other product shapes in the data model: the confidential memo ciphertext and wire widths, the DA ingest admission windows and pin-intent alias, the FASTPQ source-statement frames (structural bounds, as their definitions state, not admission quotas), fee-evidence record, page and window bounds and the retail catch-up months, the jurisdiction identifier, the oracle reputation score, the QR stream chunk, payload and frame bounds, the SoraNet ticket uses and VPN integer widths, and the Taikai anchor identifier and segment window. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached.",
+        "reason": "Other product shapes in the data model: the confidential memo ciphertext and wire widths, the DA ingest admission windows and pin-intent alias, the FASTPQ source-statement frames (structural bounds, as their definitions state, not admission quotas), fee-evidence record, page, window and chain bounds and the retail catch-up months, the jurisdiction identifier, the oracle reputation score, the QR stream chunk, payload and frame bounds, the SoraNet ticket uses and VPN integer widths, and the Taikai anchor identifier and segment window. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/confidential.rs",
@@ -22371,6 +22452,15 @@
               "MAX_RETAIL_FEE_RECEIPT_PAGE_COUNT_V1": "100",
               "MAX_RETAIL_FEE_RECEIPT_PAGE_BYTES_V1": "1024 * 1024",
               "MAX_FEE_EVIDENCE_WINDOW_BLOCKS_V1": "crate::sumeragi::finality::NATIVE_FINALITY_MAX_BLOCK_COUNT"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/fee_evidence/chain.rs",
+            "symbols": [
+              "MAX_FEE_EVIDENCE_CHAIN_RECORDS_V1"
+            ],
+            "exprs": {
+              "MAX_FEE_EVIDENCE_CHAIN_RECORDS_V1": "1 << 26"
             }
           },
           {
@@ -24921,6 +25011,15 @@
             }
           },
           {
+            "path": "crates/iroha_core/src/retail_fee.rs",
+            "symbols": [
+              "QUOTE_CLOCK_MARGIN_MS"
+            ],
+            "exprs": {
+              "QUOTE_CLOCK_MARGIN_MS": "10_000"
+            }
+          },
+          {
             "path": "crates/iroha_torii/src/lib.rs",
             "symbols": [
               "PIPELINE_STATUS_CACHE_PRUNE_INTERVAL_SECS"
@@ -26258,12 +26357,10 @@
             "path": "crates/iroha_torii_shared/src/validation_fee_api.rs",
             "symbols": [
               "VALIDATION_FEE_PROPOSAL_PAGE_MAX_LIMIT_V1",
-              "VALIDATION_FEE_POLICY_PROOF_MAX_FINALITY_CHAIN_BYTES",
               "VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES"
             ],
             "exprs": {
               "VALIDATION_FEE_PROPOSAL_PAGE_MAX_LIMIT_V1": "100",
-              "VALIDATION_FEE_POLICY_PROOF_MAX_FINALITY_CHAIN_BYTES": "3 * 1024 * 1024",
               "VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES": "4 * 1024 * 1024"
             }
           },
@@ -29845,6 +29942,31 @@
         ]
       },
       {
+        "reason": "One operator's local ledger lists the PQ beacon rounds whose private records it still holds. A full ledger forgets only an already retired round. The inbox scan bound limits the removal of staged public frames for finished rounds. Neither limit controls block, transaction or proof admission.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/pq_beacon/live/retention.rs",
+            "symbols": [
+              "MAX_LEDGER_BYTES",
+              "MAX_ROUNDS"
+            ],
+            "exprs": {
+              "MAX_LEDGER_BYTES": "64 * 1024",
+              "MAX_ROUNDS": "128"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/pq_beacon/inbox.rs",
+            "symbols": [
+              "MAX_INPUT_ENTRIES"
+            ],
+            "exprs": {
+              "MAX_INPUT_ENTRIES": "64 * 1024"
+            }
+          }
+        ]
+      },
+      {
         "reason": "Only the authenticated PQ beacon topic uses these packet and outer network frame ceilings. The packet carries a contiguous chunk of one ceremony object. FREEZE marks the first packet kind still requested after the freeze height. CHUNK fixes the fragment width. Block propagation and transaction gossip have separate message types.",
         "files": [
           {
@@ -29949,7 +30071,7 @@
         }
       },
       {
-        "reason": "The fee rewards exporter and offline verifier share these ceilings for a historical accounting window and its independently authenticated checkpoint. An oversized evidence file prevents offline reconciliation. These limits do not control transaction admission, execution or block validity.",
+        "reason": "The fee rewards exporter and offline verifier share these ceilings for a historical accounting window and its independently authenticated checkpoint. An oversized evidence file prevents offline reconciliation. A longer period continues in further windows, whose producer reads its finality proofs in batches of at most 64. These limits do not control transaction admission, execution or block validity.",
         "files": [
           {
             "path": "crates/iroha_core/src/query/native_receipts.rs",
@@ -29960,6 +30082,15 @@
             "exprs": {
               "MAX_FEE_EVIDENCE_WINDOW_BYTES": "128 * 1024 * 1024",
               "MAX_FEE_EVIDENCE_ANCHOR_BYTES": "iroha_data_model::sumeragi_finality::MAX_FINALITY_CHECKPOINT_BYTES + 64 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/query/native_receipts/fee_windows.rs",
+            "symbols": [
+              "FINALITY_BATCH_PROOFS"
+            ],
+            "exprs": {
+              "FINALITY_BATCH_PROOFS": "64"
             }
           }
         ]
@@ -30177,7 +30308,12 @@
             {
               "path": "crates/iroha_core/src/query/native_receipts.rs",
               "sites": {
-                "height < 2": 1,
+                "height < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/query/native_receipts/fee_windows.rs",
+              "sites": {
                 "opening < 2": 1
               }
             },
@@ -30744,6 +30880,12 @@
               "path": "crates/iroha_core/src/validation_fee.rs",
               "sites": {
                 "feed.min_signers < 3": 1
+              }
+            },
+            {
+              "path": "crates/iroha_torii/src/validation_fee_api.rs",
+              "sites": {
+                "page.len() < 2": 1
               }
             },
             {
@@ -33527,7 +33669,7 @@
           ]
         },
         {
-          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit. A Parliament ranking keeps a working buffer of twice the demanded prefix before it discards the less preferred half (the ranked prefix is exact either way), and a proposer's learned input limit probes upward to at most twice its current value. Execution taking at least twice the local hint causes immediate backoff. A quantity archive sizes its short run by the cube root of its row count. With no spare backing it can switch from rotations to an in-place sort above 32 tail entries. Both preserve the exact frozen key order. A proposer scales its scan to usable slots with a 4,096-entry lookahead floor and a fixed local ceiling. Peers validate the proposal independently.",
+          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit. A Parliament ranking keeps a working buffer of twice the demanded prefix before it discards the less preferred half (the ranked prefix is exact either way), and a proposer's learned input limit probes upward to at most twice its current value. Execution taking at least twice the local hint causes immediate backoff. A quantity archive sizes its short run by the cube root of its row count. With no spare backing it can switch from rotations to an in-place sort above 32 tail entries. Both preserve the exact frozen key order. A proposer scales its scan to usable slots with a 4,096-entry lookahead floor and a fixed local ceiling. Peers validate the proposal independently. After a refused batch the fee-evidence exporter doubles its finality batch back up to the named maximum.",
           "files": [
             {
               "path": "crates/iroha_torii/src/collections/engine.rs",
@@ -33641,6 +33783,12 @@
               "path": "crates/iroha_core/src/governance/draw.rs",
               "sites": {
                 "candidates.len().min(limit.saturating_mul(2))": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/query/native_receipts/fee_windows.rs",
+              "sites": {
+                "self.batch.saturating_mul(2).min(FINALITY_BATCH_PROOFS)": 1
               }
             },
             {
@@ -34793,7 +34941,7 @@
           ]
         },
         {
-          "reason": "The offline validation fee evidence verifier accepts payment counts from 1 through 1,000 per receipt and requires funded claims by a validator and two distinct nominators from one conversion. These conditions apply to the evidence sample.",
+          "reason": "The offline validation fee evidence verifier accepts payment counts from 1 through 1,000 per receipt and requires funded claims by a validator and two distinct nominators from one conversion. It retains at most three nominators of one group, which is enough to find two that differ from the validator. These conditions apply to the evidence sample.",
           "files": [
             {
               "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify/funding.rs",
@@ -34802,9 +34950,10 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify.rs",
+              "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify/staking_claims.rs",
               "sites": {
-                "group.nominators.len() >= 2": 1
+                "distinct.count() >= 2": 1,
+                "recipients.nominators.len() < 3": 1
               }
             }
           ]

@@ -438,22 +438,6 @@ fn sora_nexus_v1_policy_matches_defaults_taira() {
     expect("soracloud_runtime.inrou.start_grace_ms", 30_000);
     expect("soracloud_runtime.inrou.stop_grace_ms", 10_000);
     expect(
-        "soracloud_runtime.egress.rate_per_minute",
-        u64::from(taira::INROU_EGRESS_RATE_PER_MINUTE),
-    );
-    expect(
-        "soracloud_runtime.egress.max_bytes_per_minute",
-        taira::INROU_EGRESS_MAX_BYTES_PER_MINUTE,
-    );
-    assert_eq!(
-        value_at(policy, "soracloud_runtime.egress.default_allow").as_bool(),
-        Some(false)
-    );
-    assert_eq!(
-        value_at(policy, "soracloud_runtime.egress.allowed_hosts").as_array(),
-        Some(&Vec::new())
-    );
-    expect(
         "nexus.storage.local_budget_bytes",
         taira::NEXUS_STORAGE_BUDGET_BYTES,
     );

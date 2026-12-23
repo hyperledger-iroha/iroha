@@ -256,6 +256,27 @@ fn sora_profile_detection_keeps_service_flags_and_refuses_invalid_policy_fields(
             }
         }
     }
+    // A node that only issues replacement orders runs no other SoraFS service.
+    let issuer = |valid_from: toml::Value| {
+        [
+            ("authority", "issuer".into()),
+            ("credential", "/keys/issuer".into()),
+            ("journal_dir", "/journal".into()),
+            ("copies", toml::Value::Array(vec!["copy".into()])),
+            ("valid_from_unix_ms", valid_from),
+            ("valid_until_unix_ms", 2_i64.into()),
+            ("fee_payment_json", "{}".into()),
+        ]
+        .into_iter()
+        .fold(Table::new(), |table, (field, value)| {
+            table.write(["sorafs", "repair", "recovery", field], value)
+        })
+    };
+    let layer = issuer(1_i64.into());
+    let merged = merged_sora_profile_detection_config(std::slice::from_ref(&layer));
+    assert!(typed_sora_profile_requirements(&merged).expect("typed recovery issuer"));
+    assert!(config_requires_sora_profile(&[layer]));
+    assert!(config_requires_sora_profile(&[issuer("unreadable".into())]));
     for invalid in [
         Table::new().write(["nexus", "lane_count"], 0_i64),
         Table::new().write(["nexus", "lane_catalog"], "invalid"),

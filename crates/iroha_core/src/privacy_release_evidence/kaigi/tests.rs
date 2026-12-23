@@ -131,3 +131,54 @@ fn real_kaigi_release_builders_preserve_governed_keys_and_final_carriers() {
         .expect("verification attempt must complete for this semantic fixture")
     );
 }
+
+#[test]
+fn typed_call_proofs_bind_the_constant_authorization_root() {
+    let network = super::super::release_network_id_from_genesis_hash([0x36; 32]);
+    let host = iroha_test_samples::ALICE_ID.clone();
+    let call = KaigiId::new(
+        DomainId::try_new("kaigi", "universal").unwrap(),
+        "typed".parse::<Name>().unwrap(),
+    );
+    let root = Hash::new(b"typed call instance");
+    let created = authorize_kaigi_release_state_v1(
+        network,
+        &call,
+        &host,
+        &host,
+        0,
+        KaigiAuthorizationStateV1::HostCreate,
+    );
+    let ended = authorize_kaigi_release_state_v1(
+        network,
+        &call,
+        &host,
+        &host,
+        0,
+        KaigiAuthorizationStateV1::HostEnd(root),
+    );
+    assert_eq!(ended.root, root);
+    assert_eq!(ended.commitment, created.commitment);
+    assert_ne!(ended.nullifier, created.nullifier);
+
+    let keys = kaigi_release_verifier_registrations_v1();
+    let segment = |index| {
+        prove_kaigi_release_usage_v1(network, &call, &host, &created.commitment, root, index)
+    };
+    let (first, second) = (segment(0), segment(1));
+    assert_ne!(first.usage_commitment, second.usage_commitment);
+    for (key, proof) in [
+        (0, ended.proof),
+        (1, first.proof.unwrap()),
+        (1, second.proof.unwrap()),
+    ] {
+        assert!(
+            crate::zk::verify_backend(
+                ZK_BACKEND_NATIVE_PIPA_R,
+                &ProofBox::new(ZK_BACKEND_NATIVE_PIPA_R.into(), proof),
+                keys[key].record.key.as_ref()
+            )
+            .expect("verification attempt must complete for this semantic fixture")
+        );
+    }
+}

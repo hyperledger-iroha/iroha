@@ -19,37 +19,11 @@ impl InitializeAssetEscrowReadScopeV1 {
     pub const WIRE_ID: &'static str = "iroha.asset.escrow.read_scope.initialize.v1";
 }
 impl crate::seal::Instruction for InitializeAssetEscrowReadScopeV1 {}
-impl<'a> norito::core::DecodeFromSlice<'a> for InitializeAssetEscrowReadScopeV1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0;
-        let asset_definition_id = super::decode_aos_canonical_field::<AssetDefinitionId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let expected_incarnation = super::decode_aos_canonical_field::<AxtAssetIncarnationV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let expected_revision = super::decode_aos_canonical_field::<u64>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                asset_definition_id,
-                expected_incarnation,
-                expected_revision,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(InitializeAssetEscrowReadScopeV1 {
+    asset_definition_id: AssetDefinitionId,
+    expected_incarnation: AxtAssetIncarnationV1,
+    expected_revision: u64,
+});
 #[cfg(test)]
 mod tests {
     use super::*;

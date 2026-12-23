@@ -1602,7 +1602,7 @@ fn native_installed_send_differential(
     originals_a: &[(Vec<u8>, [u8; 544])],
     originals_w: &[(Vec<u8>, [u8; 544])],
 ) {
-    use iroha_kagemusha_proof::a_relation::native::send as native;
+    use iroha_kagemusha_proof::a_relation::native::{Error as NativeError, send as native};
     assert_eq!(
         first.profile,
         SourceProfile::Tagged {
@@ -1675,7 +1675,7 @@ fn native_installed_send_differential(
                    a: &[NativeSendOriginal; 2],
                    w: &[NativeSendOriginal; 1],
                    config|
-     -> Result<native::Prover, native::Error> {
+     -> Result<native::Prover, NativeError> {
         let a_metadata = a
             .iter()
             .map(NativeSendOriginal::metadata)
@@ -1846,7 +1846,7 @@ fn native_installed_send_differential(
         .into_retained();
     assert!(matches!(
         installed.clone().resume(detached),
-        Err(native::Error::Input)
+        Err(NativeError::Input)
     ));
     let fold = FoldConfig::default();
     let foreign_seal = installed
@@ -1861,7 +1861,7 @@ fn native_installed_send_differential(
             common::fresh_randomness(),
             ProverConfig::default()
         ),
-        Err(native::Error::Artifact)
+        Err(NativeError::Artifact)
     ));
     let key_seal = installed
         .import_a(0, &key_originals_a[0].pk, config)
@@ -1922,7 +1922,7 @@ fn native_installed_send_differential(
         // any verification.
         assert!(matches!(
             session.encode_a_checkpoint(&foreign_current, budget),
-            Err(native::Error::Input)
+            Err(NativeError::Input)
         ));
         let key_seal = installed
             .import_w(stage, &key_originals_w[stage].pk, config)
@@ -1932,7 +1932,7 @@ fn native_installed_send_differential(
         // stage, and its genuine key cannot authorize another session's A checkpoint.
         assert!(matches!(
             installed.bind_w(native::PLAIN_A_STAGE_COUNT - 1, &key_seal, None),
-            Err(native::Error::Artifact)
+            Err(NativeError::Artifact)
         ));
         assert!(matches!(
             session.wrapper(
@@ -1943,7 +1943,7 @@ fn native_installed_send_differential(
                 common::fresh_randomness(),
                 ProverConfig::default()
             ),
-            Err(native::Error::Input)
+            Err(NativeError::Input)
         ));
         let generated_w = session
             .wrapper(
@@ -2005,7 +2005,7 @@ fn native_installed_send_differential(
                     common::fresh_randomness(),
                     ProverConfig::default()
                 ),
-                Err(native::Error::Artifact)
+                Err(NativeError::Artifact)
             ));
         }
         let key_seal = installed
@@ -2206,9 +2206,9 @@ impl NativeSendOriginal {
         &self,
     ) -> Result<
         iroha_kagemusha_proof::a_relation::native::artifact::KeyArtifact<C>,
-        iroha_kagemusha_proof::a_relation::native::send::Error,
+        iroha_kagemusha_proof::a_relation::native::Error,
     > {
-        use iroha_kagemusha_proof::a_relation::native::{artifact::KeyArtifact, send::Error};
+        use iroha_kagemusha_proof::a_relation::native::{Error, artifact::KeyArtifact};
         let binding = iroha_plonk::DescriptorBinding::decode_v2(&self.descriptor)
             .map_err(|_| Error::Artifact)?;
         let key =

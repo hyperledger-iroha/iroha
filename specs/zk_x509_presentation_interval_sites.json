@@ -149,8 +149,17 @@
       "deferred",
       "test"
     ],
+    "python/iroha_python/README.md": [
+      "record"
+    ],
     "python/iroha_python/iroha_python_rs/src/lib.rs": [
       "transport"
+    ],
+    "python/iroha_python/iroha_python_rs/src/privacy_wallet_setup_x509.rs": [
+      "canonical"
+    ],
+    "python/iroha_python/tests/privacy_wallet_worker_controller_test.py": [
+      "test"
     ],
     "scripts/check_zk_x509_presentation_interval.py": [
       "record"

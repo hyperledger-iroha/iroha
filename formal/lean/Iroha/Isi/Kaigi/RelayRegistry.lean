@@ -24,11 +24,35 @@ def callDeps (f : State) (a : AccountId) : List CallId :=
 def routes (ctx : Ctx) (r : Record) (a : AccountId) : Bool :=
   r.manifest.any fun m => decide (ctx.now < m.expiry) && m.hops.any fun h => h.relay == a
 
-/-- `ensure_no_active_manifest_reference`: every indexed call decodes, names the relay, and no longer
-routes over it. -/
+/-- Typed calls of the dependency index of an account. -/
+def typedDeps (f : State) (a : AccountId) : List CallId :=
+  (f.deps a).filterMap fun d => match d with
+    | .typed id => some id
+    | _ => none
+
+/-- A typed call's route still names the relay. -/
+def TypedUse.routes (ctx : Ctx) (c : TypedUse) (a : AccountId) : Bool :=
+  c.route.any fun r => decide (ctx.now < r.1) && r.2.contains a
+
+/-- `ensure_no_active_manifest_reference`: every indexed call of either store decodes, names the relay,
+and no longer routes over it. -/
 def unreferenced (ctx : Ctx) (f : State) (a : AccountId) : Bool :=
-  (callDeps f a).all fun id => f.domains id.domain && (stored ctx f id).any fun r =>
-    r.dependents.contains a && !routes ctx r a
+  ((callDeps f a).all fun id => f.domains id.domain && (stored ctx f id).any fun r =>
+    r.dependents.contains a && !routes ctx r a) &&
+  (typedDeps f a).all fun id => (f.typed id).any fun c => c.needs a && !c.routes ctx a
+
+/-- An indexed typed call whose unexpired route names the relay blocks its retirement and a change of
+its key. -/
+theorem typed_route_blocks {ctx : Ctx} {f : State} {a : AccountId} {id : CallId} {c : TypedUse}
+    {expiry : Nat} {relays : List AccountId} (hd : .typed id ∈ f.deps a) (hc : f.typed id = some c)
+    (hr : c.route = some (expiry, relays)) (hm : a ∈ relays) (hl : ctx.now < expiry) :
+    unreferenced ctx f a = false := by
+  cases hu : unreferenced ctx f a with
+  | false => rfl
+  | true =>
+    simp only [unreferenced, Bool.and_eq_true, List.all_eq_true] at hu
+    have h := hu.2 id (List.mem_filterMap.2 ⟨_, hd, rfl⟩)
+    simp [hc, TypedUse.routes, hr, hm, hl] at h
 
 /-! ## Register -/
 

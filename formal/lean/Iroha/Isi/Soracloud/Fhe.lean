@@ -37,7 +37,7 @@ def row (d : Deployment) (p : FhePolicy) : Deployment :=
   { d with fhe := p :: d.fhe.filter (·.name != p.name) }
 
 def after (s : State) (d : Deployment) (n : Nat) : State :=
-  s.commitService d (d.event .fheRevoke n s.env.height)
+  s.commitService d (d.event .fheRevoke n s.env)
 
 def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require x.referenceOk .malformed
@@ -51,7 +51,7 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   let p ← expect (resolve d x) .policy
   require (revoke p x tx).valid .malformed
   require ((row d (revoke p x tx)).matches b) .malformed
-  require ((row d (revoke p x tx)).event .fheRevoke n w.fam.env.height).valid .malformed
+  require ((row d (revoke p x tx)).event .fheRevoke n w.fam.env).valid .malformed
   setFam (after w.fam (row d (revoke p x tx)) n)
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
@@ -60,7 +60,7 @@ def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   ∃ d, w.fam.deployment x.service = some d ∧ ∃ b, w.fam.activeBundle d = some b ∧
   ∃ p, resolve d x = some p ∧ (revoke p x tx).valid = true ∧
   (row d (revoke p x tx)).matches b = true ∧
-  ((row d (revoke p x tx)).event .fheRevoke n w.fam.env.height).valid = true ∧
+  ((row d (revoke p x tx)).event .fheRevoke n w.fam.env).valid = true ∧
   w' = { w with fam := after w.fam (row d (revoke p x tx)) n }
 
 theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' := by
@@ -149,7 +149,7 @@ def next (rotate : Bool) (x : Args) (d : Deployment) (tx : Nat) : Option FhePoli
     else some ⟨x.ref.policy, some x.version, [fresh x tx]⟩
 
 def event (s : State) (d : Deployment) (rotate : Bool) (n : Nat) : ServiceEvent :=
-  d.event (if rotate then .fheRotate else .fheRegister) n s.env.height
+  d.event (if rotate then .fheRotate else .fheRegister) n s.env
 
 def exec (rotate : Bool) (a : AccountId) (x : Args) : Prog State Unit := do
   require (!rotate || x.ref.referenceOk) .malformed
@@ -355,8 +355,8 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require (x.prefixOk b.keyPrefix) .policy
   require (decide (o.bytes ≤ v.material.maxCiphertextBytes)) .policy
   let es ← expect (StateMutation.apply w.fam (writeArgs x v o) d b n) .policy
-  require (d.event .fheRun n w.fam.env.height).valid .malformed
-  setFam (StateMutation.after w.fam es (d.event .fheRun n w.fam.env.height))
+  require (d.event .fheRun n w.fam.env).valid .malformed
+  setFam (StateMutation.after w.fam es (d.event .fheRun n w.fam.env))
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   w.authz.holds a manage = true ∧ x.ref.signed a = true ∧ w.fam.svc.taira = true ∧
@@ -366,8 +366,8 @@ def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   ∃ b, bundle.bindings.find? (·.name == x.binding) = some b ∧ b.encryption = .fhe ∧
   x.prefixOk b.keyPrefix = true ∧ o.bytes ≤ v.material.maxCiphertextBytes ∧
   ∃ es, StateMutation.apply w.fam (writeArgs x v o) d b n = some es ∧
-  (d.event .fheRun n w.fam.env.height).valid = true ∧
-  w' = { w with fam := StateMutation.after w.fam es (d.event .fheRun n w.fam.env.height) }
+  (d.event .fheRun n w.fam.env).valid = true ∧
+  w' = { w with fam := StateMutation.after w.fam es (d.event .fheRun n w.fam.env) }
 
 theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' := by
   isi_ok [exec, Step]

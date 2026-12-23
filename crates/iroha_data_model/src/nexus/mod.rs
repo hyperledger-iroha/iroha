@@ -73,7 +73,9 @@ pub use staking_preparation::*;
 /// may exceed this number; only the number of active catalog entries is bounded.
 pub const MAX_ACTIVE_EXECUTION_LANES: usize = 1_024;
 /// Declarative lane lifecycle changes (additions and retirements).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode, IntoSchema)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Encode, Decode, IntoSchema, crate::DeriveJsonSerialize,
+)]
 pub struct LaneLifecyclePlan {
     /// Lane metadata to add, or to replace when the same current lane is retired.
     pub additions: Vec<LaneConfig>,
@@ -86,7 +88,7 @@ pub struct LaneLifecyclePlan {
 /// active-incarnation root bind an operator request to the exact topology it was reviewed against,
 /// so a delayed or concurrently reordered request fails closed instead of mutating a newer topology
 /// or a replacement lane that happens to reuse identical metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema, crate::DeriveJsonSerialize)]
 pub struct LaneLifecycleParameterV1 {
     /// Payload layout version. This must be [`Self::VERSION`].
     pub version: u8,
@@ -98,7 +100,19 @@ pub struct LaneLifecycleParameterV1 {
     pub plan: LaneLifecyclePlan,
 }
 /// Canonical active lane-incarnation commitment advertised to lifecycle clients.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate::DeriveJsonSerialize,
+)]
 pub struct LaneLifecycleIncarnationEntry {
     /// Active lane identifier.
     pub lane_id: LaneId,
@@ -112,6 +126,7 @@ pub struct LaneLifecycleIncarnationEntry {
 /// [`LaneLifecycleParameterV1::expected_catalog_hash`].
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::nexus::LaneLifecycleStatusV1")]
+#[derive(crate::DeriveJsonSerialize)]
 pub struct LaneLifecycleStatusV1 {
     /// Status layout version. This must be [`Self::VERSION`].
     pub version: u8,
@@ -1217,37 +1232,6 @@ impl norito::json::JsonDeserialize for LaneConfig {
     }
 }
 
-impl norito::json::FastJsonWrite for LaneLifecyclePlan {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        norito::json::write_json_string("additions", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.additions, out);
-        out.push(',');
-        norito::json::write_json_string("retire", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.retire, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"additions\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.additions, out)?;
-            out.push_str(",\"retire\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.retire, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
 impl norito::json::JsonDeserialize for LaneLifecyclePlan {
     fn json_deserialize(
         parser: &mut norito::json::Parser<'_>,
@@ -1294,49 +1278,6 @@ impl norito::json::JsonDeserialize for LaneLifecyclePlan {
                 )
             })?,
         })
-    }
-}
-
-impl norito::json::FastJsonWrite for LaneLifecycleParameterV1 {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        norito::json::write_json_string("version", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.version, out);
-        out.push(',');
-        norito::json::write_json_string("expected_catalog_hash", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.expected_catalog_hash, out);
-        out.push(',');
-        norito::json::write_json_string("expected_incarnation_root", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.expected_incarnation_root, out);
-        out.push(',');
-        norito::json::write_json_string("plan", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.plan, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"version\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.version, out)?;
-            out.push_str(",\"expected_catalog_hash\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.expected_catalog_hash, out)?;
-            out.push_str(",\"expected_incarnation_root\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.expected_incarnation_root, out)?;
-            out.push_str(",\"plan\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.plan, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
     }
 }
 
@@ -1420,37 +1361,6 @@ impl norito::json::JsonDeserialize for LaneLifecycleParameterV1 {
     }
 }
 
-impl norito::json::FastJsonWrite for LaneLifecycleIncarnationEntry {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        norito::json::write_json_string("lane_id", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.lane_id, out);
-        out.push(',');
-        norito::json::write_json_string("incarnation", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.incarnation, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"lane_id\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.lane_id, out)?;
-            out.push_str(",\"incarnation\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.incarnation, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
 impl norito::json::JsonDeserialize for LaneLifecycleIncarnationEntry {
     fn json_deserialize(
         parser: &mut norito::json::Parser<'_>,
@@ -1497,67 +1407,6 @@ impl norito::json::JsonDeserialize for LaneLifecycleIncarnationEntry {
                 )
             })?,
         })
-    }
-}
-
-impl norito::json::FastJsonWrite for LaneLifecycleStatusV1 {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        norito::json::write_json_string("version", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.version, out);
-        out.push(',');
-        norito::json::write_json_string("lane_count", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.lane_count, out);
-        out.push(',');
-        norito::json::write_json_string("lanes", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.lanes, out);
-        out.push(',');
-        norito::json::write_json_string("catalog_hash", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.catalog_hash, out);
-        out.push(',');
-        norito::json::write_json_string("incarnations", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.incarnations, out);
-        out.push(',');
-        norito::json::write_json_string("incarnation_root", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.incarnation_root, out);
-        out.push(',');
-        norito::json::write_json_string("runtime_catalog_hash", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.runtime_catalog_hash, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"version\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.version, out)?;
-            out.push_str(",\"lane_count\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.lane_count, out)?;
-            out.push_str(",\"lanes\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.lanes, out)?;
-            out.push_str(",\"catalog_hash\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.catalog_hash, out)?;
-            out.push_str(",\"incarnations\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.incarnations, out)?;
-            out.push_str(",\"incarnation_root\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.incarnation_root, out)?;
-            out.push_str(",\"runtime_catalog_hash\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.runtime_catalog_hash, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
     }
 }
 
@@ -4093,7 +3942,7 @@ mod additional_frame_owner_identity_tests {
 mod checked_container_cleanup_tests {
     //! Original owning writer refusal and nested-depth controls.
     use super::*;
-    use crate::checked_container_refusal_controls::audit;
+    use crate::checked_container_refusal_controls::{audit, audit_object};
 
     #[test]
     fn original_lane_config_checked_container_retains_bytes_errors_and_depth() {
@@ -4107,45 +3956,64 @@ mod checked_container_cleanup_tests {
             retire: vec![LaneId::new(7)],
         };
         let pointer = value.additions.as_ptr();
-        audit(&value);
+        audit_object!(value, additions, retire);
         assert_eq!(value.additions.as_ptr(), pointer);
     }
 
     #[test]
     fn original_lane_lifecycle_parameter_checked_container_retains_source_hashes_and_depth() {
-        audit(&LaneLifecycleParameterV1 {
-            version: LaneLifecycleParameterV1::VERSION,
-            expected_catalog_hash: Hash::new(b"catalog"),
-            expected_incarnation_root: Hash::new(b"incarnations"),
-            plan: LaneLifecyclePlan {
-                additions: vec![LaneConfig::default()],
-                retire: vec![LaneId::new(7)],
+        audit_object!(
+            LaneLifecycleParameterV1 {
+                version: LaneLifecycleParameterV1::VERSION,
+                expected_catalog_hash: Hash::new(b"catalog"),
+                expected_incarnation_root: Hash::new(b"incarnations"),
+                plan: LaneLifecyclePlan {
+                    additions: vec![LaneConfig::default()],
+                    retire: vec![LaneId::new(7)],
+                },
             },
-        });
+            version,
+            expected_catalog_hash,
+            expected_incarnation_root,
+            plan
+        );
     }
 
     #[test]
     fn original_lane_incarnation_checked_container_retains_bytes_errors_and_depth() {
-        audit(&LaneLifecycleIncarnationEntry {
-            lane_id: LaneId::new(7),
-            incarnation: Hash::new(b"original incarnation"),
-        });
+        audit_object!(
+            LaneLifecycleIncarnationEntry {
+                lane_id: LaneId::new(7),
+                incarnation: Hash::new(b"original incarnation"),
+            },
+            lane_id,
+            incarnation
+        );
     }
 
     #[test]
     fn original_lane_lifecycle_status_checked_container_retains_bytes_errors_and_depth() {
-        audit(&LaneLifecycleStatusV1 {
-            version: LaneLifecycleStatusV1::VERSION,
-            lane_count: 1,
-            lanes: vec![LaneConfig::default()],
-            catalog_hash: Hash::new(b"catalog"),
-            incarnations: vec![LaneLifecycleIncarnationEntry {
-                lane_id: LaneId::SINGLE,
-                incarnation: Hash::new(b"original incarnation"),
-            }],
-            incarnation_root: Hash::new(b"incarnations"),
-            runtime_catalog_hash: Some(Hash::new(b"runtime")),
-        });
+        audit_object!(
+            LaneLifecycleStatusV1 {
+                version: LaneLifecycleStatusV1::VERSION,
+                lane_count: 1,
+                lanes: vec![LaneConfig::default()],
+                catalog_hash: Hash::new(b"catalog"),
+                incarnations: vec![LaneLifecycleIncarnationEntry {
+                    lane_id: LaneId::SINGLE,
+                    incarnation: Hash::new(b"original incarnation"),
+                }],
+                incarnation_root: Hash::new(b"incarnations"),
+                runtime_catalog_hash: Some(Hash::new(b"runtime")),
+            },
+            version,
+            lane_count,
+            lanes,
+            catalog_hash,
+            incarnations,
+            incarnation_root,
+            runtime_catalog_hash
+        );
     }
 }
 

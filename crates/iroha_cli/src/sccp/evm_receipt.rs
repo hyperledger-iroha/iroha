@@ -4,9 +4,9 @@ use super::*;
 use iroha::data_model::sccp::light_client::{SccpLcCheckpointV1, SccpLightClientV1};
 use iroha_sccp::{
     ethereum_source::{
-        EthereumExecutionHeaderFieldsV1, EthereumMptRoleV1, EthereumNativeMptProofV1,
-        MAX_MPT_PROOF_BYTES, decode_account, decode_execution_header, decode_receipt,
-        decode_storage_word, rlp_encode_u64, verify_mpt_inclusion_ref,
+        EthereumExecutionHeaderFieldsV1, EthereumLogV1, EthereumMptRoleV1,
+        EthereumNativeMptProofV1, MAX_MPT_PROOF_BYTES, decode_account, decode_execution_header,
+        decode_receipt, decode_storage_word, rlp_encode_u64, verify_mpt_inclusion_ref,
     },
     light_client::profile::{
         BSC_MAX_SEGMENT_HEADERS, ETHEREUM_MAX_ANCESTRY_HEADERS, SccpChainProfilesV1,
@@ -14,10 +14,10 @@ use iroha_sccp::{
     v1::hashes::{keccak256, word_u64},
 };
 use iroha_sccp_rpc::{
-    builders::ethereum::{checked_header_rlp, receipt_rlp},
-    evm::{EvmAccountProof, EvmReceipt},
+    builders::ethereum::{checked_header_rlp, evm_headers_at},
+    evm::{EvmAccountProof, ReceiptPosition},
 };
-use iroha_sccp_wallet::journal::SccpEvidenceItemV1;
+use iroha_sccp_wallet::journal::{SccpEvidenceItemV1, SccpJournalOutcomeV1, SccpStepOutcomeKindV1};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReceiptTarget {
@@ -28,17 +28,29 @@ struct ReceiptTarget {
 
 /// Receipt whose original transaction and status share one authenticated block and index.
 pub(in crate::sccp) struct VerifiedEvmReceipt {
-    receipt: EvmReceipt,
+    /// The served position, whose hash, block, index and status the proofs confirmed.
+    position: ReceiptPosition,
+    /// The receipt that the authenticated receipts root commits to.
+    rlp: Vec<u8>,
+    /// The logs decoded from `rlp`.
+    logs: Vec<EthereumLogV1>,
     header: EthereumExecutionHeaderFieldsV1,
     target: ReceiptTarget,
     remaining_proof_bytes: usize,
 }
 
 impl std::ops::Deref for VerifiedEvmReceipt {
-    type Target = EvmReceipt;
+    type Target = ReceiptPosition;
 
     fn deref(&self) -> &Self::Target {
-        &self.receipt
+        &self.position
+    }
+}
+
+impl VerifiedEvmReceipt {
+    /// The authenticated receipt bytes.
+    pub(in crate::sccp) fn rlp(&self) -> &[u8] {
+        &self.rlp
     }
 }
 
@@ -102,6 +114,40 @@ impl EvmTransport<'_> {
         }
     }
 
+    /// Fail the retained transaction if its sender has finalized another one with its nonce.
+    ///
+    /// The endpoint is not authenticated and could hide the receipt, so this is only for steps
+    /// that were never sent or whose repetition has no second effect.
+    pub(in crate::sccp) fn lapsed(
+        &self,
+        signed: &iroha_sccp_wallet::pure::evm::SignedEip1559V1,
+    ) -> Result<Option<SccpJournalOutcomeV1>> {
+        let sender = signed
+            .sender()
+            .map_err(|error| eyre!("retained EVM transaction: {error:?}"))?;
+        let nonce = signed.transaction.nonce;
+        let next = self
+            .client
+            .transaction_count(&sender, BlockId::Tag(BlockTag::Finalized))?;
+        let hash = signed.hash();
+        // The original itself may have used the nonce since its receipt was last looked up.
+        if next <= nonce || self.client.receipt_position(&hash)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(SccpJournalOutcomeV1 {
+            outcome: SccpStepOutcomeKindV1::Failed,
+            transaction: hash.to_vec(),
+            evidence: vec![crate::sccp::flows::evidence(
+                "evm.nonce_spent",
+                &norito::json!({
+                    "sender": (hex::encode(sender)),
+                    "nonce": nonce,
+                    "finalized_next_nonce": next,
+                }),
+            )?],
+        }))
+    }
+
     /// Authenticate the exact retained bytes and receipt before recording success or failure.
     pub(in crate::sccp) fn receipt(
         &self,
@@ -112,7 +158,7 @@ impl EvmTransport<'_> {
         let signed = iroha_sccp_wallet::pure::evm::SignedEip1559V1::decode(raw)
             .map_err(|error| eyre!("retained EVM transaction: {error:?}"))?;
         let hash = self.retained_hash(raw, &signed.transaction.data)?;
-        let Some(receipt) = self.client.transaction_receipt(&hash)? else {
+        let Some(receipt) = self.client.receipt_position(&hash)? else {
             return Ok(None);
         };
         ensure!(
@@ -151,25 +197,14 @@ impl EvmTransport<'_> {
             .block_by_number(BlockTag::Number(receipt.block_number))?
             .ok_or_else(|| eyre!("original receipt block is unavailable"))?;
         let mut headers = vec![checked_header_rlp(&block)?];
-        let mut header_bytes = headers[0].len();
-        for offset in 1..count {
-            let number = receipt
-                .block_number
-                .checked_add(offset)
-                .ok_or_else(|| eyre!("receipt ancestry height overflows"))?;
-            let descendant = self
-                .client
-                .block_by_number(BlockTag::Number(number))?
-                .ok_or_else(|| eyre!("receipt ancestry block {number} is unavailable"))?;
-            let wire = checked_header_rlp(&descendant)?;
-            header_bytes = header_bytes
-                .checked_add(wire.len())
-                .filter(|bytes| *bytes <= max_proof_bytes)
-                .ok_or_else(|| eyre!("receipt ancestry exceeds the authenticated proof budget"))?;
-            headers.push(wire);
-        }
+        // `count` heights from the receipt's end at the checkpoint, so none overflows.
+        let descendants: Vec<u64> = (1..count)
+            .map(|offset| receipt.block_number + offset)
+            .collect();
+        headers.extend(evm_headers_at(self.client, &descendants)?);
         let header =
             verify_header_chain(self.network, &profiles, &checkpoint, &headers, max_headers)?;
+        let header_bytes: usize = headers.iter().map(Vec::len).sum();
         ensure!(
             header_bytes < max_proof_bytes,
             "receipt ancestry exhausts its proof budget"
@@ -263,7 +298,7 @@ impl EvmTransport<'_> {
                 .map_err(|_| eyre!("original recipient is not EVM"))?,
         };
         ensure!(
-            receipt.status == Some(1),
+            receipt.status == 1,
             "a failed receipt cannot confirm a mint"
         );
         require_finalized_log(&receipt.logs, self.contract, expected)?;
@@ -400,7 +435,7 @@ fn verify_header_chain(
 fn verify_receipt_inclusion(
     target: ReceiptTarget,
     raw: &[u8],
-    receipt: EvmReceipt,
+    position: ReceiptPosition,
     header: EthereumExecutionHeaderFieldsV1,
     transaction_proof: &EthereumNativeMptProofV1,
     receipt_proof: &EthereumNativeMptProofV1,
@@ -416,12 +451,12 @@ fn verify_receipt_inclusion(
         "receipt transaction differs from the original chain or call target"
     );
     ensure!(
-        receipt.transaction_hash == signed.hash()
-            && receipt.block_hash == header.hash
-            && receipt.block_number == header.number,
+        position.transaction_hash == signed.hash()
+            && position.block_hash == header.hash
+            && position.block_number == header.number,
         "receipt locator differs from authenticated original transaction or block"
     );
-    let key = rlp_encode_u64(receipt.transaction_index);
+    let key = rlp_encode_u64(position.transaction_index);
     let transaction = verify_mpt_inclusion_ref(
         header.transactions_root,
         &key,
@@ -438,30 +473,14 @@ fn verify_receipt_inclusion(
         receipt_proof,
         EthereumMptRoleV1::Receipt,
     )?;
-    ensure!(
-        encoded == receipt_rlp(&receipt),
-        "receipt metadata differs from its authenticated receipt bytes"
-    );
     let decoded = decode_receipt(encoded)?;
     ensure!(
-        decoded.tx_type == 2 && receipt.status == Some(u8::from(decoded.success)),
+        decoded.tx_type == 2 && position.status == u8::from(decoded.success),
         "receipt is not the canonical status of the original EIP-1559 transaction"
     );
-    // Locator metadata is absent from receipt RLP; reject contradictions with its
-    // authenticated container before retaining any terminal journal evidence.
     ensure!(
-        receipt.logs.iter().all(|log| !log.removed
-            && log.block_hash.is_none_or(|hash| hash == header.hash)
-            && log
-                .block_number
-                .is_none_or(|height| height == header.number)
-            && log
-                .transaction_hash
-                .is_none_or(|hash| hash == receipt.transaction_hash)
-            && log
-                .transaction_index
-                .is_none_or(|index| index == receipt.transaction_index)),
-        "receipt log metadata disagrees with its authenticated container"
+        position.cumulative_gas == decoded.cumulative_gas_used,
+        "receipt metadata differs from its authenticated receipt bytes"
     );
     let remaining_proof_bytes = MAX_MPT_PROOF_BYTES
         .checked_sub(transaction_proof.byte_len())
@@ -470,7 +489,9 @@ fn verify_receipt_inclusion(
             eyre!("combined original transaction and receipt proof exceeds its bound")
         })?;
     Ok(VerifiedEvmReceipt {
-        receipt,
+        position,
+        rlp: encoded.to_vec(),
+        logs: decoded.logs,
         header,
         target,
         remaining_proof_bytes,

@@ -593,14 +593,6 @@ fn a_resume_rejects_a_reorg_changed_manifest_or_changed_receipt_even_after_the_c
 #[test]
 fn malformed_receipts_cannot_publish_a_valid_prefix_or_a_continuation() {
     let header = answer(&block(1));
-    // Internally consistent, but one gas short of the known final total.
-    // Detect it now, even though 18 matching logs would span two pages.
-    let mut short = receipt(0, (0..18).map(|i| log(0, i)).collect());
-    for key in ["gasUsed", "cumulativeGasUsed"] {
-        set(&mut short, key, format_quantity(GAS - 1));
-    }
-    let server = MockServer::start(vec![oversized(), header.clone(), answer(&short)]);
-    assert!(start(&limited(&server)).is_err());
     for (field, value) in [
         ("removed", Value::from(true)),
         ("logIndex", Value::from("0x10")),
@@ -635,6 +627,19 @@ fn malformed_receipts_cannot_publish_a_valid_prefix_or_a_continuation() {
         assert!(start(&limited(&server)).is_err());
         assert_eq!(server.request_count(), 3);
     }
+}
+
+#[test]
+fn the_header_may_count_block_gas_differently_from_the_receipts() {
+    // EIP-7778 leaves refunds out of the header's gas and EIP-8037 counts state gas apart, so
+    // the last receipt's cumulative gas no longer equals `gasUsed` of the header. What the
+    // receipts say about each other still has to add up.
+    let mut paid = receipt(0, vec![log(0, 0)]);
+    for key in ["gasUsed", "cumulativeGasUsed"] {
+        set(&mut paid, key, format_quantity(GAS - 1));
+    }
+    let server = MockServer::start(vec![oversized(), answer(&block(1)), answer(&paid)]);
+    assert_eq!(start(&limited(&server)).unwrap().logs.len(), 1);
 }
 
 #[test]

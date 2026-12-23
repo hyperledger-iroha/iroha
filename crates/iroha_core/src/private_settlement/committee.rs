@@ -711,7 +711,11 @@ mod tests {
         assert_eq!(prepare(&store, &world, 12), rejected);
         let upload = provisional_material_fixture(&fixture.restricted);
         store.assume_admission_verified_for_prepare_test(&upload, 12);
-        assert_eq!(prepare(&store, &world, 13), rejected, "another height");
+        // Prepare runs at a later height than the share it reuses, and only
+        // while the intent is live.
+        let expiry = upload.manifest.expiry_height;
+        assert!(expiry > 13);
+        assert_eq!(prepare(&store, &world, expiry + 1), rejected, "expired");
 
         let mut spent = world_with_pool(&fixture, fixture.pool.clone());
         spent.private_settlement_nullifiers.insert(
@@ -722,16 +726,16 @@ mod tests {
             },
             prior_output_record(&fixture).reference,
         );
-        assert_eq!(prepare(&store, &spent, 12), rejected, "spent at this head");
+        assert_eq!(prepare(&store, &spent, 13), rejected, "spent at this head");
         assert_eq!(
             store.staged_lock_evidence_v1().expect("locks").counts.total,
             0
         );
 
-        let body = prepare(&store, &world, 12).expect("positive verdict for the exact input");
+        let body = prepare(&store, &world, 13).expect("positive verdict for the exact input");
         assert_eq!(body.phase, PrivateSettlementPhaseV1::Prepare);
         assert!(store.staged_lock_evidence_v1().expect("locks").counts.total > 0);
-        assert_eq!(prepare(&store, &world, 12), Ok(body), "idempotent retry");
+        assert_eq!(prepare(&store, &world, 13), Ok(body), "idempotent retry");
         drop(store);
 
         let reopened = PrivateSettlementFileSidecarStoreV1::open(
@@ -740,7 +744,7 @@ mod tests {
         )
         .expect("reopen staged leg");
         assert_eq!(
-            prepare(&reopened, &world, 12),
+            prepare(&reopened, &world, 13),
             rejected,
             "durable staging alone cannot supply a proof verdict"
         );

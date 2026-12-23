@@ -497,29 +497,28 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
 }
 
 #[test]
-fn private_swap_requires_one_exact_signed_global_selection() {
-    let marker = crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap();
-    assert!(!crate::state::is_consensus_owned_custom_parameter(
-        marker.id()
-    ));
-    let wrong = CustomParameter::new(
-        marker.id().clone(),
-        iroha_primitives::json::Json::new("other selection"),
-    );
+fn global_foundation_requires_one_exact_signed_global_selection() {
+    let [swap, reliability] = global_recipes();
     let global = SumeragiRootScope::Global;
-    for (root, parameters) in [
-        (scope(), vec![marker.clone()]),
-        (global, vec![marker.clone(), marker.clone()]),
-        (global, vec![wrong]),
-        (
+    for (marker, other) in [(&swap, &reliability), (&reliability, &swap)] {
+        assert!(!crate::state::is_consensus_owned_custom_parameter(
+            marker.id()
+        ));
+        // Another foundation's selection is as wrong as arbitrary text.
+        for wrong in [
+            iroha_primitives::json::Json::new("other selection"),
+            other.payload().clone(),
+        ] {
+            let wrong = CustomParameter::new(marker.id().clone(), wrong);
+            assert_refused(global, &[wrong]);
+        }
+        assert_refused(scope(), std::slice::from_ref(marker));
+        assert_refused(global, &[marker.clone(), marker.clone()]);
+        assert_refused(global, &[marker.clone(), other.clone()]);
+        assert_refused(
             global,
-            vec![recipe().to_custom_parameter().unwrap(), marker.clone()],
-        ),
-    ] {
-        let block = signed_source(root, &parameters);
-        let source =
-            authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-        assert!(source.initial_runtime_foundation(&block).is_err());
+            &[recipe().to_custom_parameter().unwrap(), marker.clone()],
+        );
     }
     let ordinary = signed_source(global, &[]);
     let source = authenticate_genesis_block_intents(&ordinary, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
@@ -529,14 +528,104 @@ fn private_swap_requires_one_exact_signed_global_selection() {
             .unwrap()
             .is_none()
     );
-    let block = signed_source(global, &[marker]);
+    let block = signed_source(global, &[swap]);
     assert!(source.initial_runtime_foundation(&block).is_err());
     assert!(authenticate_genesis_block_intents(&block, &iroha_test_samples::ALICE_ID).is_err());
 }
 
 #[test]
+fn a_foundation_name_that_this_release_does_not_publish_is_refused() {
+    let named = |name: &str, payload: &CustomParameter| {
+        CustomParameter::new(name.parse().unwrap(), payload.payload().clone())
+    };
+    let [_, reliability] = global_recipes();
+    for name in [
+        "runtime_sorafs_reliabillity_foundation_v1",
+        "runtime_sorafs_reliability_foundation_v2",
+        "runtime_from_a_later_release_foundation_v1",
+    ] {
+        for root in [SumeragiRootScope::Global, scope()] {
+            assert_refused(root, &[named(name, &reliability)]);
+        }
+    }
+    // Every published recipe has the reserved form, and other runtime parameters do not.
+    for id in global_recipes()
+        .iter()
+        .map(CustomParameter::id)
+        .chain([ChildRuntimeFoundationV1::parameter_id()])
+    {
+        assert!(crate::runtime::catalog::has_foundation_form(id));
+    }
+    for name in [
+        "runtime_upgrade_policy_v1",
+        "runtime_foundation_v1",
+        "runtime_example_foundation_v",
+        "example_foundation_v1",
+    ] {
+        let ordinary = named(name, &reliability);
+        assert!(!crate::runtime::catalog::has_foundation_form(ordinary.id()));
+        let block = signed_source(SumeragiRootScope::Global, &[ordinary]);
+        let source =
+            authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+        assert!(source.initial_runtime_foundation(&block).unwrap().is_none());
+    }
+}
+
+fn global_recipes() -> [CustomParameter; 2] {
+    [
+        crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sorafs_reliability_genesis_parameter_v1().unwrap(),
+    ]
+}
+
+fn assert_refused(root: SumeragiRootScope, parameters: &[CustomParameter]) {
+    let block = signed_source(root, parameters);
+    let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+    assert!(source.initial_runtime_foundation(&block).is_err());
+}
+
+#[test]
 fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
-    let parameter = crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap();
+    let [parameter, _] = global_recipes();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len() + 5
+    );
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn sorafs_reliability_installation_is_pristine_scoped_and_rollback_safe() {
+    let [_, parameter] = global_recipes();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    // The bundle rebinds existing instructions and adds no interface.
+    let rebound = |selection: &RootSelectionV1| {
+        selection
+            .bindings
+            .iter()
+            .filter(|binding| binding.implementation == found.implementation)
+            .count()
+    };
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len()
+    );
+    assert_eq!(rebound(&catalog.baseline), 0);
+    assert_eq!(
+        rebound(&found.selection),
+        crate::runtime::catalog::additions::SORAFS_RELIABILITY
+            .rebinds
+            .len()
+    );
+    assert!(!crate::runtime::sorafs_reliability_enabled(&catalog.baseline).unwrap());
+    assert!(crate::runtime::sorafs_reliability_enabled(&found.selection).unwrap());
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+fn global_installation_is_pristine_scoped_and_rollback_safe(parameter: CustomParameter) {
     let block = signed_source(SumeragiRootScope::Global, std::slice::from_ref(&parameter));
     let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
     let selected = source.initial_runtime_foundation(&block).unwrap().unwrap();
@@ -544,12 +633,8 @@ fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
     let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let generation = state.state_view_generation();
     let catalog = crate::runtime::release_catalog().unwrap();
-    let found = catalog.private_swap_foundation().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
     assert_ne!(found.identity, catalog.baseline_id);
-    assert_eq!(
-        found.selection.bindings.len(),
-        catalog.baseline.bindings.len() + 5
-    );
     assert_eq!(
         found.selection.services_profile,
         catalog.baseline.services_profile
@@ -562,9 +647,15 @@ fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
             let prepared = selected.prepare_installation(&block, overlay, &state, generation)?;
             assert!(prepared.authority.is_none());
             prepared.install(overlay);
-            assert!(crate::runtime::lifecycle_activation::private_swap_founded(
-                &overlay.world
-            ));
+            for marker in global_recipes() {
+                assert_eq!(
+                    crate::runtime::lifecycle_activation::owns_global_foundation(
+                        &overlay.world,
+                        marker.id()
+                    ),
+                    marker == parameter
+                );
+            }
             assert!(selected.require_unchanged(overlay).is_err());
             overlay
                 .world
@@ -621,7 +712,7 @@ fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
             assert!(selected.require_unchanged(overlay).is_err());
             exercised = true;
             Err::<(), BlockValidationError>(invalid(
-                "intentional rollback after private swap installation",
+                "intentional rollback after foundation installation",
             ))
         },
         invalid,

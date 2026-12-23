@@ -1,16 +1,10 @@
 //! One-stage original Receive key intake against its immutable complete source.
 
 use super::*;
+use crate::a_relation::native::support::{original_bounds, wrapper_source};
 use crate::tree::IndexedLeaf;
 use group::CurveAffine;
-use iroha_plonk::{Protocol, frontend::Circuit, keys::pk::artifact::ReadConfig};
-
-fn original_bounds(original: &[u8], rows: usize, config: ReadConfig) -> Result<(), Error> {
-    if original.is_empty() || original.len() > config.maximum_bytes || rows > config.maximum_rows {
-        return Err(Error::Artifact);
-    }
-    Ok(())
-}
+use iroha_plonk::keys::pk::artifact::ReadConfig;
 
 impl Prover {
     /// Import one original A key against this fixed owner's unknown source.
@@ -79,7 +73,7 @@ impl Prover {
         admission: crate::original_admission::OriginalAdmission,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceAdmissionSealV2<Eq>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let artifact = self.a.get(stage).ok_or(Error::Artifact)?;
         original_bounds(original, artifact.binding().n(), config)?;
         let source = self.plan.source_circuit(
@@ -88,23 +82,15 @@ impl Prover {
                 .checked_sub(1)
                 .map(|previous| self.wrappers[previous].clone()),
         )?;
-        let key = admission
-            .admit(
-                original,
-                artifact.binding(),
-                artifact.key(),
-                &self.plan.vesta,
-                &source,
-                config,
-                cancellation,
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Artifact
-                }
-            })?;
+        let key = admission.admit(
+            original,
+            artifact.binding(),
+            artifact.key(),
+            &self.plan.vesta,
+            &source,
+            config,
+            cancellation,
+        )?;
         artifact
             .require_source_bound(&key.view())
             .map_err(|_| Error::Artifact)?;
@@ -178,28 +164,20 @@ impl Prover {
         admission: crate::original_admission::OriginalAdmission,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceAdmissionSealV2<Ep>, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let artifact = self.w.get(stage).ok_or(Error::Artifact)?;
         original_bounds(original, artifact.binding().n(), config)?;
         let a = &self.a[stage];
         let source = self.plan.wrapper_source(stage, a.binding(), a.key())?;
-        let key = admission
-            .admit(
-                original,
-                artifact.binding(),
-                artifact.key(),
-                &self.plan.pallas,
-                &source,
-                config,
-                cancellation,
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Artifact
-                }
-            })?;
+        let key = admission.admit(
+            original,
+            artifact.binding(),
+            artifact.key(),
+            &self.plan.pallas,
+            &source,
+            config,
+            cancellation,
+        )?;
         artifact
             .require_source_bound(&key.view())
             .map_err(|_| Error::Artifact)?;
@@ -219,36 +197,14 @@ impl Plan {
         binding: &DescriptorBinding,
         key: &VerifyingKey<Eq>,
     ) -> Result<WCircuit, Error> {
-        if stage >= A_STAGE_COUNT - 1
-            || binding
-                != &crate::a_relation::native::artifact::source_descriptor::<StageCircuit>(
-                    INTERNAL_RANGE_BUSES,
-                )
-                .ok_or(Error::Artifact)?
-        {
-            return Err(Error::Artifact);
-        }
-        let length = Protocol::new(binding.descriptor())
-            .map_err(|_| Error::Artifact)?
-            .proof_length();
-        let allowed = key.kagemusha_digest(binding).map_err(|_| Error::Artifact)?;
-        let source = WCircuit::new(
+        wrapper_source::<StageCircuit>(
             self.context(),
+            &self.vesta,
+            INTERNAL_RANGE_BUSES,
             stage,
-            binding.clone(),
-            self.vesta.clone(),
-            vec![allowed],
-            OmegaWitness {
-                key: key.clone(),
-                instances: vec![Fp::ZERO; 69],
-                proof: vec![0; length],
-                length: u32::try_from(length).map_err(|_| Error::Artifact)?,
-                fold: crate::private_fold::PrivateFoldBytes::unknown(),
-            },
+            binding,
+            key,
         )
-        .map_err(|_| Error::Artifact)?
-        .without_witnesses();
-        Ok(source)
     }
 
     /// Reconstruct one fixed unknown source for sequential artifact tooling.
@@ -386,7 +342,6 @@ fn unknown_source(plan: &Plan) -> Result<Arc<Source>, Error> {
         commitments: vec![[Fp::ZERO; 3]; specs.len()],
         incoming: vec![],
         params: plan.pallas.clone(),
-        vparams: plan.vesta.clone(),
         results: [false; 4],
         modes: [IncomingMode::Trivial; 4],
         public_valid: false,

@@ -234,6 +234,7 @@ fn config_export_paths_are_canonical_and_preserved_exactly() {
         "runtime/a b.json",
         "runtime/café.json",
         "runtime/./app.json",
+        "a/b/c/d/app.json",
     ] {
         sanitized_relative_export_path(invalid)
             .expect_err("runtime must reject a path admission would reject");
@@ -2691,7 +2692,7 @@ fn inrou_placement_reconcile_accepts_inactive_sticky_owner_only_when_unavailable
     bundle.service.economics.lease_duration_blocks = NonZeroU64::new(1).unwrap();
     let mut deployment = sample_deployment_state(&bundle);
     let lease = deployment.service_lease.as_mut().expect("hosted lease");
-    lease.status = SoraServiceLeaseStatusV1::Suspended;
+    lease.status = SoraServiceLeaseStatusV1::Exhausted;
     lease.lease_expires_height = 2;
     for volume in &mut deployment.lease_volume_states {
         volume.lease_expires_height = 2;
@@ -3272,8 +3273,9 @@ fn insert_local_inrou_host_capability_fixture(
         max_cpu_millis: u32::MAX,
         max_memory_bytes: u64::MAX,
         max_storage_bytes: u64::MAX,
-        advertised_at_ms: 1,
-        heartbeat_expires_at_ms: u64::MAX,
+        advertised_at_ms: soracloud_runtime_observed_at_ms(),
+        heartbeat_expires_at_ms: soracloud_runtime_observed_at_ms()
+            + iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1 / 2,
     };
     capability
         .validate()
@@ -3309,6 +3311,8 @@ fn materialize_inrou_replica_plan_for_tests(
         local_peer_id,
         selected_guest_isa,
     );
+    // The lease of the fixture starts at height 1.
+    push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
     let config = test_runtime_manager_config(state_dir.clone())
@@ -3329,7 +3333,7 @@ fn materialize_inrou_replica_plan_for_tests(
             manager.config.local_validator_account_id.as_ref(),
             manager.config.local_peer_id.as_deref(),
             true,
-        )?;
+        );
         let revision_plan = snapshot
             .services
             .get(bundle.service.service_name.as_ref())
@@ -3345,7 +3349,8 @@ fn materialize_inrou_replica_plan_for_tests(
                 revision_plan.local_replica_slots
             );
         }
-        manager.write_service_materializations(&snapshot, &bundle_registry, &view)?;
+        manager.write_service_materializations(&snapshot, &bundle_registry, &view);
+        assert!(manager.failures.lock().services.is_empty());
     }
     let service_dir = state_dir
         .join("services")

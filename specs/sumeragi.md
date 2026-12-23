@@ -1777,12 +1777,12 @@ key, `timeout_view < v`, and no proposal recorded at `(h, v)`.
    that template, the exact config and original funded payload. The worker completes canonical
    encoding and original signatures; Core accepts `PayloadAuthored` only for that request,
    header (apart from its computed availability digest), complete source and original pool.
-   Before reserving the view, discard an exact fresh completion whose application owner
-   reports an irrevocably superseded selection. For a lane this includes the start of a
-   new Global publication, since the old generation can never become current again.
-   Return to the bounded payload retry wait for that request. A busy Queue or clock
-   wait alone cannot supersede the selection. No previously reserved, recovered or
-   certified proposal takes this path.
+   Before reserving the view, ask the original owner whether to defer the reservation.
+   A busy Queue, a retired admission or an overtaken lane publication returns Core to
+   the bounded payload retry wait. A builder rechecks its retained paid selection on
+   retry. Contention alone does not retire it. A changed publication generation cannot
+   become current again. Previously reserved, recovered and certified proposals never
+   take this path.
    Otherwise store the body and persist the exact unsigned proposal reservation. Immediately
    before a fresh first signature, `sign_proposal` checks the original application admission;
    refusal retains the same body and owner. Persist the successful signature before broadcasting
@@ -5142,6 +5142,8 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC916 | An out-of-order key bypasses run-local deduplication | `sumeragi::penalties::funded_actions::tests::duplicate_suppression_reads_only_the_ordered_current_key_run` | Duplicate suppression reads only the current key's run; an earlier key is refused before allocation. |
 | HC917 | Proposal construction replaces funded penalty actions with an uncharged copy | `sumeragi::penalties::funded_actions::tests::proposal_actions_share_original_graph_until_last_clone` | The action array, nested keys and quantities stay charged to the original pool through the last shared proposal clone. |
 | HC1041 | Charge slash capacity for unrelated registrations sharing a peer | `sumeragi::penalties::tests::penalty_demand_excludes_unrelated_registrations_of_the_same_peer` | An unbound lane signer needs only a marker. The original owner retains its slash slot even after routing retirement. |
+| HC1046 | Hold a root registration liable at its deactivation height | `sumeragi::penalties::tests::root_liability_includes_activation_and_excludes_the_deactivation_height` | Root liability covers the original activation height and ends before the deactivation height. An offence outside that tenure reserves and applies only its marker. |
+| HC1047 | Charge slash capacity for a later activation on the original owner lane | `sumeragi::penalties::tests::lane_liability_excludes_a_later_registration_of_the_peer_on_the_same_owner_lane` | Another account can register the same peer on the owner lane later. Only the originally bound activation is slashed. |
 | HC918 | Proposal custody copies original evidence into an uncharged vector | `sumeragi::evidence::tests::proposal_preserves_original_evidence_backing_and_refunds_after_last_clone` | The selected array and every native frame retain their original backing and charges until the last proposal clone drops. |
 | HC919 | Allow a separately decoded evidence owner with the same wire and pool | `sumeragi::executor::decoded_custody_tests::original_evidence_owner_required_at_lend_and_validation_return` | Both the original lend and validation return require the very same source-bound admission graph. |
 | HC920 | Erase the original evidence decoder refusal | `execution_attempt::evidence_decode_retains_the_original_pool_or_physical_failure` | The exact pool refusal or physical allocator cause survives the decoder boundary. |
@@ -5580,6 +5582,7 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC288 | A quarantined revision retires before reconciliation completes | `quarantined_retirement_requires_the_single_completed_reconciliation_window` | Retirement waits for the single completed reconciliation window |
 | HC289 | Reconciliation claims spend backing reserved for refunds | `reconciliation_reserves_refunds_and_later_claims_exhaust_only_priced_backing` | Priced claims preserve pending refund backing |
 | HC290 | A refused reconciled credit advances settled face | `reconciliation_pending_credit_retry_recomputes_rounding_without_spending_face` | Refusal spends no face and retry recomputes rounding against current backing |
+| HC1060 | Reconciliation keeps a source cut that the governed replacement client contradicts | `freeze_and_reinitialization_restart_grace_without_extending_the_source_cut` | A contradicting replacement supplies its own finalized head as the cut and restarts grace; a client that agrees keeps the original cut |
 | HC292 | Generation pruning drops a pending penalty's generation | `pruning_keeps_pending_exact_generation_until_penalty_is_applied` | Exact pending attribution retains its original generation |
 | HC293 | Anchor pruning erases the retained boundary | `pruning_anchor_boundary_uses_minimum_retained_start_and_is_strict` | Only chunks strictly below the minimum retained start may be pruned |
 | HC295 | Reserve seats replace originals early | `sccp_pause_seats_replace_only_unaccepted_in_primary_then_backup_order_at_deadline` | No replacement before the exact acceptance deadline; eligible reserves remain disjoint |
@@ -5676,6 +5679,7 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC1038 | Create lanes beyond the authenticated restore limit during retirement | `sumeragi::lanes::step::tests::pending_retirement_consumes_a_record_until_the_last_hold_releases` | Closing and held incarnations occupy record slots until removal. Fixed and elastic creation share the remaining slots. |
 | HC1039 | Let fresh certified work occupy the direct FIFO's entire share | `sumeragi::lanes::merge::tests::lane_sweep::saturated_lane_prefix_keeps_ready_global_inputs_in_the_same_block` | Ready direct work can share a full block with a continuously backlogged lane. |
 | HC1040 | Reuse the demand from a completed empty offer | `sumeragi::executor::payload_owner::tests::empty_offer_resamples_direct_demand_in_the_same_view` | A fresh offer in the same view samples newly admitted work and retains its original storage interest. |
+| HC1045 | Reserve a proposal while a Queue mutation prevents checking the original lease | `sumeragi::lanes::executor::queue_lease_tests::busy_queue_defers_lane_reservation_and_reuses_the_paid_selection` | A busy Queue defers reservation and the cleared fence permits reuse of the original paid selection. |
 | HC828 | Skip notification to readers of a released body file | `sumeragi::bodies::tests::release_cancels_only_readers_of_the_original_file_after_republication`, `sumeragi::driver::payload_worker_tests::lock_superseded_release_preserves_pending_serve_and_fetch` | Only the interrupted read of the removed file reports absence, even after republication. Sibling and fresh reads remain valid. Serve and Fetch check committed storage before responding or requesting the body from peers. |
 | HC829 | Delay notification until directory sync succeeds | `sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_original_before_retry` | A refusal after the first unlink cancels only the original read. The next body remains readable until retry, and republication remains readable afterwards. |
 | HC838 | SR46 omits the durable refusal before publishing the halt | `sumeragi::driver::tests::kernel::contradiction_refuses_restart_until_quarantine` | A verified uncovered vote closes the shared gate and bars startup with the same key until quarantine or key replacement, even when persistence holds the halt report. |
@@ -6149,6 +6153,21 @@ be a member exactly when block `h` is durable (`sumeragi/node/replay/check/crash
 | Appended, not published | The image of `h−1` plus block `h` | Replays `h`; the payment is a member |
 | Publication refused after preparation (`PublicationRecoveryRequired`) | As above | The halted node restarts and replays `h` |
 | Published | As above | Replays `h`. A keyed restart uses the older snapshot, not one taken at `h`. |
+
+A root that takes the keyed profile through a scheduled change set executes the cutover block on
+its LtHash parent root and publishes the first keyed root. The snapshot at that height is
+therefore the oldest a restart may accept, once the certified successor carries that root as its
+parent. A snapshot below the cutover stays on the World-only path and requires replay from signed
+genesis (`the_first_snapshot_of_a_governed_cutover_restores_only_under_its_successor` in
+`state/keyed_state/recovery.rs`).
+
+The last block of an epoch can apply a post-quantum beacon election, which also reads the block
+before it. A snapshot one height below that block cannot supply it, so it can never apply the
+election. The rolling writer skips that height. A checkpoint that the committed policy retains
+there is still written, but startup refuses it (`ElectionPredecessorRequired`) and continues with
+an older generation, or replays from signed genesis in Strict mode when there is none
+(`a_restart_continues_past_a_snapshot_that_cannot_apply_the_next_election` in
+`sumeragi/pq_beacon/tests/rotation/snapshot.rs`).
 
 Publication can also write two durable records before visibility: a learned runtime history
 boundary and lane geometry. The matrix fixtures write neither. Their reload and crash recovery

@@ -619,6 +619,7 @@ fn four_peer_multipart_da_publication_and_cold_parity_recovery() -> Result<()> {
         let paid = SetParameter::new(Parameter::Custom(fees.into_custom_parameter()?));
         let published = Box::pin(create_publication_network(
             |builder| builder.with_genesis_instruction(paid),
+            3,
             configure_da,
         ))
         .await?;

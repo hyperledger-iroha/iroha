@@ -219,7 +219,7 @@ impl Circuit<Fp> for Proposal {
                                     column
                                         .iter()
                                         .map(|value| {
-                                            cells.q_instance(
+                                            cells.declared_instance(
                                                 &mut chip,
                                                 &mut region,
                                                 *value,

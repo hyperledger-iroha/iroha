@@ -16,16 +16,6 @@ use crate::{
     operation_relation::objects::ObjectKind,
 };
 
-// The pinned trivial Vesta claim, forwarded as the part when no `Q_sigma` exists.
-fn trivial_part() -> Result<FoldInput<Eq>, Error> {
-    let g = iroha_plonk::transcript::decode_point::<Eq>(
-        &iroha_plonk_recursion::VESTA_TRIVIAL_GENERATOR,
-    )
-    .map_err(|_| Error::Artifact)?;
-    FoldInput::<Eq>::from_normalized(g, 16, [Fp::ONE; iroha_plonk_recursion::K])
-        .map_err(|_| Error::Artifact)
-}
-
 /// Verified hard originals with exact source proposals for the compiled Archive owners.
 /// No method on this type certifies the incoming evidence or authorizes a wallet commit.
 #[derive(Clone, Debug)]
@@ -174,27 +164,12 @@ impl Prepared {
             tape,
             iroha_plonk_recursion::FoldPurpose::AInitial,
             config,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        pallas
-            .decide_cancellable(
-                &self.plan.pallas,
-                config.kernel_budget,
-                config.cancellation.as_ref(),
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        )?;
+        pallas.decide_cancellable(
+            &self.plan.pallas,
+            config.kernel_budget,
+            config.cancellation.as_ref(),
+        )?;
         Ok(super::circuit::Stage {
             source: Arc::clone(self),
             continuation: None,
@@ -270,7 +245,7 @@ impl Plan {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<Prepared, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         self.validate_original_shapes(&input)?;
         let program = self.context().operation();
         let omega = program.omega().ok_or(Error::Artifact)?;
@@ -297,24 +272,8 @@ impl Plan {
         if pallas.as_input().source_k() != 16 || vesta.as_input().source_k() != 16 {
             return Err(Error::Input);
         }
-        pallas
-            .decide_cancellable(&self.pallas, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
-        vesta
-            .decide_cancellable(&self.vesta, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        pallas.decide_cancellable(&self.pallas, budget, cancellation)?;
+        vesta.decide_cancellable(&self.vesta, budget, cancellation)?;
         let key = self
             .predecessor_key
             .kagemusha_digest(omega.binding())
@@ -334,15 +293,8 @@ impl Plan {
             &input.predecessor.proof,
             budget,
             cancellation,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        let predecessor_opening = support::opening_pallas_cancellable(
+        )?;
+        let predecessor_opening = support::decided_opening(
             &self.pallas,
             omega.binding(),
             &self.predecessor_key,
@@ -362,15 +314,8 @@ impl Plan {
                 &source.proof,
                 budget,
                 cancellation,
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
-            q_openings.push(support::opening_pallas_cancellable(
+            )?;
+            q_openings.push(support::decided_opening(
                 fixed.verifier().params(),
                 fixed.verifier().binding(),
                 &fixed.key,
@@ -384,17 +329,10 @@ impl Plan {
         // Q_sigma the part is the pinned trivial claim the first W folds.
         let part = if let Some(sigma) = program.sigma() {
             let part = support::q_sigma_part(&input.q[0].instances, sigma)?;
-            part.decide_cancellable(&self.vesta, budget, cancellation)
-                .map_err(|error| {
-                    if error.is_cancelled() {
-                        Error::Cancelled
-                    } else {
-                        Error::Proof
-                    }
-                })?;
+            part.decide_cancellable(&self.vesta, budget, cancellation)?;
             part
         } else {
-            trivial_part()?
+            support::trivial_vesta_claim()?
         };
         let selected_status = if let Evidence::Status { witness, .. } = &input.evidence {
             if witness.pallas.as_input().source_k() != 16
@@ -405,7 +343,7 @@ impl Plan {
             }
             Some((
                 [
-                    support::select_pallas_cancellable(
+                    support::decided_selection(
                         &self.pallas,
                         &witness.pallas.as_input(),
                         witness.modes[0],
@@ -413,7 +351,7 @@ impl Plan {
                         budget,
                         cancellation,
                     )?,
-                    support::select_pallas_cancellable(
+                    support::decided_selection(
                         &self.pallas,
                         &witness.opening,
                         witness.modes[1],
@@ -422,7 +360,7 @@ impl Plan {
                         cancellation,
                     )?,
                 ],
-                support::select_vesta_cancellable(
+                support::decided_selection(
                     &self.vesta,
                     &witness.vesta.as_input(),
                     witness.modes[2],

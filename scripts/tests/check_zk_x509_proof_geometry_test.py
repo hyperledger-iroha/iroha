@@ -47,6 +47,26 @@ def test_current_source_complete_relation_exact_wire_bound() -> None:
     assert result["public_terminal_product_fields"] == 0
 
 
+def test_joint_ca_fixed_selectors_fit_the_cleared_degree() -> None:
+    profile, _, _, accumulator, _ = _sources()
+    constant = SCREEN["_constant"]
+    rows = 1 << constant(profile, "ZK_X509_SHARED_STARK_CA_PADDED_TRACE_LOG2_V1")
+    masked = rows + constant(profile, "ZK_X509_CA_TRACE_MASK_DEGREE_V1")
+    factors = constant(accumulator, "ZK_X509_CA_ACCUMULATOR_CONSTRAINT_DEGREE_V1")
+    terminal = constant(profile, "ZK_X509_CA_FRI_TERMINAL_DEGREE_BOUND_V1")
+    cap = (1 + terminal) << constant(profile, "ZK_X509_CA_FRI_ROUNDS_V1")
+    chunks = constant(profile, "ZK_X509_CA_COMPOSITION_DEGREE_CHUNKS_V1")
+    stride = cap - 1 - constant(profile, "ZK_X509_FRI_QUERY_COUNT_V1")
+    # Each dynamic source word carries its own interpolated node selector.
+    selectors = 2 * (rows - 1)
+    assert factors * masked + selectors - rows == 22_679 < chunks * stride
+    numerator = factors * cap + selectors
+    assert numerator == 35_838 < 4 * cap
+    recomposed = cap + (chunks - 1) * stride + rows
+    assert recomposed == 40_549
+    assert max(numerator, recomposed) < 4 * cap + rows == 40_960
+
+
 def test_joint_terminal_coset_orders_and_squaring() -> None:
     """Check the field certificate and all physical roots independently of Rust."""
     constant = SCREEN["_constant"]

@@ -3911,6 +3911,7 @@ pub mod isi {
                 &self.payout_binding.xor_asset_id,
             )
             .map_err(|error| contract_attempt_instruction_error(state_transaction, error))?;
+            ensure_payout_lane_has_staking_owner(&self.payout_binding, state_transaction)?;
             for account_id in [
                 &self.payout_binding.treasury_account_id,
                 &self.payout_binding.pool_vault_account_id,
@@ -6725,12 +6726,31 @@ pub mod isi {
             false,
         )
     }
+    /// Refuse a reward lane that no stake-elected committee owns.
+    ///
+    /// Every block after enactment records that lane's validator service before it executes
+    /// any transaction. Without a staking owner that phase refuses all following blocks.
+    fn ensure_payout_lane_has_staking_owner(
+        binding: &iroha_data_model::validation_fee::ValidationFeeTreasuryPayoutBindingV1,
+        state_transaction: &StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        if state_transaction
+            .staking_authority_lane(binding.validator_lane_id)
+            .is_none()
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "validation-fee payout lifecycle requires a lane with a staking owner".into(),
+            ));
+        }
+        Ok(())
+    }
     fn validate_validation_fee_payout_lifecycle_runtime_with_effect(
         binding: &iroha_data_model::validation_fee::ValidationFeeTreasuryPayoutBindingV1,
         state_transaction: &StateTransaction<'_, '_>,
         require_derived_permissions: bool,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
         crate::state::validate_network_xor_asset(&state_transaction.world, &binding.xor_asset_id)?;
+        ensure_payout_lane_has_staking_owner(binding, state_transaction)?;
         let record = fetch_bound_contract_record(state_transaction, &binding.contract_address)
             .map_err(|error| {
                 error.map_rejection(|error| invalid_smart_contract_parameter(error.to_string()))
@@ -18206,8 +18226,7 @@ pub mod isi {
                 }
                 // A root commits only runtime policies its lifecycle can read (§6, §7.1): the
                 // change-set notice, the change-set provenance and the emergency panel.
-                if (custom.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
-                    && crate::runtime::lifecycle_activation::private_swap_founded(&state_transaction.world))
+                if crate::runtime::lifecycle_activation::owns_global_foundation(&state_transaction.world, custom.id())
                     || (custom.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id()
                     && state_transaction.world.runtime_child_admin_state.get().is_some())
                 {

@@ -9,8 +9,7 @@ pub use proposal::PredicateInputs;
 use super::{Evidence, INTERNAL_RANGE_BUSES, Prepared, TERMINAL_RANGE_BUSES};
 use crate::{
     a_relation::{
-        IncomingLineageCells, LineagePublicCells, ProofMessageCells, SigmaBindingCells,
-        VestaClaimCells,
+        IncomingLineageCells, SigmaBindingCells,
         archive::{
             authorization::ArchiveAuthorizationObjects,
             evidence::ArchiveEvidenceSource,
@@ -26,222 +25,34 @@ use crate::{
             ContextIncoming, ContextIncomingProof, ContextInputs, ContextPredecessor, ContextState,
         },
         incoming_transport::IncomingTransportPlan,
-        native::support,
+        native::{
+            cells::{Cells, StageConfig},
+            support,
+        },
         schedule::OperationTask,
         split::{self, SplitPlan},
         verify_predecessor, verify_q, verify_sigma,
     },
-    admin_sigma::StateWitness,
-    operation_relation::{
-        incoming_statement::IncomingStatementCells, map_effects::RemoveCells, state::StateCells,
-        statement::StatementCells,
-    },
+    operation_relation::{incoming_statement::IncomingStatementCells, statement::StatementCells},
     q_sigma::QSigmaPlan,
-    tree::IndexedRemove,
 };
 use ff::PrimeField;
 use iroha_pasta::{Ep, Eq, Fp, Fq, poseidon::hash_with_domain};
 use iroha_plonk::{
-    VerifyingKey,
-    cs::{Column, ConstraintSystem, Instance},
-    frontend::{Circuit, Error, Layouter, Region, SimpleFloorPlanner, Value},
+    cs::ConstraintSystem,
+    frontend::{Circuit, Error, Layouter, SimpleFloorPlanner, Value},
 };
 use iroha_plonk_gadgets::{
-    UintChip, Word,
-    bytes::{
-        tape::{BytesChip, BytesConfig, SegmentSpec},
-        variable::ActiveBytes,
-    },
-    imt::{LeafCells, OpeningCells, PathCells},
+    UintChip,
+    bytes::tape::{BytesChip, BytesConfig},
     statement::foreign_limbs,
 };
 use iroha_plonk_recursion::{
-    AccumulatorT, FoldInput,
-    accumulation_circuit::FoldInputCells,
-    codec::ScalarCells,
+    AccumulatorT,
     obligation::{ModeCells, ledger::Variant},
-    verifier::{VerifierChip, VerifierConfig, VerifierKeyCells},
+    verifier::{VerifierChip, VerifierConfig},
 };
 use std::sync::Arc;
-
-#[derive(Clone, Copy)]
-struct Cells {
-    known: bool,
-}
-impl Cells {
-    fn value<T: Copy>(self, value: T) -> Value<T> {
-        if self.known {
-            Value::known(value)
-        } else {
-            Value::unknown()
-        }
-    }
-    fn bytes(self, source: &[u8]) -> Vec<Value<u8>> {
-        source.iter().map(|v| self.value(*v)).collect()
-    }
-    fn words<const N: usize>(
-        self,
-        chip: &mut VerifierChip<Ep>,
-        region: &mut Region<'_, Fp>,
-        values: &[Fp; N],
-    ) -> Result<[Word<Fp>; N], Error> {
-        chip.uint()
-            .glue()
-            .witnesses(region, &values.map(|v| self.value(v)))?
-            .try_into()
-            .map_err(|_| Error::Synthesis)
-    }
-    fn scalar(
-        self,
-        chip: &mut VerifierChip<Ep>,
-        region: &mut Region<'_, Fp>,
-        value: Fq,
-    ) -> Result<ScalarCells<Ep>, Error> {
-        let [low, high] = foreign_limbs(&value);
-        let low = chip.uint().assign::<128>(region, self.value(low))?;
-        let high = chip.uint().assign::<127>(region, self.value(high))?;
-        ScalarCells::from_limbs(&mut chip.uint(), region, &low, &high)
-    }
-    fn pallas(
-        self,
-        chip: &mut VerifierChip<Ep>,
-        region: &mut Region<'_, Fp>,
-        value: &FoldInput<Ep>,
-    ) -> Result<FoldInputCells<Ep>, Error> {
-        let point = chip.witness_generator(region, self.value(Ep::from(*value.g())))?;
-        let scalars = value
-            .challenges()
-            .iter()
-            .map(|v| self.scalar(chip, region, *v))
-            .collect::<Result<Vec<_>, _>>()?
-            .try_into()
-            .map_err(|_| Error::Synthesis)?;
-        FoldInputCells::from_normalized(chip, region, value.source_k(), point, scalars)
-    }
-    fn vesta(
-        self,
-        chip: &mut VerifierChip<Ep>,
-        region: &mut Region<'_, Fp>,
-        value: &AccumulatorT<Eq>,
-    ) -> Result<VestaClaimCells, Error> {
-        let (x, y) = iroha_plonk::transcript::generator_coordinates::<Eq>(value.g());
-        let coordinates = [self.scalar(chip, region, x)?, self.scalar(chip, region, y)?];
-        let challenges = self.words(chip, region, value.challenges())?;
-        VestaClaimCells::constrain(chip, region, 16, coordinates, challenges)
-    }
-    fn state(
-        self,
-        chip: &mut VerifierChip<Ep>,
-        region: &mut Region<'_, Fp>,
-        state: &StateWitness,
-    ) -> Result<(StateCells, LineagePublicCells), Error> {
-        let core = self.words(chip, region, &state.core)?;
-        let rest = self.words(chip, region, &state.rest)?;
-        let state_cells = StateCells::constrain_with_verifier(chip, region, &core, &rest)?;
-        let public = self.words(chip, region, &state.lineage)?;
-        Ok((
-            state_cells,
-            LineagePublicCells::constrain(&mut chip.uint(), region, &public)?,
-        ))
-    }
-    fn proof(
-        self,
-        chip: &mut VerifierChip<Ep>,
-        region: &mut Region<'_, Fp>,
-        raw: &[u8],
-    ) -> Result<ProofMessageCells, Error> {
-        if !raw.len().is_multiple_of(32) {
-            return Err(Error::Synthesis);
-        }
-        let length = chip.uint().assign::<32>(
-            region,
-            self.value(u128::try_from(raw.len()).map_err(|_| Error::BoundsFailure)?),
-        )?;
-        let messages = raw
-            .as_chunks::<32>()
-            .0
-            .iter()
-            .map(|chunk| {
-                iroha_plonk_gadgets::bytes::element::LeElement::assign(
-                    &mut chip.uint(),
-                    region,
-                    self.value(*chunk),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        ProofMessageCells::from_messages(messages, length)
-    }
-    fn key(
-        self,
-        chip: &mut VerifierChip<Ep>,
-        region: &mut Region<'_, Fp>,
-        key: &VerifyingKey<Ep>,
-    ) -> Result<VerifierKeyCells<Ep>, Error> {
-        let iroha_plonk::transcript::TranscriptRepr::Base(repr) = *key.transcript_repr() else {
-            return Err(Error::Synthesis);
-        };
-        let fixed = key
-            .fixed_commitments()
-            .iter()
-            .map(|p| self.value(Ep::from(*p)))
-            .collect::<Vec<_>>();
-        let permutation = key
-            .permutation_commitments()
-            .iter()
-            .map(|p| self.value(Ep::from(*p)))
-            .collect::<Vec<_>>();
-        chip.witness_key(region, self.value(repr), &fixed, &permutation)
-    }
-    fn active(
-        self,
-        chip: &mut VerifierChip<Ep>,
-        bytes: &mut BytesChip<Fp>,
-        region: &mut Region<'_, Fp>,
-        raw: &[u8],
-        capacity: usize,
-        segments: &[SegmentSpec],
-    ) -> Result<ActiveBytes<Fp>, Error> {
-        let values = if self.known {
-            Value::known(raw.to_vec())
-        } else {
-            Value::unknown()
-        };
-        ActiveBytes::assign(&mut chip.uint(), bytes, region, capacity, &values, segments)
-    }
-    fn removal(
-        self,
-        chip: &mut VerifierChip<Ep>,
-        region: &mut Region<'_, Fp>,
-        value: &IndexedRemove<Fp>,
-    ) -> Result<RemoveCells, Error> {
-        let mut openings = Vec::new();
-        for (leaf, slot, siblings) in [
-            (
-                value.predecessor,
-                value.predecessor_slot,
-                value.predecessor_siblings,
-            ),
-            (value.leaf, value.slot, value.leaf_siblings),
-        ] {
-            let words = self.words(chip, region, &[leaf.key, leaf.value, leaf.next_key])?;
-            let index = chip
-                .uint()
-                .glue()
-                .witness(region, self.value(Fp::from(u64::from(slot))))?;
-            let siblings = self.words(chip, region, &siblings)?;
-            let path = PathCells::from_words(&mut chip.uint(), region, &index, siblings)?;
-            openings.push(OpeningCells {
-                leaf: LeafCells::from_words(words),
-                path,
-            });
-        }
-        let [predecessor, removed] = openings.try_into().map_err(|_| Error::Synthesis)?;
-        Ok(RemoveCells {
-            predecessor,
-            removed,
-        })
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct Continuation {
@@ -257,13 +68,6 @@ pub(super) struct Stage {
     pub(super) pallas: AccumulatorT<Ep>,
     pub(super) fold: crate::private_fold::PrivateFoldBytes,
     pub(super) known: bool,
-}
-/// Fixed internal/terminal tagged configuration for the complete Archive source.
-#[derive(Clone, Debug)]
-pub struct Config {
-    verifier: VerifierConfig<Ep>,
-    bytes: BytesConfig,
-    public: Column<Instance>,
 }
 impl Stage {
     // This fixed safe view is only a proposal until the Proofs owner binds it to
@@ -295,7 +99,7 @@ fn original_proof_view(original: &[u8], proof_length: usize) -> Vec<u8> {
     view
 }
 impl Circuit<Fp> for Stage {
-    type Config = Config;
+    type Config = StageConfig;
     type Params = usize;
     type FloorPlanner = SimpleFloorPlanner;
     fn params(&self) -> usize {
@@ -316,27 +120,18 @@ impl Circuit<Fp> for Stage {
             ..self.clone()
         }
     }
-    fn configure(meta: &mut ConstraintSystem<Fp>) -> Config {
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> StageConfig {
         Self::configure_with_params(meta, INTERNAL_RANGE_BUSES)
     }
-    fn configure_with_params(meta: &mut ConstraintSystem<Fp>, buses: usize) -> Config {
-        let verifier = VerifierConfig::configure_serialized_foreign_tagged(meta, buses).unwrap();
-        let a = meta.advice_column();
-        let b = meta.advice_column();
-        let bytes = BytesConfig::configure(meta, a, b);
-        let public = meta.instance_column(69);
-        meta.enable_equality(public);
-        Config {
-            verifier,
-            bytes,
-            public,
-        }
+    fn configure_with_params(meta: &mut ConstraintSystem<Fp>, buses: usize) -> StageConfig {
+        StageConfig::configure(meta, buses)
     }
-    fn synthesize(&self, config: Config, mut layouter: impl Layouter<Fp>) -> Result<(), Error> {
-        let mut chip = VerifierChip::new(config.verifier);
-        let mut bytes = BytesChip::new(config.bytes);
-        chip.load_tables(&mut layouter)?;
-        bytes.load_table(&mut layouter)?;
+    fn synthesize(
+        &self,
+        config: StageConfig,
+        mut layouter: impl Layouter<Fp>,
+    ) -> Result<(), Error> {
+        let (mut chip, mut bytes) = config.chips(&mut layouter)?;
         let cells = Cells { known: self.known };
         let prepared = &self.source;
         let s = prepared.inputs();
@@ -409,9 +204,13 @@ impl Circuit<Fp> for Stage {
                 let pp = cells.pallas(
                     &mut chip,
                     &mut region,
-                    &prepared.predecessor_claims().0.as_input(),
+                    Some(&prepared.predecessor_claims().0.as_input()),
                 )?;
-                let pv = cells.vesta(&mut chip, &mut region, &prepared.predecessor_claims().1)?;
+                let pv = cells.vesta(
+                    &mut chip,
+                    &mut region,
+                    Some(&prepared.predecessor_claims().1),
+                )?;
                 let mut status_public = None;
                 let mut status_pallas = None;
                 let mut status_vesta = None;
@@ -445,11 +244,12 @@ impl Circuit<Fp> for Stage {
                         status_pallas = Some(cells.pallas(
                             &mut chip,
                             &mut region,
-                            &witness.pallas.as_input(),
+                            Some(&witness.pallas.as_input()),
                         )?);
-                        status_vesta = Some(cells.vesta(&mut chip, &mut region, &witness.vesta)?);
+                        status_vesta =
+                            Some(cells.vesta(&mut chip, &mut region, Some(&witness.vesta))?);
                         status_opening =
-                            Some(cells.pallas(&mut chip, &mut region, &witness.opening)?);
+                            Some(cells.pallas(&mut chip, &mut region, Some(&witness.opening))?);
                         let view = self.status_proof_view().map_err(|_| Error::Synthesis)?;
                         status_messages = Some(cells.proof(&mut chip, &mut region, &view)?);
                         for mode in witness.modes {
@@ -673,8 +473,8 @@ impl Circuit<Fp> for Stage {
                     None
                 };
                 let resumed = if let Some(c) = &self.continuation {
-                    let cp = cells.pallas(&mut chip, &mut region, &c.carried.as_input())?;
-                    let cv = cells.vesta(&mut chip, &mut region, &c.vesta)?;
+                    let cp = cells.pallas(&mut chip, &mut region, Some(&c.carried.as_input()))?;
+                    let cv = cells.vesta(&mut chip, &mut region, Some(&c.vesta))?;
                     let proof = cells.proof(&mut chip, &mut region, &c.proof)?;
                     Some(split::resume_context(
                         &mut chip,
@@ -761,7 +561,11 @@ impl Circuit<Fp> for Stage {
                         .map_err(|_| Error::Synthesis)?;
                     pending[index] = Some(ArchivePendingWitness {
                         descriptor: cells.words(&mut chip, &mut region, &descriptor)?,
-                        removal: cells.removal(&mut chip, &mut region, &s.removals[index])?,
+                        removal: cells.removal(
+                            &mut chip.uint(),
+                            &mut region,
+                            &s.removals[index],
+                        )?,
                     });
                 }
                 let credited = cells.bytes(match &s.evidence {
@@ -878,10 +682,7 @@ impl Circuit<Fp> for Stage {
                 }
             },
         )?;
-        for (row, word) in out.iter().enumerate() {
-            layouter.constrain_instance(word.cell(), config.public, row)?;
-        }
-        Ok(())
+        config.expose(&mut layouter, &out)
     }
 }
 impl Stage {
@@ -956,20 +757,15 @@ impl Stage {
         let native = self.source.plan();
         let root = self.context_digest()?;
         let Some(c) = &self.continuation else {
-            return Ok(support::internal_public(
-                native.vesta(),
+            return support::internal_public(
                 support::stage_digest(native.context(), 0, root, &self.pallas)?,
                 self.source.part(),
-            )?);
+            );
         };
         if !c.plan.is_terminal() {
             let digest =
                 support::stage_digest(native.context(), c.plan.stage(), root, &self.pallas)?;
-            return Ok(support::internal_public(
-                native.vesta(),
-                digest,
-                &c.vesta.as_input(),
-            )?);
+            return support::internal_public(digest, &c.vesta.as_input());
         }
         let mut words = vec![
             support::terminal_digest(
@@ -1017,7 +813,7 @@ pub struct StageCircuit {
     pub(super) inner: Stage,
 }
 impl Circuit<Fp> for StageCircuit {
-    type Config = Config;
+    type Config = StageConfig;
     type Params = usize;
     type FloorPlanner = SimpleFloorPlanner;
     fn params(&self) -> usize {
@@ -1028,13 +824,13 @@ impl Circuit<Fp> for StageCircuit {
             inner: self.inner.without_witnesses(),
         }
     }
-    fn configure(meta: &mut ConstraintSystem<Fp>) -> Config {
+    fn configure(meta: &mut ConstraintSystem<Fp>) -> StageConfig {
         Stage::configure(meta)
     }
-    fn configure_with_params(meta: &mut ConstraintSystem<Fp>, params: usize) -> Config {
+    fn configure_with_params(meta: &mut ConstraintSystem<Fp>, params: usize) -> StageConfig {
         Stage::configure_with_params(meta, params)
     }
-    fn synthesize(&self, config: Config, layouter: impl Layouter<Fp>) -> Result<(), Error> {
+    fn synthesize(&self, config: StageConfig, layouter: impl Layouter<Fp>) -> Result<(), Error> {
         self.inner.synthesize(config, layouter)
     }
 }

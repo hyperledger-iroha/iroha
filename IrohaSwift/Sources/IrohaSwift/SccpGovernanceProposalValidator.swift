@@ -211,6 +211,10 @@ struct SccpGovernanceProposalValidator {
             let derived = isTon(net) && ["ws_bound_ms", "checkpoint_stride"].contains(field)
             try uint(params[field], "\(label).\(field)", derived ? 0...0 : 1...Self.safeMaximum)
         }
+        let retention = try uint(params["set_retention_ms"], "\(label).set_retention_ms")
+        guard try uint(params["ws_bound_ms"], "\(label).ws_bound_ms") <= retention else {
+            throw invalid("\(label).set_retention_ms must be at least ws_bound_ms")
+        }
         for field in counts {
             try uint(params[field], "\(label).\(field)", 1...UInt64(UInt32.max))
         }

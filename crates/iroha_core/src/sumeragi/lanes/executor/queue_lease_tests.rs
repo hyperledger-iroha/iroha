@@ -559,6 +559,32 @@ fn lane_first_signature_rechecks_original_admission_after_signed_row_authoring()
 }
 
 #[test]
+fn busy_queue_defers_lane_reservation_and_reuses_the_paid_selection() {
+    let mut fixture = Fixture::new();
+    fixture.wait_for_clock();
+    fixture.lane_clock.set(Duration::from_millis(5_000));
+    let original = fixture.lane.build(1, 0, 1 << 20, 1_000).unwrap().unwrap();
+    let charged = fixture.lane.budget.reserved_bytes();
+    assert!(!original.admission.defer_reservation());
+    {
+        let _busy = fixture.queue.hold_payload_mutation_fence_for_test();
+        assert!(
+            original.admission.defer_reservation(),
+            "a busy queue must defer the unreserved lane proposal"
+        );
+    }
+    assert!(!original.admission.defer_reservation());
+    let retry = fixture.lane.build(1, 0, 1 << 20, 1_000).unwrap().unwrap();
+    assert_eq!(retry.admission, original.admission);
+    assert!(std::ptr::eq(
+        retry.payload.as_slice(),
+        original.payload.as_slice()
+    ));
+    assert_eq!(fixture.lane.budget.reserved_bytes(), charged);
+    assert_eq!(fixture.queue.queued_len(), 1);
+}
+
+#[test]
 fn superseded_lane_selection_releases_only_its_stranded_signing_owner() {
     use crate::sumeragi::crypto::BlsCrypto;
     use iroha_sumeragi::{crypto::SigningError, testing::proposal_signing_request};
@@ -575,11 +601,11 @@ fn superseded_lane_selection_releases_only_its_stranded_signing_owner() {
     );
     let request =
         proposal_signing_request(&body, body.hash(&BlsCrypto::new()), 0, Hash32::ZERO, false);
-    assert!(!built.admission.superseded());
+    assert!(!built.admission.defer_reservation());
     assert_eq!(built.admission.check(&request), Ok(()));
     fixture.chain.commit_at(4_000, Vec::new());
     assert!(
-        built.admission.superseded(),
+        built.admission.defer_reservation(),
         "a new Global publication permanently supersedes unreserved lane work"
     );
     assert_eq!(built.admission.check(&request), Err(SigningError::Refused));
@@ -602,14 +628,12 @@ fn lane_signature_lease_retains_expiry_and_publication_through_authoring() {
             .candidates(4, 1 << 20, &BTreeSet::new(), &fixture.lane.budget)
             .unwrap();
         assert!(lease.admits_first_proposal());
-        assert!(!lease.publication_changed());
         if advance {
             fixture.chain.commit_at(4_000, Vec::new());
         } else {
             fixture.queue_clock.advance(Duration::from_secs(4));
         }
         assert!(!lease.admits_first_proposal());
-        assert_eq!(lease.publication_changed(), advance);
         assert_eq!(fixture.queue.queued_len(), 1);
     }
 }

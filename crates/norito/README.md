@@ -474,16 +474,18 @@ so hostile input cannot recurse without bound during construction or drop.
 
 Norito exposes lightweight counters for columnar layout decisions and compression choices.
 
-- Columnar adaptive (small-N two-pass AoS vs NCB):
-  - Snapshot: `norito::columnar::adaptive_metrics_snapshot()`
-  - JSON: `norito::columnar::adaptive_metrics_json_string()` (feature `json`)
-  - Optional per-pass times: enable `adaptive-telemetry` feature
-  - Optional decision logs: enable `adaptive-telemetry-log` (and `adaptive-telemetry` for times)
+- `norito::telemetry::columnar`: small-N two-pass AoS vs NCB choices and rank caches
+- `norito::telemetry::compression`: headered compression
+  (`core::to_bytes_auto`, `to_storage_bytes` and `to_compressed_bytes`)
 
-- Headered compression (`core::to_bytes_auto` / `to_compressed_bytes`):
-  - Snapshot/JSON: `norito::core::{compression_metrics_snapshot, compression_metrics_json_string}`
+Each module has `snapshot()`, `reset()`, `json_value()` and `delta_json(prev, curr)`.
+`norito::telemetry` itself exports both sets together (`snapshot_json_value`,
+`snapshot_json_string`, `snapshot_delta_json`, `reset_all`).
 
-Example to print snapshots:
+The `adaptive-telemetry` feature adds time counters, and `adaptive-telemetry-log`
+also logs each two-pass decision.
+
+Example to print a snapshot:
 
 ```
 cargo run -p norito --example telemetry_dump
@@ -507,7 +509,7 @@ cargo bench -p norito --features json --bench json
 
 For hot typed decoding paths, Norito provides a structural‑tape powered fast path that avoids building a DOM and minimizes string work.
 
-- Derive `FastJson` and `FastJsonWrite` on your types.
+- Derive `FastJson` on structs with named fields, and `FastJsonWrite` on any type. `JsonDeserialize` provides the fast-path reader for enums and tuple structs.
 - Decode with `norito::json::from_json_fast::<T>(input)` and encode with `T::write_json(&mut String)` or the `JsonSerialize` bridge.
 - `TapeWalker::read_field_hash()` hashes the decoded key and consumes the colon. Generated code confirms each hash hit with `last_key_matches()`, so colliding fields remain distinct and escaped spellings select the same field. `last_key()` retains the original spelling for diagnostics.
 - Each field's storage also tracks whether the field occurred, including explicit `null`. The decoder rejects duplicate known fields, missing or trailing separators, and fractional or exponent suffixes on integers.

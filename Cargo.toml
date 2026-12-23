@@ -43,6 +43,7 @@ iroha_cli_docs = { path = "crates/iroha_cli_docs" }
 iroha_deploy = { path = "crates/iroha_deploy" }
 iroha_fs = { path = "crates/iroha_fs" }
 iroha_managed_ipc = { path = "crates/iroha_managed_ipc" }
+iroha_inrou_owner = { path = "crates/iroha_inrou_owner" }
 iroha_release_bundle = { path = "crates/iroha_release_bundle" }
 iroha_operation_journal = { path = "crates/iroha_operation_journal" }
 iroha_wallet = { path = "crates/iroha_wallet" }
@@ -73,6 +74,7 @@ iroha_sccp_wallet = { path = "crates/iroha_sccp_wallet" }
 iroha_sumeragi = { path = "crates/iroha_sumeragi" }
 norito = { path = "crates/norito", default-features = false }
 norito_derive = { path = "crates/norito_derive" }
+norito_derive_syntax = { path = "crates/norito_derive_syntax" }
 iroha_version = { path = "crates/iroha_version" }
 connect_norito_bridge = { path = "crates/connect_norito_bridge" }
 fastpq_prover = { path = "crates/fastpq_prover" }
@@ -478,6 +480,7 @@ default-members = [
     "crates/iroha_core_timed_ovn",
     "crates/norito",
     "crates/norito_derive",
+    "crates/norito_derive_syntax",
     "crates/iroha_primitives",
     "crates/iroha_crypto",
     "crates/iroha_model_base",

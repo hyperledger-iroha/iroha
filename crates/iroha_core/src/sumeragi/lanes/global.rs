@@ -291,19 +291,6 @@ pub struct QueueLaneLease {
 }
 
 impl super::executor::LaneLease for Option<QueueLaneLease> {
-    fn publication_changed(&self) -> bool {
-        // A writer changes the even generation to odd before publishing. Even
-        // on unwind it advances to the next even generation and never wraps.
-        self.as_ref().is_none_or(|lease| {
-            lease.state.upgrade().is_none_or(|state| {
-                !crate::state::is_stable_state_view_generation(
-                    lease.generation,
-                    state.state_view_generation(),
-                )
-            })
-        })
-    }
-
     fn admits_first_proposal(&self) -> bool {
         let Some(lease) = self else { return false };
         let (Some(queue), Some(state)) = (lease.queue.upgrade(), lease.state.upgrade()) else {

@@ -1,41 +1,39 @@
-//! Run the same Inrou guest checks as the SoraCloud readiness profiles.
+//! Start the one Inrou guest qualification that every entry point shares.
 
 use std::{error::Error, process::Command};
 
-pub enum CommandMode {
-    Portable,
-}
-
-pub fn run(mode: CommandMode) -> Result<(), Box<dyn Error>> {
-    let status = smoke_command(mode).status()?;
+/// Qualify real guests on this host with the caller's exact arguments.
+pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let status = qualification_command(arguments).status()?;
     if !status.success() {
-        return Err(format!("Inrou smoke failed with status {status}").into());
+        return Err(format!("Inrou guest qualification failed with {status}").into());
     }
     Ok(())
 }
 
-fn smoke_command(mode: CommandMode) -> Command {
+fn qualification_command(arguments: &[String]) -> Command {
     let mut command = Command::new("python3");
-    command.arg(crate::workspace_root().join("scripts/ci/run_soracloud_test_gate.py"));
-    match mode {
-        CommandMode::Portable => command.arg("--portable-smoke"),
-    };
+    command
+        .arg(crate::workspace_root().join("scripts/inrou_guest_qualification.py"))
+        .args(arguments);
     command
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
 
     #[test]
-    fn portable_smoke_uses_the_shared_guest_gate() {
-        let command = smoke_command(CommandMode::Portable);
+    fn qualification_forwards_every_argument_to_the_shared_harness() {
+        let arguments = ["--guest-assets-dir", "a b", "--evidence", "e.json"].map(str::to_owned);
+        let command = qualification_command(&arguments);
         assert_eq!(command.get_program(), "python3");
         let mut args = command.get_args();
-        let script = crate::workspace_root().join("scripts/ci/run_soracloud_test_gate.py");
+        let script = crate::workspace_root().join("scripts/inrou_guest_qualification.py");
         assert!(script.is_file());
         assert_eq!(args.next(), Some(script.as_os_str()));
-        assert_eq!(args.next().unwrap(), "--portable-smoke");
-        assert!(args.next().is_none());
+        assert!(args.eq(arguments.iter().map(OsStr::new)));
     }
 }

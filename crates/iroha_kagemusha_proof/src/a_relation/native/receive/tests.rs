@@ -1,7 +1,7 @@
 //! Native Receive input, exact original digest and deciding-selection rejection tests.
 
 use super::*;
-use crate::a_relation::native::support::{select_pallas, select_vesta};
+use crate::a_relation::native::support::decided_selection;
 use crate::a_relation::schedule::OperationTask;
 use iroha_pasta::PastaAffine;
 use iroha_plonk_recursion::K;
@@ -99,51 +99,56 @@ fn corrected_pallas_retains_challenges_and_requires_a_distinct_deciding_point() 
     let wrong = Option::<EpAffine>::from(EpAffine::from_xy(x, -y)).unwrap();
     let original = FoldInput::from_normalized(wrong, 16, *good.challenges()).unwrap();
     assert!(
-        select_pallas(
+        decided_selection(
             &params,
             &original,
             IncomingMode::Accept,
             *good.g(),
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
     assert!(
-        select_pallas(
+        decided_selection(
             &params,
             &original,
             IncomingMode::Corrected,
             wrong,
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
-    let corrected = select_pallas(
+    let corrected = decided_selection(
         &params,
         &original,
         IncomingMode::Corrected,
         *good.g(),
         MemoryBudget::DEFAULT,
+        None,
     )
     .unwrap();
     assert_eq!(corrected.challenges(), original.challenges());
     assert_eq!(corrected.g(), good.g());
     assert!(
-        select_pallas(
+        decided_selection(
             &params,
             &good,
             IncomingMode::Corrected,
             wrong,
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
-    let trivial = select_pallas(
+    let trivial = decided_selection(
         &params,
         &original,
         IncomingMode::Trivial,
         wrong,
         MemoryBudget::DEFAULT,
+        None,
     )
     .unwrap();
     assert_eq!(trivial, good);
@@ -158,51 +163,56 @@ fn corrected_vesta_retains_challenges_and_requires_a_distinct_deciding_point() {
     let wrong = Option::<EqAffine>::from(EqAffine::from_xy(x, -y)).unwrap();
     let original = FoldInput::from_normalized(wrong, 16, *good.challenges()).unwrap();
     assert!(
-        select_vesta(
+        decided_selection(
             &params,
             &original,
             IncomingMode::Accept,
             *good.g(),
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
     assert!(
-        select_vesta(
+        decided_selection(
             &params,
             &original,
             IncomingMode::Corrected,
             wrong,
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
-    let corrected = select_vesta(
+    let corrected = decided_selection(
         &params,
         &original,
         IncomingMode::Corrected,
         *good.g(),
         MemoryBudget::DEFAULT,
+        None,
     )
     .unwrap();
     assert_eq!(corrected.challenges(), original.challenges());
     assert_eq!(corrected.g(), good.g());
     assert!(
-        select_vesta(
+        decided_selection(
             &params,
             &good,
             IncomingMode::Corrected,
             wrong,
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
-    let trivial = select_vesta(
+    let trivial = decided_selection(
         &params,
         &original,
         IncomingMode::Trivial,
         wrong,
         MemoryBudget::DEFAULT,
+        None,
     )
     .unwrap();
     assert_eq!(trivial, good);

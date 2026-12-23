@@ -225,11 +225,14 @@ inverse column mixes. ARM generates 994,916 new words. x86 issues
 64-bit provider builds one 960-byte schedule per constructor and reuses
 it for all slices under that key. These are cumulative source operations.
 They do not multiply the peak number of simultaneous schedules.
-The [compiled key schedule audit](../scripts/parliament_ballot_worker_expansion.py)
-checks the ordinary 32-byte paths against the retained ARM64 images.
-It covers the local expansion loops and Rust helpers between key-length
-dispatch and allocation. Native zeroing and copying are charged by byte
-count only. Provider selection and exceptional exits remain open.
+The [compiled constructor audit](../scripts/parliament_ballot_worker_expansion.py)
+checks the ordinary 32-byte paths against the four retained ARM64 images.
+It separates expansion loops and helpers from length dispatch, allocation
+arguments, the schedule copy, provider pointer publication and return.
+Each successful constructor requests one 960-byte box and copies 960 bytes
+to it. That request is already in the backend allocation schedule. Count
+native zeroing and copying by bytes only. Allocator bodies, dynamic dispatch
+at use, alternate builds and exceptional exits remain open.
 
 Charging every outer schema request as a cache miss gives 1,180 bytes
 across 16 SHA-256 inputs for registration and 1,711 bytes across 20
@@ -315,7 +318,16 @@ from outside the backend during its trace.
 The actual excluded allocations still require evidence. The
 [worker measurements](../docs/validation/parliament_ballot_resource_bindings_20261222/README.md)
 separate executable TLS from loader, destructor registration and runtime
-storage. The [exception audit](../scripts/parliament_ballot_worker_exceptions.py)
+storage. On the two retained canonical images the
+[registration audit](../scripts/parliament_ballot_worker_registration.py)
+checks the four calls that register the same Norito observer destructor.
+On a fresh thread with an empty list, ordinary success and no interference
+or reentry, the list requests at most 64 bytes from System. The guard may
+also call the native TLS registration routine once. With no competing,
+recursive or already running initialization, neither wait path runs.
+The 64 bytes exclude native TLS, loader and allocator overhead. They give
+no bound on those components or on alternate exits.
+The [exception audit](../scripts/parliament_ballot_worker_exceptions.py)
 adds the landing pads of reached functions and checks direct branch
 destinations against the four ARM64 images. The analysis leaves indirect
 calls, unwind state, stack depth and native costs open. None of the

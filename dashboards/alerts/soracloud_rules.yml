@@ -1,0 +1,111 @@
+groups:
+  - name: soracloud
+    interval: 1m
+    rules:
+      - alert: SoracloudHostingFenced
+        expr: soracloud_hosting_state{state="fenced"} == 1
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "SoraCloud hosting is fenced"
+          description: |
+            This node is configured to host Inrou guests but cannot prove that
+            hosting is safe, so it runs none. Read `last_error` in the runtime
+            snapshot on the host, repair the cause and restart the node.
+      - alert: SoracloudRuntimeStalled
+        expr: time() - soracloud_last_clean_pass_timestamp_seconds > 900 and on (job, instance) soracloud_hosting_state == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The SoraCloud runtime has stopped making progress"
+          description: |
+            No runtime pass has ended cleanly for 15 minutes, which is longer
+            than the slowest permitted guest start. Health reports and usage
+            checkpoints of this node are out of date. Check the node's log.
+      - alert: SoracloudWorkloadFailed
+        expr: soracloud_failed_workloads > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "This node cannot run some SoraCloud workloads"
+          description: |
+            Services or apartments that the ledger assigns to this node failed.
+            The status route names them. The runtime snapshot on the host holds
+            the reasons.
+      - alert: SoracloudReplicaUnhealthy
+        expr: soracloud_local_replicas{health!="healthy"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A local SoraCloud replica is not healthy"
+          description: |
+            A replica on this node has not become healthy for 15 minutes. Read
+            its state in the service's readiness report.
+      - alert: SoracloudGuestReplaced
+        expr: sum by (job, instance) (increase(soracloud_guest_replacements_total[30m])) > 2
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Inrou guests are being replaced repeatedly"
+          description: |
+            More than two running guests exited, lost their bridge or failed
+            their health probes within 30 minutes. Read the guest log.
+      - alert: SoracloudGuestStartFailing
+        expr: increase(soracloud_guest_starts_total{result="failure"}[30m]) > 2
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Inrou guests do not start"
+          description: |
+            More than two guest starts failed within 30 minutes. The node keeps
+            trying with a growing delay. Check the node's log.
+      - alert: SoracloudEgressBlocked
+        expr: soracloud_local_replicas_without_egress > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A SoraCloud replica has used its response allowance"
+          description: |
+            The replica answers no request until the ledger commits its next
+            egress checkpoint. If this persists, the lease has used up its
+            egress, or this node's usage reports do not reach the ledger.
+      - alert: SoracloudLeaseEnding
+        expr: soracloud_local_lease_remaining_blocks > 0 and soracloud_local_lease_remaining_blocks < 14400
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A SoraCloud service lease is about to end"
+          description: |
+            A service with a replica on this node has fewer than 14400 blocks of
+            lease left, about four hours at one block a second. Before it ends,
+            upgrade the service to a revision with a longer `lease_duration_blocks`.
+            After it ends the service stops for good and its name stays occupied.
+      - alert: SoracloudRequestsRefused
+        expr: sum by (job, instance) (rate(torii_http_requests_total{error_code=~"hosted_http_not_dispatched|soracloud_public_busy"}[10m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Torii refuses hosted SoraCloud requests"
+          description: |
+            Torii refused more than six hosted requests a minute because no
+            replica qualified or its lanes were full. No refused request
+            reached a tenant.
+      - alert: SoracloudRequestOutcomeUnknown
+        expr: sum by (job, instance) (increase(torii_http_requests_total{error_code="hosted_http_outcome_unknown"}[15m])) > 2
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Hosted SoraCloud requests end without a known outcome"
+          description: |
+            Tenants received requests but gave no complete answer in time. They
+            may have executed them, and Torii did not repeat them.

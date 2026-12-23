@@ -28,54 +28,15 @@ isi! {
     }
 }
 impl crate::seal::Instruction for DeactivateRamLfeProgramPolicy {}
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterRamLfeProgramPolicy {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let policy = super::decode_aos_canonical_field::<RamLfeProgramPolicy>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { policy }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for ActivateRamLfeProgramPolicy {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let program_id = super::decode_aos_canonical_field::<RamLfeProgramId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { program_id }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for DeactivateRamLfeProgramPolicy {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let program_id = super::decode_aos_canonical_field::<RamLfeProgramId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { program_id }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(RegisterRamLfeProgramPolicy {
+    policy: RamLfeProgramPolicy,
+});
+super::impl_aos_decode_from_slice!(ActivateRamLfeProgramPolicy {
+    program_id: RamLfeProgramId,
+});
+super::impl_aos_decode_from_slice!(DeactivateRamLfeProgramPolicy {
+    program_id: RamLfeProgramId,
+});
 #[cfg(test)]
 mod tests {
     use super::*;

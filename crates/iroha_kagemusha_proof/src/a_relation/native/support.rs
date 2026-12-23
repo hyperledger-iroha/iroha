@@ -3,32 +3,38 @@
 //! These helpers do not establish artifact authority or authenticate operation
 //! semantics. Fixed source owners still bind every proposed context digest/result.
 
+use super::{
+    Error,
+    artifact::{KeyArtifact, source_descriptor},
+};
 use crate::{
-    a_relation::context::{ContextObjectSpec, ContextPlan},
+    a_relation::{
+        context::{ContextObjectSpec, ContextPlan},
+        split::WCircuit,
+    },
+    omega::OmegaWitness,
     operation_relation::objects::{ObjectKind, signed_message_native},
+    private_fold::PrivateFoldBytes,
     q_sigma::{QSigmaPlan, native::IncomingMode},
 };
 use ff::{Field, PrimeField};
 use iroha_pasta::{
-    Ep, EpAffine, Eq, EqAffine, Fp, Fq, msm::MemoryBudget, poseidon::hash_with_domain,
+    Ep, Eq, Fp, Fq, PastaCurve,
+    msm::MemoryBudget,
+    poseidon::{PoseidonField, hash_with_domain},
 };
-use iroha_plonk::{DescriptorBinding, VerifyingKey, pcs::ipa::PinnedParams};
+use iroha_plonk::{
+    DescriptorBinding, Protocol, ProverConfig, ProverRandomness, VerifyingKey,
+    cs::{CurveV1, InstanceModeV1, InstanceType, ProofSuffixV1, TranscriptV2},
+    frontend::Circuit,
+    keys::{SourceBoundViewV2, pk::artifact::ReadConfig},
+    pcs::ipa::PinnedParams,
+};
 use iroha_plonk_gadgets::{
     bytes::{le_value, p_bytes_native},
     statement::foreign_limbs,
 };
-use iroha_plonk_recursion::{AccumulatorT, FoldInput};
-
-/// Shared native source/claim failure; no error grants operation acceptance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Error {
-    /// Explicit cancellation, never an invalid proof verdict.
-    Cancelled,
-    /// Invalid source shape, canonical field/point or selected correction.
-    Input,
-    /// Original proof or selected full accumulator failed verification.
-    Proof,
-}
+use iroha_plonk_recursion::{AccumulatorT, FoldInput, K};
 
 /// Canonical one-hot Accept, Trivial and Corrected words.
 pub(super) fn mode_words(mode: IncomingMode) -> [Fp; 3] {
@@ -39,40 +45,25 @@ pub(super) fn mode_words(mode: IncomingMode) -> [Fp; 3] {
     }
 }
 
-/// Select and fully decide a Pallas obligation without dropping its original challenges.
-#[cfg(test)]
-pub(super) fn select_pallas(
-    params: &PinnedParams<Ep>,
-    original: &FoldInput<Ep>,
-    mode: IncomingMode,
-    correction: EpAffine,
-    budget: MemoryBudget,
-) -> Result<FoldInput<Ep>, Error> {
-    select_pallas_cancellable(params, original, mode, correction, budget, None)
-}
-/// Execute the same native check with an explicit operation signal.
+/// Select an obligation without dropping its original challenges and fully decide it.
+///
 /// # Errors
-/// As the ordinary entry point, or cancellation without a partial verdict.
-pub(super) fn select_pallas_cancellable(
-    params: &PinnedParams<Ep>,
-    original: &FoldInput<Ep>,
+/// A correction equal to the original, an undecidable selection, or cancellation
+/// without a partial verdict.
+pub(super) fn decided_selection<C: PastaCurve>(
+    params: &PinnedParams<C>,
+    original: &FoldInput<C>,
     mode: IncomingMode,
-    correction: EpAffine,
+    correction: C::AffineExt,
     budget: MemoryBudget,
     cancellation: Option<&iroha_pasta::CancellationToken>,
-) -> Result<FoldInput<Ep>, Error> {
-    iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+) -> Result<FoldInput<C>, Error> {
+    iroha_pasta::CancellationToken::checkpoint(cancellation)?;
     let selected = match mode {
         IncomingMode::Accept => original.clone(),
-        IncomingMode::Trivial => AccumulatorT::trivial_cancellable(params, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?
-            .as_input(),
+        IncomingMode::Trivial => {
+            AccumulatorT::trivial_cancellable(params, budget, cancellation)?.as_input()
+        }
         IncomingMode::Corrected => {
             if correction == *original.g() {
                 return Err(Error::Input);
@@ -81,69 +72,7 @@ pub(super) fn select_pallas_cancellable(
                 .map_err(|_| Error::Input)?
         }
     };
-    selected
-        .decide_cancellable(params, budget, cancellation)
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-    Ok(selected)
-}
-
-#[cfg(test)]
-/// Select and fully decide a Vesta obligation without dropping its original challenges.
-pub(super) fn select_vesta(
-    params: &PinnedParams<Eq>,
-    original: &FoldInput<Eq>,
-    mode: IncomingMode,
-    correction: EqAffine,
-    budget: MemoryBudget,
-) -> Result<FoldInput<Eq>, Error> {
-    select_vesta_cancellable(params, original, mode, correction, budget, None)
-}
-/// Execute the same native check with an explicit operation signal.
-/// # Errors
-/// As the ordinary entry point, or cancellation without a partial verdict.
-pub(super) fn select_vesta_cancellable(
-    params: &PinnedParams<Eq>,
-    original: &FoldInput<Eq>,
-    mode: IncomingMode,
-    correction: EqAffine,
-    budget: MemoryBudget,
-    cancellation: Option<&iroha_pasta::CancellationToken>,
-) -> Result<FoldInput<Eq>, Error> {
-    iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
-    let selected = match mode {
-        IncomingMode::Accept => original.clone(),
-        IncomingMode::Trivial => AccumulatorT::trivial_cancellable(params, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?
-            .as_input(),
-        IncomingMode::Corrected => {
-            if correction == *original.g() {
-                return Err(Error::Input);
-            }
-            FoldInput::from_normalized(correction, original.source_k(), *original.challenges())
-                .map_err(|_| Error::Input)?
-        }
-    };
-    selected
-        .decide_cancellable(params, budget, cancellation)
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
+    selected.decide_cancellable(params, budget, cancellation)?;
     Ok(selected)
 }
 
@@ -327,31 +256,24 @@ pub(super) fn omega_instances(digest: Fp, vesta: &AccumulatorT<Eq>) -> Result<Ve
     ])
 }
 
-#[cfg(test)]
-/// Verify the original Pallas proof and fully decide its generator opening.
-pub(super) fn opening_pallas(
-    params: &PinnedParams<Ep>,
-    binding: &DescriptorBinding,
-    key: &VerifyingKey<Ep>,
-    instances: &[Vec<Fq>],
-    proof: &[u8],
-    budget: MemoryBudget,
-) -> Result<FoldInput<Ep>, Error> {
-    opening_pallas_cancellable(params, binding, key, instances, proof, budget, None)
-}
-/// Execute the same native check with an explicit operation signal.
+/// Verify an original proof and fully decide its generator opening.
+///
 /// # Errors
-/// As the ordinary entry point, or cancellation without a partial verdict.
-pub(super) fn opening_pallas_cancellable(
-    params: &PinnedParams<Ep>,
+/// A failed proof or opening, or cancellation without a partial verdict.
+pub(super) fn decided_opening<C: PastaCurve>(
+    params: &PinnedParams<C>,
     binding: &DescriptorBinding,
-    key: &VerifyingKey<Ep>,
-    instances: &[Vec<Fq>],
+    key: &VerifyingKey<C>,
+    instances: &[Vec<C::ScalarExt>],
     proof: &[u8],
     budget: MemoryBudget,
     cancellation: Option<&iroha_pasta::CancellationToken>,
-) -> Result<FoldInput<Ep>, Error> {
-    iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+) -> Result<FoldInput<C>, Error>
+where
+    C::ScalarExt: PoseidonField,
+    C::Base: PoseidonField,
+{
+    iroha_pasta::CancellationToken::checkpoint(cancellation)?;
     let claim = iroha_plonk::verifier::accumulate_generator_cancellable(
         params,
         binding,
@@ -360,80 +282,10 @@ pub(super) fn opening_pallas_cancellable(
         proof,
         budget,
         cancellation,
-    )
-    .map_err(|error| {
-        if error.is_cancelled() {
-            Error::Cancelled
-        } else {
-            Error::Proof
-        }
-    })?;
+    )?;
     let input =
         FoldInput::from_opening(*claim.g(), claim.challenges()).map_err(|_| Error::Proof)?;
-    input
-        .decide_cancellable(params, budget, cancellation)
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-    Ok(input)
-}
-
-#[cfg(test)]
-/// Verify the original Vesta proof and fully decide its generator opening.
-pub(super) fn opening_vesta(
-    params: &PinnedParams<Eq>,
-    binding: &DescriptorBinding,
-    key: &VerifyingKey<Eq>,
-    instances: &[Vec<Fp>],
-    proof: &[u8],
-    budget: MemoryBudget,
-) -> Result<FoldInput<Eq>, Error> {
-    opening_vesta_cancellable(params, binding, key, instances, proof, budget, None)
-}
-/// Execute the same native check with an explicit operation signal.
-/// # Errors
-/// As the ordinary entry point, or cancellation without a partial verdict.
-pub(super) fn opening_vesta_cancellable(
-    params: &PinnedParams<Eq>,
-    binding: &DescriptorBinding,
-    key: &VerifyingKey<Eq>,
-    instances: &[Vec<Fp>],
-    proof: &[u8],
-    budget: MemoryBudget,
-    cancellation: Option<&iroha_pasta::CancellationToken>,
-) -> Result<FoldInput<Eq>, Error> {
-    iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
-    let claim = iroha_plonk::verifier::accumulate_generator_cancellable(
-        params,
-        binding,
-        key,
-        instances,
-        proof,
-        budget,
-        cancellation,
-    )
-    .map_err(|error| {
-        if error.is_cancelled() {
-            Error::Cancelled
-        } else {
-            Error::Proof
-        }
-    })?;
-    let input =
-        FoldInput::from_opening(*claim.g(), claim.challenges()).map_err(|_| Error::Proof)?;
-    input
-        .decide_cancellable(params, budget, cancellation)
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
+    input.decide_cancellable(params, budget, cancellation)?;
     Ok(input)
 }
 
@@ -521,15 +373,10 @@ pub(super) fn stage_digest(
 }
 
 /// Encode the fixed internal A frame, retaining its part and the prescribed trivial slots.
-pub(super) fn internal_public(
-    params: &PinnedParams<Eq>,
-    digest: Fp,
-    part: &FoldInput<Eq>,
-) -> Result<Vec<Fp>, Error> {
+pub(super) fn internal_public(digest: Fp, part: &FoldInput<Eq>) -> Result<Vec<Fp>, Error> {
     let mut words = vec![digest, Fp::from(u64::from(part.source_k()))];
     words.extend(vesta_words(part));
-    let trivial = AccumulatorT::trivial(params, MemoryBudget::DEFAULT).map_err(|_| Error::Proof)?;
-    let trivial = vesta_words(&trivial.as_input());
+    let trivial = trivial_vesta_words()?;
     words.extend(&trivial);
     words.extend(&trivial);
     words.extend([Fp::ZERO, Fp::ONE, Fp::ZERO]);
@@ -538,6 +385,135 @@ pub(super) fn internal_public(
         return Err(Error::Input);
     }
     Ok(words)
+}
+
+pub(super) const DESCRIPTOR_MAX_BYTES: usize = 1 << 20;
+pub(super) const VERIFYING_KEY_MAX_BYTES: usize = 1 << 18;
+
+/// Require one installed key to have its stage's exact compiled profile.
+pub(super) fn artifact_metadata<C: PastaCurve>(
+    artifact: &KeyArtifact<C>,
+    curve: CurveV1,
+    lengths: &[u32],
+    types: &[InstanceType],
+) -> Result<(), Error> {
+    let binding = artifact.binding();
+    let d = binding.descriptor();
+    if binding.encoded().len() > DESCRIPTOR_MAX_BYTES
+        || artifact.key().to_bytes().len() > VERIFYING_KEY_MAX_BYTES
+        || d.k != 16
+        || d.curve != curve
+        || d.transcript != TranscriptV2::KagemushaPoseidonRp57Base
+        || d.instance_mode != InstanceModeV1::Direct
+        || d.proof_suffix != ProofSuffixV1::FoldedGenerator
+        || d.instance_lengths.as_slice() != lengths
+        || d.instance_types.as_deref() != Some(types)
+    {
+        return Err(Error::Artifact);
+    }
+    Ok(())
+}
+
+/// Reconstruct the unknown W source bound to one stage's exact A verifier. `C` and
+/// `params` name the family's compiled source profile for every nonterminal A.
+///
+/// # Errors
+/// Terminal or out-of-range stage, foreign source profile or invalid A verifier.
+pub(super) fn wrapper_source<C: Circuit<Fp>>(
+    context: &ContextPlan,
+    vesta: &PinnedParams<Eq>,
+    params: C::Params,
+    stage: usize,
+    binding: &DescriptorBinding,
+    key: &VerifyingKey<Eq>,
+) -> Result<WCircuit, Error> {
+    if stage >= context.stage_count().saturating_sub(1)
+        || binding != &source_descriptor::<C>(params).ok_or(Error::Artifact)?
+    {
+        return Err(Error::Artifact);
+    }
+    let allowed = key.kagemusha_digest(binding).map_err(|_| Error::Artifact)?;
+    let length = Protocol::new(binding.descriptor())
+        .map_err(|_| Error::Artifact)?
+        .proof_length();
+    WCircuit::new(
+        context,
+        stage,
+        binding.clone(),
+        vesta.clone(),
+        vec![allowed],
+        OmegaWitness {
+            key: key.clone(),
+            instances: vec![Fp::ZERO; 69],
+            proof: vec![0; length],
+            length: u32::try_from(length).map_err(|_| Error::Artifact)?,
+            fold: PrivateFoldBytes::unknown(),
+        },
+    )
+    .map(|source| source.without_witnesses())
+    .map_err(|_| Error::Artifact)
+}
+
+/// Refuse an empty or over-limit original before decoding it.
+pub(super) fn original_bounds(
+    original: &[u8],
+    rows: usize,
+    config: ReadConfig,
+) -> Result<(), Error> {
+    if original.is_empty() || original.len() > config.maximum_bytes || rows > config.maximum_rows {
+        return Err(Error::Artifact);
+    }
+    Ok(())
+}
+
+/// The pinned opening of the trivial Vesta accumulator.
+pub(super) fn trivial_vesta_claim() -> Result<FoldInput<Eq>, Error> {
+    let g = iroha_plonk::transcript::decode_point::<Eq>(
+        &iroha_plonk_recursion::VESTA_TRIVIAL_GENERATOR,
+    )
+    .map_err(|_| Error::Artifact)?;
+    FoldInput::<Eq>::from_normalized(g, 16, [Fp::ONE; K]).map_err(|_| Error::Artifact)
+}
+
+/// [`trivial_vesta_claim`] in native context word order.
+pub(super) fn trivial_vesta_words() -> Result<Vec<Fp>, Error> {
+    Ok(vesta_words(&trivial_vesta_claim()?))
+}
+
+/// Prove one A stage, verify the result in full and decide its opening.
+pub(super) fn prove_a<Ci: Circuit<Fp>>(
+    params: &PinnedParams<Eq>,
+    key: &SourceBoundViewV2<'_, Eq>,
+    circuit: &Ci,
+    public: &[Fp],
+    randomness: ProverRandomness,
+    config: ProverConfig,
+    budget: MemoryBudget,
+) -> Result<(Vec<u8>, FoldInput<Eq>), Error> {
+    let public = [public.to_vec()];
+    let output = super::proving::prove(params, key, circuit, &public, randomness, config)?;
+    let _self_verification = iroha_plonk::work_metrics::WorkTimer::start(
+        iroha_plonk::work_metrics::WorkPhase::SelfVerify,
+    );
+    iroha_plonk::verifier::verify_full_cancellable(
+        params,
+        key.binding(),
+        key.verifying_key(),
+        &public,
+        &output.proof,
+        budget,
+        config.cancellation,
+    )?;
+    let opening = decided_opening(
+        params,
+        key.binding(),
+        key.verifying_key(),
+        &public,
+        &output.proof,
+        budget,
+        config.cancellation,
+    )?;
+    Ok((output.proof, opening))
 }
 
 #[cfg(test)]

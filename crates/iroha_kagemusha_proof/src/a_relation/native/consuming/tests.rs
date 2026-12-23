@@ -1,7 +1,9 @@
 //! Pure exact-original and homogeneous-frame rejection tests, never an admitted consuming transition.
 
 use super::*;
+use crate::a_relation::native::support::trivial_vesta_claim;
 use iroha_pasta::PastaAffine;
+use iroha_plonk_recursion::K;
 
 #[test]
 fn lean_schedule_is_one_terminal_a_owning_q0_and_both_tasks() {
@@ -168,27 +170,6 @@ fn uniform_omega_transport_cap_rejects_generic_profiles_without_a_fallback() {
             "size {size}"
         );
     }
-}
-
-#[test]
-fn original_bounds_reject_missing_oversized_and_over_domain_tables() {
-    let config = ReadConfig {
-        maximum_bytes: 16,
-        maximum_rows: 1 << 16,
-        coset_cache: iroha_plonk::keys::CosetCachePolicy::OnDemand,
-        msm_budget: MemoryBudget::DEFAULT,
-    };
-    assert_eq!(original_bounds(&[], 1 << 16, config), Err(Error::Artifact));
-    assert_eq!(
-        original_bounds(&[0; 17], 1 << 16, config),
-        Err(Error::Artifact)
-    );
-    assert_eq!(
-        original_bounds(&[0; 16], (1 << 16) + 1, config),
-        Err(Error::Artifact)
-    );
-    assert_eq!(original_bounds(&[0; 16], 1 << 16, config), Ok(()));
-    // Passing these bounds alone never parses or admits an original proving key.
 }
 
 #[test]

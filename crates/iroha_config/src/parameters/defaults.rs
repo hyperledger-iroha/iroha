@@ -268,10 +268,6 @@ pub mod taira {
     pub const PROVIDER_SORAFS_STORAGE_CAP_BYTES: u64 = PROVIDER_NEXUS_STORAGE_BUDGET_BYTES
         * NEXUS_SORAFS_BPS as u64
         / STORAGE_WEIGHT_BASIS_POINTS as u64;
-    /// Inrou egress request budget per minute.
-    pub const INROU_EGRESS_RATE_PER_MINUTE: u32 = 600;
-    /// Inrou egress byte budget per minute.
-    pub const INROU_EGRESS_MAX_BYTES_PER_MINUTE: u64 = 100 * 1024 * 1024;
 
     const _: () = assert!(
         NEXUS_KURA_BLOCKS_BPS + NEXUS_WSV_SNAPSHOTS_BPS + NEXUS_SORAFS_BPS
@@ -506,24 +502,16 @@ pub mod soracloud_runtime {
     pub const INROU_START_GRACE_MS: u64 = 30_000;
     /// Default shutdown grace window in milliseconds for Inrou microVMs.
     pub const INROU_STOP_GRACE_MS: u64 = 10_000;
+    /// How long a host keeps the disks of an ended Inrou lease: seven days in milliseconds.
+    pub const INROU_ENDED_LEASE_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
     /// Minimum operator lifecycle grace accepted for Inrou microVMs.
     pub const INROU_LIFECYCLE_GRACE_MIN_MS: u64 = 100;
     /// Maximum operator lifecycle grace, matching
     /// [`iroha_data_model::soracloud::SORA_INROU_LIFECYCLE_GRACE_MAX_SECS_V1`].
     pub const INROU_LIFECYCLE_GRACE_MAX_MS: u64 = 600_000;
-    /// Default outbound egress posture for the embedded runtime manager.
-    pub const EGRESS_DEFAULT_ALLOW: bool = false;
-    /// Default outbound request-rate cap per service/minute. `None` means quota is unset.
-    pub const EGRESS_RATE_PER_MINUTE: Option<u32> = None;
-    /// Default outbound byte budget per service/minute. `None` means budget is unset.
-    pub const EGRESS_MAX_BYTES_PER_MINUTE: Option<u64> = None;
     /// Default root directory for Soracloud runtime-manager state.
     pub fn state_dir() -> PathBuf {
         PathBuf::from(STATE_DIR)
-    }
-    /// Default allowlist for outbound runtime egress destinations.
-    pub fn egress_allowed_hosts() -> Vec<String> {
-        Vec::new()
     }
 }
 /// Pending-transaction queue defaults used by consensus and Torii.
@@ -1466,8 +1454,10 @@ pub mod sorafs {
         pub const PDP_SAMPLE_WINDOW: u16 = 64;
         /// Protocol ceiling for configured PDP segment samples.
         pub const PDP_SAMPLE_WINDOW_MAX: u16 = 500;
-        /// Aggregate in-memory budget for canonical PDP tree indexes.
-        pub const PDP_TREE_MEMORY_LIMIT_BYTES: Bytes = Bytes(512 * 1024 * 1024);
+        /// Aggregate in-memory budget for canonical PDP tree indexes. A tree takes about 1/64
+        /// of its payload, so this covers `MAX_CAPACITY_BYTES`. A smaller budget is the
+        /// effective capacity limit.
+        pub const PDP_TREE_MEMORY_LIMIT_BYTES: Bytes = Bytes(2 * 1024 * 1024 * 1024);
         /// Authenticated AI-screening admission is opt-in until a governed
         /// authority bundle and its reviewed digest are configured.
         pub const MODERATION_SCREENING_ENABLED: bool = false;
@@ -2670,10 +2660,34 @@ pub mod torii {
         Some(DEFAULT_REQUEST_RATE_PER_SEC);
     /// Default public Soracloud local-read burst capacity per remote IP.
     pub const SORACLOUD_PUBLIC_BURST_PER_IP: Option<u32> = Some(DEFAULT_REQUEST_BURST);
-    /// Default maximum number of concurrent public Soracloud local-read executions.
-    pub const SORACLOUD_PUBLIC_MAX_INFLIGHT: NonZeroUsize = nonzero!(32usize);
-    /// Maximum hosted Soracloud response body buffered for P2P proxy forwarding.
-    pub const SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES: Bytes = Bytes(64 * 1024 * 1024);
+    /// Public Soracloud requests this node holds at once.
+    pub const SORACLOUD_PUBLIC_MAX_INFLIGHT: NonZeroUsize = nonzero!(128usize);
+    /// Largest hosted Soracloud response body, whichever node hosts the replica.
+    ///
+    /// A replica on another node answers through one peer frame. This is what the default
+    /// Control frame leaves for a body, so every node offers the same limit.
+    pub const SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES: Bytes = Bytes(960 * 1024);
+    /// Largest public Soracloud request body, whichever node hosts the replica.
+    pub const SORACLOUD_HOSTED_HTTP_MAX_REQUEST_BYTES: Bytes = Bytes(960 * 1024);
+    /// Public requests one Soracloud service may hold at once under the global limit.
+    pub const SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE: NonZeroUsize = nonzero!(16usize);
+    /// Public requests one client address may hold at once under the global limit.
+    ///
+    /// A slow request keeps its permit until the hold deadline, so without this share a few
+    /// clients could occupy the gateway for every service.
+    pub const SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT: NonZeroUsize = nonzero!(8usize);
+    /// Absolute deadline for reading one public Soracloud request body.
+    pub const SORACLOUD_HOSTED_HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Longest time one public response body, streams included, may hold its admission.
+    pub const SORACLOUD_HOSTED_HTTP_BODY_HOLD_TIMEOUT: Duration = Duration::from_secs(120);
+    /// Hosted requests this node exchanges with peers at once, separately in each direction.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT: NonZeroUsize = nonzero!(32usize);
+    /// Hosted peer requests one service may hold at once in each direction.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE: NonZeroUsize = nonzero!(4usize);
+    /// Hosted requests this node exchanges with one peer at once in each direction.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER: NonZeroUsize = nonzero!(8usize);
+    /// Time a tenant has to finish a body that this node returns to a peer in one message.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT: Duration = Duration::from_secs(15);
     /// Default signed Soracloud mutation rate per account+origin every second.
     pub const SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC: Option<u32> =
         Some(DEFAULT_REQUEST_RATE_PER_SEC);
@@ -4868,27 +4882,15 @@ pub mod soranet {
         /// Capacity of the in-memory privacy event buffer.
         pub const EVENT_BUFFER_CAPACITY: usize = 4_096;
     }
-    /// Defaults for the `SoraNet` VPN control plane and scheduler.
+    /// Defaults for the paid `SoraNet` VPN that a node offers. The relay has settings of its own.
     pub mod vpn {
         use std::time::Duration;
         /// Enable the VPN tunnel by default.
         pub const ENABLED: bool = false;
-        /// Fixed cell size (bytes).
-        pub const CELL_SIZE_BYTES: u16 = 1_024;
         /// Flow label width (bits).
         pub const FLOW_LABEL_BITS: u8 = 24;
-        /// Cover-to-data ratio expressed in permille.
-        pub const COVER_TO_DATA_PER_MILLE: u16 = 250;
-        /// Maximum burst of consecutive cover cells.
-        pub const MAX_COVER_BURST: u16 = 3;
-        /// Heartbeat cadence for keepalives (milliseconds).
-        pub const HEARTBEAT_MS: u16 = 500;
-        /// Maximum jitter applied to cover/keepalive slots (milliseconds).
-        pub const JITTER_MS: u16 = 10;
         /// Padding budget advertised in headers (milliseconds).
         pub const PADDING_BUDGET_MS: u16 = 15;
-        /// Guard/exit refresh cadence (seconds).
-        pub const GUARD_REFRESH_SECS: Duration = Duration::from_hours(1);
         /// Control-plane lease duration (seconds).
         pub const LEASE_SECS: Duration = Duration::from_mins(10);
         /// DNS push interval (seconds).
@@ -4907,8 +4909,12 @@ pub mod soranet {
         pub fn lease_fee() -> iroha_primitives::numeric::Quantity {
             "0.001".parse().expect("default SoraNet VPN lease fee")
         }
-        /// Default settlement grace after disconnect before escrow is refundable.
-        pub const SETTLEMENT_GRACE_SECS: u64 = 60;
+        /// Default time after the expiry of a lease in which the operator can still settle it.
+        ///
+        /// Afterwards anyone can refund the whole fee to the client. Until the lease is settled or
+        /// refunded the client cannot open another one, so a longer time delays clients of an
+        /// operator that does not settle.
+        pub const SETTLEMENT_GRACE_SECS: u64 = 15 * 60;
         /// Default operator account for the disabled profile.
         ///
         /// Enabling VPN requires a dedicated Ed25519 private key that matches
@@ -4931,11 +4937,6 @@ pub mod soranet {
         pub fn dns_servers() -> Vec<String> {
             vec![DEFAULT_DNS_SERVER.to_string()]
         }
-        /// Returns the default guard refresh cadence.
-        #[must_use]
-        pub const fn guard_refresh_secs() -> Duration {
-            GUARD_REFRESH_SECS
-        }
         /// Returns the default lease duration.
         #[must_use]
         pub const fn lease_secs() -> Duration {
@@ -4945,11 +4946,6 @@ pub mod soranet {
         #[must_use]
         pub const fn dns_push_interval_secs() -> Duration {
             DNS_PUSH_INTERVAL_SECS
-        }
-        /// Helper returning the guard refresh cadence in seconds.
-        #[must_use]
-        pub fn guard_refresh_secs_u64() -> u64 {
-            GUARD_REFRESH_SECS.as_secs()
         }
         /// Helper returning the lease duration in seconds.
         #[must_use]
@@ -5003,7 +4999,8 @@ pub mod sccp {
     pub mod light_client_keeper {
         /// The keeper advances stale light clients by default.
         pub const ENABLED: bool = true;
-        /// `0` advances once `ws_bound_ms / 4` of each light client has elapsed without progress.
+        /// `0` advances once a quarter of the light client's `ws_bound_ms`, or one hour on BSC,
+        /// has elapsed without progress.
         pub const ADVANCE_AFTER_MS: u64 = 0;
         /// Per-network cadence of checking local light-client state.
         pub const POLL_INTERVAL_MS: u64 = 60_000;

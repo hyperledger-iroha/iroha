@@ -66,15 +66,16 @@ The packager publishes only the previously absent
 `/opt/iroha/inrou-runtime-v1/{root,manifest.sha256}` and never replaces it. Its
 CLI exposes only canonical absolute `--qemu`, `--setpriv`, and `--ldd` source
 overrides; use the defaults for Taira x86_64. The host must also provide
-root-custodied `/usr/bin/qemu-img`, a supported standard-path `iptables`, KVM
-API 12, and unified cgroup-v2 `cpu`, `io`, `memory`, and `pids` controllers.
+a supported standard-path root-custodied `iptables`, KVM API 12, and unified
+cgroup-v2 `cpu`, `io`, `memory`, and `pids` controllers.
 The daemon's bounded startup probe verifies the remaining namespace, QEMU
 user-network listener/private connector, QMP, firewall, and cgroup posture. It
 does not start or verify the workload loopback bridge.
 
 Follow the asset preparation steps in `configs/soranexus/taira/README.md`.
-As uid 0, use the same-revision `iroha` and the three verified x86_64 image
-paths exported by the preparer. They must name distinct, nonempty direct
+Set `GUEST_ASSETS` to the directory that the preparer prints. As uid 0, use
+the same-revision `iroha` and the three verified x86_64 images that its
+`guest-assets.json` lists. They must name distinct, nonempty direct
 regular files. The generator runs offline without `client.toml`. Use a
 root-owned parent outside the repository, managed devnet and Cargo target,
 with no symlinks or group/other-writable ancestors. The generator creates
@@ -82,9 +83,9 @@ the absent canary directory with mode `0700` and files with mode `0600`.
 
 ```bash
 iroha taira inrou-workspace \
-  --kernel "$IROHA_INROU_PORTABLE_KERNEL_IMAGE" \
-  --rootfs "$IROHA_INROU_PORTABLE_ROOTFS_IMAGE" \
-  --initrd "$IROHA_INROU_PORTABLE_INITRD_IMAGE" \
+  --kernel "$GUEST_ASSETS/vmlinux-x86_64" \
+  --rootfs "$GUEST_ASSETS/rootfs-x86_64.ext4" \
+  --initrd "$GUEST_ASSETS/initrd-x86_64.img" \
   --output-dir /private/runtime/taira-inrou-canary \
   --json
 ```
@@ -162,6 +163,11 @@ owner-only snapshot.
 Add `--full-doctor` to the mandatory `up --inrou-canary-dir ...` command only
 when the broad public-product route surface is part of the test. The doctor is
 additive and never replaces guest workload qualification.
+
+`up` does not inspect the isolation of a running guest or interrupt one. For
+that, run `scripts/inrou_guest_qualification.py` on a dedicated host. It drives
+`taira_devnet.py` itself and writes evidence only after every step has passed.
+See [Guest qualification](../../specs/soracloud/cli_local_control_plane.md#guest-qualification).
 
 This optional local diagnostic does not qualify a public ingress. Run the
 same-revision `iroha taira doctor` directly against the public ingress under

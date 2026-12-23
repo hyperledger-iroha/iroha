@@ -1231,8 +1231,9 @@ pre-state digest buffers plus the canonical proof envelope. Its required context
 is a typed deployment `NetworkId`, canonical call domain/name, full original host
 and participant `AccountId` values, an exact `bigint` participation sequence,
 and one of `hostCreate`, `join`, `leave`, or `hostEnd`. Only the two host actions
-take `preRosterRoot`. Join requires a vacant standing and leave requires the
-stored `activeCommitment`. Pass the returned `preRosterRoot` to the instruction's
+take `preRosterRoot`. Join requires a vacant standing. Leave requires the stored
+`activeCommitment` and hostEnd the stored `hostCommitment`; a blinding that does not
+open it is refused before proving with `error.code === "BLINDING_MISMATCH"`. Pass the returned `preRosterRoot` to the instruction's
 `rosterRoot` field for all four actions.
 The blinding buffer is cleared on success and rejection. Callers must keep any
 separate copies under their own secret-lifetime policy. This API requires the
@@ -1248,6 +1249,10 @@ the stored raw `hostCommitment`, and mutable `blinding` bytes. It rejects an
 opening that does not match the stored host C before proving, and returns
 `{ hostCommitment, usageCommitment, preRosterRoot, proof }` only after Core verifies
 the final 21-row usage relation. The supplied blinding is cleared on every call.
+`verifyKaigiProofV1()` checks a proof made elsewhere. It takes the same context, the
+proof's public outputs and envelope, and the verifying-key hash that the network's
+certified ZK policy pins. It returns only if the envelope proves exactly that
+statement. For leave, end and usage, pass the commitment stored by the ledger.
 Use `usageCommitment` and `proof` in `buildRecordKaigiUsageInstruction` with those
 same public metrics. Native authorization and usage cache only each fixed
 circuit's public proving material; caller secrets remain owned by the invocation.
@@ -4129,11 +4134,57 @@ const artifacts = buildKaigiAuthorizationProofV1({
 `getKaigiCallParticipation` is signed and reports only the signing account's own
 standing, from one committed state. It withholds `host_account_id` until the
 account is the host or has a retained participation, so a first join takes the host
-from the invitation. To leave, use `action: "leave"` and supply
-`activeCommitment: Buffer.from(standing.active_commitment_hex, "hex")`.
+from the invitation. An account that was rekeyed or signs under an alias also passes the
+identity it was created with as `originalAccountId`. Without it the read is refused, and
+for a rekeyed account the error carries the account that the answer named as
+`namedAccountId`: the call knows this member as that account; pass it as the original
+account if it is a former ID of yours. To leave, use `action: "leave"` and supply
+`activeCommitment: Buffer.from(standing.active_commitment_hex, "hex")`. The host ends
+the call with `action: "hostEnd"` and the same field as `hostCommitment`.
 Other members' roster changes leave these proofs valid. If your own standing
-changes, re-read it before proving again. Host end and usage still require the
-current global roster root. A rejected submission costs the full fee.
+changes, re-read it before proving again. Host end and usage bind `roster_root_hex`:
+the current roster root of a baseline call, or the constant instance hash of a typed
+call. When `kaigiStaleStateV1(error)` returns a value, the call changed after the proof
+was made: re-read the participation and prove again. A rejected submission costs the
+full fee.
+
+Typed calls add a media key for each member and payment for acknowledged service. A member
+pays from what Torii answers: read the call, show its tariff to the person, open a deposit
+with exactly that tariff and instance, then read the serial number that the vouchers name.
+
+```js
+const call = await torii.getKaigiCall(callId);
+const { asset, price_per_minute: pricePerMinute, claim_window_ms: claimWindowMs } = call.tariff;
+const tariff = { asset, pricePerMinute, claimWindowMs };
+await confirmPrice(tariff); // the person agrees to exactly this tariff
+const instance = kaigiCallInstanceV1(call);
+const voucherKey = generateKaigiVoucherKeyV1(); // keep it: it signs every voucher of this deposit
+const deposit = buildFundKaigiUsageInstruction({
+  callId: { domainId, callName }, instance, tariff,
+  voucherPublicKey: kaigiVoucherPublicKeyV1(voucherKey), amount: "12.5",
+});
+await submit(deposit);
+
+const paying = await torii.getKaigiCallParticipation(callId);
+const voucher = signKaigiUsageVoucherV1({
+  networkId, instance, payerId: paying.original_account_id,
+  serial: BigInt(paying.deposit.serial), cumulativeMs,
+}, voucherKey);
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or instance
+differs from the stored one. A voucher with a wrong serial or instance pays nothing. `tariff`
+is absent until the host has set it, and `kaigiCallInstanceV1` refuses a call that is not
+typed. `buildSetKaigiMediaKeyInstruction` with `kaigiMediaKeyIdV1(mediaPublicKey)` names a
+member's media key.
+
+`buildTopUpKaigiUsageInstruction`, `buildClaimKaigiUsageInstruction`,
+`buildRefundKaigiUsageInstruction`, `buildSetKaigiTariffInstruction`,
+`buildWithdrawKaigiMediaKeyInstruction` and `buildPruneKaigiInstruction` complete the set.
+A closed call stays readable for its members for seven days; only then can it be pruned.
+
+This SDK does not carry encrypted media: it has no handshakes, rooms or certified roster
+reads.
 
 `streamKaigiCallEvents` also reports `relay_manifest_updated`, after which
 participants should re-read the manifest from `getKaigiCall`, and `usage_updated`.
@@ -6629,7 +6680,9 @@ Canonical staking values are available through `encodeValidatorStakingValueV1`
 and `decodeValidatorStakingValueV1` on the root and `norito` exports. The typed
 monetary preconditions, automatic reward entitlements (with mandatory exact
 `fee_claim`), signing generations and epoch authorizations use the Rust shared
-fixtures. Monetary plans require a positive activation height and a slash amount
+fixtures. A generation holds one suite, BLS-normal or ML-DSA-65, in strict key
+order. An authorization's beacon is `bootstrap`, `installed` or `pq_v1`, and
+version 2 marks the one voting upgrade. Monetary plans require a positive activation height and a slash amount
 no greater than the declared exposure. Amounts remain exact decimal strings and unsigned heights accept
 `bigint`; native identity validation is mandatory. These are bare value codecs,
 not preparation observations or evidence of authority. The executing network
@@ -6652,6 +6705,28 @@ ordered balance set before returning the plan for review. There is one dispatch
 with no retry or redirect. The client rejects an unexpected response URL or
 an HTTP 200 carrying a rejection code. Execution must recompute all monetary effects and
 preconditions before any signed plan changes ledger balances.
+
+A reviewed preparation becomes a signable instruction through
+`buildRegisterPublicLaneValidatorInstruction`, `buildBondPublicLaneStakeInstruction`,
+`buildFinalizePublicLaneUnbondInstruction` or `buildClaimPublicLaneRewardsInstruction`:
+
+```js
+const instruction = buildBondPublicLaneStakeInstruction(prepared, {
+  networkId, networkPrefix, xorAssetDefinitionId, laneId: 0,
+  validator, staker, amount: "250",
+  delegation: { limitXorMinor: 18446744073709551615n, commissionBps: 525 },
+});
+```
+
+Each term is compared with the prepared request, and any difference throws.
+Direct registration needs a preparation requested with `candidate: false`. A
+nomination restates the validator's delegation terms, which must cover the
+amount; a self-bond omits them. Withdrawal and reward amounts come from the
+preparation, so review them before signing.
+
+Staking instructions carry `u64` values as exact JSON integer tokens. Integers
+above 2^53 - 1 are `bigint` in instruction objects, and an unsafe `number` is
+refused. The same values decode as `bigint`.
 
 JavaScript preparation retains one cancellation deadline through dispatch,
 headers and success/error body reads, including responses arriving after the

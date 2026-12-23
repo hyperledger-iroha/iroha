@@ -278,12 +278,6 @@ public_key_hex = "REPLACE_WITH_SORACLOUD_RUNTIME_SIGNER_PUBLIC_KEY_HEX"
 revision = "REPLACE_WITH_SORACLOUD_RUNTIME_SIGNER_REVISION"
 policy_digest_hex = "REPLACE_WITH_SORACLOUD_RUNTIME_SIGNER_POLICY_DIGEST_HEX"
 
-[soracloud_runtime.egress]
-default_allow = false
-allowed_hosts = []
-rate_per_minute = 600
-max_bytes_per_minute = 104857600
-
 [soracloud_runtime.inrou]
 # PortableVM is the sole V1 backend and each validator hosts one VM.
 # Public-reset V1 cohosts all four validators and the edge on one host. Assign

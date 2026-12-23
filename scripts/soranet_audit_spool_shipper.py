@@ -3,29 +3,30 @@
 
 The shipper intentionally requires pre-provisioned, owner-private directories.
 It never follows event-file symlinks, never invokes a shell, and publishes only
-fully written archives.
+fully written archives. Every record is shipped at least once: a run that was
+interrupted is repeated by the next one.
 """
 
 import argparse
 import contextlib
 import fcntl
+import hashlib
+import heapq
 import json
 import os
 import re
-import secrets
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, List, Sequence
+from typing import Iterable, List, Sequence, Tuple
 
 DEFAULT_BATCH = 200
 MAX_BATCH = 10_000
-MAX_SCAN_ENTRIES = 100_000
+MAX_EVENTS_PER_RUN = 100_000
 MAX_EVENT_BYTES = 256 * 1024
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 SHIP_TIMEOUT_SECONDS = 300
@@ -192,26 +193,59 @@ def _validate_event_metadata(path: Path, metadata: os.stat_result) -> None:
         )
 
 
-def iter_spool_files(spool: Path) -> Iterable[SpoolEvent]:
-    """Return a bounded, oldest-first snapshot of direct event files."""
+def oldest_events(spool: Path) -> Tuple[List[Path], bool]:
+    """Return the paths for one run, oldest first, and whether more are waiting.
 
-    candidates = []
+    The relay names its records in ascending order. Its temporary files have
+    another suffix. One that a killed relay left behind takes no place here.
+    """
+
     with os.scandir(spool) as entries:
-        for count, entry in enumerate(entries, start=1):
-            if count > MAX_SCAN_ENTRIES:
-                raise ValueError(
-                    f"audit spool exceeds the {MAX_SCAN_ENTRIES}-entry scan limit"
-                )
-            path = Path(entry.path)
-            if path.suffix != ".json":
+        names = (entry.name for entry in entries if entry.name.endswith(".json"))
+        oldest = heapq.nsmallest(MAX_EVENTS_PER_RUN + 1, names)
+    paths = [spool / name for name in oldest[:MAX_EVENTS_PER_RUN]]
+    return paths, len(oldest) > MAX_EVENTS_PER_RUN
+
+
+def finish_moves(
+    paths: Sequence[Path], processed_dir: Path, dry_run: bool
+) -> List[Path]:
+    """Complete the moves of an interrupted run and return the paths that remain.
+
+    A record with the same inode in the processed directory has been shipped. Only
+    the removal of its spool name is missing.
+    """
+
+    remaining = []
+    moved = []
+    for path in paths:
+        source = os.stat(path, follow_symlinks=False)
+        if source.st_nlink == 2:
+            try:
+                shipped = os.stat(processed_dir / path.name, follow_symlinks=False)
+            except FileNotFoundError:
+                shipped = None
+            if shipped is not None and os.path.samestat(source, shipped):
+                moved.append(path)
                 continue
-            metadata = entry.stat(follow_symlinks=False)
-            _validate_event_metadata(path, metadata)
-            candidates.append(
-                (metadata.st_mtime_ns, path.name, SpoolEvent.capture(path, metadata))
-            )
-    candidates.sort()
-    return [candidate[2] for candidate in candidates]
+        remaining.append(path)
+    if moved and not dry_run:
+        _sync_directory(processed_dir)
+        for path in moved:
+            os.unlink(path)
+        _sync_directory(moved[0].parent)
+    return remaining
+
+
+def capture_events(paths: Sequence[Path]) -> List[SpoolEvent]:
+    """Bind each path to the exact event file that it names now."""
+
+    events = []
+    for path in paths:
+        metadata = os.stat(path, follow_symlinks=False)
+        _validate_event_metadata(path, metadata)
+        events.append(SpoolEvent.capture(path, metadata))
+    return events
 
 
 def _read_event(event: SpoolEvent) -> object:
@@ -257,52 +291,50 @@ def _sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def write_archive(batch: Sequence[SpoolEvent], archive_dir: Path, dry_run: bool) -> Path:
-    """Write a bounded archive and publish it atomically without clobbering."""
+def _render(batch: Sequence[SpoolEvent]) -> bytes:
+    lines = []
+    total = 0
+    for event in batch:
+        line = json.dumps(
+            _read_event(event),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8") + b"\n"
+        total += len(line)
+        if total > MAX_ARCHIVE_BYTES:
+            raise ValueError(f"audit archive exceeds the {MAX_ARCHIVE_BYTES}-byte limit")
+        lines.append(line)
+    return b"".join(lines)
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    archive_path = archive_dir / (
-        f"compliance-{timestamp}-{os.getpid()}-{secrets.token_hex(8)}.jsonl"
-    )
+
+def write_archive(batch: Sequence[SpoolEvent], archive_dir: Path, dry_run: bool) -> Path:
+    """Publish the bounded archive of a batch atomically.
+
+    The name follows from the content. A repeated attempt with the same batch
+    therefore yields the same archive, and only an identical one is ever replaced.
+    """
+
+    encoded = _render(batch)
+    digest = hashlib.sha256(encoded).hexdigest()
+    archive_path = archive_dir / f"{batch[0].path.stem}-{digest}.jsonl"
     if dry_run:
         return archive_path
 
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=".compliance-archive-", dir=archive_dir
-    )
-    temporary = Path(temporary_name)
+    descriptor, temporary = tempfile.mkstemp(prefix=".compliance-archive-", dir=archive_dir)
     try:
-        os.fchmod(descriptor, FILE_MODE)
-        total = 0
-        with os.fdopen(descriptor, "wb", closefd=False) as archive:
-            for event in batch:
-                rendered = json.dumps(
-                    _read_event(event),
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ).encode("utf-8") + b"\n"
-                total += len(rendered)
-                if total > MAX_ARCHIVE_BYTES:
-                    raise ValueError(
-                        f"audit archive exceeds the {MAX_ARCHIVE_BYTES}-byte limit"
-                    )
-                archive.write(rendered)
+        with os.fdopen(descriptor, "wb") as archive:
+            os.fchmod(archive.fileno(), FILE_MODE)
+            archive.write(encoded)
             archive.flush()
-        os.fsync(descriptor)
-        os.close(descriptor)
-        descriptor = -1
-        os.link(temporary, archive_path, follow_symlinks=False)
-        os.unlink(temporary)
-        _sync_directory(archive_dir)
-        return archive_path
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        try:
+            os.fsync(archive.fileno())
+        os.replace(temporary, archive_path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+        raise
+    _sync_directory(archive_dir)
+    return archive_path
 
 
 def _validate_ship_program(program: str) -> str:
@@ -470,6 +502,8 @@ def cleanup_batch(
         _sync_directory(processed_dir)
         raise
 
+    # The processed names must survive a power loss before the spool names go.
+    _sync_directory(processed_dir)
     for event, destination, _linked in publications:
         os.unlink(event.path)
         final = os.stat(destination, follow_symlinks=False)
@@ -479,7 +513,6 @@ def cleanup_batch(
                 f"processed audit event changed after publication: {destination}"
             )
     _sync_directory(batch[0].path.parent)
-    _sync_directory(processed_dir)
 
 
 def _batched(
@@ -495,23 +528,23 @@ def _batched(
         yield batch
 
 
-def main() -> int:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--spool-dir",
-        default="/var/spool/soranet/audit",
+        default="/var/lib/soranet-relay/audit-spool",
         type=Path,
         help="Pre-provisioned 0700 directory containing 0600 compliance JSON files",
     )
     parser.add_argument(
         "--archive-dir",
-        default="/var/lib/soranet/audit-archives",
+        default="/var/lib/soranet-relay/audit-archives",
         type=Path,
         help="Pre-provisioned 0700 directory for immutable JSONL archives",
     )
     parser.add_argument(
         "--processed-dir",
-        default="/var/lib/soranet/audit-processed",
+        default="/var/lib/soranet-relay/audit-processed",
         type=Path,
         help="Pre-provisioned 0700 directory for shipped source records",
     )
@@ -543,6 +576,11 @@ def main() -> int:
         action="store_true",
         help="Validate and report work without modifying files",
     )
+    return parser
+
+
+def main() -> int:
+    parser = _parser()
     args = parser.parse_args()
     if not 1 <= args.batch_size <= MAX_BATCH:
         parser.error(f"--batch-size must be between 1 and {MAX_BATCH}")
@@ -556,7 +594,9 @@ def main() -> int:
     archives_created = 0
     shipped = 0
     with exclusive_spool_lock(spool_dir):
-        for batch in _batched(iter_spool_files(spool_dir), args.batch_size):
+        paths, more = oldest_events(spool_dir)
+        paths = finish_moves(paths, processed_dir, args.dry_run)
+        for batch in _batched(capture_events(paths), args.batch_size):
             archive_path = write_archive(batch, archive_dir, args.dry_run)
             ship_archive(archive_path, args.ship_command, args.dry_run, args.ship_env)
             cleanup_batch(batch, processed_dir, args.dry_run)
@@ -565,6 +605,8 @@ def main() -> int:
                 shipped += 1
 
     print(f"Processed {archives_created} archive(s); shipped {shipped} via command")
+    if more:
+        print(f"More records are waiting. One run takes the oldest {MAX_EVENTS_PER_RUN}.")
     return 0
 
 

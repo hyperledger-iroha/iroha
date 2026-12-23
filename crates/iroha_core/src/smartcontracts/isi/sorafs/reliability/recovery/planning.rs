@@ -9,7 +9,8 @@ use iroha_data_model::isi::sorafs::IssueReplicationOrder;
 ///
 /// Pass the world and finalized ledger timestamp from the same certified view.
 /// The planner requires a currently authorized issuer, at least one eligible
-/// surviving source and an independent spare. Original providers whose loss
+/// surviving source and an independent spare. The ticket may name an original
+/// provider or one that completed an earlier replacement. Providers whose loss
 /// was established by an issued recovery remain excluded after its expiry.
 /// The order uses the original SLA with the ingest window shortened if needed
 /// to end before retention.
@@ -31,24 +32,26 @@ pub fn plan_replication_recovery(
     plan_for_target(world, authority, target, now_unix_ms, None)
 }
 
-/// Prepare an unsigned first replacement for the exact loss discovered by the daemon.
+/// Prepare an unsigned replacement for the exact loss discovered by the daemon.
 ///
 /// Preserve the original planning timestamp when rechecking a prepared order.
 /// Check the spare and at least one surviving source. Issuance must hold at the
 /// supplied local time. Expiry uses the later of local and certified time. Both the report
-/// and task must postdate the affected provider's receipt. Only the failure or
-/// escalation counts toward the operator's inclusive start. The caller enforces
+/// and task must postdate the affected provider's receipt and the end of any earlier
+/// attempt to replace the same copy, so every retry needs a fresh finding. Only the failure
+/// or escalation counts toward the operator's inclusive start. The caller enforces
 /// the authorization deadline and journals the signed operation before submission.
 ///
 /// # Errors
 /// Rejects an uncertified view, unavailable admission evidence, a zero start,
-/// a mismatched or older loss, and every original slot with an issued replacement,
-/// including an expired one. All checks from [`plan_replication_recovery`] also apply.
+/// a mismatched or older loss, and a slot with a current replacement or one whose
+/// last replacement ended at or after the new finding. All checks from
+/// [`plan_replication_recovery`] also apply.
 pub fn plan_automatic_replication_recovery(
     view: &StateView<'_>,
     authority: &AccountId,
     ticket_id: &str,
-    original_copy: ([u8; 32], [u8; 32]),
+    lost_copy: ([u8; 32], [u8; 32]),
     valid_from_unix_ms: u64,
     planned_at_unix_ms: u64,
     admission_time_secs: u64,
@@ -64,7 +67,7 @@ pub fn plan_automatic_replication_recovery(
             view.world(),
             authority,
             ticket_id,
-            original_copy,
+            lost_copy,
             valid_from_unix_ms,
             planned_at_unix_ms,
             &mut |id| {
@@ -83,7 +86,7 @@ pub(in super::super::super) fn plan_for_authorized_loss(
     world: &impl WorldReadOnly,
     authority: &AccountId,
     ticket_id: &str,
-    (manifest, original_provider): ([u8; 32], [u8; 32]),
+    (manifest, lost_provider): ([u8; 32], [u8; 32]),
     valid_from_unix_ms: u64,
     planned_at_unix_ms: u64,
     admitted: &mut dyn FnMut(ProviderId) -> ResultOf<bool>,
@@ -95,16 +98,11 @@ pub(in super::super::super) fn plan_for_authorized_loss(
     }
     let target = recovery_target(world, authority, ticket_id, planned_at_unix_ms)?;
     if target.digest.as_bytes() != &manifest
-        || target.original_provider.as_bytes() != &original_provider
+        || target.lost_provider.as_bytes() != &lost_provider
         || target.terminal_unix_ms < valid_from_unix_ms
     {
         return Err(invalid_parameter(
             "automatic recovery requires the exact authorized loss and terminal time",
-        ));
-    }
-    if recorded_loss(world, &target.digest, original_provider)? {
-        return Err(invalid_parameter(
-            "automatic recovery cannot retry a previously replaced original copy",
         ));
     }
     plan_for_target(world, authority, target, planned_at_unix_ms, Some(admitted))
@@ -113,7 +111,7 @@ pub(in super::super::super) fn plan_for_authorized_loss(
 struct RecoveryTarget {
     ticket_id: String,
     digest: ManifestDigest,
-    original_provider: ProviderId,
+    lost_provider: ProviderId,
     terminal_unix_ms: u64,
     submitted_at_unix_ms: u64,
     canonical_report: Vec<u8>,
@@ -148,7 +146,7 @@ fn recovery_target(
     Ok(RecoveryTarget {
         ticket_id: task.ticket_id,
         digest: ManifestDigest::new(task.manifest_digest),
-        original_provider: ProviderId::new(task.provider_id),
+        lost_provider: ProviderId::new(task.provider_id),
         terminal_unix_ms: terminal.finalized_at_unix_ms,
         submitted_at_unix_ms: task.submitted_at_unix_ms,
         canonical_report: task.canonical_report,
@@ -197,33 +195,37 @@ fn plan_for_target(
         .ok_or_else(|| invalid_parameter("recovery requires the original placement"))?;
     let mut order =
         validate_stored_automatic_replication_order(pin, original, &order_hex(&original_id))?;
-    let receipt = original
-        .provider_completion(target.original_provider)
-        .filter(|_| matches!(original.status, ReplicationOrderStatus::Completed(_)))
-        .ok_or_else(|| {
-            invalid_parameter("recovery requires a previously completed original copy")
-        })?;
+    let lost_provider = *target.lost_provider.as_bytes();
+    let source = source_order(world, pin, lost_provider)?;
+    let receipt = source
+        .provider_completion(target.lost_provider)
+        .filter(|_| matches!(source.status, ReplicationOrderStatus::Completed(_)))
+        .ok_or_else(|| invalid_parameter("recovery requires a previously completed copy"))?;
     if admission.is_some() {
         let report: RepairReportV1 =
             decode_stored_repair_payload(&target.canonical_report, "stored repair report")?;
+        let previous = match recorded_loss(world, &digest, lost_provider)? {
+            None => receipt.completion_epoch,
+            Some(loss) => ended_at(retained_order(world, loss.replacement)?).ok_or_else(|| {
+                invalid_parameter("a recovery already covers this original provider")
+            })?,
+        };
         // Completion and the report are only second-granular. Ties cannot
         // establish event order and therefore require manual review.
-        if target.submitted_at_unix_ms / 1_000 <= receipt.completion_epoch
-            || report.submitted_at_unix <= receipt.completion_epoch
+        let finding = report
+            .submitted_at_unix
+            .min(target.submitted_at_unix_ms / 1_000);
+        if finding <= previous.max(receipt.completion_epoch)
             || report.submitted_at_unix > target.submitted_at_unix_ms / 1_000
         {
             return Err(invalid_parameter(
-                "automatic recovery requires a report and task after the original copy completed",
+                "automatic recovery requires a report and task after the lost copy completed and any earlier attempt ended",
             ));
         }
     }
     set_recovery_window(&mut order, issued, pin.policy.retention_epoch)?;
     let existing = live(world, pin)?;
-    if existing.len() >= usize::from(pin.policy.min_replicas) {
-        return Err(invalid_parameter(
-            "all supplemental recovery slots are in use",
-        ));
-    }
+    require_vacancy(pin.policy.min_replicas, existing.len())?;
     let mut admitted = |provider| match &mut admission {
         Some(check) => check(provider),
         None => Ok(true),
@@ -268,7 +270,7 @@ fn set_recovery_window(
 }
 
 // One streaming pass over providers. The only retained comparisons are the
-// original slots and at most one live supplemental slot per original.
+// original slots and this pin's bounded supplemental orders.
 fn select_spare(
     world: &impl WorldReadOnly,
     pin: &PinManifestRecord,
@@ -297,7 +299,7 @@ fn select_spare(
         if excluded.iter().any(|slot| slot.id == *id) {
             continue;
         }
-        let Some(item) = candidate(world, pin, order.issued_at, *id, declaration, false)? else {
+        let Some(item) = new_candidate(world, pin, order.issued_at, *id, declaration)? else {
             continue;
         };
         if best.as_ref().is_none_or(|prior| &item < prior)

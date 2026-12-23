@@ -1848,7 +1848,16 @@ async fn create_and_get_vpn_session_preserve_the_active_lease() {
     assert_eq!(session.status, "active");
     assert_eq!(session.quote_id, quote.quote_id);
     assert_eq!(session.payment_tx_hash, quote.quote_id);
-    assert!(!session.helper_ticket_hex.is_empty());
+    // The relay copies the class into the receipt, and consensus compares it with the quote.
+    let ticket = iroha_data_model::soranet::vpn::VpnHelperTicketV1::parse_at_any_time(
+        &hex::decode(&session.helper_ticket_hex).expect("ticket hex"),
+        app.vpn_operator_signer
+            .as_ref()
+            .expect("operator signer")
+            .public_key(),
+    )
+    .expect("operator-signed ticket");
+    assert_eq!(ticket.exit_class, VpnExitClassV1::LowLatency);
     assert_eq!(session.tunnel_addresses.len(), 2);
     assert_eq!(app.vpn_sessions.len(), 1);
     let get_method = Method::GET;

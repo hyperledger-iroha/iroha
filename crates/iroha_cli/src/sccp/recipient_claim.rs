@@ -7,9 +7,35 @@ use iroha_data_model::{
         Register,
         sccp::{AdvanceSccpLightClientV1, SubmitSccpInboundMessageV1},
     },
+    sccp::light_client::SccpLcAdvanceBytesV1,
 };
 use iroha_sccp::{light_client::proof::SccpNormalizedEventV1, v1::payload::SccpTransferPayloadV1};
-use iroha_sccp_rpc::builders::{VerifiedBuildError, build_verified};
+use iroha_sccp_rpc::builders::{AdvanceBudgetV1, build_verified};
+
+/// Build and verify one advance of the light client that `replay` holds.
+///
+/// A source that fails midway yields a shorter advance that is as valid, so all of them are
+/// asked for a whole one first: a claim is limited to a number of advances, not of steps. The
+/// last of them may only be behind the others, so whatever it answers, a shorter one is next.
+pub(super) fn verified_advance(
+    builder: &dyn SourceChainBuilder,
+    replay: &LightClientReplayV1,
+    now: u64,
+) -> Result<SccpLcAdvanceBytesV1> {
+    let client = replay.light_client()?;
+    let build = |budget| {
+        build_verified(
+            builder,
+            || builder.advance(&client.head, budget),
+            |advance| replay.clone().advance(advance, now).map(|_| ()),
+        )
+    };
+    let budget = AdvanceBudgetV1::for_params(&client.params, usize::MAX);
+    Ok(match build(budget.whole()) {
+        Err(error) if error.is_source_failure() => build(budget)?,
+        built => built?,
+    })
+}
 
 /// One finite recipient transaction, including locally verified prerequisite advances.
 pub(super) struct Evidence {
@@ -69,7 +95,8 @@ pub(super) fn prove_claim(
         now,
     )?;
     super::require_ton_reference(event, &evidence.source)?;
-    evidence.trust.push(original.retained_trust(now)?);
+    let trust = original.retained_trust(&evidence.advances, &evidence.source, now)?;
+    evidence.trust.push(trust);
     Ok(evidence)
 }
 
@@ -95,7 +122,7 @@ fn build(
             checkpoints: std::cell::RefCell::new(Vec::new()),
         };
         let proof = build_verified(
-            builder.source_attempts(),
+            builder,
             || builder.evidence(event, &view, now),
             |evidence| {
                 let mut check = replay.clone();
@@ -105,9 +132,8 @@ fn build(
                     iroha_sccp::light_client::SccpLcError::MalformedFrame("claim payload")
                 })
             },
-            || builder.rotate_endpoints(),
         );
-        match proof {
+        let missing = match proof {
             Ok(source) => {
                 eyre::ensure!(
                     max_advances == 0
@@ -120,22 +146,19 @@ fn build(
                     trust: Vec::new(),
                 });
             }
-            Err(VerifiedBuildError::Build(BuildError::Unavailable(_)))
-                if advances.len() < usize::from(max_advances) => {}
+            // The stored head may be behind the event. The last source can have failed for
+            // another reason than the ones before it, so its error does not decide this.
+            Err(missing)
+                if missing.is_source_failure() && advances.len() < usize::from(max_advances) =>
+            {
+                missing
+            }
             Err(error) => return Err(error.into()),
-        }
+        };
         let current = replay.light_client()?;
-        let advance = build_verified(
-            builder.source_attempts(),
-            || {
-                builder.advance(
-                    current.head.latest_set_id,
-                    AdvanceBudgetV1::for_params(&current.params, usize::MAX),
-                )
-            },
-            |advance| replay.clone().advance(advance, now).map(|_| ()),
-            || builder.rotate_endpoints(),
-        )?;
+        let advance = verified_advance(builder, &replay, now).map_err(|error| {
+            eyre!("no proof of the burn yet ({missing}), and no advance that could help: {error}")
+        })?;
         replay.advance(&advance, now)?;
         eyre::ensure!(
             replay.light_client()?.state_hash != current.state_hash,

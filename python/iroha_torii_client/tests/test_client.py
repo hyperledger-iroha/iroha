@@ -1211,14 +1211,14 @@ def test_canonical_request_auth_rejects_padded_fields_before_send() -> None:
     assert session.calls == []
 
 
-def test_vpn_session_accepts_exact_lowercase_788_byte_helper_ticket() -> None:
+def test_vpn_session_accepts_exact_lowercase_789_byte_helper_ticket() -> None:
     parsed = ToriiClient._parse_vpn_session(
         _vpn_session_payload(),
         context="vpn session response",
     )
 
     assert parsed.helper_ticket_hex == VPN_HELPER_TICKET_HEX
-    assert len(parsed.helper_ticket_hex) == 1576
+    assert len(parsed.helper_ticket_hex) == 1578
     assert parsed.relay_mldsa65_public_key_hex == VPN_RELAY_MLDSA65_PUBLIC_KEY_HEX
 
 
@@ -1271,7 +1271,7 @@ def test_vpn_session_rejects_noncanonical_helper_ticket(helper_ticket_hex: str) 
 
     with pytest.raises(
         RuntimeError,
-        match=r"helper_ticket_hex must contain exactly 1576 lowercase hexadecimal characters",
+        match=r"helper_ticket_hex must contain exactly 1578 lowercase hexadecimal characters",
     ):
         ToriiClient._parse_vpn_session(payload, context="vpn session response")
 

@@ -6,7 +6,6 @@ use iroha_model_base::domain::DomainId;
 use iroha_model_base::name::Name;
 use iroha_primitives::json::Json;
 
-use norito::json::{FastJsonWrite, JsonSerialize};
 use std::fmt::Display;
 iroha_data_model_derive::model_single! {
     /// Generic instruction for setting a chain-wide config parameter.
@@ -22,6 +21,7 @@ iroha_data_model_derive::model_single! {
 isi! {
     /// Generic instruction to set key value at the object.
     #[norito_schema(name = "iroha_data_model::isi::transparent::SetKeyValue")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct SetKeyValue<O: Identifiable> {
         /// Where to set key value.
         pub object: O::Id,
@@ -98,6 +98,7 @@ impl SetKeyValue<Trigger> {
 isi! {
     /// Set metadata on a concrete asset balance (`AssetId`).
     #[norito_schema(name = "iroha_data_model::isi::transparent::SetAssetKeyValue")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct SetAssetKeyValue {
         /// Asset to edit.
         pub asset: AssetId,
@@ -140,6 +141,7 @@ impl_into_box! {
 isi! {
     /// Generic instruction to remove key value at the object.
     #[norito_schema(name = "iroha_data_model::isi::transparent::RemoveKeyValue")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct RemoveKeyValue<O: Identifiable> {
         /// From where to remove key value.
         pub object: O::Id,
@@ -204,6 +206,7 @@ impl RemoveKeyValue<Trigger> {
 isi! {
     /// Remove a metadata key from a concrete asset balance (`AssetId`).
     #[norito_schema(name = "iroha_data_model::isi::transparent::RemoveAssetKeyValue")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct RemoveAssetKeyValue {
         /// Asset to edit.
         pub asset: AssetId,
@@ -297,6 +300,7 @@ impl_display! {
 isi! {
     /// Generic instruction for granting permission to an entity.
     #[norito_schema(name = "iroha_data_model::isi::transparent::Grant")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct Grant<O, D: Identifiable> {
         /// Object to grant.
         pub object: O,
@@ -351,6 +355,7 @@ impl_into_box! {
 isi! {
     /// Generic instruction for revoking permission from an entity.
     #[norito_schema(name = "iroha_data_model::isi::transparent::Revoke")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct Revoke<O, D: Identifiable> {
         /// Object to revoke.
         pub object: O,
@@ -411,6 +416,7 @@ isi! {
     #[derive(Display)]
     #[display("EXECUTE `{trigger}`")]
     #[norito_schema(name = "iroha_data_model::isi::transparent::ExecuteTrigger")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct ExecuteTrigger {
         /// Id of a trigger to execute
         pub trigger: TriggerId,
@@ -496,6 +502,7 @@ isi! {
     #[derive(Constructor, Display)]
     #[display("LOG({level}): {msg}")]
     #[norito_schema(name = "iroha_data_model::isi::transparent::Log")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct Log {
         /// Message log level
         pub level: Level,
@@ -510,8 +517,7 @@ impl From<Log> for super::InstructionBox {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for Log {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let level = super::decode_aos_canonical_field::<Level>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -649,8 +655,7 @@ impl crate::seal::Instruction for Upgrade {}
 impl crate::seal::Instruction for Log {}
 impl<'a> norito::core::DecodeFromSlice<'a> for SetParameter {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let parameter = super::decode_aos_canonical_field::<Parameter>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -670,8 +675,7 @@ where
     Self: norito::codec::Decode,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let object = super::decode_aos_canonical_field::<O::Id>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -699,8 +703,7 @@ where
     Self: norito::codec::Decode,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let object = super::decode_aos_canonical_field::<O::Id>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -719,8 +722,7 @@ where
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetKeyValue {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let asset = super::decode_aos_canonical_field::<AssetId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -743,8 +745,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetKeyValue {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for RemoveAssetKeyValue {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let asset = super::decode_aos_canonical_field::<AssetId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -761,148 +762,32 @@ impl<'a> norito::core::DecodeFromSlice<'a> for RemoveAssetKeyValue {
         Ok((Self { asset, key }, offset))
     }
 }
-impl<'a> norito::core::DecodeFromSlice<'a> for AddSignatory {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let account = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let signatory = super::decode_aos_canonical_field::<PublicKey>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { account, signatory }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RemoveSignatory {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let account = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let signatory = super::decode_aos_canonical_field::<PublicKey>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { account, signatory }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for SetAccountQuorum {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let account = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let quorum = super::decode_aos_canonical_field::<NonZeroU16>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { account, quorum }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for super::SetKeyValueBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Domain(super::decode_aos_slice_field::<SetKeyValue<Domain>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::Account(super::decode_aos_slice_field::<SetKeyValue<Account>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            2 => Self::AssetDefinition(super::decode_aos_slice_field::<
-                SetKeyValue<AssetDefinition>,
-            >(
-                super::read_aos_field(bytes, &mut offset, flags)?, flags
-            )?),
-            3 => Self::Nft(super::decode_aos_slice_field::<SetKeyValue<Nft>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            4 => Self::Trigger(super::decode_aos_slice_field::<SetKeyValue<Trigger>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid SetKeyValueBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for super::RemoveKeyValueBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Domain(super::decode_aos_slice_field::<RemoveKeyValue<Domain>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::Account(super::decode_aos_slice_field::<RemoveKeyValue<Account>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            2 => Self::AssetDefinition(super::decode_aos_slice_field::<
-                RemoveKeyValue<AssetDefinition>,
-            >(
-                super::read_aos_field(bytes, &mut offset, flags)?, flags
-            )?),
-            3 => Self::Nft(super::decode_aos_slice_field::<RemoveKeyValue<Nft>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            4 => Self::Trigger(super::decode_aos_slice_field::<RemoveKeyValue<Trigger>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid RemoveKeyValueBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(AddSignatory {
+    account: AccountId,
+    signatory: PublicKey,
+});
+super::impl_aos_decode_from_slice!(RemoveSignatory {
+    account: AccountId,
+    signatory: PublicKey,
+});
+super::impl_aos_decode_from_slice!(SetAccountQuorum {
+    account: AccountId,
+    quorum: NonZeroU16,
+});
+super::impl_box_decode_from_slice!(SetKeyValueBox {
+    0 => Domain(SetKeyValue<Domain>),
+    1 => Account(SetKeyValue<Account>),
+    2 => AssetDefinition(SetKeyValue<AssetDefinition>),
+    3 => Nft(SetKeyValue<Nft>),
+    4 => Trigger(SetKeyValue<Trigger>),
+});
+super::impl_box_decode_from_slice!(RemoveKeyValueBox {
+    0 => Domain(RemoveKeyValue<Domain>),
+    1 => Account(RemoveKeyValue<Account>),
+    2 => AssetDefinition(RemoveKeyValue<AssetDefinition>),
+    3 => Nft(RemoveKeyValue<Nft>),
+    4 => Trigger(RemoveKeyValue<Trigger>),
+});
 impl<'a, O, D> norito::core::DecodeFromSlice<'a> for Grant<O, D>
 where
     O: for<'de> norito::core::NoritoDeserialize<'de> + norito::core::NoritoSerialize,
@@ -911,8 +796,7 @@ where
     Self: norito::codec::Decode,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let object = super::decode_aos_canonical_field::<O>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -943,8 +827,7 @@ where
     Self: norito::codec::Decode,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let object = super::decode_aos_canonical_field::<O>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -967,152 +850,27 @@ where
         ))
     }
 }
-impl<'a> norito::core::DecodeFromSlice<'a> for super::GrantBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Permission(super::decode_aos_slice_field::<Grant<Permission, Account>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            1 => Self::Role(super::decode_aos_slice_field::<Grant<RoleId, Account>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            2 => Self::RolePermission(super::decode_aos_slice_field::<Grant<Permission, Role>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid GrantBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for super::RevokeBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Permission(
-                super::decode_aos_slice_field::<Revoke<Permission, Account>>(
-                    super::read_aos_field(bytes, &mut offset, flags)?,
-                    flags,
-                )?,
-            ),
-            1 => Self::Role(super::decode_aos_slice_field::<Revoke<RoleId, Account>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            2 => Self::RolePermission(super::decode_aos_slice_field::<Revoke<Permission, Role>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid RevokeBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for ExecuteTrigger {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let trigger = super::decode_aos_canonical_field::<TriggerId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let args = super::decode_aos_canonical_field::<Json>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { trigger, args }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for Upgrade {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let executor = super::decode_aos_canonical_field::<Executor>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { executor }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for CustomInstruction {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let payload = super::decode_aos_canonical_field::<Json>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { payload }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for InvalidInstruction {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let wire_id = super::decode_aos_canonical_field::<String>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let payload_hash = super::decode_aos_byte_array_field::<32>(bytes, &mut offset, flags)?;
-        let message = super::decode_aos_canonical_field::<String>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                wire_id,
-                payload_hash,
-                message,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_box_decode_from_slice!(GrantBox {
+    0 => Permission(Grant<Permission, Account>),
+    1 => Role(Grant<RoleId, Account>),
+    2 => RolePermission(Grant<Permission, Role>),
+});
+super::impl_box_decode_from_slice!(RevokeBox {
+    0 => Permission(Revoke<Permission, Account>),
+    1 => Role(Revoke<RoleId, Account>),
+    2 => RolePermission(Revoke<Permission, Role>),
+});
+super::impl_aos_decode_from_slice!(ExecuteTrigger {
+    trigger: TriggerId,
+    args: Json,
+});
+super::impl_aos_decode_from_slice!(Upgrade { executor: Executor });
+super::impl_aos_decode_from_slice!(CustomInstruction { payload: Json });
+super::impl_aos_decode_from_slice!(InvalidInstruction {
+    wire_id: String,
+    payload_hash: [u8; 32],
+    message: String,
+});
 // Allow direct conversion into `InstructionBox` for common built-in instructions
 impl From<SetParameter> for super::InstructionBox {
     fn from(instruction: SetParameter) -> Self {
@@ -1141,255 +899,6 @@ impl CustomInstruction {
     pub const WIRE_ID: &'static str = "iroha.custom";
 }
 
-impl<O> FastJsonWrite for SetKeyValue<O>
-where
-    O: Identifiable,
-    O::Id: JsonSerialize,
-{
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"object\":");
-        JsonSerialize::json_serialize(&self.object, out);
-        out.push_str(",\"key\":");
-        JsonSerialize::json_serialize(&self.key, out);
-        out.push_str(",\"value\":");
-        JsonSerialize::json_serialize(&self.value, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"object\":")?;
-            JsonSerialize::json_serialize_to(&self.object, out)?;
-            out.push_str(",\"key\":")?;
-            JsonSerialize::json_serialize_to(&self.key, out)?;
-            out.push_str(",\"value\":")?;
-            JsonSerialize::json_serialize_to(&self.value, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl FastJsonWrite for SetAssetKeyValue {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"asset\":");
-        JsonSerialize::json_serialize(&self.asset, out);
-        out.push_str(",\"key\":");
-        JsonSerialize::json_serialize(&self.key, out);
-        out.push_str(",\"value\":");
-        JsonSerialize::json_serialize(&self.value, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"asset\":")?;
-            JsonSerialize::json_serialize_to(&self.asset, out)?;
-            out.push_str(",\"key\":")?;
-            JsonSerialize::json_serialize_to(&self.key, out)?;
-            out.push_str(",\"value\":")?;
-            JsonSerialize::json_serialize_to(&self.value, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl<O> FastJsonWrite for RemoveKeyValue<O>
-where
-    O: Identifiable,
-    O::Id: JsonSerialize,
-{
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"object\":");
-        JsonSerialize::json_serialize(&self.object, out);
-        out.push_str(",\"key\":");
-        JsonSerialize::json_serialize(&self.key, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"object\":")?;
-            JsonSerialize::json_serialize_to(&self.object, out)?;
-            out.push_str(",\"key\":")?;
-            JsonSerialize::json_serialize_to(&self.key, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl FastJsonWrite for RemoveAssetKeyValue {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"asset\":");
-        JsonSerialize::json_serialize(&self.asset, out);
-        out.push_str(",\"key\":");
-        JsonSerialize::json_serialize(&self.key, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"asset\":")?;
-            JsonSerialize::json_serialize_to(&self.asset, out)?;
-            out.push_str(",\"key\":")?;
-            JsonSerialize::json_serialize_to(&self.key, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl<O, D> FastJsonWrite for Grant<O, D>
-where
-    O: JsonSerialize,
-    D: Identifiable,
-    D::Id: JsonSerialize,
-{
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"object\":");
-        JsonSerialize::json_serialize(&self.object, out);
-        out.push_str(",\"destination\":");
-        JsonSerialize::json_serialize(&self.destination, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"object\":")?;
-            JsonSerialize::json_serialize_to(&self.object, out)?;
-            out.push_str(",\"destination\":")?;
-            JsonSerialize::json_serialize_to(&self.destination, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl<O, D> FastJsonWrite for Revoke<O, D>
-where
-    O: JsonSerialize,
-    D: Identifiable,
-    D::Id: JsonSerialize,
-{
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"object\":");
-        JsonSerialize::json_serialize(&self.object, out);
-        out.push_str(",\"destination\":");
-        JsonSerialize::json_serialize(&self.destination, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"object\":")?;
-            JsonSerialize::json_serialize_to(&self.object, out)?;
-            out.push_str(",\"destination\":")?;
-            JsonSerialize::json_serialize_to(&self.destination, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl FastJsonWrite for ExecuteTrigger {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"trigger\":");
-        JsonSerialize::json_serialize(&self.trigger, out);
-        out.push_str(",\"args\":");
-        JsonSerialize::json_serialize(&self.args, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"trigger\":")?;
-            JsonSerialize::json_serialize_to(&self.trigger, out)?;
-            out.push_str(",\"args\":")?;
-            JsonSerialize::json_serialize_to(&self.args, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl FastJsonWrite for Log {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"level\":");
-        JsonSerialize::json_serialize(&self.level, out);
-        out.push_str(",\"msg\":");
-        JsonSerialize::json_serialize(&self.msg, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"level\":")?;
-            JsonSerialize::json_serialize_to(&self.level, out)?;
-            out.push_str(",\"msg\":")?;
-            JsonSerialize::json_serialize_to(&self.msg, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
 impl From<Upgrade> for super::InstructionBox {
     fn from(instruction: Upgrade) -> Self {
         super::Instruction::into_instruction_box(Box::new(instruction))
@@ -1946,66 +1455,88 @@ mod frame_owner_identity_tests {
 mod checked_container_cleanup_tests {
     //! Original owning writer refusal and nested-depth controls.
     use super::*;
-    use crate::checked_container_refusal_controls::{account, asset, audit};
+    use crate::checked_container_refusal_controls::{account, asset, audit_object};
 
     #[test]
     fn original_set_key_value_checked_container_retains_bytes_errors_and_depth() {
-        audit(&SetKeyValue::account(
-            account(61),
-            "nested".parse().unwrap(),
-            iroha_primitives::json::Json::new(vec![1_u64, 2]),
-        ));
+        audit_object!(
+            SetKeyValue::account(
+                account(61),
+                "nested".parse().unwrap(),
+                iroha_primitives::json::Json::new(vec![1_u64, 2]),
+            ),
+            object,
+            key,
+            value
+        );
     }
 
     #[test]
     fn original_set_asset_key_value_checked_container_retains_bytes_errors_and_depth() {
-        audit(&SetAssetKeyValue::new(
-            asset(),
-            "nested".parse().unwrap(),
-            iroha_primitives::json::Json::new(vec![1_u64, 2]),
-        ));
+        audit_object!(
+            SetAssetKeyValue::new(
+                asset(),
+                "nested".parse().unwrap(),
+                iroha_primitives::json::Json::new(vec![1_u64, 2]),
+            ),
+            asset,
+            key,
+            value
+        );
     }
 
     #[test]
     fn original_remove_key_value_checked_container_retains_bytes_errors_and_depth() {
-        audit(&RemoveKeyValue::account(
-            account(61),
-            "nested".parse().unwrap(),
-        ));
+        audit_object!(
+            RemoveKeyValue::account(account(61), "nested".parse().unwrap()),
+            object,
+            key
+        );
     }
 
     #[test]
     fn original_remove_asset_key_value_checked_container_retains_bytes_errors_and_depth() {
-        audit(&RemoveAssetKeyValue::new(
-            asset(),
-            "nested".parse().unwrap(),
-        ));
+        audit_object!(
+            RemoveAssetKeyValue::new(asset(), "nested".parse().unwrap()),
+            asset,
+            key
+        );
     }
 
     #[test]
     fn original_grant_checked_container_retains_bytes_errors_and_depth() {
-        audit(&Grant::account_role(
-            "original_role".parse().unwrap(),
-            account(61),
-        ));
+        audit_object!(
+            Grant::account_role("original_role".parse().unwrap(), account(61)),
+            object,
+            destination
+        );
     }
 
     #[test]
     fn original_revoke_checked_container_retains_bytes_errors_and_depth() {
-        audit(&Revoke::account_role(
-            "original_role".parse().unwrap(),
-            account(61),
-        ));
+        audit_object!(
+            Revoke::account_role("original_role".parse().unwrap(), account(61)),
+            object,
+            destination
+        );
     }
 
     #[test]
     fn original_execute_trigger_checked_container_retains_bytes_errors_and_depth() {
-        audit(&ExecuteTrigger::new("original_trigger".parse().unwrap()).with_args(vec![1_u64, 2]));
+        audit_object!(
+            ExecuteTrigger::new("original_trigger".parse().unwrap()).with_args(vec![1_u64, 2]),
+            trigger,
+            args
+        );
     }
 
     #[test]
     fn original_log_checked_container_retains_bytes_errors_and_depth() {
-        audit(&Log::new(crate::Level::INFO, "original \n message".into()));
+        audit_object!(
+            Log::new(crate::Level::INFO, "original \n message".into()),
+            level,
+            msg
+        );
     }
 
     #[test]

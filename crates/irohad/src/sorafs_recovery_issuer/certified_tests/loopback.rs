@@ -117,10 +117,10 @@ async fn serve(
 ) {
     for frame in [
         ProviderSourceResponseV1::Metadata(header),
-        ProviderSourceResponseV1::Chunk(PublisherSourceUploadV1 {
+        ProviderSourceResponseV1::Chunks(vec![PublisherSourceUploadV1 {
             index: 0,
             bytes: PAYLOAD.to_vec(),
-        }),
+        }]),
     ] {
         let (socket, _) = listener.accept().await.unwrap();
         let service = service_fn(|request| respond(request, &state, expected, &frame));
@@ -237,9 +237,10 @@ pub(super) fn pull(
             assert_eq!(
                 node.storage()
                     .unwrap()
-                    .read_chunk_at(stored.manifest_id(), 0)
+                    .read_chunk_run(stored.manifest_id(), 0, 1, usize::MAX)
                     .unwrap()
-                    .unwrap(),
+                    .unwrap()
+                    .concat(),
                 PAYLOAD
             );
             (node, dir)

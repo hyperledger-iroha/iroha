@@ -3,6 +3,9 @@
 
 #[path = "atomic_private_settlement_registered_restart.rs"]
 mod registered_restart;
+#[cfg(unix)]
+#[path = "atomic_private_settlement_sustained.rs"]
+mod sustained;
 
 use super::*;
 use iroha::client::{PreparedTransactionPayload, PrivateSettlementPhaseQuorumError};
@@ -101,12 +104,25 @@ impl FundedPool {
         payment: u8,
         expected_root: PrivacyRootV1,
     ) -> Result<AtomicPrivateSettlementAuthorizedWalletLegV1> {
-        let governance = &self.leg.governance;
         let note = if ordinal == 0 && payment == WINNERS {
             0
         } else {
             payment
         };
+        self.authorize_note(intent, ordinal, note, &self.data, None, expected_root)
+    }
+
+    /// Spend one activation note on the business terms of `data`.
+    fn authorize_note(
+        &self,
+        intent: &PrivateSettlementProofIntentV1,
+        ordinal: usize,
+        note: u8,
+        data: &PrivateSettlementLegPrivateData,
+        addresses: Option<&[wallet_input::NoteAddress; 3]>,
+        expected_root: PrivacyRootV1,
+    ) -> Result<AtomicPrivateSettlementAuthorizedWalletLegV1> {
+        let governance = &self.leg.governance;
         let (opening, secret) = funded_note(
             intent.network_id,
             governance,
@@ -132,9 +148,9 @@ impl FundedPool {
             intent,
             ordinal,
             governance,
-            &self.data,
-            opening,
-            secret,
+            data,
+            (opening, secret),
+            addresses,
             |[positive, dummy]| {
                 Ok([
                     AtomicPrivateSettlementInputSecretV1::new(positive, position, &path)?,
@@ -478,6 +494,21 @@ fn require_prepare_refusals(
     conflict: &FaultPreparedBundleV1,
     height: u64,
 ) -> Result<()> {
+    probe_prepare_refusals(case, conflict, height..=height)?;
+    ensure!(
+        committed_height(case.sponsor)? == height,
+        "tip moved during refusal checks"
+    );
+    Ok(())
+}
+
+/// Refusals at every voter while its own signed height lies in `heights`. A busy
+/// chain moves between the four reads, an idle one is pinned by the caller.
+fn probe_prepare_refusals(
+    case: &LiveCase<'_>,
+    conflict: &FaultPreparedBundleV1,
+    heights: std::ops::RangeInclusive<u64>,
+) -> Result<()> {
     let endpoints = &case.committees[0].endpoints;
     let digest = conflict.manifest.legs[0].payload_digest;
     let governed = &conflict.prepared[0].governed;
@@ -497,8 +528,8 @@ fn require_prepare_refusals(
                 && view.statement == conflict.materials[0].statement
                 && view.delta == conflict.deltas[0]
                 && view.lifecycle == PrivateSettlementLifecycleDtoV1::Audited
-                && view.authoritative_height == height
-                && height <= conflict.manifest.expiry_height,
+                && heights.contains(&view.authoritative_height)
+                && view.authoritative_height <= conflict.manifest.expiry_height,
             "conflicting leg missing or ineligible at voter {index}"
         );
     }
@@ -537,12 +568,9 @@ fn require_prepare_refusals(
             reply.describe()
         );
     }
-    ensure!(
-        committed_height(case.sponsor)? == height,
-        "tip moved during refusal checks"
-    );
     println!(
-        "pool-head-refusal height={height} audited={} verified_votes=0 refusals={}",
+        "pool-head-refusal height={} audited={} verified_votes=0 refusals={}",
+        heights.start(),
         endpoints.len(),
         endpoints.len()
     );
@@ -559,6 +587,17 @@ fn check_effects(
     let remaining = usize::from(WINNERS)
         .checked_sub(receipts.len())
         .ok_or_else(|| eyre!("unexpected extra settlement"))?;
+    check_settled_effects(entries, remaining, receipts, previous)
+}
+
+/// Exactly the resources of `receipts` are spent and created, and `remaining`
+/// registered bundles still hold their locks.
+fn check_settled_effects(
+    entries: &[WorldStateSnapshotEntryV1],
+    remaining: usize,
+    receipts: &[PrivateSettlementReceiptV1],
+    previous: Option<&BTreeMap<Hash, Hash>>,
+) -> Result<BTreeMap<Hash, Hash>> {
     // One bundle row plus two nullifiers, three outputs and three recipients per leg.
     let locks = remaining * (1 + 8 * POOLS);
     let mut nullifiers = BTreeSet::new();
@@ -639,7 +678,6 @@ fn check_replicas(
     receipts: &[PrivateSettlementReceiptV1],
     previous: Option<&BTreeMap<Hash, Hash>>,
 ) -> Result<BTreeMap<Hash, Hash>> {
-    let deadline = Instant::now() + FINALITY_TIMEOUT;
     let height = receipts
         .last()
         .map_or_else(|| registration.height().get(), |r| r.finalized_height);
@@ -650,8 +688,36 @@ fn check_replicas(
             "cut differs from registration block"
         );
     }
+    let remaining = usize::from(WINNERS)
+        .checked_sub(receipts.len())
+        .ok_or_else(|| eyre!("unexpected extra settlement"))?;
+    check_replica_cut(
+        case,
+        &block,
+        &payments.frontiers,
+        &payments.conflict,
+        remaining,
+        receipts,
+        previous,
+    )
+}
+
+/// Every process serves this exact cut, holds the frontiers reconstructed from
+/// `activation` and the ordered receipts, and refuses the conflict's spent note.
+fn check_replica_cut(
+    case: &LiveCase<'_>,
+    block: &VerifiedSumeragiBlock,
+    activation: &[ProofManagedFrontierPartsV1],
+    conflict: &FaultPreparedBundleV1,
+    remaining: usize,
+    receipts: &[PrivateSettlementReceiptV1],
+    previous: Option<&BTreeMap<Hash, Hash>>,
+) -> Result<BTreeMap<Hash, Hash>> {
+    let deadline = Instant::now() + FINALITY_TIMEOUT;
+    let network = case.network.network_id();
+    let height = block.height();
     let request = PrivateSettlementContextRequestV1 {
-        pools: payments.winners[0]
+        pools: conflict
             .deltas
             .iter()
             .map(|delta| PrivateSettlementPoolKeyV1 {
@@ -660,7 +726,7 @@ fn check_replicas(
             })
             .collect(),
     };
-    let mut expected = payments.frontiers.clone();
+    let mut expected = activation.to_vec();
     let epoch = u64::try_from(receipts.len())? + 1;
     for receipt in receipts {
         ensure!(receipt.legs.len() == expected.len(), "incomplete receipt");
@@ -696,8 +762,13 @@ fn check_replicas(
                 request.clone(),
             ))
             .wrap_err_with(|| format!("replica {index} context at height {height}"))?;
-        contexts.verify(chain.network_id, schema.as_slice(), &request, &block)?;
-        let staged = check_effects(&contexts.contexts[0].pool.world.entries, receipts, previous)?;
+        contexts.verify(network, schema.as_slice(), &request, block)?;
+        let staged = check_settled_effects(
+            &contexts.contexts[0].pool.world.entries,
+            remaining,
+            receipts,
+            previous,
+        )?;
         if let Some(first) = &locks {
             ensure!(
                 first == &staged,
@@ -707,12 +778,10 @@ fn check_replicas(
             locks = Some(staged);
         }
         for (i, context) in contexts.contexts.iter().enumerate() {
-            let verified = context.pool.verify(
-                chain.network_id,
-                schema.as_slice(),
-                request.pools[i],
-                &block,
-            )?;
+            let verified =
+                context
+                    .pool
+                    .verify(network, schema.as_slice(), request.pools[i], block)?;
             ensure!(
                 row_matches(verified.pool(), &expected[i], epoch),
                 "replica {index} pool {i} frontier differs at epoch {epoch}"
@@ -723,7 +792,7 @@ fn check_replicas(
                     "replica {index} receipt order differs"
                 );
             }
-            let candidate = &payments.conflict.deltas[i];
+            let candidate = &conflict.deltas[i];
             for (slot, &nullifier) in candidate.nullifiers.iter().enumerate() {
                 if i == 0 && slot == 0 && !receipts.is_empty() {
                     // check_effects proved positive inclusion of this exact marker.

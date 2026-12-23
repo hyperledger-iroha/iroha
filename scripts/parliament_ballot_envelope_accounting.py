@@ -40,7 +40,7 @@ SOURCES = (
     "crates/norito/src/core/encoder.rs",
     "crates/norito_derive/src/binary_decode.rs",
 )
-SOURCE_SHA256 = "1e022024d7859b59fdc4e120977d0414c4ffe90c915c5783bf6bc3fff9c63176"
+SOURCE_SHA256 = "3292ab2c00e66fcdfcf8772c0da0ffb9b0619fa6d6fc21d3952ea7444d9cc9a2"
 HEADER = 40
 PROOF = 233_012
 ENVELOPE_CAP = 262_144

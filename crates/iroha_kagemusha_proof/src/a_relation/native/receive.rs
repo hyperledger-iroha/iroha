@@ -17,12 +17,8 @@ mod session;
 mod tests;
 
 pub use circuit::StageCircuit;
-pub use session::{
-    ACheckpoint, CheckpointKind, CheckpointLayout, Prover, RetainedSession, Session, Terminal,
-    WCheckpoint,
-};
+pub use session::{ACheckpoint, Prover, RetainedSession, Session, Terminal, WCheckpoint};
 
-use core::fmt;
 use std::sync::Arc;
 
 use ff::{Field, PrimeField};
@@ -36,11 +32,11 @@ use iroha_plonk_recursion::{
     verifier::VerifierPlan,
 };
 
+use super::Error;
 use super::support::{
-    self, active_context, exact_context, frame, internal_public, mode_words, object_digest,
-    omega_instances, opening_pallas_cancellable, opening_vesta_cancellable, push_pallas,
-    q_sigma_part, select_pallas_cancellable, select_vesta_cancellable, stage_digest,
-    terminal_digest, vesta_words,
+    self, active_context, decided_opening, decided_selection, exact_context, frame,
+    internal_public, mode_words, object_digest, omega_instances, push_pallas, q_sigma_part,
+    stage_digest, terminal_digest, vesta_words,
 };
 use crate::{
     a_relation::{
@@ -71,68 +67,6 @@ pub const A_STAGE_COUNT: usize = 5;
 pub const W_STAGE_COUNT: usize = A_STAGE_COUNT - 1;
 /// Maximum combined original Omega/public and sigma bytes within Payment.
 pub const MAX_PAYMENT_ORIGINAL_BYTES: usize = PAYMENT_RAW_PROOF_BUDGET;
-
-/// Native source/artifact/proof error. No failure changes monetary state.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// Original local checkpoint read refusal; no invalid-input or proof verdict completed.
-    DecodeResource(norito::core::DecodeLocalRefusal),
-    /// Explicit cancellation; no proof failure or burn verdict is produced.
-    Cancelled,
-    /// An installed key, descriptor, parameter set or fixed schedule differs.
-    Artifact,
-    /// Exact source shape, canonical claim or admitted envelope is invalid.
-    Input,
-    /// A hard proof or selected accumulator fails full verification.
-    Proof,
-    /// Circuit assignment or proving fails.
-    Prover,
-}
-impl From<super::proving::Error> for Error {
-    fn from(error: super::proving::Error) -> Self {
-        match error {
-            super::proving::Error::Cancelled => Self::Cancelled,
-            super::proving::Error::Artifact => Self::Artifact,
-            super::proving::Error::Prover => Self::Prover,
-        }
-    }
-}
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "native Receive: {self:?}")
-    }
-}
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::DecodeResource(original) => Some(original),
-            _ => None,
-        }
-    }
-}
-impl From<norito::core::DecodeAttemptError> for Error {
-    fn from(error: norito::core::DecodeAttemptError) -> Self {
-        error
-            .into_local_refusal()
-            .map_or(Self::Input, Self::DecodeResource)
-    }
-}
-impl Error {
-    /// Whether the operation was cancelled instead of proving an invalid input.
-    pub fn is_cancelled(&self) -> bool {
-        matches!(self, Self::Cancelled)
-    }
-}
-
-impl From<support::Error> for Error {
-    fn from(error: support::Error) -> Self {
-        match error {
-            support::Error::Cancelled => Self::Cancelled,
-            support::Error::Input => Self::Input,
-            support::Error::Proof => Self::Proof,
-        }
-    }
-}
 
 /// Original verified Q proof and its exact descriptor-shaped public columns.
 #[derive(Clone, Debug)]
@@ -330,7 +264,7 @@ impl Plan {
         budget: MemoryBudget,
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<Prepared, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
+        iroha_pasta::CancellationToken::checkpoint(cancellation)?;
         let program = self.context().operation();
         let omega = program.omega().ok_or(Error::Artifact)?;
         let sigma = program.sigma_plan().map_err(|_| Error::Artifact)?;
@@ -367,24 +301,8 @@ impl Plan {
         let pallas =
             AccumulatorT::from_bytes(&input.predecessor.pallas).map_err(|_| Error::Input)?;
         let vesta = AccumulatorT::from_bytes(&input.predecessor.vesta).map_err(|_| Error::Input)?;
-        pallas
-            .decide_cancellable(&self.pallas, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
-        vesta
-            .decide_cancellable(&self.vesta, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        pallas.decide_cancellable(&self.pallas, budget, cancellation)?;
+        vesta.decide_cancellable(&self.vesta, budget, cancellation)?;
         let key_digest = self
             .predecessor_key
             .kagemusha_digest(omega.binding())
@@ -406,15 +324,8 @@ impl Plan {
             &input.predecessor.proof,
             budget,
             cancellation,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        let opening = opening_pallas_cancellable(
+        )?;
+        let opening = decided_opening(
             &self.pallas,
             omega.binding(),
             &self.predecessor_key,
@@ -442,15 +353,8 @@ impl Plan {
                 &source.proof,
                 budget,
                 cancellation,
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
-            let opening = opening_pallas_cancellable(
+            )?;
+            let opening = decided_opening(
                 fixed.verifier().params(),
                 fixed.verifier().binding(),
                 &fixed.key,
@@ -467,17 +371,10 @@ impl Plan {
             });
         }
         let part = q_sigma_part(&q[0].instances, sigma)?;
-        part.decide_cancellable(&self.vesta, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        part.decide_cancellable(&self.vesta, budget, cancellation)?;
         validate_modes(&input.incoming)?;
         let selected_pallas = [
-            select_pallas_cancellable(
+            decided_selection(
                 &self.pallas,
                 &input.incoming.pallas.as_input(),
                 input.incoming.modes[0],
@@ -485,7 +382,7 @@ impl Plan {
                 budget,
                 cancellation,
             )?,
-            select_pallas_cancellable(
+            decided_selection(
                 &self.pallas,
                 &input.incoming.opening,
                 input.incoming.modes[1],
@@ -496,7 +393,7 @@ impl Plan {
         ];
         // The terminal exports original V and its mode, while native preparation
         // separately decides the exact selected replacement before any proof work.
-        let _selected_vesta = select_vesta_cancellable(
+        let _selected_vesta = decided_selection(
             &self.vesta,
             &input.incoming.vesta.as_input(),
             input.incoming.modes[2],
@@ -538,7 +435,6 @@ impl Plan {
             policy: self.policy,
             variant: program.frame().variant(),
             params: self.pallas.clone(),
-            vparams: self.vesta.clone(),
             results: input.incoming.results,
             modes: input.incoming.modes,
             public_valid: input.incoming.public_valid,
@@ -601,7 +497,6 @@ struct Source {
     commitments: Vec<[Fp; 3]>,
     incoming: Vec<u8>,
     params: PinnedParams<Ep>,
-    vparams: PinnedParams<Eq>,
     results: [bool; 4],
     modes: [IncomingMode; 4],
     public_valid: bool,
@@ -636,27 +531,12 @@ impl Prepared {
             tape,
             iroha_plonk_recursion::FoldPurpose::AInitial,
             config,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        pallas
-            .decide_cancellable(
-                &self.plan.pallas,
-                config.kernel_budget,
-                config.cancellation.as_ref(),
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
+        )?;
+        pallas.decide_cancellable(
+            &self.plan.pallas,
+            config.kernel_budget,
+            config.cancellation.as_ref(),
+        )?;
         Ok(Stage {
             source: self.source.clone(),
             continuation: None,
@@ -831,11 +711,10 @@ fn context_digest(source: &Source) -> Result<Fp, Error> {
 fn stage_public(c: &Stage) -> Result<Vec<Fp>, Error> {
     let root = context_digest(&c.source)?;
     let Some(continuation) = &c.continuation else {
-        return Ok(internal_public(
-            &c.source.vparams,
+        return internal_public(
             stage_digest(c.source.plan.context(), 0, root, &c.pallas)?,
             &c.source.own.part,
-        )?);
+        );
     };
     if !continuation.plan.is_terminal() {
         let digest = stage_digest(
@@ -844,11 +723,7 @@ fn stage_public(c: &Stage) -> Result<Vec<Fp>, Error> {
             root,
             &c.pallas,
         )?;
-        return Ok(internal_public(
-            &c.source.vparams,
-            digest,
-            &continuation.vesta.as_input(),
-        )?);
+        return internal_public(digest, &continuation.vesta.as_input());
     }
     let mut words = vec![
         terminal_digest(&c.source.own.witness.after.lineage, &c.pallas.as_input())?,

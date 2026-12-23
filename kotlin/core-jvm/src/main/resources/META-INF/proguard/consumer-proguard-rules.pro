@@ -26,6 +26,10 @@
 -keep,allowoptimization class org.hyperledger.iroha.sdk.privacy.ZkX509SigningPreparationNative { native <methods>; }
 -keep,allowoptimization class org.hyperledger.iroha.sdk.privacy.ZkX509SigningPreparationException { public <init>(int); }
 
+# Kaigi JNI entrypoints and native-thrown stable error constructor.
+-keep,allowoptimization class org.hyperledger.iroha.sdk.kaigi.KaigiProofNativeV1 { native <methods>; }
+-keep,allowoptimization class org.hyperledger.iroha.sdk.kaigi.KaigiProofExceptionV1 { <init>(int,java.lang.String); }
+
 # Local Parliament wallet JNI symbols are matched by class and method name.
 -keep,allowoptimization class org.hyperledger.iroha.sdk.client.AnonymousBallotWalletNative { native <methods>; }
 

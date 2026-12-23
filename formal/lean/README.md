@@ -1474,6 +1474,31 @@ cargo test --locked -p irohad_lib --lib -- amx_relay::ledger::pending_progress_t
 cargo test --locked -p iroha_payment --lib -- workflow::engine_tests:: workflow::journal_tests::
 ```
 
+## Kaigi calls
+
+`Iroha.Isi.Kaigi` models the call record in domain metadata. `Iroha.Isi.KaigiSession` models the typed calls of
+the governed addition `iroha.kaigi.sessions.v1` ([specification](../../specs/kaigi_sessions.md)): the header, roster pages, seats, deposits and
+the custody balance. Its catalog entries are the six wire identifiers of the addition and the `typed` variants of the seven rebound instructions.
+
+| Theorems | What Lean establishes |
+| --- | --- |
+| `Op.sound`, `History.sound` | Every accepted instruction keeps the typed tables consistent: counts equal the stored rows, no bound is exceeded, no row outlives its header, and the account index lists exactly the accounts with a duty or a claim. |
+| `Change.epoch`, `History.epoch` | The epoch never falls within one call instance, and two states of a call with the same epoch have the same roster and media keys. |
+| `leave_available`, `evict_available`, `end_available`, `host_end_available` | A departure, a removal or an end is not refused for lack of room. Only a saturated 64-bit counter can refuse it. |
+| `evict_bars`, `barred_refused`, `Op.barred` | A removed account has no live seat. It returns only after a new invitation, or after the host lifts the ban of a public room. |
+| `History.sequence`, `transparent_sequence_restarts` | In a private call one seat owner never uses a participation sequence twice. A transparent call can start again at the same sequence. |
+| `Claims.terms`, `repeated_voucher`, `Op.payment` | The host is paid at most the deposit, the price of the acknowledged time and the price of the metered time. The same voucher pays nothing once its time is metered and paid. Money moves only from the signer into custody, or from custody to the current host or payer. |
+| `Refunds.closes`, `Op.conserves`, `Ledgered.backed` | Paid and returned amounts add up to the deposit when it closes. Each instruction moves custody by exactly the change of the open deposits. Over any history custody covers the sum of all open deposits. |
+| `Touch.header_last`, `Touch.rows_kept`, `prune_runs` | No row goes before the retention time, the header goes last, and `max 1 (ceil (rows / 256))` runs remove a settled call. |
+| `Op.readable`, `Ledgered.readable` | What an open deposit still holds is always a valid amount, so it can be returned and restored. A top-up that would break this is refused. |
+| `coversAll_iff`, `Ledgered.restores`, `Ledgered.restores_from_empty` | The restore check of custody compares exact sums, however the amounts differ in size. Every State that typed calls reach passes the restore checks of calls, pages, seats, deposits and custody. |
+| `routed_relay_not_retired`, `routed_relay_keeps_key` | A relay on an unexpired route can neither retire nor replace its key. |
+
+Custody can hold more than the open deposits, because anybody can send assets to it and because the refund of an abandoned deposit leaves the money there.
+The history theorems assume nondecreasing block times below the 64-bit maximum. The payment theorems assume that asset maintenance charges never touch custody (`Kernel.Clean`),
+that the custody account signs nothing and belongs to no rekey lineage (`Surroundings`), that stored balances are valid amounts, and that an ID given up in a rekey is not registered again where the history cannot be followed (`NoReturn`).
+The restore checks of other tables (relays, reports, domains, rekey histories), Torii readers, events and telemetry are outside these models. A [finding](findings/game_amx_kaigi.md) describes how a receipt could register a given-up ID under the baseline.
+
 ## Modelling rules
 
 1. **Read the handler first.** Model what the code does, not what a comment, a name or a
