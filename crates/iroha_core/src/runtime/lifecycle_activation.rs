@@ -1,9 +1,10 @@
 //! Governed lifecycle upgrades and committed activation provenance.
 
-use super::*;
+use super::{catalog::SignedFoundation, *};
 use crate::state::{StorageReadOnly, WorldReadOnly};
 use iroha_data_model::{
     NetworkId,
+    parameter::CustomParameterId,
     runtime::{
         definition::SelectionId,
         lifecycle::{
@@ -124,11 +125,8 @@ struct FoundedLineage {
 /// Distinguish original publication from a later governed activation, independently of the
 /// contents of any custom parameter. An executor on a baseline root can own an ordinary value
 /// with the same name. Even an exact copy cannot turn a live upgrade into a founding selection.
-pub(crate) fn private_swap_founded(world: &impl WorldReadOnly) -> bool {
+pub(crate) fn founded_with(world: &impl WorldReadOnly, found: &SignedFoundation) -> bool {
     let Ok(catalog) = release_catalog() else {
-        return false;
-    };
-    let Ok(found) = catalog.private_swap_foundation() else {
         return false;
     };
     if world.runtime_child_admin_state().is_some() {
@@ -145,6 +143,14 @@ pub(crate) fn private_swap_founded(world: &impl WorldReadOnly) -> bool {
                 || record.change_set.successor == found.identity
                 || record.change_set.publish.contains(definition))
     })
+}
+
+/// Whether `id` names the immutable marker of the recipe this root was founded with.
+pub(crate) fn owns_founding_marker(world: &impl WorldReadOnly, id: &CustomParameterId) -> bool {
+    release_catalog()
+        .ok()
+        .and_then(|catalog| catalog.signed_foundation(id))
+        .is_some_and(|found| founded_with(world, found))
 }
 
 /// Validate the retained foundation of an already authenticated World. This does not turn an
@@ -186,9 +192,11 @@ fn founded_lineage(
         .custom()
         .get(ChildRuntimeFoundationV1::parameter_id());
     let authority = world.runtime_child_admin_state().as_ref();
-    if let Ok(found) = catalog.private_swap_foundation()
+    if let Some(found) = catalog
+        .signed_foundations()
+        .iter()
+        .find(|found| founded_with(world, found))
         && let Some(signed) = world.parameters().custom().get(found.parameter.id())
-        && private_swap_founded(world)
     {
         if signed != &found.parameter
             || scope != Some(SumeragiRootScope::Global)
@@ -198,7 +206,7 @@ fn founded_lineage(
                 .iter()
                 .any(|(id, expected)| world.runtime_definitions().get(id) != Some(expected))
         {
-            return Err(invalid("inconsistent global private swap foundation"));
+            return Err(invalid("inconsistent signed global foundation"));
         }
         return Ok(FoundedLineage {
             selection: found.identity,

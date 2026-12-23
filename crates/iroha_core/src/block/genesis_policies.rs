@@ -80,7 +80,7 @@ fn signs_policy(block: &SignedBlock) -> bool {
                 .is_some_and(|set| {
                     matches!(set.inner(), Parameter::Custom(custom)
                         if custom.id() == &crypto || custom.id() == &staking || custom.id() == child
-                            || custom.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                            || crate::runtime::catalog::is_signed_foundation_id(custom.id())
                             || custom.id().name().as_ref() == crate::runtime::keyed_state::genesis::PARAMETER)
                 })
         })

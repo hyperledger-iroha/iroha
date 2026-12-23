@@ -57,7 +57,10 @@ elif args[:2] == ["sora-network", "generate"]:
         touch(network / f"peer{i}.toml", f"private-peer-{i}")
 elif "seat-parliament" in args:
     assert arg("--config") == str(path("--localnet-dir") / "client.toml")
-    assert "--sccp-operator-public-key" not in args
+    operator = Path("bridge-operator")
+    assert ("--sccp-operator-public-key" in args) == operator.exists()
+    if operator.exists():
+        assert arg("--sccp-operator-public-key") == operator.read_text()
     touch(Path("seated"))
 elif args[:2] == ["genesis", "sign"]:
     assert Path("seated").exists()
@@ -215,6 +218,11 @@ class FreshGenesisTests(unittest.TestCase):
         self.assertEqual(calls[1][calls[1].index("--chain-id") + 1], constants.CHAIN_ID)
         with self.assertRaisesRegex(ValueError, "new runtime directory"):
             self.prepare()
+
+    def test_bridge_operator_is_seated_only_when_selected(self):
+        key = "ed0120" + "A" * 64
+        (self.out / "bridge-operator").write_text(key)
+        self.assertEqual(self.prepare(sccp_operator=key)["qualification_scope"], "full_inrou")
 
     def test_ovh_slots_rebase_public_clients_without_mutating_native_bundle(self):
         (self.out / "alternate-ports").touch()

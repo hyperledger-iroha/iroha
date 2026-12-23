@@ -904,6 +904,7 @@ fn seat_parliament_seats_a_generated_network_once() {
     expected.set_parameter(Parameter::Custom(
         sccp_operator::custom_parameter(&proposer).unwrap(),
     ));
+    expected.set_parameter(Parameter::Custom(sccp_foundation()));
     assert_eq!(seated.effective_parameters().unwrap(), expected);
     assert_eq!(
         seated
@@ -994,13 +995,15 @@ fn seat_parliament_fits_canonical_genesis_and_refuses_overflow_before_publicatio
     let genesis = network.join("genesis.json");
     let original = fs::read(&genesis).unwrap();
     let peer = fs::read(network.join("peer0.toml")).unwrap();
+    let operator_key = KeyPair::try_from_seed(vec![93; 32], Algorithm::Ed25519).unwrap();
+    let operator = AccountId::new(operator_key.public_key().clone());
     let seat = |citizens| {
         SeatParliament {
             localnet_dir: network.clone(),
             citizens,
             fee_float: DEFAULT_FEE_FLOAT_XOR.parse().unwrap(),
             sccp_proposer_public_key: None,
-            sccp_operator_public_key: None,
+            sccp_operator_public_key: Some(operator_key.public_key().clone()),
             citizen_dir: None,
         }
         .run_with_writer(&mut Vec::new())
@@ -1016,10 +1019,16 @@ fn seat_parliament_fits_canonical_genesis_and_refuses_overflow_before_publicatio
     let after = iroha_genesis::RawGenesisTransaction::from_path(&genesis).unwrap();
     assert_eq!(before.transactions().len(), 7);
     assert_eq!(after.transactions().len(), 9);
+    // Seating the operator changes the structured parameters and no generated instruction.
+    let apart_from_parameters = |transaction: &iroha_genesis::RawGenesisTx| {
+        let mut value = json::to_value(transaction).unwrap();
+        value.as_object_mut().unwrap().remove("parameters");
+        value
+    };
     for (original, retained) in before.transactions().iter().zip(after.transactions()) {
         assert_eq!(
-            json::to_value(original).unwrap(),
-            json::to_value(retained).unwrap()
+            apart_from_parameters(original),
+            apart_from_parameters(retained)
         );
     }
     for batch in &after.transactions()[7..] {
@@ -1037,9 +1046,23 @@ fn seat_parliament_fits_canonical_genesis_and_refuses_overflow_before_publicatio
         );
     }
     assert_eq!(
-        u32::try_from(after.parse().unwrap().len()).unwrap(),
+        u32::try_from(after.clone().parse().unwrap().len()).unwrap(),
         FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS
     );
+    // The owner-held operator is a new, unfunded account that genesis itself selects.
+    let holds_operator = |genesis: &iroha_genesis::RawGenesisTransaction| {
+        genesis
+            .instructions()
+            .filter(|i| registered_account(i).as_ref() == Some(&operator))
+            .count()
+    };
+    assert_eq!(holds_operator(&before), 0);
+    assert_eq!(holds_operator(&after), 1);
+    let parameters = after.effective_parameters().unwrap();
+    let selected = &parameters.custom()[sccp_operator::parameter_id()];
+    assert_eq!(sccp_operator::account_id(selected).unwrap(), operator);
+    let foundation = sccp_foundation();
+    assert_eq!(parameters.custom()[foundation.id()], foundation);
 }
 
 #[test]
@@ -1203,6 +1226,11 @@ fn sccp_genesis_instruction_uses_taira_defaults_and_a_fresh_nonce() {
     assert_eq!(initialize.parameters, SccpParametersV1::taira_default());
 }
 
+/// The founding selection that lets an operator activate the routes it registers.
+fn sccp_foundation() -> iroha_data_model::parameter::CustomParameter {
+    iroha_core::runtime::catalog::sccp_genesis_parameter_v1().unwrap()
+}
+
 #[test]
 fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
     let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
@@ -1216,7 +1244,11 @@ fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
         seat_sccp_operator(&manifest, &mut doc, Some(operator.clone())).unwrap(),
         Some(operator.clone())
     );
-    let seated = json::value::from_value(doc.clone()).unwrap();
+    let seated: iroha_genesis::RawGenesisTransaction =
+        json::value::from_value(doc.clone()).unwrap();
+    let selected = seated.effective_parameters().unwrap();
+    let foundation = sccp_foundation();
+    assert_eq!(selected.custom()[foundation.id()], foundation);
     let with_operator = doc.clone();
     for request in [None, Some(operator.clone())] {
         assert_eq!(
@@ -1226,6 +1258,38 @@ fn sccp_operator_seating_preserves_an_existing_genesis_selection() {
     }
     assert!(seat_sccp_operator(&seated, &mut doc, Some(account(92))).is_err());
     assert_eq!(doc, with_operator);
+
+    // An operator without the founding selection gains it. Another selection is refused.
+    let manifest_with = |custom: iroha_data_model::parameter::CustomParameter| {
+        let mut parameters = manifest.effective_parameters().unwrap();
+        parameters.set_parameter(Parameter::Custom(custom));
+        let mut doc = original.clone();
+        *doc.get_mut("transactions")
+            .and_then(Value::as_array_mut)
+            .and_then(|transactions| {
+                transactions
+                    .iter_mut()
+                    .find_map(|tx| tx.get_mut("parameters").filter(|v| !v.is_null()))
+            })
+            .unwrap() = json::to_value(&parameters).unwrap();
+        let genesis: iroha_genesis::RawGenesisTransaction =
+            json::value::from_value(doc.clone()).unwrap();
+        (genesis, doc)
+    };
+    let (genesis, mut doc) = manifest_with(sccp_operator::custom_parameter(&operator).unwrap());
+    assert_eq!(
+        seat_sccp_operator(&genesis, &mut doc, None).unwrap(),
+        Some(operator.clone())
+    );
+    assert_eq!(doc, with_operator);
+    let other = iroha_data_model::parameter::CustomParameter::new(
+        foundation.id().clone(),
+        iroha_primitives::json::Json::new("another selection"),
+    );
+    let (genesis, mut doc) = manifest_with(other);
+    let unchanged = doc.clone();
+    assert!(seat_sccp_operator(&genesis, &mut doc, Some(operator)).is_err());
+    assert_eq!(doc, unchanged);
 }
 
 #[test]

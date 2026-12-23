@@ -35,7 +35,8 @@ without contacting hosts or validating the installation.
 
 The BPNG installation uses `taira-public-catalog8-validator-*` units with
 separate state and storage roots. While any of these units are installed or
-loaded, the controller refuses to initialize or replace a ledger. All four
+loaded, the controller refuses to initialize or replace a ledger, except in the
+[approved replacement](#replace-the-one-approved-network). All four
 native `current` selectors allow the controller to verify a separately
 commissioned native network on its own ports under the deployment locks.
 First commissioning requires an owner-authorized transition to the native
@@ -59,6 +60,37 @@ reset guards.
   `id_ed25519`, `known_hosts`, `owner-signing-key`, `trusted-public-key.json`,
   the release owner's approved `native-edge-capability.json` and `taira.conf`.
   The command cannot grant itself edge authority or create the owner's keys.
+
+### Replace the one approved network
+
+The owner approved [one exception](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+for the public network founded on 2026-12-22. It gives the bridge an operator:
+
+```sh
+python3 scripts/deploy_taira.py --replace-network NETWORK_ID \
+  --sccp-operator-public-key ed0120…
+```
+
+The command refuses any other network, vacant seats and the release that is
+already running. The owner creates the operator key and keeps the private half.
+Genesis registers that account without funds, so claim its fees from the faucet.
+The operator can approve, pause and change every SCCP route of the new network.
+Genesis also signs the [SCCP founding selection](../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations).
+Without it the operator could register routes but not activate them.
+Create the key with `kagami keys --algorithm ed25519`, because other algorithms are refused.
+
+Before anything stops, the host proves both live networks from its own records,
+including the four original BPNG validators, which keep running. The native
+coordinator then archives the four state directories, starts the new network and
+restores the old one if that fails. The command checks every archived block and
+reports a changed BPNG validator.
+
+Prepare the host first:
+
+- Refresh `native-edge-capability.json` so that its incumbent is the running
+  network. The capability from the first installation names the original one.
+- Remove unit drop-ins from the four `iroha3d-taira-validator-*` units, such as
+  a runtime `CPUQuota`. Every deployment refuses them.
 
 Missing inputs, a failed configuration check, unreadable history, a timeout
 or disagreement between validators stop deployment. None authorizes a reset.

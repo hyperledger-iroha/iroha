@@ -434,10 +434,10 @@ def _check_inventory(value: dict, intent: dict, commit: str, genesis_hash: str) 
 
 def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source_manifest: Path,
                  custody: Path, *, apply: bool, deployment: dict | None = None) -> dict:
-    """Preview a checked inventory. Only vacant seats can authorize fresh genesis."""
+    """Preview a checked inventory. Fresh genesis needs vacant seats or the owner's one exception."""
     from taira_deploy_genesis import prepare_beacon
 
-    require(deployment is None or not apply,
+    require(deployment is None or not apply or deployment["network_id"] == guest.REPLACEABLE_TAIRA,
             "occupied Taira seats require a certified full-State transition and permit preview only")
     _directory(output)
     require(output.parent == RUNTIME and re.fullmatch("[0-9a-f]{40}", commit)
@@ -484,13 +484,20 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
     authentication = ["--inventory", inventory, "--authorization", authorization,
                       "--trusted-public-key", trusted, "--ssh-identity", custody / "id_ed25519",
                       "--known-hosts", custody / "known_hosts"]
-    require(check_vacant(custody) == (capability, guards), "Taira first-install custody changed")
+    if deployment is None:
+        require(check_vacant(custody) == (capability, guards), "Taira first-install custody changed")
+    else:
+        require(check_occupied(custody, deployment) == (capability, guards, releases),
+                "Taira predecessor or custody changed")
     native.public_record(inventory, hashlib.sha256(raw).hexdigest(), private=True)
     template = bin_dir.parents[1] / 'source/source/configs/soranexus/taira/inrou-ovh.apparmor.in'
     guest.install_inrou_profile(native.public_record(template, limit=16384), commit)
     created = {}
     try:
-        _provision_units(assembled, created)
+        # On occupied seats only the native coordinator may archive state, stop
+        # services, swap units or restore the signed predecessor.
+        if deployment is None:
+            _provision_units(assembled, created)
         native.run_native([*cli, "preflight", *authentication], logs / "preflight", phase="preflight")
         frontier = native.preflight_identity(output, assembled)
         require(frontier["inventory_sha256"] == hashlib.sha256(raw).hexdigest(),

@@ -23,19 +23,20 @@ use iroha_data_model::{
 };
 
 use super::{AuthenticatedGenesisOutputSource, BlockValidationError, InvalidGenesisError};
+use crate::runtime::catalog::{SignedFoundation, is_signed_foundation_id};
 use crate::state::{State, StateBlock};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Recipe {
     Child(ChildRuntimeFoundationV1),
-    PrivateSwap(SelectionId),
+    Global(SelectionId),
 }
 
 impl Recipe {
     fn selection(&self) -> SelectionId {
         match self {
             Self::Child(child) => child.selection,
-            Self::PrivateSwap(selection) => *selection,
+            Self::Global(selection) => *selection,
         }
     }
 }
@@ -55,6 +56,15 @@ pub(super) struct PreparedRuntimeFoundation {
     selection: RootSelectionV1,
     definitions: BTreeMap<DefinitionId, DefinitionDescriptorV1>,
     authority: Option<ChildRuntimeAdminStateV1>,
+}
+
+/// The compiled recipe that one exact signed parameter commits to.
+fn compiled_foundation(parameter: &CustomParameter) -> Result<&'static SignedFoundation, String> {
+    crate::runtime::release_catalog()
+        .map_err(|error| error.to_string())?
+        .signed_foundation(parameter.id())
+        .filter(|found| &found.parameter == parameter)
+        .ok_or_else(|| "this release compiles no such signed global foundation".to_owned())
 }
 
 fn invalid(message: impl Into<String>) -> BlockValidationError {
@@ -168,8 +178,7 @@ impl AuthenticatedGenesisOutputSource {
                     continue;
                 };
                 if custom.id() != ChildRuntimeFoundationV1::parameter_id()
-                    && custom.id().name().as_ref()
-                        != crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
+                    && !is_signed_foundation_id(custom.id())
                 {
                     continue;
                 }
@@ -194,15 +203,11 @@ impl AuthenticatedGenesisOutputSource {
                     .map_err(child_admin_error)?,
             )
         } else {
-            let foundation = crate::runtime::release_catalog()
-                .and_then(|catalog| catalog.private_swap_foundation())
-                .map_err(|error| invalid(error.to_string()))?;
-            if scope != SumeragiRootScope::Global || parameter != &foundation.parameter {
-                return Err(invalid(
-                    "private swap requires the exact signed global foundation",
-                ));
+            let foundation = compiled_foundation(parameter).map_err(invalid)?;
+            if scope != SumeragiRootScope::Global {
+                return Err(invalid("a child genesis cannot select a global foundation"));
             }
-            Recipe::PrivateSwap(foundation.identity)
+            Recipe::Global(foundation.identity)
         };
         Ok(Some(GenesisRuntimeFoundation {
             header: block.header(),
@@ -235,15 +240,12 @@ impl GenesisRuntimeFoundation {
             return Err("runtime foundation parameter lost its original signed transaction".into());
         }
         let Recipe::Child(recipe) = &self.recipe else {
-            let foundation = crate::runtime::release_catalog()
-                .and_then(|catalog| catalog.private_swap_foundation())
-                .map_err(|e| e.to_string())?;
+            let foundation = compiled_foundation(parameter)?;
             if state.network_id != NetworkId::from_genesis_hash(self.header.hash())
                 || state.world.runtime_child_admin_state.get().is_some()
                 || state.world.runtime_selection.get() != &foundation.selection
-                || parameter != &foundation.parameter
             {
-                return Err("private swap foundation lost its installed selection".into());
+                return Err("the signed global foundation lost its installed selection".into());
             }
             return Ok(());
         };
@@ -355,13 +357,10 @@ impl GenesisRuntimeFoundation {
                 authority.validate().map_err(child_admin_error)?;
                 (selection, definitions, Some(authority))
             }
-            Recipe::PrivateSwap(_) => {
-                let foundation = catalog
-                    .private_swap_foundation()
-                    .map_err(|error| invalid(error.to_string()))?;
-                if self.scope != SumeragiRootScope::Global || self.parameter != foundation.parameter
-                {
-                    return Err(invalid("wrong scope or private swap selection"));
+            Recipe::Global(_) => {
+                let foundation = compiled_foundation(&self.parameter).map_err(invalid)?;
+                if self.scope != SumeragiRootScope::Global {
+                    return Err(invalid("a signed global foundation has another scope"));
                 }
                 (
                     foundation.selection.clone(),
@@ -393,7 +392,7 @@ impl GenesisRuntimeFoundation {
                 policy: child.policy.clone(),
                 next_nonce: 0,
             }),
-            Recipe::PrivateSwap(_) => None,
+            Recipe::Global(_) => None,
         };
         if state._curr_block != self.header
             || selection_identity(state.world.runtime_selection.get())? != self.recipe.selection()

@@ -800,8 +800,8 @@ genesis block, and only under NPoS consensus parameters whose committees satisfy
 never from a supplied finality header. It
 checks every rule of the table below, the epoch-duration guard (§4.2) and the
 staking floor L1 against the genesis-pinned staking policy (§4.8), so a genesis
-that fails any of them is invalid. It stores the parameters, creates the four
-route escrow accounts (§4.15) and an empty registry. The same genesis execution's
+that fails any of them is invalid. It stores the parameters, creates every
+route escrow account (§4.15) and an empty registry. The same genesis execution's
 post-execution finalizer installs committee generation 1 (§4.2 G1) from the
 reconciled authenticated height inputs before sealing the result; no later block
 or supplied certificate can initialize it. It creates **no route**. The Parliament registers routes after the launch gate opens (§10.2). A test network can authorize immediate registration under §4.14.8. SCCP exists on a network iff `sccp_parameters`
@@ -3905,7 +3905,12 @@ canonical I105 address of the domainless account. Production genesis MUST
 omit this parameter. The ordinary genesis normalizer emits the existing
 `SetParameter(Parameter::Custom(...))` instruction from the structured
 snapshot. The Taira seating CLI authors it with
-`iroha taira seat-parliament --sccp-operator-public-key`.
+`iroha taira seat-parliament --sccp-operator-public-key`. It registers the
+operator's account, without funds, if the generated genesis does not have it.
+The CLI also signs the `runtime_sccp_foundation_v1` founding selection
+(`live_runtime_upgrades.md` §3.4). Route activation needs the risk accounting that
+it selects. The operator cannot select a runtime, so an operator network founded
+without it can register routes but never activate them.
 
 Core accepts this assignment once during authenticated Global genesis.
 Later assignments, including a repeat of the same account, are refused.

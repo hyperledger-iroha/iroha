@@ -558,6 +558,62 @@ fn the_operator_registers_a_route_while_the_launch_gates_stay_closed() {
     assert!(error.to_string().contains("stale proposal"), "{error}");
 }
 
+/// The operator selects light-client profiles and activates revisions, but never a runtime.
+/// Only the signed foundation gives a new network the definitions that both need.
+#[test]
+fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile() {
+    use iroha_data_model::sccp::governance::SccpActivateLightClientProfileActionV1;
+    use iroha_sccp::light_client::profile::SccpLcProfileCatalogV1;
+    let operator = authority(9);
+    let network = SccpNetworkV1::TonTestnet;
+    let profile_hash = SccpLcProfileCatalogV1::compiled()
+        .profile_hash(network, 2)
+        .unwrap();
+    for founded in [false, true] {
+        let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
+            config.genesis_parameters.push(Parameter::Custom(
+                sccp_operator::custom_parameter(&operator).unwrap(),
+            ));
+            if founded {
+                config.genesis_parameters.push(Parameter::Custom(
+                    crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
+                ));
+            }
+        });
+        let (chain, header) = with_successor_header(chain);
+        let mut block = chain.state().block(header);
+        let mut stx = block.transaction_for_callback_testing();
+        assert_eq!(
+            super::super::risk::require_selected(&*stx.world).is_ok(),
+            founded
+        );
+        let proposal = SccpGovernanceProposalV1 {
+            network_id: *stx.network_id(),
+            base_revisions: vec![(SccpGovernanceSubjectV1::LightClient(network), 0).into()],
+            actions: vec![SccpGovernanceActionV1::ActivateLightClientProfile(
+                SccpActivateLightClientProfileActionV1 {
+                    network,
+                    version: 2,
+                    profile_hash,
+                },
+            )],
+        };
+        let result = propose(&proposal, &operator, &mut stx);
+        let activation = store::light_client_profiles::get(&*stx.world, &(network, 2));
+        if founded {
+            result.expect("the founding selection holds the exact verifier");
+            assert_eq!(activation.unwrap().profile_hash, profile_hash);
+        } else {
+            let error = result.expect_err("no selected verifier");
+            assert!(
+                error.to_string().contains("runtime selection lacks"),
+                "{error}"
+            );
+            assert!(activation.is_none());
+        }
+    }
+}
+
 #[test]
 fn parliament_enactment_still_requires_the_launch_gates_after_an_operator_exists() {
     let (chain, header) = chain_and_header_with_operator(Some(&authority(9)));

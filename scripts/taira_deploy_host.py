@@ -24,6 +24,9 @@ CONFIG = Path("/srv/taira")
 STATE = Path("/var/lib/taira")
 UNITS = Path("/etc/systemd/system")
 ROLES = tuple(f"taira-validator-{index}" for index in range(1, 5))
+CATALOG_ROOT = Path("/srv/bpng-poc/network-candidates")
+CATALOG_SEATS = (2, 4, 3, 1)
+PROC = Path("/proc")
 CATALOG_UNITS = tuple(f"taira-public-catalog8-validator-{index}.service" for index in range(1, 5))
 JOURNALS = ("storage/blocks/canonical/blocks.hashes", "storage/kura/blocks/canonical/blocks.hashes")
 ORIGIN = "https://taira.sora.org"
@@ -71,6 +74,130 @@ def require_catalog8_absent():
         loaded = guest.command(["/usr/bin/systemctl", "show", "--property=LoadState",
                                 "--value", name], timeout=15, allowed_exit_codes=(0, 4))
         guest.need(loaded.strip() == b"not-found", f"{name} already has a systemd definition")
+
+
+def catalog8_unit(name):
+    """Read public systemd properties only. Permit the existing memory limit drop-in."""
+    keys = ("Id", "LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "InvocationID",
+            "FragmentPath", "DropInPaths", "NeedDaemonReload", "Job", "User", "WorkingDirectory",
+            "RootDirectory", "RootImage", "BindPaths", "BindReadOnlyPaths", "PrivateMounts")
+    raw = guest.command(["/usr/bin/systemctl", "show", "--all", *["--property=" + k for k in keys], name],
+                        timeout=15)
+    props = dict(line.split("=", 1) for line in raw.decode().splitlines())
+    drop = UNITS.with_name("system.control") / (name + ".d/50-MemoryMax.conf")
+    guest.need(set(props) == set(keys) and props["Id"] == name and props["LoadState"] == "loaded"
+               and props["ActiveState"] == "active" and props["SubState"] == "running"
+               and props["ControlPID"] == "0" and int(props["MainPID"]) > 0
+               and re.fullmatch("[0-9a-f]{32}", props["InvocationID"]) and props["User"] in ("root", "")
+               and props["FragmentPath"] == str(UNITS / name) and props["DropInPaths"] in ("", str(drop))
+               and props["NeedDaemonReload"] == props["PrivateMounts"] == "no"
+               and not any(props[k] for k in ("Job", "RootDirectory", "RootImage", "BindPaths"))
+               and not any(str(p) in props["BindReadOnlyPaths"] for p in (CONFIG, STATE, RUNTIME)),
+               f"unexpected Catalog8 service binding for {name}")
+    guest.stamp(UNITS / name)
+    if props["DropInPaths"]:
+        guest.stamp(drop)
+    return props
+
+
+def catalog8_mounts(process, base=None, index=None):
+    """Reject filesystem aliases between the retained BPNG service and the native roots."""
+    import taira_retry as native
+
+    # Catalog8 masks the three other seats and its runtime signer directory
+    # inside this peer's namespace, and binds this seat's own writable paths onto
+    # themselves. The host has no such exceptions.
+    masks, own = set(), set()
+    if base is not None:
+        seat = base / f"beacon/seat-{CATALOG_SEATS[index]}"
+        own = {seat, seat / "live.toml", seat / "iroha-global-beacon-partial-signer-v1.norito",
+               base / f"network/runtime/taira-runtime-signers/peer{index}.private_key",
+               base / f"network/state/peer{index}", base / f"network/storage/peer{index}",
+               base / f"network/storage/peer{index}-sumeragi-bodies"}
+        masks.add((Path("/"), base / "network/runtime/taira-runtime-signers"))
+        for i, seat in enumerate(CATALOG_SEATS):
+            if i != index:
+                for path in (f"beacon/seat-{seat}", f"network/state/peer{i}", f"network/storage/peer{i}",
+                             f"network/storage/peer{i}-sumeragi-bodies"):
+                    masks.add((Path("/systemd/inaccessible/dir"), base / path))
+    mounts = guest.read_bounded_proc(process / "mountinfo", 4 * 1024**2)
+    for device, source, target in native._retire_mount_rows(mounts):
+        if source == target == Path("/") or (source, target) in masks:
+            continue
+        if source == target and target in own and device == target.lstat().st_dev:
+            continue
+        for root in (CONFIG, STATE, RUNTIME, CATALOG_ROOT):
+            guest.need(not (target.is_relative_to(root) or root.is_relative_to(target)
+                            or source.is_relative_to(root)), "Catalog8 mount overlaps a deployment root")
+
+
+def catalog8_peer(index, name):
+    """Bind one original running peer to its own binary, working directory and held Kura store."""
+    props = catalog8_unit(name)
+    pid = int(props["MainPID"])
+    process = PROC / str(pid)
+    cwd = Path(props["WorkingDirectory"])
+    base = cwd.parents[2]
+    peer = f"peer{index}"
+    guest.need(base.parent == CATALOG_ROOT and re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,127}", base.name)
+               and cwd == base / "network/state" / peer and os.readlink(process / "cwd") == str(cwd)
+               and guest.stamp(process, True)[3] == 0 and os.readlink(process / "root") == "/",
+               f"unexpected Catalog8 working directory for {name}")
+    catalog8_mounts(process, base, index)
+    executable = Path(os.readlink(process / "exe"))
+    release = re.fullmatch("([0-9a-f]{40})-([0-9a-f]{64})", executable.parents[1].name)
+    config = base / f"beacon/seat-{CATALOG_SEATS[index]}/live.toml"
+    argv = [str(executable), "--config", str(config), "--sora", ""]
+    guest.need(release and executable == base / "releases" / release[0] / "bin/iroha3d_taira"
+               and guest.read_bounded_proc(process / "cmdline", 4096) == "\0".join(argv).encode()
+               and os.path.samefile(process / "exe", executable) and guest.native_digest(executable) == release[2],
+               f"unexpected Catalog8 executable or launch parameters for {name}")
+    guest.stamp(cwd, True)
+    guest.stamp(config)
+    storage = base / "network/storage"
+    lock = storage / peer / ".kura.lock"
+    guest.stamp(lock)
+    held = False
+    with os.scandir(process / "fd") as descriptors:
+        for count, fd in enumerate(descriptors):
+            guest.need(count < 65536, "unbounded Catalog8 descriptors")
+            try:
+                target = os.readlink(fd.path)
+            except FileNotFoundError:
+                continue  # Transient sockets can close during the census.
+            guest.need(not any(Path(target).is_relative_to(root) for root in (STATE, CONFIG, RUNTIME)),
+                       "Catalog8 process references a native Taira path")
+            if target == str(lock) and os.path.samefile(fd.path, lock):
+                held = True
+    guest.need(held, f"Catalog8 peer {index} does not hold its own Kura store")
+    guest.STATE_ROOT = storage
+    guest.need(guest.native_kura_hash(peer, 1) == guest.ORIGINAL_TAIRA[5:69].lower(),
+               "Catalog8 retained genesis differs")
+    guest.public_identity(index, expected_commit=release[1])
+    guest.need(catalog8_unit(name) == props, "Catalog8 process changed during observation")
+    return base, release[0], pid, props["InvocationID"]
+
+
+def retained_catalog8():
+    """Prove the complete original network runs apart from the native seats, or that it is absent."""
+    if not any(os.path.lexists(UNITS / name) for name in CATALOG_UNITS):
+        require_catalog8_absent()
+        return None
+    catalog8_mounts(PROC / "self")
+    # The probe and Kura readers normally use the native deployment's coordinates.
+    names = ("ROLES", "PORTS", "NETWORK", "STATE_ROOT", "KURA_HASH_JOURNAL")
+    saved = {name: getattr(guest, name, None) for name in names}
+    try:
+        guest.ROLES = tuple(f"peer{i}" for i in range(4))
+        guest.PORTS, guest.NETWORK = tuple(api_ports(18880)), guest.ORIGINAL_TAIRA
+        guest.KURA_HASH_JOURNAL = "blocks/canonical/blocks.hashes"
+        rows = [catalog8_peer(i, name) for i, name in enumerate(CATALOG_UNITS)]
+    finally:
+        for name, value in saved.items():
+            setattr(guest, name, value)
+    guest.need(len({row[:2] for row in rows}) == 1 and len({row[2] for row in rows}) == 4,
+               "inconsistent Catalog8 cohort")
+    return rows
 
 
 def vacant():
@@ -406,9 +533,48 @@ def incompatible_installation(commit, result_sha, digests, decision):
     return plan["deployment"]
 
 
-def initialize(commit, result_sha, operation, digests, decision=None, base_port=OVH_BASE_PORT):
-    """Initialize only independently verified vacant seats."""
+def approved_predecessor(replacement, ports, renderer_sha256):
+    """Identify the one network the owner agreed to replace, from host evidence alone.
+
+    Both cohorts must be healthy. The native coordinator archives the four complete
+    state directories and restores the predecessor if the new network does not start.
+    """
+    guest.need(replacement["network_id"] == guest.REPLACEABLE_TAIRA,
+               "the owner approved an empty genesis for one other Taira network only")
+    with guest.deployment_locks({"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}):
+        observed = installation(None, ports, renderer_sha256)
+        guest.need(observed["action"] in ("adopt", "resume")
+                   and observed["commissioning"]["network_id"] == replacement["network_id"],
+                   "the approved Taira network is not installed")
+        if observed["action"] == "adopt":
+            deployment = observed["deployment"]
+        else:
+            import taira_retry as native
+            import taira_update as update
+            root = RUNTIME / observed["plan"]["operation"]
+            raw = native.public_record(root / "intent.json", owner=0, private=True)
+            guest.need(native.decode(raw) == observed["plan"], "installed Taira update changed")
+            deployment = update.successor_deployment(observed["plan"], raw, root)
+        guest.need(deployment["ports"] == ports, "replacement must keep the four Torii ports")
+        neighbors = retained_catalog8()
+        guest.ROLES, guest.STATE_ROOT = ROLES, STATE
+        guest.KURA_HASH_JOURNAL = deployment["kura_hash_journal"]
+        tips = []
+        for role in ROLES:
+            height = guest.stamp(STATE / role / guest.KURA_HASH_JOURNAL)[6] // 32
+            tips.append(dict(role=role, kura_tip=dict(height=height, hash=guest.native_kura_hash(role, height))))
+    decision = dict(schema="taira.owner-replacement.v1", decision="approved", tips=tips, **replacement)
+    return deployment, decision, neighbors
+
+
+def initialize(commit, result_sha, operation, digests, decision=None, base_port=OVH_BASE_PORT,
+               replacement=None):
+    """Initialize verified vacant seats, or replace the one network the owner approved."""
     guest.need(decision is None, "replay incompatibility cannot authorize empty genesis")
+    guest.need(replacement is None or set(replacement) == {"network_id", "sccp_operator", "commit"}
+               and replacement["commit"] == commit
+               and re.fullmatch("ed0120[0-9A-F]{64}", replacement["sccp_operator"]),
+               "invalid approved Taira replacement")
     ports = api_ports(base_port)
     origins = OVH_PUBLIC_ORIGINS if base_port == OVH_BASE_PORT else None
     guest.need(re.fullmatch("[0-9a-f]{40}", commit) and re.fullmatch("[0-9a-f]{64}", result_sha)
@@ -433,10 +599,18 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
     os.chdir(source)
     sys.path.insert(0, str(source / "scripts"))
     from taira_deploy_genesis import ALTERNATE_P2P_PORT, prepare_genesis
-    from taira_deploy_reset import check_vacant, deploy_reset
+    from taira_deploy_reset import check_occupied, check_vacant, deploy_reset
 
-    vacant()
-    check_vacant(custody)
+    deployment = None
+    if replacement is None:
+        vacant()
+        check_vacant(custody)
+    else:
+        from taira_deploy_history import capture, verify_archive
+        renderer = hashlib.sha256((source / "scripts/taira_validator_unit.py").read_bytes()).hexdigest()
+        deployment, decision, neighbors = approved_predecessor(replacement, ports, renderer)
+        guest.need(commit != deployment["current"]["commit"], "this release already runs on Taira")
+        check_occupied(custody, deployment)
     output.mkdir(mode=0o700)
     manifest = output / "source-manifest.json"
     with manifest.open("xb") as out, (output / "source-manifest.stderr").open("xb") as err:
@@ -444,14 +618,30 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
                        cwd=source, stdin=subprocess.DEVNULL, stdout=out, stderr=err, check=True)
     with (output / "deployment.log").open("x") as log, contextlib.redirect_stdout(log):
         genesis = prepare_genesis(output, bins, commit, Path("/private/runtime/taira-inrou-canary"), manifest,
-                                  base_port=base_port, public_origins=origins)
+                                  base_port=base_port, public_origins=origins,
+                                  **({} if replacement is None else {"sccp_operator": replacement["sccp_operator"]}))
         # Genesis preparation can outlast the original systemd observation.
-        require_catalog8_absent()
-        check_free_ports(ports, 1337 if base_port == 8080 else ALTERNATE_P2P_PORT)
-        report = deploy_reset(output, bins, commit, genesis, manifest, custody, apply=True)
-    guest.need("previous_network_id" not in report and "bpng_archive" not in report
+        if deployment is None:
+            require_catalog8_absent()
+            check_free_ports(ports, 1337 if base_port == 8080 else ALTERNATE_P2P_PORT)
+            report = deploy_reset(output, bins, commit, genesis, manifest, custody, apply=True)
+        else:
+            guest.need(genesis["network_id"] != deployment["network_id"], "genesis identity did not change")
+            retained = capture(output, deployment, decision)
+            guest.need(retained_catalog8() == neighbors, "Catalog8 changed before the replacement")
+            report = deploy_reset(output, bins, commit, genesis, manifest, custody, apply=True, deployment=deployment)
+    guest.need(report.get("previous_network_id") == (deployment and deployment["network_id"])
+               and "bpng_archive" not in report
                and report["completed"] is True and report["commit"] == commit
                and report["network_id"] == genesis["network_id"] and report["qualification_scope"] == "full_inrou",
                "native coordinator did not prove full Taira deployment")
     result = {key: report[key] for key in ("completed", "commit", "network_id", "qualification_scope")}
+    if deployment is not None:
+        # Completion is already durable. Report a disturbed neighbor instead of hiding the new network.
+        try:
+            undisturbed = retained_catalog8() == neighbors
+        except (OSError, RuntimeError):
+            undisturbed = False
+        result.update(decision=decision, catalog8_undisturbed=undisturbed,
+                      bpng_archive=verify_archive(output, retained, report["network_id"]))
     return result

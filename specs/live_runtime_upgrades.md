@@ -189,21 +189,33 @@ selection_id = H(canonical RootSelection)
   live obligation keeps its completion closure (7.2). A change set that would break closure is
   rejected.
 
-### 3.4 Optional signed global foundation for private swaps
+### 3.4 Optional signed global foundations
 
-An original global genesis may sign one `SetParameter` with the reserved identity
-`runtime_private_swap_foundation_v1`. Its canonical JSON payload is the lowercase
-hexadecimal selection ID from `runtime::catalog::private_swap_genesis_parameter_v1`.
-The release compiles this fixed closure from the baseline and `iroha.private_swap.v1`
-alone. It installs five additional bindings and four empty tables. It grants no
-child administrator authority and changes no service profile. Omitting the recipe
-preserves ordinary global genesis.
+An original global genesis may sign one `SetParameter` that names a founding recipe.
+Its canonical JSON payload is the lowercase hexadecimal ID of the recipe's selection.
+The release compiles each closed recipe from the baseline and these additions alone:
+
+| Reserved identity | Additions | Adds to the baseline | Payload from `runtime::catalog` |
+|---|---|---|---|
+| `runtime_private_swap_foundation_v1` | `iroha.private_swap.v1` | five bindings and four empty tables | `private_swap_genesis_parameter_v1` |
+| `runtime_sccp_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2` | two bindings, five rebindings, two empty tables and one verifier hook | `sccp_genesis_parameter_v1` |
+
+A recipe grants no child administrator authority and changes no service profile.
+Omitting every recipe preserves ordinary global genesis. A published recipe is
+frozen, since every replay of a founded network recompiles it. Another composition
+is another recipe under its own identity.
+
+A network founded with `runtime_sccp_foundation_v1` can activate SCCP route revisions
+without a governed runtime change (`sccp.md` §4.14.8). It still selects no profile
+version and authorizes no route. This release compiles no SoraFS authority services
+(`iroha.sorafs.authority_governance.v1`) for a root that has selected the SCCP accounting, whether
+at genesis or by change set. Such a root needs a release that composes them first.
 
 The original authenticated source, global scope, exact selection and transaction
-coordinate must agree on a pristine overlay. Repetition, a child recipe alongside
-this one, another scope or any other payload is invalid. The executed genesis must
+coordinate must agree on a pristine overlay. Repetition, a second recipe alongside
+the first, another scope or any other payload is invalid. The executed genesis must
 retain the marker and the same selection. Only original publication of the
-swap implementation gives the marker meaning. The same custom value on a baseline
+recipe's own implementation gives the marker meaning. The same custom value on a baseline
 root or one that published the implementation by change set is inert. On a root
 founded with this selection, executor defaults and later parameter writes cannot
 replace or retire the marker. The committed lineage starts

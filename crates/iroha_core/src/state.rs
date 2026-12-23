@@ -25329,8 +25329,10 @@ impl WorldTransaction<'_, '_> {
                 .parameters
                 .try_retain_authoring(|parameter| {
                     !is_consensus_owned_custom_parameter(parameter.id())
-                        && !(parameter.id().name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
-                            && crate::runtime::lifecycle_activation::private_swap_founded(self))
+                        && !crate::runtime::lifecycle_activation::owns_founding_marker(
+                            self,
+                            parameter.id(),
+                        )
                         && !(self.runtime_child_admin_state.get().is_some()
                             && parameter.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id())
                         && !crate::runtime::committed_policy::consensus_owned(
@@ -25609,8 +25611,7 @@ impl WorldTransaction<'_, '_> {
         let selection = self.runtime_selection.get();
         let owned = |id| {
             is_consensus_owned_custom_parameter(id)
-                || (id.name().as_ref() == crate::runtime::catalog::PRIVATE_SWAP_FOUNDATION_ID
-                    && crate::runtime::lifecycle_activation::private_swap_founded(self))
+                || crate::runtime::lifecycle_activation::owns_founding_marker(self, id)
                 || (self.runtime_child_admin_state.get().is_some()
                     && id == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id())
                 || crate::runtime::committed_policy::consensus_owned(selection, id)
