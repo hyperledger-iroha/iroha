@@ -21,7 +21,7 @@ trap 'rm -rf "$stage"' EXIT
 headers=crates/connect_norito_bridge/include
 mkdir "$stage/Headers"
 cp "$headers/"{NoritoBridge.h,connect_norito_bridge.h} "$stage/Headers/"
-printf '%s\n' 'module NoritoBridge {' '  header "connect_norito_bridge.h"' '  export *' '}' > "$stage/Headers/module.modulemap"
+cp IrohaSwift/Support/NoritoBridge.modulemap "$stage/Headers/module.modulemap"
 archive="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/debug/libconnect_norito_bridge.a"
 xcrun lipo "$archive" -verify_arch arm64
 cp -c "$archive" "$stage/libNoritoBridge.a" || cp "$archive" "$stage/libNoritoBridge.a"
@@ -60,4 +60,5 @@ if ! mv "$out" "$destination"; then
     if [[ -d "$stage/previous" ]]; then mv "$stage/previous" "$destination"; fi
     exit 1
 fi
-echo "Use MOBILE_SDK_IOS_SIMULATOR_DEBUG=1 for Debug iOS Simulator builds."
+scripts/with_norito_simulator.sh
+echo "Run Debug simulator builds through scripts/with_norito_simulator.sh xcodebuild ..."

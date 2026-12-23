@@ -615,15 +615,26 @@ Cargo cache. Run from the Iroha repository root.
 
 ```bash
 scripts/build_norito_simulator.sh
-MOBILE_SDK_IOS_SIMULATOR_DEBUG=1 swift package --package-path IrohaSwift dump-package
+scripts/with_norito_simulator.sh  # recheck the existing artifact without building
 ```
 
-Prefix the consuming workspace's normal `xcodebuild test` command with
-`MOBILE_SDK_IOS_SIMULATOR_DEBUG=1`. The ordinary package manifest uses the
-single local slice under `target/norito-simulator` and checks the source commit,
-ABI, headers and binary checksum. Rebuild after changing native sources, the
-lockfile or wallet configuration. Keep this selector unset for device, macOS,
-Release and external artifact builds. This path does not qualify release artifacts.
+Run each local simulator build through the wrapper. It preserves the caller's
+working directory and passes all arguments through to the command. For example,
+from a sibling application checkout, run
+
+```bash
+../iroha/scripts/with_norito_simulator.sh xcodebuild test -workspace App.xcworkspace \
+    -scheme App -destination 'platform=iOS Simulator,name=iPhone 16e'
+```
+
+The wrapper sets `MOBILE_SDK_IOS_SIMULATOR_DEBUG=1` and evaluates the ordinary
+manifest with `--manifest-cache none` before starting the command. Setting the
+variable alone can reuse a cached manifest after the checkout or files change.
+The manifest checks the source commit, ABI, simulator slice, module map, headers
+and archive checksum under `target/norito-simulator`. Rebuild after changing
+native sources, the lockfile or wallet configuration. Keep the selector unset
+for device, macOS, Release and external artifact builds. This path does not
+qualify release artifacts.
 
 For integration inside this checkout, set the application's independently selected
 `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and

@@ -516,6 +516,10 @@ func validateBridgeArtifact(at artifactRoot: URL) -> String? {
         let slice = artifactRoot.appendingPathComponent("ios-arm64-simulator")
         let headers = slice.appendingPathComponent("Headers")
         let source = repositoryDirectory.appendingPathComponent("crates/connect_norito_bridge/include")
+        let moduleMap = packageDirectory.appendingPathComponent("Support/NoritoBridge.modulemap")
+        guard let expectedMap = localUnitSHA256(moduleMap),
+            localUnitSHA256(headers.appendingPathComponent("module.modulemap")) == expectedMap
+        else { return "error: missing or mismatched simulator module map. Run scripts/build_norito_simulator.sh." }
         guard bridgeAbiVersion == requiredBridgeAbiVersion,
             manifest["artifact_scope"] as? String == "local-ios-simulator-debug",
             let commit = deviceDemoSourceCommit(), manifest["source_commit"] as? String == commit,
