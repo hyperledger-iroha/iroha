@@ -6430,7 +6430,7 @@ pub mod isi {
                     definition.clone(),
                     vec![AssetTransferLimit {
                         window,
-                        cap_amount: Some(escrow::xor_quantity(1_000_000_000).unwrap()),
+                        cap_amount: Some(escrow::unit_quantity(1_000_000_000).unwrap()),
                     }],
                 )
                 .execute(&holder, &mut tx)
@@ -6452,12 +6452,12 @@ pub mod isi {
                         } else {
                             bucket_start_ms(window, bucket_start - 1).unwrap()
                         },
-                        spent_amount: escrow::xor_quantity(spent).unwrap(),
+                        spent_amount: escrow::unit_quantity(spent).unwrap(),
                     }];
                     store.upsert(record);
                     persist_asset_transfer_control_store(&mut tx, &holder, &store).unwrap();
                     for amount in [1, 300_000_000, 300_000_001, 1_000_000_000, 1_000_000_001] {
-                        let amount = escrow::xor_quantity(amount).unwrap();
+                        let amount = escrow::unit_quantity(amount).unwrap();
                         let expected =
                             prepare_outbound_asset_transfer_control_update(&tx, &source, &amount)
                                 .map(|_| ())
@@ -6583,7 +6583,7 @@ pub mod isi {
                     SetAssetHoldingLimit::new(
                         recipient.clone(),
                         definition.clone(),
-                        holding_limit.map(|value| escrow::xor_quantity(value).unwrap()),
+                        holding_limit.map(|value| escrow::unit_quantity(value).unwrap()),
                     )
                     .execute(&holder, &mut tx)
                     .unwrap();
@@ -6596,7 +6596,7 @@ pub mod isi {
                         .clone();
                     let baseline = budget.reserved_bytes();
                     for amount in [0, 1, 1_000_000_000, 10_000_000_000, 10_000_000_001] {
-                        let amount = escrow::xor_quantity(amount).unwrap();
+                        let amount = escrow::unit_quantity(amount).unwrap();
                         let expected = tx.world.precheck_numeric_asset_transfer_delta_exact_with_control_policy(
                             &source, &destination, &amount, NumericAssetTransferControlPolicy::Enforce,
                         ).and_then(|delta| {
@@ -6627,7 +6627,7 @@ pub mod isi {
                 iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
                 holder,
             );
-            let amount = escrow::xor_quantity(1_000_000_000).unwrap();
+            let amount = escrow::unit_quantity(1_000_000_000).unwrap();
             let before = tx.world.assets.get(&source).unwrap().as_ref().clone();
             let layout = before
                 .checked_sub(&amount)

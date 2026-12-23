@@ -33,10 +33,10 @@ fn policy(
             uid: [uid; 32],
             revision,
             accounts: accounts.iter().cloned().collect::<BTreeSet<_>>(),
-            holding_limit: holding.map(|amount| escrow::xor_quantity(amount).unwrap()),
+            holding_limit: holding.map(|amount| escrow::unit_quantity(amount).unwrap()),
             daily_window: AssetUidDailyWindowV1::UtcDay,
-            daily_spend_limit: spend.map(|amount| escrow::xor_quantity(amount).unwrap()),
-            daily_outgoing_limit: outgoing.map(|amount| escrow::xor_quantity(amount).unwrap()),
+            daily_spend_limit: spend.map(|amount| escrow::unit_quantity(amount).unwrap()),
+            daily_outgoing_limit: outgoing.map(|amount| escrow::unit_quantity(amount).unwrap()),
         },
     }
     .execute(&holder(), tx)
@@ -239,7 +239,7 @@ fn uid_source_activity_prefix_holds_both_ceilings_without_consuming_usage() {
         );
         execute_settle(SettleSccpV1::inbound(id), &holder(), &mut tx)
             .expect("daily ceiling lifted");
-        let charged = escrow::xor_quantity(2 * ONE_XOR).unwrap();
+        let charged = escrow::unit_quantity(2 * ONE_XOR).unwrap();
         assert_eq!(
             usage(&tx, 64),
             (charged.clone(), charged),

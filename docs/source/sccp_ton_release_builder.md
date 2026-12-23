@@ -44,12 +44,14 @@ renderer does not create an independent signature authority or derive a second
 set of expected results. Certificate replay checks use the same fixtures as the
 Rust and Solidity implementations.
 
-`payload_v1.json` and `control_v1.json` carry rows for both TON profiles. The
-renderer emits the `ton-mainnet` rows under their existing names and the
-`ton-testnet` rows as `vecTestnet…`/`VEC_TESTNET_…` (payload directions and
-§3.4 control leaves), plus the two profile rows as `VEC_TON_MAINNET_…` and
-`VEC_TON_TESTNET_…`; the suite replays the testnet rows on a minter bound to
-`global_id = -3` on an emulated chain with that `GLOBALID`. The scenario
+`payload_v1.json` and `control_v1.json` carry rows for the three TON profiles.
+The renderer emits the `ton-mainnet` rows under their existing names, the
+`ton-testnet` rows as `vecTestnet…`/`VEC_TESTNET_…` and the `ton-testnet-kusd`
+rows as `vecKusd…`/`VEC_KUSD_…` (payload directions and §3.4 control leaves),
+plus the profile rows as `VEC_TON_MAINNET_…`, `VEC_TON_TESTNET_…` and
+`VEC_TON_KUSD_…`. The suite replays the rows of each testnet route on a minter
+bound to that route's profile tag, on an emulated chain with `GLOBALID` −3, and
+`sccp-kusd.test.tolk` checks that the two routes refuse each other. The scenario
 fixtures (`committee_transitions_v1.json`, the `applyControl` scenarios, the
 finality rows) stay on `ton-mainnet`: their behaviour does not depend on the
 profile.
@@ -67,10 +69,11 @@ and builder checks reject drift.
 
 `fixtures/sccp/ton_stateinit_v1.json` binds the compiled code hashes/depths and
 the exact canonical initial data for native committees of sizes 4 and 31 bound
-to `ton-mainnet` (`global_id = -239`), and for the size-4 committee bound to
-`ton-testnet` (`global_id = -3`, vector `n4_testnet`): one minter code serves
-both TON networks, and the bound id alone moves the address. Each vector
-includes the bound `global_id`, the consensus instance, initial committee pin,
+to `ton-mainnet` (`profile_tag` `0x44`), and for the size-4 committee bound to
+`ton-testnet` (`0x45`, vector `n4_testnet`) and to `ton-testnet-kusd` (`0x46`,
+vector `n4_testnet_kusd`): one minter code serves every TON route, and the bound
+tag alone moves the address. Each vector
+includes the bound `profile_tag`, the consensus instance, initial committee pin,
 compressed G1 key chunks, empty checkpoint storage and derived minter, wallet
 and bucket addresses. `generate_ton_sccp_stateinit_golden.py` independently recomputes cells
 in Python and compares them with the Tolk script's output. Regenerate after a

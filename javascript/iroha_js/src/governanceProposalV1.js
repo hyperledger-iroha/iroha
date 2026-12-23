@@ -270,10 +270,13 @@ const SCCP_SUBJECTS = Object.freeze([
   "route", "route_control", "light_client", "parameters", "forgery_hold",
   "fast_hold", "fast_pause_control",
 ]);
-const isTonNetwork = (network) => network === "ton_mainnet" || network === "ton_testnet";
+const isTonNetwork = (network) =>
+  network === "ton_mainnet" || network === "ton_testnet" || network === "ton_testnet_kusd";
 const SCCP_EXTERNAL_NETWORKS = Object.freeze([
-  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet",
+  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "ton_testnet_kusd",
 ]);
+// The light client of ton_testnet verifies this route, which has none of its own.
+const hasLightClient = (network) => network !== "ton_testnet_kusd";
 const SCCP_ACTION_SUBJECTS = Object.freeze({
   register_route: "route",
   activate_revision: "route",
@@ -378,6 +381,9 @@ export function normalizeSccpRoute(value, context) {
     const key = tag === "parameters"
       ? null
       : normalizeSccpNetwork(entry.payload.network, `${label}.payload.network`);
+    if (tag === "light_client" && !hasLightClient(key.network)) {
+      throw new TypeError(`${label}.payload.network must name a network with its own light client`);
+    }
     actionSubjects.add(sccpSubjectOrder({ subject: tag, key }));
     const payload = normalizeSccpActionPayload(action, entry.payload, key, `${label}.payload`);
     if (action === "register_route") {

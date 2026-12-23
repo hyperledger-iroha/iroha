@@ -234,10 +234,20 @@ get fun `test every shared tree confusion and structural negative`() {
     expect(row).toEqual(6);
 }
 
+/// Exit code of parsing `payload` on a minter of `profile` at revision 1; 0 if it parses.
+fun parseExitOn(profile: SccpTonProfile, payload: cell): int {
+    try {
+        sccpParseInboundPayload(profile, payload, 1, VEC_MINTER_ACCOUNT_ID);
+    } catch (code) {
+        return code;
+    }
+    return 0;
+}
+
 get fun `test every raw refused payload has its exact TON destination error`() {
-    // both directions of the two TON profiles
-    expect(VEC_ALL_PAYLOAD_DIRECTIONS).toEqual(4);
-    expect(VEC_ALL_PAYLOAD_REJECTIONS).toEqual(33);
+    // both directions of the three TON profiles
+    expect(VEC_ALL_PAYLOAD_DIRECTIONS).toEqual(6);
+    expect(VEC_ALL_PAYLOAD_REJECTIONS).toEqual(35);
     var row = 0;
     repeat (VEC_ALL_PAYLOAD_REJECTIONS) {
         val n = vecRejectedPayload(row);
@@ -249,20 +259,16 @@ get fun `test every raw refused payload has its exact TON destination error`() {
             exit = code;
         }
         expect(exit).toEqual(n.exit);
-        // No row is a payload of the ton-testnet lane: there every one is a
+        // No row is a payload of a testnet lane: there every one is a
         // malformed snake or a foreign payload, whatever its recipient.
-        var testnetExit = 0;
-        try {
-            sccpParseInboundPayload(testnetProfile(), payload, 1, VEC_MINTER_ACCOUNT_ID);
-        } catch (code) {
-            testnetExit = code;
-        }
-        expect(testnetExit).toEqual(
-            (n.pieces.size() == 0) ? SccpErrors.BadSnake as int : SccpErrors.BadPayload as int,
-        );
+        val foreign = (n.pieces.size() == 0)
+            ? SccpErrors.BadSnake as int
+            : SccpErrors.BadPayload as int;
+        expect(parseExitOn(testnetProfile(), payload)).toEqual(foreign);
+        expect(parseExitOn(kusdProfile(), payload)).toEqual(foreign);
         row += 1;
     }
-    expect(row).toEqual(33);
+    expect(row).toEqual(35);
 }
 
 get fun `test every POP signature and fast aggregate fixture through the TON opcode`() {
@@ -333,17 +339,17 @@ get fun `test every POP signature and fast aggregate fixture through the TON opc
 
 /// Replay the exact native transfer body and its source minter on the fixture's TON profile.
 fun replayNativeTransfer(row: int, profile: SccpTonProfile) {
-    expect(VEC_ALL_NATIVE_TRANSFERS).toEqual(2);
+    expect(VEC_ALL_NATIVE_TRANSFERS).toEqual(3);
     val n = vecNativeTransfer(row);
-    expect(n.globalId).toEqual(profile.globalId);
+    expect(n.profileTag).toEqual(profile.tag);
     testing.setNow(T0);
-    setChainGlobalId(profile.globalId);
+    setChainGlobalId(profile.globalId());
     val deployer = testing.treasury("native-event-deployer").address;
     val committee = testCommittee(4, 0);
     val env: Env = {
         minter: deployPinned(
             canonicalStorageOn(
-                profile.globalId,
+                profile.tag,
                 n.networkId,
                 VEC_CONSENSUS_INSTANCE,
                 n.revision,
@@ -383,4 +389,8 @@ get fun `test the TON mainnet native transfer matches the minter ext out body`()
 
 get fun `test the TON testnet native transfer matches the minter ext out body`() {
     replayNativeTransfer(1, testnetProfile());
+}
+
+get fun `test the TON testnet KUSD native transfer matches the minter ext out body`() {
+    replayNativeTransfer(2, kusdProfile());
 }

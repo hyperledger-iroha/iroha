@@ -154,6 +154,7 @@ const fn is_control_target(target: SccpNetworkV1) -> bool {
             | SccpNetworkV1::BscMainnet
             | SccpNetworkV1::TonMainnet
             | SccpNetworkV1::TonTestnet
+            | SccpNetworkV1::TonTestnetKusd
     )
 }
 
@@ -318,6 +319,7 @@ mod tests {
             "bsc-mainnet" => SccpNetworkV1::BscMainnet,
             "ton-mainnet" => SccpNetworkV1::TonMainnet,
             "ton-testnet" => SccpNetworkV1::TonTestnet,
+            "ton-testnet-kusd" => SccpNetworkV1::TonTestnetKusd,
             other => panic!("unknown reference target `{other}`"),
         }
     }

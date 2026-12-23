@@ -192,12 +192,10 @@ fn deploy_ton<C: RunContext>(
         hash: *cell.hash(),
         depth: cell.depth(),
     };
-    let max_supply: Numeric = args.max_supply.parse().map_err(|_| {
-        eyre!(
-            "max supply `{}` is not a decimal XOR amount",
-            args.max_supply
-        )
-    })?;
+    let max_supply: Numeric = args
+        .max_supply
+        .parse()
+        .map_err(|_| eyre!("max supply `{}` is not a decimal amount", args.max_supply))?;
     let max_wrapped_supply = iroha_sccp::v1::amount::taira_units(&max_supply)
         .map_err(|error| eyre!("max supply: {error}"))?;
     if max_wrapped_supply == 0 {
@@ -346,7 +344,7 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<(
     let network = parse_network(&args.network)?;
     match network {
         SccpNetworkV1::EthereumMainnet | SccpNetworkV1::BscMainnet => {}
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             return deploy_ton(context, args, network);
         }
         SccpNetworkV1::SoraTaira => {
@@ -358,12 +356,10 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &DeployArgs) -> Result<(
             .as_deref()
             .ok_or_else(|| eyre!("Solidity deployments need `--creation-bytecode`"))?,
     )?;
-    let max_supply: Numeric = args.max_supply.parse().map_err(|_| {
-        eyre!(
-            "max supply `{}` is not a decimal XOR amount",
-            args.max_supply
-        )
-    })?;
+    let max_supply: Numeric = args
+        .max_supply
+        .parse()
+        .map_err(|_| eyre!("max supply `{}` is not a decimal amount", args.max_supply))?;
     let max_wrapped_supply = iroha_sccp::v1::amount::taira_units(&max_supply)
         .map_err(|error| eyre!("max supply: {error}"))?;
     if max_wrapped_supply == 0 {

@@ -240,7 +240,7 @@ pub struct DeployArgs {
     /// Route revision the deployment serves (the route's next revision).
     #[arg(long)]
     pub revision: u32,
-    /// Supply cap in XOR.
+    /// Supply cap in the route's asset.
     #[arg(long)]
     pub max_supply: String,
     /// Taira committee generation to pin; the current one when absent.
@@ -380,10 +380,11 @@ pub struct SendArgs {
     /// Durable transfer identity and exact-byte recovery choice.
     #[command(flatten)]
     flow: flows::FlowArgs,
-    /// External target network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
+    /// External target network (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
+    /// `ton-testnet-kusd`). The network selects the asset: KUSD on the last, XOR on the others.
     #[arg(long)]
     pub network: String,
-    /// XOR amount, for example `1.5`.
+    /// Amount of the route's asset, for example `1.5`.
     #[arg(long)]
     pub amount: String,
     /// Recipient on the target: `0x`-hex (EVM, 20 bytes; mixed case must pass EIP-55), or a TON
@@ -463,6 +464,18 @@ pub fn parse_network(text: &str) -> Result<SccpNetworkV1> {
     SccpNetworkV1::from_profile_key(text)
         .filter(|network| network.is_external())
         .ok_or_else(|| eyre!("`{text}` is not an external SCCP network profile"))
+}
+
+/// Parse the profile key of a chain Taira runs a light client of. A route that shares another
+/// profile's chain has none of its own.
+pub fn parse_source_chain(text: &str) -> Result<SccpNetworkV1> {
+    let network = parse_network(text)?;
+    eyre::ensure!(
+        network.is_source_chain(),
+        "`{text}` is a route on `{0}`; its light client is `{0}`",
+        network.source_chain().profile_key()
+    );
+    Ok(network)
 }
 
 /// Parse a 32-byte hex identifier (optional `0x`).
@@ -634,7 +647,7 @@ impl Run for Command {
             Self::LcProfile(args) => {
                 let action = lc_profile_action(
                     &SccpLcProfileCatalogV1::compiled(),
-                    parse_network(&args.network)?,
+                    parse_source_chain(&args.network)?,
                     args.version,
                 )?;
                 context.print_data(&vec![action])
@@ -789,7 +802,7 @@ fn source_builder(
     beacon_url: Option<&str>,
 ) -> Result<Box<dyn SourceChainBuilder>> {
     use iroha_sccp_rpc::builders::{bsc::BscBuilder, ton::TonBuilder};
-    let builder: Box<dyn SourceChainBuilder> = match network {
+    let builder: Box<dyn SourceChainBuilder> = match network.source_chain() {
         SccpNetworkV1::EthereumMainnet => Box::new(ethereum_builder(
             config,
             profiles.ethereum,
@@ -802,24 +815,25 @@ fn source_builder(
         )),
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => Box::new(TonBuilder::new(
             *profiles
-                .ton_for(network)
+                .ton_for(network.source_chain())
                 .ok_or_else(|| eyre!("missing TON profile"))?,
             ton::connect_config(network, config, rpc_url)?,
         )),
-        SccpNetworkV1::SoraTaira => {
+        SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
             return Err(eyre!("{} is not a source chain", network.profile_key()));
         }
     };
     Ok(builder)
 }
 
-/// Taira's light client of one network as Torii serves it (§6), read once. The checkpoints the
-/// builders look up are kept, so the evidence is verified locally against exactly the data it
-/// was built from (§7.2 step 5).
+/// Taira's light client of one route's source chain as Torii serves it (§6), read once. The
+/// checkpoints the builders look up are kept, so the evidence is verified locally against exactly
+/// the data it was built from (§7.2 step 5).
 struct ToriiLightClient<'a> {
     original: Option<&'a origin::AuthenticatedOrigin>,
     profiles: iroha_sccp::light_client::profile::SccpChainProfilesV1,
     client: &'a BlockingClient,
+    /// The route whose events the evidence proves.
     network: SccpNetworkV1,
     light_client: SccpLightClientV1,
     sets: Vec<SccpLcConsensusSetV1>,
@@ -827,7 +841,7 @@ struct ToriiLightClient<'a> {
 }
 
 impl<'a> ToriiLightClient<'a> {
-    /// Read the light client of `network` and its stored sets.
+    /// Read the light client of `network`'s source chain and its stored sets.
     fn read(
         client: &'a BlockingClient,
         network: SccpNetworkV1,
@@ -838,8 +852,11 @@ impl<'a> ToriiLightClient<'a> {
             profiles: *profiles,
             client,
             network,
-            light_client: client.sccp().light_client(network)?.light_client,
-            sets: client.sccp().light_client_sets(network)?,
+            light_client: client
+                .sccp()
+                .light_client(network.source_chain())?
+                .light_client,
+            sets: client.sccp().light_client_sets(network.source_chain())?,
             checkpoints: std::cell::RefCell::new(Vec::new()),
         })
     }
@@ -929,7 +946,7 @@ impl TairaLightClientView for ToriiLightClient<'_> {
         match self
             .client
             .sccp()
-            .light_client_checkpoints(self.network, source_height)
+            .light_client_checkpoints(self.network.source_chain(), source_height)
         {
             Ok(cover) => {
                 let checkpoint = cover.nearest.checkpoint;
@@ -952,9 +969,9 @@ impl TairaLightClientView for ToriiLightClient<'_> {
     }
 }
 
-/// Build the evidence of `event` against Taira's light client of `network` with the anchor
-/// chosen by the builder (§4.13.5), and verify it locally with the verifier Taira runs before
-/// anything is paid for (§7.2 step 5).
+/// Build the evidence of `event` against Taira's light client of `network`'s source chain with the
+/// anchor chosen by the builder (§4.13.5), and verify it locally with the verifier Taira runs
+/// before anything is paid for (§7.2 step 5).
 fn prove(
     profiles: &iroha_sccp::light_client::profile::SccpChainProfilesV1,
     client: &BlockingClient,
@@ -1039,7 +1056,7 @@ fn ton_claim(
     let profiles = original.light_client_profiles(client)?;
     let builder = TonBuilder::new(
         *profiles
-            .ton_for(network)
+            .ton_for(network.source_chain())
             .ok_or_else(|| eyre!("missing TON profile"))?,
         ton::connect_config(network, config, &args.rpc_url)?,
     );
@@ -1241,7 +1258,7 @@ fn claim<C: RunContext>(context: &mut C, args: &ClaimArgs) -> Result<()> {
             Action::Advance,
             vec![
                 AdvanceSccpLightClientV1 {
-                    network,
+                    network: network.source_chain(),
                     expected_state_hash: None,
                     advance,
                 }
@@ -1276,7 +1293,7 @@ fn lc_advance<C: RunContext>(context: &mut C, args: &LcAdvanceArgs) -> Result<()
     use iroha::data_model::isi::sccp::AdvanceSccpLightClientV1;
     let configuration = context.sccp_config()?;
     let config = &configuration;
-    let network = parse_network(&args.network)?;
+    let network = parse_source_chain(&args.network)?;
     let client = blocking(context)?;
     let profiles = light_client::active_profiles(&client, *context.config().network_id.as_bytes())?;
     let view = ToriiLightClient::read(&client, network, &profiles)?;
@@ -1312,7 +1329,7 @@ fn lc_bootstrap<C: RunContext>(context: &mut C, args: &LcBootstrapArgs) -> Resul
     };
     let configuration = context.sccp_config()?;
     let config = &configuration;
-    let network = parse_network(&args.network)?;
+    let network = parse_source_chain(&args.network)?;
     let client = blocking(context)?;
     let profiles = light_client::active_profiles(&client, *context.config().network_id.as_bytes())?;
     let builder = source_builder(
@@ -1692,6 +1709,20 @@ mod tests {
         assert_eq!(
             parse_network("bsc-mainnet").expect("bsc"),
             SccpNetworkV1::BscMainnet
+        );
+        assert_eq!(
+            parse_network("ton-testnet-kusd").expect("ton testnet KUSD"),
+            SccpNetworkV1::TonTestnetKusd
+        );
+        assert_eq!(
+            parse_source_chain("ton-testnet").expect("ton testnet"),
+            SccpNetworkV1::TonTestnet
+        );
+        let route = parse_source_chain("ton-testnet-kusd").expect_err("a route, not a chain");
+        assert!(
+            route
+                .to_string()
+                .contains("its light client is `ton-testnet`")
         );
         assert!(parse_network("sora-taira").is_err());
         assert!(

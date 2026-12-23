@@ -20,7 +20,7 @@ use iroha_data_model::{
     asset::{AssetDefinition, AssetId},
     sccp::{
         escrow::SCCP_XOR_ASSET_ID_TEXT,
-        registry::{SCCP_ROUTE_NETWORKS_V1, route_id_for},
+        registry::{SCCP_SOURCE_CHAINS_V1, route_id_for},
     },
     smart_contract::{ContractAddress, ContractLifecycleControlV1},
     sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
@@ -122,7 +122,8 @@ fn protocol(rekey: &mut AdoptionRekey) -> Checked<()> {
             )?;
         }
     }
-    for network in SCCP_ROUTE_NETWORKS_V1 {
+    // The retired chain carried one XOR route per source chain and no other asset.
+    for network in SCCP_SOURCE_CHAINS_V1 {
         let route = route_id_for(network).ok_or(107u32)?;
         add(
             domains::SCCP_ROUTE_ESCROW,

@@ -45,7 +45,7 @@ pub(super) fn validate(
             return Err(mismatch().into());
         }
         let client = clients
-            .get_before_block(&key.0)
+            .get_before_block(&key.0.source_chain())
             .filter(|c| !c.is_frozen())
             .ok_or_else(mismatch)?;
         let head = client.head.latest_finalized;

@@ -412,9 +412,9 @@ mod tests {
         let wire: SccpFastPauseViewV1 =
             norito::json::from_json(&norito::json::to_json(response.data()).unwrap()).unwrap();
         assert_eq!(wire.panel, Some(sample_pause_panel(1)));
-        assert_eq!(wire.rounds.len(), 8);
-        assert_eq!(wire.active.len(), 4);
-        assert_eq!(wire.suspended.len(), 4);
+        assert_eq!(wire.rounds.len(), 2 * NETWORKS.len());
+        assert_eq!(wire.active.len(), NETWORKS.len());
+        assert_eq!(wire.suspended.len(), NETWORKS.len());
         assert_eq!(wire.rounds[0].round, sample_fast_pause_round(1));
         assert_eq!(wire.active[0].pause, sample_fast_pause(1));
         assert!(wire.seats.is_none() && !wire.eligibility_available);

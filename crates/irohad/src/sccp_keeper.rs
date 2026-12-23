@@ -108,7 +108,7 @@ use iroha_data_model::{
     isi::{InstructionBox, sccp::AdvanceSccpLightClientV1},
     sccp::{
         light_client::{SccpLcAdvanceBytesV1, SccpLightClientV1},
-        registry::SCCP_ROUTE_NETWORKS_V1 as NETWORKS,
+        registry::{SCCP_ROUTE_NETWORKS_V1 as ROUTES, SCCP_SOURCE_CHAINS_V1 as CHAINS},
     },
     transaction::{FeePaymentIntent, TransactionBuilder},
 };
@@ -152,7 +152,7 @@ pub fn start(
     shutdown_signal: ShutdownSignal,
 ) -> Option<Child> {
     health::Health::Unconfigured(false).report();
-    for network in NETWORKS {
+    for network in CHAINS {
         health::Health::Recovery(network, false).report();
     }
     if !config.enabled {
@@ -447,8 +447,22 @@ struct NodeHost {
     queue: Arc<Queue>,
     /// The node's Ed25519 keeper key; its account is neither registered nor funded.
     key: KeyPair,
-    /// Fair bounded generation/revision scans, independent per network.
-    l5_cursors: parking_lot::Mutex<[l5::Cursor; NETWORKS.len()]>,
+    /// Fair bounded generation/revision scans, independent per route.
+    l5_cursors: parking_lot::Mutex<[l5::Cursor; ROUTES.len()]>,
+}
+
+/// Return whether any route of the source chain `chain` lags. `lagging` runs for every route of
+/// the chain, so each moves its own scan whatever the others found.
+fn any_route_lagging(
+    cursors: &mut [l5::Cursor; ROUTES.len()],
+    chain: SccpNetworkV1,
+    mut lagging: impl FnMut(SccpNetworkV1, &mut l5::Cursor) -> bool,
+) -> bool {
+    ROUTES
+        .into_iter()
+        .zip(cursors)
+        .filter(|(route, _)| route.source_chain() == chain)
+        .fold(false, |any, (route, cursor)| lagging(route, cursor) | any)
 }
 
 impl KeeperHost for NodeHost {
@@ -473,16 +487,9 @@ impl KeeperHost for NodeHost {
                 ) == Ok(true)
             });
         let l5_lagging = light_client.is_some_and(|client| {
-            NETWORKS
-                .iter()
-                .position(|candidate| *candidate == network)
-                .is_some_and(|index| {
-                    self.l5_cursors.lock()[index].lagging(
-                        world,
-                        network,
-                        client.head.latest_finalized.source_time_ms,
-                    )
-                })
+            any_route_lagging(&mut self.l5_cursors.lock(), network, |route, cursor| {
+                cursor.lagging(world, route, client.head.latest_finalized.source_time_ms)
+            })
         });
         Local {
             profiles,
@@ -1027,7 +1034,7 @@ async fn build(config: Arc<SccpLightClientKeeper>, seed: u64) -> Vec<Lane> {
     {
         Ok(lanes) => lanes,
         Err(_panic) => {
-            for network in NETWORKS {
+            for network in CHAINS {
                 health::Health::Poll(network, health::Duty::Advance, false).report();
             }
             iroha_logger::error!(
@@ -1044,7 +1051,7 @@ async fn build(config: Arc<SccpLightClientKeeper>, seed: u64) -> Vec<Lane> {
 /// Blocks while the HTTP clients start, so async callers use [`build`].
 fn build_lanes(config: &SccpLightClientKeeper, seed: u64) -> Vec<Lane> {
     let mut lanes = Vec::new();
-    for network in NETWORKS {
+    for network in CHAINS {
         let budget = PollBudget::new();
         match build_source(config, network, seed, &budget) {
             Ok(source) => lanes.push(Lane::new(
@@ -1100,8 +1107,8 @@ fn build_source(
                     .with_budget(budget.clone()),
             )))
         }
-        SccpNetworkV1::SoraTaira => {
-            return Err("Taira has no inbound light client".to_owned());
+        SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
+            return Err(format!("{} is not a source chain", network.profile_key()));
         }
     })
 }
@@ -1586,11 +1593,11 @@ mod tests {
 
     #[test]
     fn lanes_of_one_node_get_distinct_seeds() {
-        let seeds: std::collections::BTreeSet<_> = NETWORKS
+        let seeds: std::collections::BTreeSet<_> = ROUTES
             .iter()
             .map(|network| lane_seed(5, *network))
             .collect();
-        assert_eq!(seeds.len(), NETWORKS.len());
+        assert_eq!(seeds.len(), ROUTES.len());
         assert_eq!(
             lane_seed(5, SccpNetworkV1::TonMainnet),
             lane_seed(5, SccpNetworkV1::TonMainnet)
@@ -1769,7 +1776,7 @@ mod tests {
             key,
             l5_cursors: parking_lot::Mutex::default(),
         };
-        for (index, network) in NETWORKS.into_iter().enumerate() {
+        for (index, network) in ROUTES.into_iter().enumerate() {
             assert!(host.l5_cursors.lock().get(index).is_some());
             let local = host.local(network);
             assert!(local.light_client.is_none() && !local.aged);
@@ -1961,10 +1968,37 @@ mod tests {
         );
     }
 
-    /// Every chain of the default configuration has a lane, in [`NETWORKS`] order.
+    #[test]
+    fn every_route_of_a_chain_can_make_its_light_client_lag() {
+        for lagging in ROUTES {
+            for chain in CHAINS {
+                let mut scanned = Vec::new();
+                let any = any_route_lagging(&mut Default::default(), chain, |route, _| {
+                    scanned.push(route);
+                    route == lagging
+                });
+                assert_eq!(
+                    any,
+                    lagging.source_chain() == chain,
+                    "{lagging:?} {chain:?}"
+                );
+                let routes: Vec<_> = ROUTES
+                    .into_iter()
+                    .filter(|route| route.source_chain() == chain)
+                    .collect();
+                assert_eq!(
+                    scanned, routes,
+                    "each route of the chain moves its scan once"
+                );
+            }
+        }
+    }
+
+    /// Every chain of the default configuration has one lane, in [`CHAINS`] order, however many
+    /// routes it carries.
     fn assert_default_lanes(lanes: &[Lane]) {
         let networks: Vec<_> = lanes.iter().map(Lane::network).collect();
-        assert_eq!(networks, NETWORKS);
+        assert_eq!(networks, CHAINS);
     }
 
     #[tokio::test]

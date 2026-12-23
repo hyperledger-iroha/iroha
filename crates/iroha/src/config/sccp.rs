@@ -134,7 +134,8 @@ pub struct SccpTonCodeEntry {
 pub struct SccpPinnedDeploymentEntry {
     /// Taira `NetworkId` the deployment belongs to.
     pub network_id: NetworkId,
-    /// External profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`).
+    /// External profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`,
+    /// `ton-testnet-kusd`).
     pub network: String,
     /// Route revision (at least 1).
     pub revision: u32,
