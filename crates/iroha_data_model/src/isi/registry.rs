@@ -505,7 +505,7 @@ mod tests {
         // Every installed row remains frozen, including the original game checkpoint.
         assert_eq!(
             hex::encode(Sha256::digest(BASELINE_LAYOUTS.as_bytes())),
-            "ce3d0d145ece20967bb4e7a7757d142395a313b0bec2a5bf58b03fc9f3c00a3f",
+            "c9df8e97951764256bbef658b443142b59f893e1dfaaa6fd02296c36334ae19c",
             "preserve the original baseline instruction inventory"
         );
         let mut installed = BASELINE_LAYOUTS.lines();

@@ -1,13 +1,14 @@
-# Storage evidence for a fresh genesis with the PQ beacon
+# Storage evidence for a fresh genesis with the PQ beacon and the KUSD route
 
-The [seven recorded changes](runtime_pq_genesis_storage_layouts.tsv) apply to
+The [32 recorded changes](runtime_pq_genesis_storage_layouts.tsv) apply to
 the first release on an empty State. The [original local
 capture](runtime_baseline_storage_layouts.tsv) from `f6b3044dd2` stays intact.
 The [Core test](../crates/iroha_core/src/state/authority_registry/storage_layout.rs)
 pins its SHA-256 and checks the same 460 ordered positions and declared codecs.
-All keys and 453 of the 460 positions retain their exact structural digests.
-For each changed value, the test compares both digests and the complete list
-of reachable changed Rust types against the separate evidence file.
+428 of the 460 positions retain their exact structural digests. A key may
+change only through `SccpNetworkV1`. For each changed position, the test
+compares both digests and the complete list of reachable changed Rust types
+against the separate evidence file.
 
 | World value | Change in its recursive schema |
 | --- | --- |
@@ -18,6 +19,17 @@ of reachable changed Rust types against the separate evidence file.
 | `sumeragi_amx` | A foreign committee tracker stores current and prior epoch contexts. |
 | `sumeragi_amx_participant` | The global tracker and retained decision contexts reach the beacon binding. |
 | `validator_committee_transitions` | The outcome reaches the beacon binding. The transition also stores `pq_readiness`, the signed target seat proofs. |
+
+The other 25 positions, 16 keys and nine values, change only because they reach
+`SccpNetworkV1`, which admits `TonTestnetKusd`:
+
+- `triggers.data`, `contract_manifests` and `governance_proposals` reach it
+  through event filters and proposals.
+- The rest are `sccp_*` tables.
+
+The new network has its own tag, 70, after every earlier one. Existing keys and
+values therefore keep their bytes, and existing keys keep their order. A binary
+without the network cannot decode a KUSD record.
 
 The installed `game_sessions` layout retains the original two-field
 `SignedGameCheckpointV1`. The [Stock release addition](runtime_upgrades.md#release-additions)

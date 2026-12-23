@@ -609,6 +609,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Name,
+        reason: "Catalog module of the second TON testnet verifier, which the signed genesis option for the SCCP routes installs with the risk module. It selects a compiled addition, not a hash domain.",
+        literals: &[r"iroha.sccp.light_client.ton-testnet.v2"],
+    },
+    OtherDomains {
         usage: Use::LocalArtifact,
         reason: "Ordered local comparison seal of the pending slash-observability queue: lane, bonded/pending amounts and optional telemetry status transitions, consumed as status/telemetry effects only after block publication. It binds no canonical ledger rows, is never persisted or certified, and grants no finality or slashing authority",
         literals: &[r"iroha:local-slash-publication:v1"],
@@ -726,6 +731,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.taira.genesis-review.v1\0",
             r"iroha.taira.stopped-state.v1\0",
         ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Prior consent of the incumbent signers and the proven deployer to retain a direct deployment in a Taira opening. It binds the stopped source digest and the genesis time, and does not replace the review of the signed genesis.",
+        literals: &[r"iroha.taira.subject-consent.v1\0"],
     },
     OtherDomains {
         usage: Use::Seed,

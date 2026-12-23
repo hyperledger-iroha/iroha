@@ -2213,6 +2213,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         ),
     },
     ConstructionUse {
+        path: "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs",
+        uses: &[("MerkleTree", 1)],
+        owner: UseOwner::Other(
+            Use::Test,
+            "Event commitment of a synthetic block certified for native proof tests",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_data_model/src/sumeragi_finality/taira_history/lanes.rs",
         uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(

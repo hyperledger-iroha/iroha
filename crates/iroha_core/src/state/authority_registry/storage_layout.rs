@@ -76,7 +76,16 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
             iroha_data_model::nexus::PublicLaneValidatorStatus,
         >,
     },
+    ChangedSincePin {
+        // `TonTestnetKusd` is the seventh route network. It also reaches keys.
+        name: SCCP_NETWORK,
+        reached_by: iroha_schema::MetaMap::contains_key::<iroha_data_model::bridge::SccpNetworkV1>,
+    },
 ];
+
+/// The only changed type that a storage key may reach. Its new variant has its own tag, so every
+/// key of an earlier network keeps its bytes and its place in the order.
+const SCCP_NETWORK: &str = "iroha_data_model::bridge::sccp::SccpNetworkV1";
 
 fn changed_types(structure: &iroha_schema::MetaMap) -> Vec<&'static str> {
     CHANGED_SINCE_PIN
@@ -223,7 +232,10 @@ fn baseline_storage_layouts_stay_frozen() {
         let changes = changed_types(&structure);
         let new = structure::digest(structure);
         if old != new {
-            assert_eq!(position, "value", "unexpected key change at {namespace}");
+            assert!(
+                position == "value" || changes == [SCCP_NETWORK],
+                "unexpected key change at {namespace}"
+            );
             assert!(!changes.is_empty(), "unattributed drift at {namespace}");
             writeln!(
                 delta,
