@@ -17,13 +17,17 @@ internal object ParliamentProposalValidatorV1 {
     private val U64_MAX = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
     private val FIRST_RELEASE_MAX_EXACT_JSON_U64 = BigInteger("9007199254740991")
     private const val SCCP_GOVERNANCE_MAX_ENTRIES = 16
-    private val tonNetworks = setOf("ton_mainnet", "ton_testnet")
+    private val tonNetworks = setOf("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
+
+    // The light client of `ton_testnet` verifies this route, which has none of its own.
+    private val networksWithoutLightClient = setOf("ton_testnet_kusd")
     private val SCCP_EXTERNAL_NETWORKS =
         listOf(
             "ethereum_mainnet",
             "bsc_mainnet",
             "ton_mainnet",
             "ton_testnet",
+            "ton_testnet_kusd",
         )
 
     // Rust enum declaration order fixes the canonical subject-revision list.
@@ -218,6 +222,9 @@ internal object ParliamentProposalValidatorV1 {
                 } else {
                     sccpExternalNetwork(objectValue(body["network"], "$label.payload.network"), "$label.payload.network")
                 }
+            require(subject != "light_client" || network !in networksWithoutLightClient) {
+                "$label.payload.network must name a network with its own light client"
+            }
             subjects.add(sccpSubjectOrder(subject, network))
             sccpAction(tag, body, network, "$label.payload", destinations)
         }

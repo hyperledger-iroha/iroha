@@ -908,17 +908,69 @@ fn boi_native_platform_identity_refuses_validly_rebound_foreign_app_policy() {
     }
 }
 
-/// Candidate check (Claude 63815590, 2026-11-06): the BOI authority admits a real composed candidate
-/// runtime and the native admits its carrier through the compiled builtin producer profile, exactly as
-/// a phone installation does before enrollment. It needs a candidate directory, so it is ignored:
-///   BOI_OFFLINE_CANDIDATE=<runtime dir> BOI_OFFLINE_TRUST_HEX=<ed25519 hex> \
-///     cargo test -p connect_norito_bridge --lib boi_candidate -- --ignored
+fn boi_candidate_trust_matches(
+    expected_authority: Option<&str>,
+    expected_key: &[u8],
+    installed: Option<(RuntimeAuthority, &[u8; 32])>,
+) -> bool {
+    let expected = match expected_authority {
+        Some("boi-taira-v1") => RuntimeAuthority::BoiTairaV1,
+        Some("boi-taira-v2") => RuntimeAuthority::BoiTairaV2,
+        _ => return false,
+    };
+    installed
+        .is_some_and(|(authority, key)| authority == expected && key.as_slice() == expected_key)
+}
+
 #[test]
-#[ignore = "needs BOI_OFFLINE_CANDIDATE and BOI_OFFLINE_TRUST_HEX"]
+fn boi_candidate_requires_explicit_authority_and_matching_installed_key() {
+    use RuntimeAuthority::{BoiTairaV1, BoiTairaV2};
+
+    let key = [1_u8; 32];
+    for (name, authority, other) in [
+        ("boi-taira-v1", BoiTairaV1, BoiTairaV2),
+        ("boi-taira-v2", BoiTairaV2, BoiTairaV1),
+    ] {
+        let expected = Some(name);
+        let installed = Some((authority, &key));
+        let wrong_authority = Some((other, &key));
+        assert!(boi_candidate_trust_matches(expected, &key, installed));
+        assert!(!boi_candidate_trust_matches(None, &key, installed));
+        assert!(!boi_candidate_trust_matches(Some("boi"), &key, installed));
+        assert!(!boi_candidate_trust_matches(expected, &key, None));
+        assert!(!boi_candidate_trust_matches(
+            expected,
+            &key,
+            wrong_authority
+        ));
+        assert!(!boi_candidate_trust_matches(expected, &[2; 32], installed));
+    }
+}
+
+/// Exercise the installed bridge authority and builtin producer profile before enrollment.
+/// Supply the candidate's expected authority and public key independently of the build inputs.
+///
+/// ```sh
+/// MOBILE_SDK_WALLET_RUNTIME_AUTHORITY="$build_authority" \
+/// MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX="$build_public_key_hex" \
+/// BOI_OFFLINE_CANDIDATE="$runtime_dir" BOI_OFFLINE_AUTHORITY="$expected_authority" \
+/// BOI_OFFLINE_TRUST_HEX="$expected_public_key_hex" \
+///   cargo test -p connect_norito_bridge --lib boi_candidate -- --ignored
+/// ```
+#[test]
+#[ignore = "needs compiled BOI trust, BOI_OFFLINE_CANDIDATE, BOI_OFFLINE_AUTHORITY and BOI_OFFLINE_TRUST_HEX"]
 fn boi_candidate_runtime_installs_through_the_compiled_profile() {
     let dir =
         std::path::PathBuf::from(std::env::var("BOI_OFFLINE_CANDIDATE").expect("candidate dir"));
     let key = hex::decode(std::env::var("BOI_OFFLINE_TRUST_HEX").expect("trust hex")).unwrap();
+    assert!(
+        boi_candidate_trust_matches(
+            std::env::var("BOI_OFFLINE_AUTHORITY").as_deref().ok(),
+            &key,
+            runtime_trust::installed(),
+        ),
+        "BOI_OFFLINE_AUTHORITY and BOI_OFFLINE_TRUST_HEX must match the installed BOI authority and public key"
+    );
     let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     let app = read("runtime-manifest.json");
     let envelope = read("runtime-manifest.sig.json");
@@ -932,20 +984,6 @@ fn boi_candidate_runtime_installs_through_the_compiled_profile() {
         .unwrap()
         .as_bytes()
         .to_vec();
-    let authority = match std::env::var("BOI_OFFLINE_AUTHORITY").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("boi-taira-v1") => RuntimeAuthority::BoiTairaV1,
-        Ok("boi-taira-v2") => {
-            let (selected, public) = runtime_trust::installed().expect("v2 bridge trust");
-            assert_eq!(selected, RuntimeAuthority::BoiTairaV2);
-            assert_eq!(public.as_slice(), key.as_slice());
-            selected
-        }
-        _ => panic!("unrecognized BOI offline authority"),
-    };
-    let trust = RuntimeTrust {
-        authority,
-        key: PublicKey::from_bytes(Algorithm::Ed25519, &key).unwrap(),
-    };
     let input = RuntimeOriginals {
         app_manifest: &app,
         envelope: &envelope,
@@ -957,7 +995,8 @@ fn boi_candidate_runtime_installs_through_the_compiled_profile() {
         registration_source: b"",
     };
     let selected = std::sync::Arc::new(
-        Selection::load(&trust, &input).expect("the BOI authority admits the candidate runtime"),
+        Selection::installed(&input)
+            .expect("the installed BOI authority admits the candidate runtime"),
     );
     assert!(matches!(
         selected.application,

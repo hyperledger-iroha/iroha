@@ -987,23 +987,51 @@ pub fn sccp_genesis_instruction(reset_nonce: [u8; 32]) -> Result<InstructionBox>
     .into())
 }
 
-/// Seat the operator in the single structured genesis parameter block. The manifest
-/// normalizer emits its signed `SetParameter` instruction alongside the other chain parameters.
+/// Seat the operator in the single structured genesis parameter block, together with the
+/// founding runtime selection its routes need. The manifest normalizer emits their signed
+/// `SetParameter` instructions alongside the other chain parameters.
+///
+/// The operator cannot select a runtime itself. Without the founding selection, a network
+/// whose citizens cannot yet vote could never activate a route it registered.
 fn seat_sccp_operator(
     manifest: &iroha_genesis::RawGenesisTransaction,
     document: &mut Value,
     requested: Option<AccountId>,
 ) -> Result<Option<AccountId>> {
     let mut parameters = manifest.effective_parameters()?;
-    if let Some(current) = parameters.custom().get(sccp_operator::parameter_id()) {
-        let account = sccp_operator::account_id(current)?;
-        if requested.as_ref().is_some_and(|id| id != &account) {
-            return Err(eyre!("genesis already selects a different SCCP operator"));
-        }
-        return Ok(Some(account));
+    let current = parameters
+        .custom()
+        .get(sccp_operator::parameter_id())
+        .map(sccp_operator::account_id)
+        .transpose()?;
+    if let (Some(current), Some(requested)) = (&current, &requested)
+        && current != requested
+    {
+        return Err(eyre!("genesis already selects a different SCCP operator"));
     }
-    if let Some(account) = &requested {
-        parameters.set_parameter(Parameter::Custom(sccp_operator::custom_parameter(account)?));
+    let Some(operator) = current.or(requested) else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    for parameter in [
+        sccp_operator::custom_parameter(&operator)?,
+        iroha_core::runtime::catalog::sccp_genesis_parameter_v1()?,
+    ] {
+        match parameters.custom().get(parameter.id()) {
+            Some(current) if current == &parameter => {}
+            Some(_) => {
+                return Err(eyre!(
+                    "genesis already sets a different value for {}",
+                    parameter.id()
+                ));
+            }
+            None => {
+                parameters.set_parameter(Parameter::Custom(parameter));
+                changed = true;
+            }
+        }
+    }
+    if changed {
         let slot = document
             .get_mut("transactions")
             .and_then(Value::as_array_mut)
@@ -1015,7 +1043,7 @@ fn seat_sccp_operator(
             .ok_or_else(|| eyre!("generated Taira genesis lacks structured chain parameters"))?;
         *slot = json::to_value(&parameters)?;
     }
-    Ok(requested)
+    Ok(Some(operator))
 }
 
 /// Draw a fresh SCCP reset nonce from the OS CSPRNG, so every reset has a new identity (§4.18).
@@ -1149,9 +1177,10 @@ pub struct SeatParliament {
     #[arg(long, value_name = "PUBLIC_KEY", value_parser = parse_public_key)]
     pub sccp_proposer_public_key: Option<iroha_crypto::PublicKey>,
     /// Test networks only: set the genesis custom parameter `sccp_test_network_operator` to the
-    /// registered account of this public key, whose `iroha sccp governance propose` is then
-    /// enacted at once without the Parliament (`specs/sccp.md` §4.14.8). The generated manifest's
-    /// operator selection is preserved when omitted. New networks have no operator by default.
+    /// account of this public key, whose `iroha sccp governance propose` is then enacted at once
+    /// without the Parliament (`specs/sccp.md` §4.14.8). Genesis registers the account, unfunded,
+    /// if it does not exist yet. The generated manifest's operator selection is preserved when
+    /// omitted. New networks have no operator by default.
     #[arg(long, value_name = "PUBLIC_KEY", value_parser = parse_public_key)]
     pub sccp_operator_public_key: Option<iroha_crypto::PublicKey>,
     /// Fresh owner-only directory for the citizen keys; defaults to
@@ -1361,8 +1390,11 @@ impl SeatParliament {
                 .as_ref()
                 .map(|key| AccountId::new(key.clone())),
         )?;
-        if let Some(operator) = &sccp_operator
-            && !census.registered_accounts.contains(operator)
+        let new_operator = sccp_operator
+            .as_ref()
+            .filter(|operator| !census.registered_accounts.contains(*operator));
+        if let Some(operator) = new_operator
+            && self.sccp_operator_public_key.is_none()
         {
             return Err(eyre!(
                 "SCCP operator {operator} is not registered by the generated genesis"
@@ -1378,16 +1410,17 @@ impl SeatParliament {
             .iter()
             .map(|key| AccountId::new(key.public_key().clone()))
             .collect::<Vec<_>>();
-        if accounts
-            .iter()
-            .any(|account| census.registered_accounts.contains(account) || *account == escrow)
-        {
+        if accounts.iter().any(|account| {
+            census.registered_accounts.contains(account)
+                || *account == escrow
+                || Some(account) == sccp_operator.as_ref()
+        }) {
             return Err(eyre!("a generated citizen collides with a genesis account"));
         }
         let batches = accounts.chunks(CITIZENS_PER_TRANSACTION);
         let batch_count = batches.len();
         for (index, batch) in batches.enumerate() {
-            let instructions = citizen_genesis_instructions(
+            let mut instructions = citizen_genesis_instructions(
                 batch,
                 &asset,
                 profile.citizenship_bond(),
@@ -1395,6 +1428,13 @@ impl SeatParliament {
                 (index == 0).then_some(&escrow),
                 sccp_proposer.as_ref().filter(|_| index + 1 == batch_count),
             )?;
+            // Only its owner holds the operator's key, so nothing else in genesis creates the
+            // account. The bootstrap proof limits leave no room to fund it here as well.
+            if index == 0
+                && let Some(operator) = new_operator
+            {
+                instructions.push(Register::account(Account::new(operator.clone())).into());
+            }
             append_genesis_transaction(&mut document, &instructions)?;
         }
         if !manifest

@@ -468,7 +468,7 @@ impl LiteClient {
             None,
             |info: &MasterchainInfo| {
                 let profile = iroha_sccp::light_client::profile::GENESIS_PROFILES
-                    .ton_for(self.network())
+                    .ton_for(self.network().source_chain())
                     .expect("TON peer list");
                 ensure(
                     info.init.workchain == -1

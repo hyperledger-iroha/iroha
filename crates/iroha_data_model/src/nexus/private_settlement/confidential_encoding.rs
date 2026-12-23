@@ -1,4 +1,4 @@
-//! Bounded, zeroizing canonical staging for private-settlement hashes and signing preimages.
+//! Streamed canonical digests, and zeroizing staging for confidential private-settlement records.
 
 use iroha_crypto::{Hash, zeroize_value_for_confidential_discard};
 
@@ -8,17 +8,15 @@ pub(super) struct ConfidentialBytes {
 }
 
 impl ConfidentialBytes {
-    fn with_capacity(expected_len: usize) -> Result<Self, norito::Error> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(expected_len).map_err(|_| {
-            norito::Error::Io(std::io::Error::other(
-                "confidential byte buffer allocation failed",
-            ))
-        })?;
-        Ok(Self {
-            bytes,
+    /// Reserve one bounded record.
+    ///
+    /// Validators reduce an encoder error to a closed verdict on the value. This node's
+    /// shortage of memory must not become one, so it is not an encoder error.
+    fn with_capacity(expected_len: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(expected_len),
             expected_len,
-        })
+        }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -99,7 +97,7 @@ pub(super) fn encode_confidential_canonical<T: norito::NoritoSerialize>(
     let _canonical_flags =
         norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
     let encoded_len = norito::core::encoded_frame_len(value)?;
-    let mut encoded = ConfidentialBytes::with_capacity(encoded_len)?;
+    let mut encoded = ConfidentialBytes::with_capacity(encoded_len);
     norito::core::write_canonical_to_writer(value, &mut encoded)?;
     if encoded.len() != encoded_len {
         return Err(norito::Error::LengthMismatch);
@@ -120,23 +118,61 @@ pub(super) fn private_settlement_signature_preimage<T: norito::NoritoSerialize>(
         .checked_add(std::mem::size_of::<u64>())
         .and_then(|prefix_len| prefix_len.checked_add(body.len()))
         .ok_or_else(|| norito::Error::Io(std::io::Error::other(too_large_error)))?;
-    let mut preimage = ConfidentialBytes::with_capacity(preimage_len)?;
+    let mut preimage = ConfidentialBytes::with_capacity(preimage_len);
     preimage.extend_from_slice(domain)?;
     preimage.extend_from_slice(&body_len.to_le_bytes())?;
     preimage.extend_from_slice(body.as_slice())?;
     Ok(preimage.into_vec())
 }
 
+/// Forwards one frame of an already committed length.
+struct ExactFrame<'a> {
+    writer: &'a mut dyn std::io::Write,
+    remaining: usize,
+}
+
+impl std::io::Write for ExactFrame<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("canonical frame grew during encoding"))?;
+        self.writer.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Hash `domain || u64_le(n) || canonical(value)`, where `n` is the frame length.
+///
+/// The frame streams into the hasher. No copy of it is allocated or left to scrub.
 pub(super) fn canonical_hash<T: norito::NoritoSerialize>(
     domain: &[u8],
     value: &T,
 ) -> Result<Hash, norito::Error> {
-    let encoded = encode_confidential_canonical(value)?;
-    let encoded_len = u64::try_from(encoded.len())
-        .map_err(|_| norito::Error::Io(std::io::Error::other("canonical payload is too large")))?;
-    Ok(Hash::new_from_chunks(&[
-        domain,
-        &encoded_len.to_le_bytes(),
-        encoded.as_slice(),
-    ]))
+    let frame_len = norito::canonical_frame_len(value)?;
+    let encoded_len = u64::try_from(frame_len).map_err(|_| norito::Error::LengthMismatch)?;
+    let mut refusal = None;
+    let digest = Hash::new_from_writer(|writer| {
+        writer.write_all(domain)?;
+        writer.write_all(&encoded_len.to_le_bytes())?;
+        let mut frame = ExactFrame {
+            writer,
+            remaining: frame_len,
+        };
+        norito::core::write_canonical_to_writer(value, &mut frame)
+            .and_then(|()| {
+                (frame.remaining == 0)
+                    .then_some(())
+                    .ok_or(norito::Error::LengthMismatch)
+            })
+            .map_err(|error| {
+                refusal = Some(error);
+                std::io::Error::other("canonical digest encoding failed")
+            })
+    });
+    refusal.map_or_else(|| digest.map_err(norito::Error::Io), Err)
 }

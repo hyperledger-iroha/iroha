@@ -618,7 +618,7 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         ensure!(privacy.max_privacy_bytes_per_block + reserve == BLOCK_PAYLOAD_DEFAULT);
 
         // Incoherent proposals: one byte beyond each committed relation.
-        let cases: [(InstructionBox, String); 4] = [
+        let cases: [(InstructionBox, String); 5] = [
             (
                 SetParameter::new(Parameter::Transaction(TransactionParameter::MaxTxBytes(
                     std::num::NonZeroU64::new(u64::from(BLOCK_PAYLOAD_DEFAULT - reserve + 1))
@@ -630,6 +630,22 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
                      exceeding block cap {BLOCK_PAYLOAD_DEFAULT}",
                     BLOCK_PAYLOAD_DEFAULT - reserve + 1,
                     u64::from(BLOCK_PAYLOAD_DEFAULT) + 1
+                ),
+            ),
+            (
+                SetParameter::new(Parameter::Transaction(
+                    TransactionParameter::MaxDecompressedBytes(
+                        std::num::NonZeroU64::new(
+                            u64::from(privacy.max_proof_bytes_per_action) - 1,
+                        )
+                        .unwrap(),
+                    ),
+                ))
+                .into(),
+                format!(
+                    "privacy proof attachment of {} bytes exceeds attachment expansion cap {}",
+                    privacy.max_proof_bytes_per_action,
+                    privacy.max_proof_bytes_per_action - 1
                 ),
             ),
             (

@@ -356,7 +356,7 @@ pub trait SourceChainBuilder {
     ) -> Result<SourceEvidenceV1, BuildError>;
 }
 
-/// A local replay of one Taira light client.
+/// A local replay of one Taira light client, for the evidence of one route it serves.
 ///
 /// It holds what Taira stores (seeded from Torii, or from a bootstrap and advances) and indexes
 /// its sets and checkpoints, so it answers [`TairaLightClientView`] and verifies evidence with
@@ -364,24 +364,27 @@ pub trait SourceChainBuilder {
 #[derive(Clone, Debug)]
 pub struct LightClientReplayV1 {
     profiles: SccpChainProfilesV1,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     state: SccpLcMemoryStateV1,
     set_ids: BTreeSet<u64>,
     checkpoints: BTreeSet<u64>,
 }
 
 impl LightClientReplayV1 {
-    /// A replay of `light_client` with its stored `sets` and the known `checkpoints`.
+    /// A replay of `route`'s source chain: its `light_client` with the stored `sets` and the
+    /// known `checkpoints`.
     #[must_use]
     pub fn new(
         profiles: &SccpChainProfilesV1,
-        network: SccpNetworkV1,
+        route: SccpNetworkV1,
         light_client: SccpLightClientV1,
         sets: Vec<SccpLcConsensusSetV1>,
         checkpoints: Vec<SccpLcCheckpointV1>,
     ) -> Self {
-        let mut replay = Self::empty(profiles, network);
-        replay.state.set_light_client(network, light_client);
+        let mut replay = Self::empty(profiles, route);
+        replay
+            .state
+            .set_light_client(replay.network(), light_client);
         replay.apply(&SccpLcDeltaV1 {
             new_sets: sets,
             checkpoints,
@@ -390,15 +393,15 @@ impl LightClientReplayV1 {
         replay
     }
 
-    /// A replay of a light client installed from `initial`.
+    /// A replay of `route`'s light client installed from `initial`.
     #[must_use]
     pub fn installed(
         profiles: &SccpChainProfilesV1,
-        network: SccpNetworkV1,
+        route: SccpNetworkV1,
         initial: &SccpLcInitialStateV1,
     ) -> Self {
-        let mut replay = Self::empty(profiles, network);
-        replay.state.install(network, initial);
+        let mut replay = Self::empty(profiles, route);
+        replay.state.install(replay.network(), initial);
         replay
             .set_ids
             .extend(initial.sets.iter().map(|set| set.set_id));
@@ -411,20 +414,20 @@ impl LightClientReplayV1 {
         replay
     }
 
-    fn empty(profiles: &SccpChainProfilesV1, network: SccpNetworkV1) -> Self {
+    fn empty(profiles: &SccpChainProfilesV1, route: SccpNetworkV1) -> Self {
         Self {
             profiles: *profiles,
-            network,
+            route,
             state: SccpLcMemoryStateV1::new(),
             set_ids: BTreeSet::new(),
             checkpoints: BTreeSet::new(),
         }
     }
 
-    /// The source network.
+    /// The source chain whose light client this replays.
     #[must_use]
     pub const fn network(&self) -> SccpNetworkV1 {
-        self.network
+        self.route.source_chain()
     }
 
     /// The replayed storage.
@@ -435,7 +438,7 @@ impl LightClientReplayV1 {
 
     /// Apply an accepted advance's delta.
     pub fn apply(&mut self, delta: &SccpLcDeltaV1) {
-        self.state.apply(self.network, delta);
+        self.state.apply(self.network(), delta);
         self.set_ids
             .extend(delta.new_sets.iter().map(|set| set.set_id));
         self.checkpoints.extend(
@@ -448,7 +451,7 @@ impl LightClientReplayV1 {
 
     /// Record the checkpoints of an accepted proof.
     pub fn record_checkpoints(&mut self, checkpoints: &[SccpLcCheckpointV1]) {
-        self.state.record_checkpoints(self.network, checkpoints);
+        self.state.record_checkpoints(self.network(), checkpoints);
         self.checkpoints.extend(
             checkpoints
                 .iter()
@@ -469,7 +472,7 @@ impl LightClientReplayV1 {
         let delta = light_client::apply_advance_with_profiles(
             &self.profiles,
             &self.state,
-            self.network,
+            self.network(),
             advance,
             taira_now_ms,
         )?;
@@ -495,7 +498,7 @@ impl LightClientReplayV1 {
         light_client::verify_proof_with_profiles(
             &self.profiles,
             &replay.state,
-            self.network,
+            self.route,
             &evidence.proof,
             taira_now_ms,
         )
@@ -504,10 +507,10 @@ impl LightClientReplayV1 {
 
 impl TairaLightClientView for LightClientReplayV1 {
     fn light_client(&self) -> Result<SccpLightClientV1, BuildError> {
-        self.state.light_client(self.network).ok_or_else(|| {
+        self.state.light_client(self.network()).ok_or_else(|| {
             BuildError::Unavailable(format!(
                 "no {} light client is installed",
-                self.network.profile_key()
+                self.network().profile_key()
             ))
         })
     }
@@ -516,7 +519,7 @@ impl TairaLightClientView for LightClientReplayV1 {
         Ok(self
             .set_ids
             .iter()
-            .filter_map(|set_id| self.state.consensus_set(self.network, *set_id))
+            .filter_map(|set_id| self.state.consensus_set(self.network(), *set_id))
             // This off-chain RPC builder returns detached response records;
             // the consensus verifier itself keeps the original borrowed view.
             .map(|set| SccpLcConsensusSetV1 {
@@ -535,7 +538,7 @@ impl TairaLightClientView for LightClientReplayV1 {
         Ok(self
             .checkpoints
             .range(source_height..)
-            .find_map(|height| self.state.checkpoint(self.network, *height)))
+            .find_map(|height| self.state.checkpoint(self.network(), *height)))
     }
 }
 

@@ -915,9 +915,9 @@ fn open_anchor<V: SccpLcStateView + ?Sized>(
 
 /// Check that a `sccp_transfer_to_taira` event's fields are the ones its payload carries: the
 /// minter burns `amount` from `sender` under `nonce` and builds the payload from them (§5.3.4),
-/// so a payload that disagrees with the event's own fields is refused.
+/// so a payload that disagrees with the event's own fields, or is another route's, is refused.
 fn check_event_payload(
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     payload: &[u8],
     nonce: u64,
     sender: SccpSourceSenderV1,
@@ -925,7 +925,7 @@ fn check_event_payload(
 ) -> Result<(), TonLcError> {
     let decoded =
         SccpTransferPayloadRefV1::decode(payload).map_err(|_| TonLcError::MalformedEvent)?;
-    if decoded.source() == Some(network)
+    if decoded.source() == Some(route)
         && decoded.amount == amount
         && decoded.nonce == nonce
         && decoded.sender.codec == sender.codec()
@@ -941,11 +941,19 @@ fn check_event_payload(
 pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
     profile: &TonChainProfileV1,
     view: &V,
+    route: SccpNetworkV1,
     proof: &TonSourceProofV1,
     taira_now_ms: u64,
 ) -> Result<SccpVerifiedProofV1, SccpLcError> {
-    let (event, _) = verify_proof_native(profile, view, proof, taira_now_ms, &LcMemory::detached())
-        .map_err(|error| detached_error(&error))?;
+    let (event, _) = verify_proof_native(
+        profile,
+        view,
+        route,
+        proof,
+        taira_now_ms,
+        &LcMemory::detached(),
+    )
+    .map_err(|error| detached_error(&error))?;
     Ok(SccpVerifiedProofV1 {
         event: event.into_detached(),
         checkpoints: Vec::new(),
@@ -955,6 +963,7 @@ pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
 pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
     profile: &TonChainProfileV1,
     view: &V,
+    route: SccpNetworkV1,
     proof: &TonSourceProofV1,
     taira_now_ms: u64,
     memory: &LcMemory<'_>,
@@ -1057,7 +1066,7 @@ pub(super) fn verify_proof_native<V: SccpLcStateView + ?Sized>(
             let mut sender_bytes = [0_u8; 36];
             sender_bytes[4..].copy_from_slice(&sender);
             let sender = SccpSourceSenderV1::Ton(sender_bytes);
-            check_event_payload(profile.network(), &payload, nonce, sender, amount)
+            check_event_payload(route, &payload, nonce, sender, amount)
                 .map_err(SccpLcError::from)?;
             SccpNormalizedEventV1::TransferToTaira {
                 emitter,

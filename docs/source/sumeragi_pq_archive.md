@@ -703,8 +703,11 @@ The temporary reader combines the closed journal with mapped metadata
 and discards the view after inspection. The `custody` report binds the
 historical index, native journal, multisig and contract evidence by
 separate digests. The `split_storage_read` flag can be set only after
-Core accepts the disposable projection and the retained multisig bytes
-are checked again. Both `storage_read` and `executable` stay false.
+Core accepts the keyed disposable projection and the retained multisig bytes
+are checked again. The only permitted refusals for this diagnostic are the
+closed runtime journal (1239), code and manifests (1198 each) and the separate
+multisig archive (1287). Any SCCP refusal, such as 654 or 204, prevents a
+successful split read. Both `storage_read` and `executable` stay false.
 The reader cannot authorize a runtime, admit the
 old bytecode or sign replacement manifests. Never use its output as a
 successor or a signing request.

@@ -306,8 +306,10 @@ For a direct transaction-authority submission, each effective policy must reserv
 `max_action_bytes + 10,205 + 11,884 × max_signatures` transaction bytes. The
 X.509 request and raw proof count toward the action. Its signed attachment and
 executable add 317 bytes to the fixed context. Private settlement uses its own
-projected continuation frame and the same signer allowance. Actual frames and
-decompressed attachments remain subject to their separate limits. An explicit
+projected continuation frame and the same signer allowance. Admission counts raw
+attachment bytes separately, so each effective policy must also keep its largest
+permitted proof attachment (`max_proof_bytes_per_action` by default) within
+`max_decompressed_bytes`. An explicit
 account binding that repeats the transaction authority consumes additional
 frame space outside this minimum reservation.
 

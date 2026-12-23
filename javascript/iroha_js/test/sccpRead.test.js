@@ -106,6 +106,9 @@ test("browser reads the four compiled profiles and their light-client activation
   const result = await client.getSccpCapabilitiesV1();
   assert.deepEqual(result.profiles.map(row => row.network.network), names);
   assert.deepEqual(result.light_client_profiles.map(row => row.network.network), names);
+  // the KUSD route has no light client of its own
+  fixture.profiles[3] = { ...fixture.profiles[3], network: { network: "ton_testnet_kusd", profile: null } };
+  await assert.rejects(() => client.getSccpCapabilitiesV1());
   fixture.profiles[3] = fixture.profiles[2];
   await assert.rejects(() => client.getSccpCapabilitiesV1());
 });
@@ -140,10 +143,11 @@ for (const Client of [ToriiClient]) {
     assert.deepEqual(result[0].network, Object.assign(Object.create(null), NETWORK));
     assert.equal(result[0].revisions["1"].activation.activation, "paused");
   });
-  test(`${name} accepts a full four-route registry and keeps the TON profiles distinct`, async () => {
+  test(`${name} accepts a full five-route registry and keeps the TON profiles distinct`, async () => {
     const profiles = [
       ["ethereum_mainnet", "taira_eth_xor"], ["bsc_mainnet", "taira_bsc_xor"],
       ["ton_mainnet", "taira_ton_xor"], ["ton_testnet", "taira_ton_testnet_xor"],
+      ["ton_testnet_kusd", "taira_ton_testnet_kusd"],
     ];
     const rows = profiles.map(([network, route_id]) => {
       const [row] = registry();
@@ -157,8 +161,10 @@ for (const Client of [ToriiClient]) {
     });
     const result = await client(async () => response(rows)).getSccpRegistryV1();
     assert.deepEqual(result.map((row) => row.route_id), profiles.map(([, route]) => route));
-    rows[3].route_id = rows[2].route_id;
-    await assert.rejects(() => client(async () => response(rows)).getSccpRegistryV1());
+    for (const [wrong, other] of [[3, 2], [4, 3]]) {
+      const changed = rows.map((row, index) => (index === wrong ? { ...row, route_id: rows[other].route_id } : row));
+      await assert.rejects(() => client(async () => response(changed)).getSccpRegistryV1());
+    }
   });
   for (const direction of ["inbound", "outbound"]) {
     test(`${name} bounds and encodes ${direction} cursor pages and preserves integers`, async () => {

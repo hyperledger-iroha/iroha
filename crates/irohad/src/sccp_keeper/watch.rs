@@ -345,7 +345,7 @@ struct Lane {
 #[derive(Default)]
 struct WatchShutdown {
     stop: Arc<AtomicBool>,
-    budgets: [PollBudget; NETWORKS.len()],
+    budgets: [PollBudget; ROUTES.len()],
 }
 
 impl Drop for WatchShutdown {
@@ -358,7 +358,7 @@ impl Drop for WatchShutdown {
     }
 }
 
-/// Watch the configured networks independently; one slow endpoint never delays another duty.
+/// Watch every route's contract independently; one slow endpoint never delays another duty.
 pub(super) async fn run(
     host: Arc<NodeHost>,
     config: SccpLightClientKeeper,
@@ -367,7 +367,7 @@ pub(super) async fn run(
 ) {
     let mut tasks = JoinSet::new();
     let workers = WatchShutdown::default();
-    for (network, budget) in NETWORKS.into_iter().zip(&workers.budgets) {
+    for (network, budget) in ROUTES.into_iter().zip(&workers.budgets) {
         tasks.spawn(run_lane(
             Arc::clone(&host),
             config.clone(),
@@ -457,7 +457,9 @@ impl Lane {
                         .with_budget(budget.clone()),
                 ))
             }
-            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => Source::Ton(Box::new(
+            SccpNetworkV1::TonMainnet
+            | SccpNetworkV1::TonTestnet
+            | SccpNetworkV1::TonTestnetKusd => Source::Ton(Box::new(
                 LiteClient::from_keeper_config(network, config, seed)?.with_budget(budget.clone()),
             )),
             SccpNetworkV1::SoraTaira => eyre::bail!("Taira is not a destination"),

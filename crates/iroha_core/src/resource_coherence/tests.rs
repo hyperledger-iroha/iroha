@@ -94,17 +94,27 @@ fn set_caps(world: &World, transaction: u64, block: u32) {
     parameters.commit();
 }
 
-fn set_signatures(world: &World, signatures: u64) {
+fn set_transaction(world: &World, parameter: TransactionParameter) {
     let mut parameters = crate::state::parameter_cell_block_for_testing(world).unwrap();
     crate::state::set_parameter_cell_for_testing(
         &mut parameters,
-        Parameter::Transaction(TransactionParameter::MaxSignatures(
-            NonZeroU64::new(signatures).unwrap(),
-        )),
+        Parameter::Transaction(parameter),
         world.sccp_committee_generations.allocation_budget(),
     )
     .unwrap();
     parameters.commit();
+}
+
+fn set_signatures(world: &World, signatures: u64) {
+    set_transaction(
+        world,
+        TransactionParameter::MaxSignatures(NonZeroU64::new(signatures).unwrap()),
+    );
+}
+
+/// Cap the aggregate raw attachment bytes that admission accepts.
+fn expansion(bytes: u32) -> TransactionParameter {
+    TransactionParameter::MaxDecompressedBytes(NonZeroU64::new(bytes.into()).unwrap())
 }
 
 /// The largest privacy action whose required context at the default signature cap fits
@@ -734,6 +744,71 @@ fn governance_checks_the_action_context_at_exact_and_one_over_signature_caps() {
         "{failure}"
     );
     validate_restored_policy(chain.state().view().world(), 2).unwrap();
+}
+
+/// Admission counts raw attachment bytes against this cap, so a lower value would refuse
+/// proofs that the committed privacy profile still permits.
+#[test]
+fn final_and_restored_policies_admit_every_permitted_attachment() {
+    let world = scheduled_world([16 * MIB; 3]);
+    let proof = PrivacyConsensusLimitsV1::taira_default().max_proof_bytes_per_action;
+    set_transaction(&world, expansion(proof));
+    validate_final_policy(&world.view(), 2).unwrap();
+    validate_restored_policy(&world.view(), 2).unwrap();
+    set_transaction(&world, expansion(proof - 1));
+    let expected = PolicyCoherenceError::Effective(SuccessorResourceCoherenceError::AtHeight {
+        effective_height: 3,
+        error: ResourceCoherenceError::PrivacyAttachmentExceedsExpansion {
+            max_attachment_bytes: proof,
+            max_decompressed_bytes: u64::from(proof - 1),
+        },
+    });
+    assert_eq!(validate_final_policy(&world.view(), 2), Err(expected));
+    assert_eq!(validate_restored_policy(&world.view(), 2), Err(expected));
+}
+
+#[test]
+fn genesis_and_governance_admit_every_permitted_attachment() {
+    // Height two applies the genesis tightening to a 6 MiB action and proof.
+    let config = |bytes| {
+        let mut config = genesis_config(Some(2));
+        config
+            .genesis_parameters
+            .push(Parameter::Transaction(expansion(bytes)));
+        config
+    };
+    let error = CertifiedTestChain::start(config(6 * MIB - 1))
+        .expect_err("genesis cannot strand a permitted attachment");
+    let diagnostic = format!("{error:?}");
+    assert!(
+        diagnostic.contains("incoherent resource policy at height 2")
+            && diagnostic.contains("exceeds attachment expansion cap 6291455"),
+        "{diagnostic}"
+    );
+    assert_eq!(error.state.view().height(), 0);
+
+    let mut chain = CertifiedTestChain::start(config(7 * MIB)).unwrap();
+    let set = |bytes| -> InstructionBox {
+        SetParameter::new(Parameter::Transaction(expansion(bytes))).into()
+    };
+    let exact = chain.sign(&ALICE_KEYPAIR, [set(6 * MIB)], 1);
+    let below = chain.sign(&ALICE_KEYPAIR, [set(6 * MIB - 1)], 2);
+    assert_eq!(chain.commit(vec![exact, below]), vec![true, false]);
+    let view = chain.state().view();
+    assert_eq!(
+        view.world()
+            .parameters()
+            .transaction()
+            .max_decompressed_bytes()
+            .get(),
+        u64::from(6 * MIB),
+        "the refused proposal changes nothing"
+    );
+    let failure = format!("{:?}", chain.committed(2).block().output_error(1));
+    assert!(
+        failure.contains("exceeds attachment expansion cap 6291455"),
+        "{failure}"
+    );
 }
 
 #[test]

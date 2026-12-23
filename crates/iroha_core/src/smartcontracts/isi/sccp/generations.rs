@@ -645,10 +645,13 @@ pub(super) fn clear_destinations(
                     .revisions
                     .values()
                     .any(|revision| revision.activation != SccpRouteActivationV1::Retired)
-                    || store::light_clients::get(&*stx.world, network).is_some_and(|client| {
-                        !client.is_frozen()
-                            && client.head.latest_finalized.source_time_ms > generation.deadline_ms
-                    })
+                    || store::light_clients::get(&*stx.world, &network.source_chain()).is_some_and(
+                        |client| {
+                            !client.is_frozen()
+                                && client.head.latest_finalized.source_time_ms
+                                    > generation.deadline_ms
+                        },
+                    )
             });
             if cleared {
                 selected[count] = id;

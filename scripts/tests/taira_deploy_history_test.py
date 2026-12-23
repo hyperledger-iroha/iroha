@@ -93,6 +93,20 @@ class HistoryTests(unittest.TestCase):
             return_value=dict(inventory=self.inventory, sha256="e" * 64)))
         return self.destinations[0] / Path(capture["journal"]).parent
 
+    def test_owner_replacement_decision_archives_like_a_replay_decision(self):
+        self.decision.update(schema="taira.owner-replacement.v1", decision="approved")
+        capture = self.capture()
+        self.move(capture)
+        self.assertEqual(history.verify_archive(self.output, capture, NEW_ID)["status"], "archived")
+
+    def test_mixed_or_unknown_decisions_capture_nothing(self):
+        for schema, decision in (("taira.owner-replacement.v1", "incompatible"),
+                                 ("taira.replay-decision.v1", "approved"), ("other", "approved")):
+            self.decision.update(schema=schema, decision=decision)
+            with self.subTest(schema=schema), self.assertRaisesRegex(RuntimeError, "wrong Taira predecessor"):
+                self.capture()
+        self.assertFalse((self.output / "bpng-capture.json").exists())
+
     def test_live_and_late_appends_and_private_idempotent_receipt(self):
         append(self.roots[0], "5" * 64, b"early")
         # A suffix can be between the hash and index writes at initial capture.

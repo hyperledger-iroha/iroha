@@ -149,7 +149,8 @@ structure Env where
   /-- Typed canonical decoding and validation of a runtime policy payload. -/
   policyOk : String → Nat → Bool
   /-- Typed decoding and transition of every other typed identity, from its committed predecessor.
-  On a root founded with `runtime_private_swap_foundation_v1`, this includes the original
+  On a root founded with `runtime_private_swap_foundation_v1` or `runtime_sccp_foundation_v1`,
+  this includes, for that name, the original
   `genesis_runtime_foundation` transaction, Global scope, network, selection and payload checks.
   The Rust caller supplies that authenticated context. A later governed activation leaves the
   same name subject to ordinary custom parameter admission. -/

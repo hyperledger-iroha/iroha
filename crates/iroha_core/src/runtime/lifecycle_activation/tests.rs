@@ -712,30 +712,30 @@ fn global_custom_foundation_marker_remains_inert_but_child_authority_cannot_use_
 }
 
 #[test]
-fn private_swap_custom_value_never_substitutes_for_governed_provenance() {
+fn foundation_custom_value_never_substitutes_for_governed_provenance() {
     use iroha_data_model::{
         block::consensus::SumeragiRootScope,
         parameter::{CustomParameter, Parameter},
     };
     let catalog = release_catalog().unwrap();
-    let recipe = catalog.private_swap_foundation().unwrap();
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::new(b"ordinary global custom parameter"),
     ));
-    for marker in [
-        recipe.parameter.clone(),
-        CustomParameter::new(
+    assert_eq!(catalog.signed_foundations().len(), 2);
+    for (recipe, marker) in catalog.signed_foundations().iter().flat_map(|recipe| {
+        let ordinary = CustomParameter::new(
             recipe.parameter.id().clone(),
             iroha_primitives::json::Json::new("ordinary value"),
-        ),
-    ] {
+        );
+        [(recipe, recipe.parameter.clone()), (recipe, ordinary)]
+    }) {
         let world = crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
         let mut block = world.block();
         block
             .set_parameter_for_testing(Parameter::Custom(marker))
             .unwrap();
         block.commit();
-        assert!(!private_swap_founded(&world.view()));
+        assert!(!founded_with(&world.view(), recipe));
         assert_eq!(
             committed_policy(&world.view(), network, 1)
                 .unwrap()
@@ -745,46 +745,47 @@ fn private_swap_custom_value_never_substitutes_for_governed_provenance() {
 
         // Exercise the same selected closure through a retained activation edge. A copied
         // parameter, even an exact one, must never let a foreign activation pass as genesis.
-        let mut block = world.block();
-        let published = super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
-        let change = catalog
-            .activation(
-                super::super::catalog::additions::PRIVATE_SWAP.module,
-                &catalog.baseline,
-                &published,
-                network,
-                3,
-                [0x61; 32],
-            )
-            .unwrap();
-        let applied = change.apply(&catalog.baseline, &published).unwrap();
-        assert_eq!(applied.selection, recipe.selection);
-        for (id, descriptor) in applied.published {
-            block.runtime_definitions.insert(id, descriptor);
-        }
-        let id = change.id().unwrap();
-        block.runtime_change_sets.insert(
-            id,
-            ChangeSetRecordV1 {
-                change_set: change,
-                status: ChangeSetStatusV1::Activated(3),
-                proposed_ms: 1,
-                approved_height: 1,
-                approved_ms: 1,
-                notice: RuntimeNoticeV1 {
-                    blocks: 1,
-                    ms: 0,
-                    approval_cushion_ms: 0,
+        let mut selection = catalog.baseline.clone();
+        for (height, module) in (3..).zip(recipe.modules) {
+            let mut block = world.block();
+            let published =
+                super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
+            let change = catalog
+                .activation(module, &selection, &published, network, height, [0x61; 32])
+                .unwrap();
+            let applied = change.apply(&selection, &published).unwrap();
+            for (id, descriptor) in applied.published {
+                block.runtime_definitions.insert(id, descriptor);
+            }
+            let id = change.id().unwrap();
+            block.runtime_change_sets.insert(
+                id,
+                ChangeSetRecordV1 {
+                    change_set: change,
+                    status: ChangeSetStatusV1::Activated(height),
+                    proposed_ms: 1,
+                    approved_height: 1,
+                    approved_ms: 1,
+                    notice: RuntimeNoticeV1 {
+                        blocks: 1,
+                        ms: 0,
+                        approval_cushion_ms: 0,
+                    },
+                    support_window_blocks: NonZeroU64::MIN,
+                    attestations: Vec::new(),
                 },
-                support_window_blocks: NonZeroU64::MIN,
-                attestations: Vec::new(),
-            },
-        );
-        *block.runtime_selection.get_mut() = applied.selection;
-        block.commit();
-        assert!(!private_swap_founded(&world.view()));
+            );
+            *block.runtime_selection.get_mut() = applied.selection.clone();
+            selection = applied.selection;
+            block.commit();
+            for other in catalog.signed_foundations() {
+                assert!(!founded_with(&world.view(), other));
+                assert!(!owns_founding_marker(&world.view(), other.parameter.id()));
+            }
+        }
+        assert_eq!(selection, recipe.selection);
         assert_eq!(
-            committed_policy(&world.view(), network, 3)
+            committed_policy(&world.view(), network, 4)
                 .unwrap()
                 .selection,
             recipe.identity

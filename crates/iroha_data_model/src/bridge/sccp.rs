@@ -54,6 +54,11 @@ pub enum SccpNetworkV1 {
     #[codec(index = 69)]
     #[norito(rename = "ton_testnet")]
     TonTestnet,
+    /// Taira KUSD on TON testnet (global id −3). It is a route of its own on the chain of
+    /// [`Self::TonTestnet`] and shares that chain's light client ([`Self::source_chain`]).
+    #[codec(index = 70)]
+    #[norito(rename = "ton_testnet_kusd")]
+    TonTestnetKusd,
 }
 impl SccpNetworkV1 {
     /// Return the SCCP protocol domain carried by messages for this profile.
@@ -65,6 +70,7 @@ impl SccpNetworkV1 {
             Self::BscMainnet => 2,
             Self::TonMainnet => 4,
             Self::TonTestnet => 6,
+            Self::TonTestnetKusd => 7,
         }
     }
     /// Return the canonical, stable textual key for this exact profile.
@@ -76,6 +82,7 @@ impl SccpNetworkV1 {
             Self::BscMainnet => "bsc-mainnet",
             Self::TonMainnet => "ton-mainnet",
             Self::TonTestnet => "ton-testnet",
+            Self::TonTestnetKusd => "ton-testnet-kusd",
         }
     }
     /// Parse an exact canonical profile key.
@@ -91,6 +98,7 @@ impl SccpNetworkV1 {
             "bsc-mainnet" => Some(Self::BscMainnet),
             "ton-mainnet" => Some(Self::TonMainnet),
             "ton-testnet" => Some(Self::TonTestnet),
+            "ton-testnet-kusd" => Some(Self::TonTestnetKusd),
             _ => None,
         }
     }
@@ -99,8 +107,33 @@ impl SccpNetworkV1 {
     pub const fn ton_global_id(self) -> Option<i32> {
         match self {
             Self::TonMainnet => Some(-239),
-            Self::TonTestnet => Some(-3),
+            Self::TonTestnet | Self::TonTestnetKusd => Some(-3),
             Self::EthereumMainnet | Self::BscMainnet | Self::SoraTaira => None,
+        }
+    }
+    /// Return the profile that names this profile's chain.
+    ///
+    /// A route is one asset on one external chain. Everything about the chain itself (its light
+    /// client, compiled chain profile, endpoints and native proof frames) is stored and selected
+    /// under this profile. Everything about the route (escrow, revisions, nonces, holds, pauses
+    /// and messages) stays under the route's own profile.
+    #[must_use]
+    pub const fn source_chain(self) -> Self {
+        match self {
+            Self::TonTestnetKusd => Self::TonTestnet,
+            Self::SoraTaira
+            | Self::EthereumMainnet
+            | Self::BscMainnet
+            | Self::TonMainnet
+            | Self::TonTestnet => self,
+        }
+    }
+    /// Return whether this external profile names a chain, so a light client can exist for it.
+    #[must_use]
+    pub const fn is_source_chain(self) -> bool {
+        match self {
+            Self::EthereumMainnet | Self::BscMainnet | Self::TonMainnet | Self::TonTestnet => true,
+            Self::SoraTaira | Self::TonTestnetKusd => false,
         }
     }
     /// Return whether this profile uses TON contracts and finality.
@@ -123,16 +156,17 @@ impl SccpNetworkV1 {
 mod tests {
     use super::*;
     use norito::codec::DecodeAll as _;
-    const NETWORKS: [SccpNetworkV1; 5] = [
+    const NETWORKS: [SccpNetworkV1; 6] = [
         SccpNetworkV1::SoraTaira,
         SccpNetworkV1::EthereumMainnet,
         SccpNetworkV1::BscMainnet,
         SccpNetworkV1::TonMainnet,
         SccpNetworkV1::TonTestnet,
+        SccpNetworkV1::TonTestnetKusd,
     ];
     #[test]
     fn network_inventory_and_profile_keys_are_exact() {
-        assert_eq!(NETWORKS.len(), 5);
+        assert_eq!(NETWORKS.len(), 6);
         for network in NETWORKS {
             assert_eq!(
                 SccpNetworkV1::from_profile_key(network.profile_key()),
@@ -166,6 +200,8 @@ mod tests {
         assert_eq!(SccpNetworkV1::BscMainnet.domain_id(), 2);
         assert_eq!(SccpNetworkV1::TonMainnet.domain_id(), 4);
         assert_eq!(SccpNetworkV1::TonTestnet.domain_id(), 6);
+        assert_eq!(SccpNetworkV1::TonTestnetKusd.domain_id(), 7);
+        assert_eq!(SccpNetworkV1::TonTestnetKusd.ton_global_id(), Some(-3));
         assert_eq!(SccpNetworkV1::TonTestnet.ton_global_id(), Some(-3));
         assert_eq!(SccpNetworkV1::TonMainnet.ton_global_id(), Some(-239));
     }
@@ -207,7 +243,7 @@ mod tests {
             15,
             63,
             0x43,
-            70,
+            71,
             u32::MAX,
         ] {
             let encoded = unsupported_tag.encode();
@@ -225,6 +261,7 @@ mod tests {
             (SccpNetworkV1::BscMainnet, 0x42),
             (SccpNetworkV1::TonMainnet, 0x44),
             (SccpNetworkV1::TonTestnet, 0x45),
+            (SccpNetworkV1::TonTestnetKusd, 0x46),
         ];
         for (network, tag) in expected {
             assert_eq!(
@@ -270,7 +307,9 @@ mod tests {
                 network.is_ton(),
                 matches!(
                     network,
-                    SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet
+                    SccpNetworkV1::TonMainnet
+                        | SccpNetworkV1::TonTestnet
+                        | SccpNetworkV1::TonTestnetKusd
                 )
             );
             assert_eq!(network.is_external(), !network.is_sora());

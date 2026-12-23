@@ -326,19 +326,32 @@ fn book(first: Cell, second: Cell, count: u16, next: u64) -> Cell {
 }
 
 #[test]
-fn minter_storage_binds_the_global_id_in_its_config() {
-    let mut init = init();
-    init.network = SccpNetworkV1::TonTestnet;
-    let data = minter_initial_data(&init).unwrap();
-    let account = account(data.root, locked_code_refs()[0]);
-    let hash = *account.hash();
-    let wire = proof_boc(account);
-    let open = |network| parse_minter_state(network, &wire, &hash, &[9; 32], &Memory::detached());
-    assert_eq!(
-        open(SccpNetworkV1::TonTestnet).unwrap().revision,
-        init.route_revision
-    );
-    assert!(open(SccpNetworkV1::TonMainnet).is_err());
+fn minter_storage_binds_the_profile_tag_in_its_config() {
+    let ton = [
+        SccpNetworkV1::TonMainnet,
+        SccpNetworkV1::TonTestnet,
+        SccpNetworkV1::TonTestnetKusd,
+    ];
+    for bound in ton {
+        let mut init = init();
+        init.network = bound;
+        let data = minter_initial_data(&init).unwrap();
+        let account = account(data.root, locked_code_refs()[0]);
+        let hash = *account.hash();
+        let wire = proof_boc(account);
+        let open =
+            |network| parse_minter_state(network, &wire, &hash, &[9; 32], &Memory::detached());
+        assert_eq!(open(bound).unwrap().revision, init.route_revision);
+        // The two testnet routes share a global id, so only the tag tells their minters apart.
+        for other in ton {
+            assert_eq!(
+                open(other).is_ok(),
+                other == bound,
+                "{other:?} on {bound:?}"
+            );
+        }
+        assert!(open(SccpNetworkV1::EthereumMainnet).is_err());
+    }
 }
 
 #[test]

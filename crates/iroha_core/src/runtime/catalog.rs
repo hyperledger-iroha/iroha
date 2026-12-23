@@ -42,12 +42,12 @@ mod native_game_capture;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
 pub(crate) mod private_settlement_padding;
-mod private_swap_foundation;
-pub(crate) use private_swap_foundation::PRIVATE_SWAP_FOUNDATION_ID;
-pub use private_swap_foundation::private_swap_genesis_parameter_v1;
 mod retirement;
 pub(crate) mod sccp;
 mod service_addition;
+mod signed_foundation;
+pub(crate) use signed_foundation::{SignedFoundation, is_signed_foundation_id};
+pub use signed_foundation::{private_swap_genesis_parameter_v1, sccp_genesis_parameter_v1};
 mod stock_replay;
 
 use std::{
@@ -209,7 +209,8 @@ pub struct ReleaseCatalog {
     /// The anonymous Parliament family with its G3 result service, by predecessor services
     /// profile (`parliament_runtime_enactment`).
     parliament_anonymous_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
-    private_swap_foundation: Option<private_swap_foundation::PrivateSwapFoundation>,
+    /// Fixed signed-genesis global recipes, compiled once with the immutable catalog.
+    signed_foundations: Vec<SignedFoundation>,
     /// Fixed signed-genesis child recipe, compiled once with the immutable catalog.
     child_foundation: Option<(
         RootSelectionV1,
@@ -690,7 +691,7 @@ impl ReleaseCatalog {
             child_admin_compositions: BTreeMap::new(),
             parliament_anonymous_compositions: BTreeMap::new(),
             child_foundation: None,
-            private_swap_foundation: None,
+            signed_foundations: Vec::new(),
             generic_carriers: None,
             parameter_additions: BTreeMap::new(),
             ironwood: None,
@@ -1029,7 +1030,7 @@ impl ReleaseCatalog {
         catalog.publish_sccp_profiles(
             &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
         )?;
-        catalog.compile_private_swap_foundation()?;
+        catalog.compile_signed_foundations()?;
 
         Ok(catalog)
     }
@@ -1513,6 +1514,16 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module.starts_with(sccp::PREFIX) {
+            return self.sccp_activation(
+                module,
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         if module == additions::STOCK_REPLAY.module {
             return self.migration_step(
                 super::stock_replay::MIGRATION,

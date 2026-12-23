@@ -1052,6 +1052,64 @@ fn confidential_canonical_error_path_scrubs_staged_bytes() {
     assert_eq!(drops_after, drops_before + 1);
 }
 
+/// Validators drop an encoder's cause, so a digest must not depend on a frame buffer that this
+/// node may be unable to allocate.
+#[test]
+fn settlement_digests_stream_the_exact_frame_without_a_buffer() {
+    use crate::amx_prepare_streaming_allocations::with_nth_exact_allocation_denial;
+
+    let manifest = manifest(2);
+    let frame = norito::encode_canonical(&manifest).unwrap();
+    let expected = Hash::new_from_chunks(&[
+        MANIFEST_DIGEST_DOMAIN_V1,
+        &u64::try_from(frame.len()).unwrap().to_le_bytes(),
+        &frame,
+    ]);
+    let layout = std::alloc::Layout::array::<u8>(frame.len()).unwrap();
+    let (digest, denied) =
+        with_nth_exact_allocation_denial(layout, 0, || manifest.manifest_digest());
+    assert_eq!(digest.unwrap(), expected);
+    assert!(!denied, "the digest requested a frame buffer");
+}
+
+#[test]
+fn settlement_digests_refuse_a_frame_that_changes_after_its_length_is_committed() {
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "test::iroha_data_model::DriftingFrame")]
+    struct DriftingFrame {
+        calls: std::cell::Cell<usize>,
+        measured: usize,
+        written: usize,
+    }
+
+    impl norito::core::SerializePayload for DriftingFrame {
+        fn serialize(&self, encoder: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+            let call = self.calls.replace(self.calls.get() + 1);
+            let len = if call == 0 {
+                self.measured
+            } else {
+                self.written
+            };
+            encoder.write_all(&[0xA5; 48][..len])?;
+            Ok(())
+        }
+    }
+
+    let digest = |measured, written| {
+        canonical_hash(
+            MANIFEST_DIGEST_DOMAIN_V1,
+            &DriftingFrame {
+                calls: std::cell::Cell::new(0),
+                measured,
+                written,
+            },
+        )
+    };
+    digest(32, 32).expect("a stable frame has a digest");
+    digest(32, 31).expect_err("a shorter frame contradicts its length prefix");
+    digest(32, 33).expect_err("a longer frame contradicts its length prefix");
+}
+
 fn public_key_is_scrubbed(key: &PublicKey) -> bool {
     key.try_to_bytes()
         .map_or(true, |(_, payload)| payload.iter().all(|byte| *byte == 0))

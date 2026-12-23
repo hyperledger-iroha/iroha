@@ -4238,6 +4238,72 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn soranexus_taira_genesis_defines_every_sccp_route_asset() -> Result<()> {
+        use iroha_data_model::sccp::{
+            escrow::{sccp_route_asset_definition_id, sccp_route_asset_id_text},
+            registry::SCCP_ROUTE_NETWORKS_V1,
+        };
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../configs/soranexus/taira/genesis.template.json");
+        let value = norito::json::parse_value(&std::fs::read_to_string(&manifest_path)?)?;
+        let transactions = value
+            .get("transactions")
+            .and_then(norito::json::Value::as_array)
+            .ok_or_else(|| eyre!("{} missing transactions array", manifest_path.display()))?;
+        let instructions: Vec<_> = transactions
+            .iter()
+            .filter_map(|tx| tx.get("instructions"))
+            .filter_map(norito::json::Value::as_array)
+            .flatten()
+            .collect();
+        for network in SCCP_ROUTE_NETWORKS_V1 {
+            let id = sccp_route_asset_definition_id(network)
+                .expect("route asset")
+                .to_string();
+            let text = sccp_route_asset_id_text(network).expect("route asset text");
+            let definitions: Vec<_> = instructions
+                .iter()
+                .filter_map(|instruction| instruction.get("Register")?.get("AssetDefinition"))
+                .filter(|definition| {
+                    definition.get("id").and_then(norito::json::Value::as_str) == Some(id.as_str())
+                })
+                .collect();
+            let [definition] = definitions.as_slice() else {
+                return Err(eyre!(
+                    "Taira genesis must define {network:?} asset `{id}` once"
+                ));
+            };
+            assert_eq!(
+                definition
+                    .get("spec")
+                    .and_then(|spec| spec.get("scale"))
+                    .and_then(norito::json::Value::as_u64),
+                Some(9),
+                "{network:?}"
+            );
+            assert_eq!(
+                definition
+                    .get("balance_scope_policy")
+                    .and_then(norito::json::Value::as_str),
+                Some("Global"),
+                "{network:?}"
+            );
+            let alias = format!("{text}#universal");
+            let targets: Vec<_> = instructions
+                .iter()
+                .filter_map(|instruction| instruction.get("SetAssetDefinitionAlias"))
+                .filter(|binding| {
+                    binding.get("alias").and_then(norito::json::Value::as_str)
+                        == Some(alias.as_str())
+                })
+                .filter_map(|binding| binding.get("asset_definition_id"))
+                .filter_map(norito::json::Value::as_str)
+                .collect();
+            assert_eq!(targets, [id.as_str()], "{network:?}");
+        }
+        Ok(())
+    }
+    #[test]
     fn soranexus_taira_genesis_binds_sorafs_appeal_xor_at_scale_nine() -> Result<()> {
         const SORA_XOR_ID: &str = "61CtjvNd9T3THAR65GsMVHr82Bjc";
         const SORA_XOR_ALIAS: &str = "xor#sora.universal";

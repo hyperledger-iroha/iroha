@@ -68,6 +68,7 @@ use iroha_data_model::{
         custom::{CustomParameter, CustomParameterId},
         system::{SumeragiConsensusMode, SumeragiNposParameters},
     },
+    sccp::escrow::{SCCP_KUSD_ASSET_ID_TEXT, sccp_taira_kusd_asset_definition_id},
 };
 use iroha_executor_data_model::permission::{
     account::{
@@ -321,6 +322,9 @@ const LOCALNET_PRIVATE_SNS_LEASE_PAYMENT: &str = "0.5";
 pub(crate) const LOCALNET_NEXUS_DOMAIN: &str = "nexus.universal";
 const LOCALNET_IVM_DOMAIN: &str = "ivm.universal";
 const LOCALNET_UNIVERSAL_DOMAIN: &str = "universal.universal";
+const TAIRA_KUSD_ALIAS: &str = "kusd#universal";
+const TAIRA_KUSD_SCALE: u32 = 9;
+const TAIRA_KUSD_SUPPLY: u64 = 1_000_000_000;
 const LOCALNET_REQUESTED_ASSET_INITIAL_QUANTITY: u64 = 1_000_000_000;
 /// Fresh SORA Taira catalog: universal lanes 0-2 plus one lane per participant dataspace.
 const TAIRA_LANE_COUNT: i64 = 8;
@@ -955,6 +959,9 @@ pub fn generate_network_with_faucet<T: Write>(
         &client_identity.account_id,
         &onboarding_identity.account_id,
     )?;
+    if taira {
+        genesis = append_taira_kusd_bootstrap(genesis, &client_identity.account_id)?;
+    }
     genesis = service_authorities::append_profile(
         genesis,
         LocalnetServiceProfile::Standard,
@@ -3372,6 +3379,34 @@ pub(crate) fn append_localnet_service_fee_bootstrap(
         ));
     }
     builder.build_raw()
+}
+/// Define Taira's native KUSD test asset and mint its whole supply to `holder`.
+///
+/// The SCCP KUSD route locks exactly this definition (`specs/sccp.md` §4.15), and only genesis can
+/// create it under this address. It continues the fee bootstrap's transaction: the single mint
+/// keeps that transaction within the FASTPQ bootstrap limits.
+fn append_taira_kusd_bootstrap(
+    genesis: RawGenesisTransaction,
+    holder: &AccountId,
+) -> Result<RawGenesisTransaction> {
+    let kusd = sccp_taira_kusd_asset_definition_id();
+    let definition = AssetDefinition::new(
+        kusd.clone(),
+        SCCP_KUSD_ASSET_ID_TEXT.to_owned(),
+        NumericSpec::fractional(TAIRA_KUSD_SCALE),
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        None,
+    );
+    let alias = TAIRA_KUSD_ALIAS.parse()?;
+    genesis
+        .into_builder()
+        .append_instruction(Register::asset_definition(definition))
+        .append_instruction(SetAssetDefinitionAlias::bind(kusd.clone(), alias, None))
+        .append_instruction(Mint::asset_quantity(
+            TAIRA_KUSD_SUPPLY,
+            AssetId::new(kusd, holder.clone()),
+        ))
+        .build_raw()
 }
 fn localnet_alias_setup_request(
     genesis_account_id: &AccountId,
@@ -7433,8 +7468,11 @@ fn taira_catalog_readme_note(out_dir: &Path) -> String {
         note,
         "- Public validator lanes: `{public_validator_lanes}`\n\
          - Retain the lane manifest directory `{}` with the generated peer configs\n\
-         - Genesis registers no application assets; every asset receives a fresh id after genesis",
-        manifest_directory.display()
+         - Genesis registers one application asset: KUSD `{}` (`{TAIRA_KUSD_ALIAS}`), \
+           whose supply of {TAIRA_KUSD_SUPPLY} the client account holds; every other asset \
+           receives a fresh id after genesis",
+        manifest_directory.display(),
+        sccp_taira_kusd_asset_definition_id()
     )
     .expect("writing to a String cannot fail");
     note

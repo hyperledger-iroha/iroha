@@ -16,8 +16,9 @@ Sumeragi bridge finality (`specs/bridge_finality.md`) beyond the
 certified-result layout of `specs/sumeragi.md` §4.1.1 and the consensus
 signature suite of `specs/sumeragi.md` §1 item 6.
 
-SCCP moves Taira XOR between the Taira Iroha network and four external
-networks. The first release admits exactly these profiles:
+SCCP moves two Taira assets, XOR and KUSD, between the Taira Iroha network and
+four external networks. A profile names one asset on one network. The first
+release admits exactly these profiles:
 
 | Profile | Tag | SCCP domain | Native identity |
 |---|---|---|---|
@@ -26,10 +27,13 @@ networks. The first release admits exactly these profiles:
 | `bsc-mainnet` | `0x42` | 2 | EVM chain id 56 |
 | `ton-mainnet` | `0x44` | 4 | TON global id −239 |
 | `ton-testnet` | `0x45` | 6 | TON global id −3 |
+| `ton-testnet-kusd` | `0x46` | 7 | TON global id −3 |
 
 Tag `0x43` and SCCP domain 5, which belonged to the removed TRON profile, are
 unassigned, and every decoder rejects them. Domain 3 also remains unassigned.
-The five profiles above are the complete wire inventory.
+The six profiles above are the complete wire inventory. Every external profile
+carries XOR except `ton-testnet-kusd`, which carries KUSD over the same TON
+testnet that `ton-testnet` uses (§2.4).
 
 ## 0. Conventions
 
@@ -230,8 +234,11 @@ Each profile has a 1-byte tag and a 32-byte identity word:
 | `bsc-mainnet` | `0x42` | `word(56)` |
 | `ton-mainnet` | `0x44` | two's-complement `int256(−239)`, i.e. `0xFF…FF11` |
 | `ton-testnet` | `0x45` | two's-complement `int256(−3)`, i.e. `0xFF…FFFD` |
+| `ton-testnet-kusd` | `0x46` | two's-complement `int256(−3)`, i.e. `0xFF…FFFD` |
 
-`network_bytes(p) = tag(p) ‖ identity_word(p)` (33 bytes).
+`network_bytes(p) = tag(p) ‖ identity_word(p)` (33 bytes). Two profiles on one
+network share the identity word and differ in the tag, so their lanes, message
+ids and control leaves differ.
 
 SCCP reads Taira's identity only from world state: no SCCP hash or check uses
 the Taira `ChainId` label or a compiled Taira chain id, genesis hash or network
@@ -253,17 +260,45 @@ inbound messages (burned on X, released on Taira).
 
 One route per external profile, identified by `route_id` text:
 
-| Profile | `route_id` | Destination token | Decimals |
-|---|---|---|---|
-| ETH | `taira_eth_xor` | ERC-20 bridge contract | 9 |
-| BSC | `taira_bsc_xor` | BEP-20 bridge contract | 9 |
-| `ton-mainnet` | `taira_ton_xor` | Jetton master (bridge) | 9 |
-| `ton-testnet` | `taira_ton_testnet_xor` | Jetton master (bridge) | 9 |
+| Profile | `route_id` | `asset_id` | Destination token | Decimals |
+|---|---|---|---|---|
+| ETH | `taira_eth_xor` | `xor` | ERC-20 bridge contract | 9 |
+| BSC | `taira_bsc_xor` | `xor` | BEP-20 bridge contract | 9 |
+| `ton-mainnet` | `taira_ton_xor` | `xor` | Jetton master (bridge) | 9 |
+| `ton-testnet` | `taira_ton_testnet_xor` | `xor` | Jetton master (bridge) | 9 |
+| `ton-testnet-kusd` | `taira_ton_testnet_kusd` | `kusd` | Jetton master (bridge) | 9 |
 
-Taira XOR has scale 9 (existing Taira genesis asset definition, Global policy),
-so every amount in this spec is in Taira units (§0). A route has numbered
-**revisions** (`u32`, from 1). Each revision binds exactly one deployed
-destination contract (§4.14). `asset_id` text is `xor`.
+Each `asset_id` text names one fixed Taira asset definition:
+
+| `asset_id` | Taira asset definition | Derivation |
+|---|---|---|
+| `xor` | the Taira XOR definition of the genesis profile | existing |
+| `kusd` | `4wunkFvKZdcBcHKFCQ9QHfAMy3p4` | UUIDv4 from the first 16 bytes of `SHA-256("iroha:taira:asset-definition:kusd:v1")` |
+
+Both definitions have scale 9 and the Global policy and come from genesis, so
+every amount in this spec is in Taira units (§0) of its route's asset. A network
+that registers a `ton-testnet-kusd` deployment MUST define KUSD in its genesis.
+A route has numbered **revisions** (`u32`, from 1). Each revision binds exactly
+one deployed destination contract (§4.14).
+
+### 2.4 Source chains
+
+`source_chain(p)` is the profile whose light client verifies events of `p`: it
+is `ton-testnet` for `ton-testnet-kusd` and `p` itself for every other external
+profile. The two sides divide as follows:
+
+- **Per source chain**: the light client with its sets and checkpoints, the
+  compiled chain profile with its versions and `supported_until`, bootstrap,
+  advance, equivocation and source-proof frames, the governance subject
+  `LightClient(network)`, and keeper advances. A profile that is not its own
+  source chain has none of these, and every instruction, action and frame that
+  names it there is refused.
+- **Per route**: the escrow and its asset, `stranded`, revisions, nonces,
+  messages, controls, pauses, holds, reconciliations and release budgets.
+
+An inbound, void or rotation proof is submitted for its route. Core opens it
+with the light client of `source_chain(route)` and then binds the event to the
+route's own deployment and, for a transfer, to a payload of the route itself.
 
 ## 3. Canonical contract-visible encodings
 
@@ -295,7 +330,7 @@ payload =
   u64  deadline_ms                       // Taira→X: destination-time mint deadline; X→Taira: 0
   u32  asset_home_domain = 0             // SORA
   u8   asset_id_codec    = 1
-  u16  asset_id_len ‖ asset_id           // "xor"
+  u16  asset_id_len ‖ asset_id           // the route's asset (§2.3): "xor" or "kusd"
   u128 amount                            // Taira units = token units, nonzero
   u8   sender_codec    ‖ u16 sender_len    ‖ sender
   u8   recipient_codec ‖ u16 recipient_len ‖ recipient
@@ -308,7 +343,7 @@ Rules (decoders MUST enforce all of them and MUST reject trailing bytes):
 - Each variable field has the length range of its codec (§3.1). Total payload ≤
   4 096 bytes.
 - `source_domain ≠ dest_domain`, exactly one of them is 0, and the other is 1,
-  2, 4 or 6.
+  2, 4, 6 or 7.
 - `deadline_ms ≠ 0` iff `source_domain = 0`. A destination mints only while
   `now_ms ≤ deadline_ms` and voids only after it (§5.1.5, §5.1.8).
 - `amount ≠ 0`; `amount < 2^96` when either endpoint is TON.
@@ -321,8 +356,8 @@ Rules (decoders MUST enforce all of them and MUST reject trailing bytes):
 | ETH/BSC → Taira | 2 | 3 |
 | TON → Taira | 7 | 3 |
 
-- `route_id` MUST equal the route of the external endpoint; `route_revision`
-  MUST name a registered revision of that route.
+- `route_id` and `asset_id` MUST equal those of the external endpoint's profile
+  (§2.3); `route_revision` MUST name a registered revision of that route.
 
 Integers are big-endian and length prefixes are `u16`, so contracts parse
 without byte swaps.
@@ -734,7 +769,7 @@ not only a node release.
 | Forgery evidence id | `H_iroha("sccp/forgery-evidence/v1" ‖ be64(g) ‖ m ‖ be32(signers))` |
 | `SCCP_EVM_DEPLOYER` (keyless deterministic-deployment proxy, same address on Ethereum and BSC) | `0x4e59b44847b379578588920ca78fbf26c0b4956c`; CREATE2 salt `0^32` |
 | Max block leaves (transfers + controls) / block path / history path | 512 / 9 / 32 |
-| Exempt-class block quotas | `Keepalive` 1, `ForgeryEvidence` 1, `KeeperAdvance` 1 per external network, `SelfClaim` the rest (§4.19) |
+| Exempt-class block quotas | `Keepalive` 1, `ForgeryEvidence` 1, `KeeperAdvance` 1 per source chain, `SelfClaim` the rest (§4.19) |
 
 Implementations MUST pin all constants in golden tests (§11). Every selector
 and event topic in this document was computed with an independent Keccak-256
@@ -765,8 +800,8 @@ genesis block, and only under NPoS consensus parameters whose committees satisfy
 never from a supplied finality header. It
 checks every rule of the table below, the epoch-duration guard (§4.2) and the
 staking floor L1 against the genesis-pinned staking policy (§4.8), so a genesis
-that fails any of them is invalid. It stores the parameters, creates the four
-route escrow accounts (§4.15) and an empty registry. The same genesis execution's
+that fails any of them is invalid. It stores the parameters, creates every
+route escrow account (§4.15) and an empty registry. The same genesis execution's
 post-execution finalizer installs committee generation 1 (§4.2 G1) from the
 reconciled authenticated height inputs before sealing the result; no later block
 or supplied certificate can initialize it. It creates **no route**. The Parliament registers routes after the launch gate opens (§10.2). A test network can authorize immediate registration under §4.14.8. SCCP exists on a network iff `sccp_parameters`
@@ -780,8 +815,8 @@ is present; no compiled chain id gates it.
 | `forgery_evidence_grace_ms` | 604 800 000 (7 d) | `86 400 000 ..= 2 592 000 000` |
 | `destination_progress_cap_ms` | 2 592 000 000 (30 d) | `0 ..= 2 592 000 000` (§4.8 L5) |
 | `outbound_ttl_ms` | 604 800 000 (7 d) | At least 1 d. TTL + heartbeat + 1 d must fit committee validity (at most 12 d with the default timing). `deadline_ms = creation_time_ms(record block) + outbound_ttl_ms` |
-| `min_outbound_amount` | 10^9 (1 XOR) | Floor per outbound message; bounds permanent dust records. `1 ≤ min_outbound_amount ≤ 10^15` (1 000 000 XOR) |
-| `inbound_self_claim_fee` | 10^7 (0.01 XOR) | Deducted from the proceeds of a fee-exempt self-claim (§4.12.4). `inbound_self_claim_fee ≤ 10^10` (10 XOR) |
+| `min_outbound_amount` | 10^9 (1 XOR or 1 KUSD) | Floor per outbound message, in units of the route's asset; bounds permanent dust records. `1 ≤ min_outbound_amount ≤ 10^15` (1 000 000 whole units) |
+| `inbound_self_claim_fee` | 10^7 (0.01 XOR or 0.01 KUSD) | Deducted, in the route's asset, from the proceeds of a fee-exempt self-claim (§4.12.4). `inbound_self_claim_fee ≤ 10^10` (10 whole units) |
 | `max_exempt_transactions_per_block` | 32 | `8..=1 024`, and at least the sum of the fixed per-class quotas of §4.19 plus 1 (those quotas sum to 6, so every allowed value leaves room for self-claims) |
 | `fast_pause_panel_seats` | 9 | `∈ {5, 7, 9}`; quorum `parliament_quorum_seats_v1`: 4, 5 and 6. The draw also takes up to `k` reserve members (§4.14.7) |
 | `fast_pause_panel_term_ms` | 604 800 000 (7 d) | `≥ SCCP_MIN_EPOCH_MS`. A value equal to the epoch duration draws at every epoch boundary. The 7 d default awaits owner confirmation (§13 item 1) |
@@ -1289,8 +1324,8 @@ chain's ordinary carrier only, in this order under the shared budget
 and parameter updates enforce the range). The minimum funds, in one pass, one
 recurring height-progress ticket (1 unit), the largest Parliament item, a
 complete generation draw (32), six SCCP conclusions (1 each) and one
-enactment (4). Four registered external networks allow eight panel rounds.
-With the ticket, draw and eight conclusions, 41 units are spent and a
+enactment (4). Five registered routes allow ten panel rounds.
+With the ticket, draw and ten conclusions, 43 units are spent and a
 43-unit pass must defer enactment. Deferred rounds retain their due flags.
 
 - **Prelude** `EstablishCastingClock`: for every casting window opened in the
@@ -1349,8 +1384,7 @@ With the ticket, draw and eight conclusions, 41 units are spent and a
   governance_attempt_id)` order, then fast pauses, in `(network tag, panel
   role)` order, each in its own rollback-isolated transaction.
 - **G4** fast-pause lapse cleanup (§4.14.7), in network-tag order. Not due
-  work, outside the budget and not positioned; at most one record per external
-  network.
+  work, outside the budget and not positioned; at most one record per route.
 
 **Budget.** Each G1–G3 item has a fixed cost set by its owner (an enactment
 costs 4, a pause-panel conclusion or reconciliation end 1; the Parliament
@@ -2130,10 +2164,11 @@ Validation:
    §4.10 R1–R3. A retired revision or one with a fixed `rho` refuses new
    claims with `SccpClaimsClosed` and creates no pending record or replay marker.
 2. The payload decodes (§3.2) with `source_domain` = the network's domain,
-   `dest_domain = 0`, `route_revision = r`, `route_id` of the route and
-   `deadline_ms = 0`.
+   `dest_domain = 0`, `route_revision = r`, the route's `route_id` and
+   `asset_id`, and `deadline_ms = 0`.
 3. `message_id`, recomputed per §3.3, is not in `sccp_inbound_messages`.
-4. `proof` verifies against the network's light client (§4.13) and yields a
+4. `proof` verifies against the light client of the route's source chain (§2.4,
+   §4.13) and yields a
    normalized source event `{ kind: TransferToTaira, emitter, message_id,
    sender, nonce, payload_hash }`. Its `emitter` equals revision `r`'s
    deployment address, and its fields equal those recomputed from `payload`.
@@ -2263,8 +2298,9 @@ hold against the committed parent state (the state the block executes on,
   nothing fails and is charged.
 
 `[Register<Account>(authority)?, AdvanceSccpLightClientV1+,
-SubmitSccpInboundMessageV1]` is a self-claim shape too. Admission verifies its
-proof against the same-network light client with the bundled advances applied
+SubmitSccpInboundMessageV1]` is a self-claim shape too. Every bundled advance
+names the source chain of the claimed route (§2.4). Admission verifies the
+proof against that chain's light client with the bundled advances applied
 in order to an original-pool overlay. Each signed expected state hash and the
 original allocation and verifier-work limits are enforced before eligibility.
 
@@ -2282,7 +2318,8 @@ authority and per `message_id`, and eligible self-claims count toward the
 Only an exempt self-claim makes the self-claim fee due. Execution sets `fee_due
 = min(inbound_self_claim_fee, amount − 1)` on the record it proves, or raises
 the `fee_due` of the `Pending` record it settles to that value. The fee is
-charged once, at release (§4.12.3). A recipient that pays the ordinary fee is
+charged once, at release (§4.12.3), in the route's asset: the escrow pays it to
+the fee sink with the release, and it buys no XOR. A recipient that pays the ordinary fee is
 not charged the self-claim fee as well. The existing
 `allows_unregistered_authority` rule already admits `Register<Account>(self)`
 from an absent authority. A multisig recipient cannot self-claim, but any
@@ -2321,8 +2358,10 @@ recipient. Set `Bounced { bounce_message_id, payout: amount }` and emit
 ### 4.13 Inbound light clients
 
 Inbound finality is permissionless light-client state. World state stores
-**authenticated validator sets** of each source chain with validity ranges,
-plus finalized checkpoints. Each inbound or void proof carries its own finality
+**authenticated validator sets** of each source chain (§2.4) with validity
+ranges, plus finalized checkpoints. Every key of the tables below names a source
+chain. All routes on that chain share its light client, so one advance serves
+them all and one freeze stops them all. Each inbound or void proof carries its own finality
 evidence, verified against a stored set. The Parliament only initializes,
 re-initializes, freezes, installs trusted checkpoints and activates compiled
 profile versions (§4.14.3); every advance is permissionless. The finalized
@@ -2415,7 +2454,7 @@ compiled chain profile (`iroha_sccp::light_client::profile`), never to
 the `v`-th compiled profile, a release only ever appends a version, and the
 profile hash of a version is the keccak of its canonical policy bytes (every
 profile field and the verifier's fixed bounds). Version 1 is active from
-genesis on each external network, including TON testnet. Parliament initializes the
+genesis on each source chain, including TON testnet. Parliament initializes the
 testnet client from a fresh masterchain key block with `InitializeLightClient`. A later version (a new fork, or a later `supported_until`) becomes
 active only through a Parliament-enacted `ActivateLightClientProfile { network,
 version, profile_hash }` (§4.14.3), which records
@@ -2764,7 +2803,7 @@ the claim submits each in its own transaction before the proof.
 
 ```
 SccpRouteV1 {
-    network: SccpNetworkV1, route_id, escrow: AccountId,       // §4.15
+    network: SccpNetworkV1, route_id, escrow: AccountId,       // §4.15; holds the route's asset (§2.3)
     stranded: u128,                                            // §4.16
     revisions: BTreeMap<u32, SccpRouteRevisionV1>,
 }
@@ -3866,7 +3905,12 @@ canonical I105 address of the domainless account. Production genesis MUST
 omit this parameter. The ordinary genesis normalizer emits the existing
 `SetParameter(Parameter::Custom(...))` instruction from the structured
 snapshot. The Taira seating CLI authors it with
-`iroha taira seat-parliament --sccp-operator-public-key`.
+`iroha taira seat-parliament --sccp-operator-public-key`. It registers the
+operator's account, without funds, if the generated genesis does not have it.
+The CLI also signs the `runtime_sccp_foundation_v1` founding selection
+(`live_runtime_upgrades.md` §3.4). Route activation needs the risk accounting that
+it selects. The operator cannot select a runtime, so an operator network founded
+without it can register routes but never activate them.
 
 Core accepts this assignment once during authenticated Global genesis.
 Later assignments, including a repeat of the same account, are refused.
@@ -3903,8 +3947,9 @@ are operator-governed.
 ### 4.15 Escrow and liability invariants
 
 - **One escrow per route.** It is `sccp_route_escrow_account_id_v1(network_id,
-  route_id, "xor")`, derived without the revision and non-signable.
-  `InitializeSccpV1` creates it in genesis for all four routes, so it cannot
+  route_id, asset_id)`, derived without the revision and non-signable. It holds
+  only the route's asset (§2.3), and no route reads another route's balance.
+  `InitializeSccpV1` creates it in genesis for all five routes, so it cannot
   be front-run. Core rejects every ordinary `Register<Account>` and
   `Unregister<Account>` of an escrow id, whatever the executor.
 - **Core custody guards.** `ensure_not_sccp_escrow_source` and
@@ -3915,8 +3960,8 @@ are operator-governed.
   Debits require inbound release,
   outbound refund, a Parliament-enacted `ReleaseStranded` and reconciliation
   settlement (§4.10). The guards hold for every escrow in every revision state
-  and are enforced in core, not in the upgradable executor. Neither the XOR
-  definition owner (burn) nor holders of `CanTransferAssetWithDefinition` can
+  and are enforced in core, not in the upgradable executor. Neither the owner
+  of the XOR or KUSD definition (burn) nor holders of `CanTransferAssetWithDefinition` can
   move escrow funds.
 - **Protocol-custody counterparties.** A staking slash and a moderation
   challenge settlement move value under protocol custody, which skips the
@@ -4134,9 +4179,9 @@ changed. Deleted: `SubjectCreated`, `AttestationSigned`, `BlockAttested`,
   Validator stake on the old network stays liable under its own rules until
   that network stops. This is accepted for a test network and MUST be stated in
   token metadata and the wallet UI ("Taira test XOR; redeemable only on Taira
-  network `<NetworkId>`").
+  network `<NetworkId>`", and the same for KUSD).
 - **Genesis and the reset configuration MUST seed** `InitializeSccpV1`
-  (creating generation 1 and the four escrows, and no route) and everything
+  (creating generation 1 and the five escrows, and no route) and everything
   the Parliament needs (§4.14.5). A test network MAY also set the separate
   custom chain parameter `sccp_test_network_operator` (§4.14.8):
   - in genesis: each citizen's account, bond, fee float and `RegisterCitizen`,
@@ -4995,7 +5040,7 @@ minter_data#_ initialized:Bool equivocated:Bool total_supply:Coins pending_suppl
   op_count:uint64 control_nonce:uint64 parliament_paused:Bool fast_pause_until_ms:uint64 deployed_buckets:uint64
   config:^MinterConfig committee:^CommitteeState checkpoints:^Checkpoints
   recovery:^RecoveryBook = MinterData;                                                     // ≤ 571 data bits, 4 refs
-minter_config#_ global_id:int32 taira_network_id:bits256 consensus_instance:bits256 route_revision:uint32 max_supply:Coins
+minter_config#_ profile_tag:uint8 taira_network_id:bits256 consensus_instance:bits256 route_revision:uint32 max_supply:Coins
   initial:^InitialPin wallet_code:^Cell bucket_code:^Cell = MinterConfig;
 initial_pin#_ generation:uint64 root:bits256 start:uint64 until_ms:uint64 = InitialPin;
 committee_state#_ root:bits256 until_ms:uint64 start:uint64 high:uint64 generation:uint64 n:uint8 keys:^KeyChunk = CommitteeState;
@@ -5013,9 +5058,10 @@ key_chunk#_ keys:(k × bits384) next:(Maybe ^KeyChunk) = KeyChunk;              
   A complete activation batch reserves its rows before the first dispatch.
   Operation ids increase monotonically and never repeat after capacity is freed;
   exhausted operation or attempt counters reject before wrapping.
-- `get_jetton_data` builds the TEP-64 content (on-chain name `Taira XOR`,
-  symbol `tXOR`, decimals `9`) at run time from constants, so no content cell
-  is stored.
+- `get_jetton_data` builds the TEP-64 content at run time from the profile's
+  constants, so no content cell is stored: name `Taira XOR` and symbol `tXOR`,
+  or name `Taira KUSD` and symbol `tKUSD` for `ton-testnet-kusd`, with decimals
+  `9`. All TON profiles deploy the same code.
 - **State size is constant.** There is no tenure dictionary. A rotation
   replaces the `KeyChunk` chain (at most 16 cells), or keeps it at a heartbeat;
   recovery custody has a fixed capacity of 512 operations and no evictable history.
@@ -5023,17 +5069,19 @@ key_chunk#_ keys:(k × bits384) next:(Maybe ^KeyChunk) = KeyChunk;              
 **Canonical initial data** for a deployment pinned to Taira generation `G`:
 `initialized = false`, `equivocated = false`, every counter and supply zero,
 `parliament_paused = false`, `fast_pause_until_ms = 0`, `deployed_buckets = 0`,
-`checkpoints.count = 0` and the exact empty `RecoveryBook`; `config` holds the signed TON global id, the live
+`checkpoints.count = 0` and the exact empty `RecoveryBook`; `config` holds the §2.1 profile tag, the live
 `NetworkId`, `I`, the revision, the cap, the pin and the wallet and bucket
 code; `committee` holds the pin with the generation's keys and `high = start −
 1`. Taira recomputes the minter address from exactly this data at
 `RegisterRoute` (§4.14.3 P3), so the stored committee is bound to the pin by
-construction. The minter derives the §2.1 identity word by sign-extending the
-immutable global id and selects the matching tag, domain and route id. With
-identical code and pin, changing only this id changes the StateInit address.
+construction. The immutable tag selects the TON global id, and with it the §2.1
+identity word, the domain, the route id and the asset id. Only `0x44`, `0x45`
+and `0x46` select a profile. With identical code and pin, changing only the tag
+changes the StateInit address, so the two TON testnet minters differ.
 
 **`sccp_init`** (permissionless, once) completes deployment. It requires
-`initialized = false`, `GLOBALID = config.global_id` (−239 or −3), a valid `n` with keys strictly
+`initialized = false`, a profile tag of a TON profile whose global id (−239 or −3)
+equals `GLOBALID`, a valid `n` with keys strictly
 ascending (`SDLEXCMP`), the keccak committee root of the stored keys equal to
 `committee.root = initial.root`, the remaining committee fields equal to
 `initial`, and `now_ms < until_ms ≤ now_ms + MAX_VALIDITY_MS +
@@ -5351,7 +5399,7 @@ keys read from storage, after the entry value check of §5.3.5. A key-changing
 rotation hashes `next_keys` against `X.next_committee_root` and replaces the
 `KeyChunk` chain; a heartbeat keeps it. The control leaf uses
 `lane_bytes(sora-taira, target)` with the stored `taira_network_id`
-and the tag and signed identity word selected by `config.global_id` (§2.1), `destination_word` = the
+and the tag and signed identity word selected by `config.profile_tag` (§2.1), `destination_word` = the
 minter account id, and the own `route_revision`, hashed in the two builders of
 §3.4. An applied control sets `parliament_paused`, `fast_pause_until_ms` and
 `control_nonce`, increments `op_count` and emits `sccp_control_applied`. Excess
@@ -6538,6 +6586,16 @@ routes and revisions. A contract deployed on the wrong chain is rejected by the
 unredeemable tokens; CREATE2 addresses depend on the network tag, so the
 Ethereum and BSC deployments of a revision differ.
 
+`ton-testnet` and `ton-testnet-kusd` run the same code on one chain and share
+its light client, so `GLOBALID` cannot tell them apart. The tag does, at every
+step. The minter address and the destination word commit to it. The lane does
+too, so an XOR message id or control leaf never equals a KUSD one. A payload
+carries the domain, route id and asset id of one profile, and both sides refuse
+one of the other. On Taira a proof is accepted for a route only if its emitter
+is that route's deployment and its payload names that route, and it can release
+only that route's escrow, which holds only that route's asset. A burn of tKUSD
+therefore cannot release XOR, and a burn of tXOR cannot release KUSD.
+
 ### 9.7 Deployment integrity
 
 **Threat.** An attacker deploys a contract with a fake initial committee. It
@@ -6680,7 +6738,12 @@ effect.
   stake account, tenure and bonded share directly. Exclude delegation, pending
   exits and self-bond lots first liable after the generation began.
   Missing custody, unpriced prior offences, wrong currency
-  or overflow stops new exposure. Stake can later change. This admission
+  or overflow stops new exposure. Bonds are XOR. Caps of every route add up in
+  Taira units whatever the asset, so one KUSD of cap needs the bond of one XOR.
+  This is a counting rule and claims no exchange rate: no price enters consensus.
+  It is acceptable only because `ton-testnet-kusd` is a test route. A profile that
+  carries an asset other than XOR to a production network MUST first replace it
+  with a reviewed price rule. Stake can later change. This admission
   test neither reserves stake for redemption nor turns penalties into
   insurance. Only actual authorized contributions to open reconciliations
   increase the payout pool (§4.10). No automatic insurance is assumed.
@@ -7072,7 +7135,7 @@ bound on the pinned `untilMs` around both ends (`init_bounds`).
 `lane_bytes(sora-taira, ton-mainnet)`, recipients are 36-byte accounts of
 workchain 0, the destination word is a placeholder minter account id
 (`0x35…35`), and every step names the TON message of §5.3.2. An EVM row runs
-on `ethereum-mainnet`. The payload and control matrices also exercise `ton-testnet`. Each model checks the deployment family against its profile because a contract computes its lane and its destination word from
+on `ethereum-mainnet`. The payload and control matrices also exercise `ton-testnet` and `ton-testnet-kusd`. Each model checks the deployment family against its profile because a contract computes its lane and its destination word from
 its own chain and address. The refusals of the TON rows do not depend on the
 minter address; the applied controls of `ton_checkpoint_use_after_rotation`
 and `ton_same_height_block_ref_with_history` do. The Acton harness installs
@@ -7727,7 +7790,7 @@ version, since no backward compatibility is required).
 | D4 | **Zero-touch validator setup**, amended by D8: no bridge key exists; the node generates only its keeper key, and the keeper is on by default with compiled default public RPC lists. The beacon credential must become node-generated the same way; until then the guarantee covers SCCP only | §4.13.4, §4.14.5, §9.1 |
 | D5 | **Approved:** fee exemption for eligible keepalives, forgery evidence, keeper advances and recipient self-claims (advances and self-claims exempt on success and charged on failure; a failing keepalive or forgery evidence makes its block `Invalid`, as amended by D16 and D11); implicit recipient registration; the crates `iroha_sccp_rpc` and `iroha_sccp_wallet` (reqwest + rustls, TON ADNL crypto); default public RPC lists in `iroha_config` | §4.12, §4.19, §8 |
 | D6 | **Deferred:** finalizer tips; a later payload version bump is acceptable | §12 |
-| D7 | **Networks:** Ethereum mainnet, BSC mainnet, TON mainnet and TON testnet | preamble, §2 |
+| D7 | **Networks:** Ethereum mainnet, BSC mainnet, TON mainnet and TON testnet; D19 adds a second asset on TON testnet | preamble, §2 |
 
 **Decisions of 2026-10-04 and 2026-10-05.**
 
@@ -7744,3 +7807,4 @@ version, since no backward compatibility is required).
 | D16 | **Idle chains create no empty blocks** (2026-10-05): a permissionless, due-gated keepalive produces the blocks heartbeats and governance work need | §4.7 |
 | D17 | **Cross-workstream agreement** (2026-10-04). SCCP owns the enactment proof (control leaf), the fast pause pipeline and the `governance_due` predicate with the block-start clock that the keepalive uses; the Parliament workstream owns the ballot; the standing panel is drawn outside the attempt reducer and registers no Parliament pulse demand; a missing pulse leaves the previous panel seated; the lift rule keys on the binding ballot's `s0`; the hold lifetime covers the full track with retries; re-pause has no cooldown. Applied with the hold rule amended on 2026-10-05: the ballot has no ballot retries, so the hold covers one full-track attempt (`parliament_sccp_attempt_latency_ms()`, ballot spec §11), and renewal before the lapse covers longer outages | §4.1, §4.7, §4.14.6, §4.14.7, §10.1 |
 | D18 | **Cross-workstream agreement** (2026-10-05). The certificate interface is unchanged by the ballot decision; citizenship bonds are independent of validator staking (SCCP's exit delay and slashing live in the staking module); the Prepare-vote clock guard is specified normatively in `specs/sumeragi.md`, `max_clock_drift_ms` is a committed chain parameter capped at 60 000 ms, and the residual early firing of deadlines is stated explicitly. Applied with the residual corrected from the agreed `max_clock_drift_ms` to `2·max_clock_drift_ms` relative to an individual honest clock, which the Parliament workstream confirmed on 2026-10-05 (§10.1 item 5; ballot spec §3.4) | §4.1, §4.3, §4.14.5; `specs/sumeragi.md` §4.5 |
+| D19 | **KUSD on TON testnet** (2026-12-22). KUSD is a native Taira asset, defined in genesis. The `ton-testnet-kusd` profile locks it on Taira and mints it on TON testnet, next to the XOR route of `ton-testnet` and under the same light client, governance and contract code. No other network carries it | preamble, §2.1, §2.3, §2.4, §4.15, §5.3.1, §9.6, §9.11 |

@@ -6,7 +6,7 @@ use iroha_data_model::{
     NetworkId,
     account::AccountAddress,
     sccp::{
-        escrow::sccp_xor_route_escrow_account_id_v1,
+        escrow::sccp_network_escrow_account_id_v1,
         inbound::{SccpInboundStatusV1 as Inbound, SccpPendingReasonV1 as Reason},
         outbound::{SccpOutboundStatusV1 as Outbound, SccpVoidKindV1},
         params::{SCCP_MAX_FORGERY_EVIDENCE_GRACE_MS_V1, SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1},
@@ -419,7 +419,7 @@ pub(in crate::state) fn validate(
     let routes = world.sccp_routes.history();
     for (&network, route) in routes.current().iter() {
         if route_id_for(network) != Some(route.route_id.as_str())
-            || sccp_xor_route_escrow_account_id_v1(network_id, network).as_ref()
+            || sccp_network_escrow_account_id_v1(network_id, network).as_ref()
                 != Some(&route.escrow)
         {
             return Err(invalid("sccp_routes", "route id or network escrow differs").into());

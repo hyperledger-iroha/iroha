@@ -134,10 +134,17 @@ class ResetTests(unittest.TestCase):
     def authorize(self, cli, assembly, local, plan, log):
         self.assertEqual(local, self.local)
         self.assertEqual(plan["signing_key"], self.custody / "owner-signing-key")
-        self.assertIsNone(self.deployment)
-        self.assertFalse(any(reset.UNITS.iterdir()))
+        if self.deployment is None:
+            self.assertFalse(any(reset.UNITS.iterdir()))
+        else:
+            self.assertEqual(reset.guest.REPLACEABLE_TAIRA, self.deployment["network_id"])
+            self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
         if self.failure == "drift":
-            put(reset.STATE / reset.ROLES[-1] / "blocks", b"existing ledger")
+            if self.deployment is None:
+                put(reset.STATE / reset.ROLES[-1] / "blocks", b"existing ledger")
+            else:
+                first = self.intent["validators"][0]["initial_state"]["value"]
+                put(Path(first["artifacts"][1]["path"]), b"changed")
         self.commands.append("authorize")
         put(assembly / "authorization.json", {"owner": "signed"})
 
@@ -389,6 +396,29 @@ class ResetTests(unittest.TestCase):
         for slug in reset.ROLES:
             ledger = reset.STATE / slug / self.deployment["kura_hash_journal"]
             self.assertEqual(ledger.read_bytes(), b"old ledger")
+
+    def test_owner_exception_hands_the_live_predecessor_to_the_native_coordinator(self):
+        self.occupied(updated=True)
+        self.enterContext(patch.object(reset.guest, "REPLACEABLE_TAIRA", NETWORK_ID))
+        report = self.deploy()
+        self.assertTrue(report["completed"])
+        self.assertEqual(report["previous_network_id"], NETWORK_ID)
+        self.assertEqual(self.commands, ["assemble", "authorize", "preflight", "apply"])
+        self.assertEqual({row["initial_state"]["state"] for row in self.intent["validators"]}, {"admitted_release"})
+        # Python never touches the predecessor's units, state or services.
+        self.assertEqual(self.reloads, 0)
+        self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
+        self.assertEqual(self.probe.call_count, 8)
+
+    def test_owner_exception_stops_on_drift_or_preflight_without_touching_units(self):
+        self.occupied()
+        self.enterContext(patch.object(reset.guest, "REPLACEABLE_TAIRA", NETWORK_ID))
+        self.failure = "drift"
+        with self.assertRaisesRegex(RuntimeError, "predecessor or custody changed"):
+            self.deploy()
+        self.assertEqual(self.commands, ["assemble", "authorize"])
+        self.assertEqual(self.reloads, 0)
+        self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
 
     def test_new_ledger_after_authorization_aborts_before_preflight(self):
         self.failure = "drift"

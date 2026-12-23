@@ -25,6 +25,8 @@ PORTS = [8080, 8081, 8082, 8083]
 RENDERER = hashlib.sha256((SCRIPTS / "taira_validator_unit.py").read_bytes()).hexdigest()
 DIGESTS = {name: ("%064x" % i) for i, (name, _) in enumerate(host.guest.UPDATE_BINARIES, 1)}
 NEXT = deploy.constants.network_id_from_genesis_hash("1"*64)
+THIRD = deploy.constants.network_id_from_genesis_hash("5"*64)
+OPERATOR = "ed0120" + "A"*64
 PROOF = dict(commit=OLD, receipt_sha256="c"*64, network_id=NETWORK)
 
 
@@ -359,6 +361,94 @@ class Controller(unittest.TestCase):
             self.assertEqual(deploy.read(self.state / "network.json")["network_id"], NETWORK)
         self.assertFalse(list(self.state.glob("attempt-*/completed.json")))
 
+    def approve_exception(self, network=NETWORK, key=OPERATOR):
+        self.enterContext(patch.object(host.guest, "REPLACEABLE_TAIRA", NETWORK))
+        self.args.replace_network, self.args.sccp_operator_public_key = network, key
+
+    def replaced(self, attempt_args, **changes):
+        """Return what the host reports after the approved replacement."""
+        *_, operation, _, _, _, replacement = attempt_args
+        decision = dict(replacement, schema="taira.owner-replacement.v1", decision="approved",
+                        tips=[dict(role=r, kura_tip=dict(height=124, hash="b"*64)) for r in host.ROLES])
+        return dict(completed=True, commit=REV, qualification_scope="full_inrou", network_id=NEXT,
+                    decision=decision, catalog8_undisturbed=True,
+                    bpng_archive=archive_summary(host.RUNTIME / operation)) | changes
+
+    def test_owner_exception_replaces_only_its_named_network_and_rotates_the_anchor_last(self):
+        self.approve_exception()
+        self.profile["base_port"] = 28880
+        def remote(route, attempt, name, function, *args):
+            if name == "inspection":
+                return dict(action="adopt", deployment=installation() | dict(ports=args[1]), commissioning=PROOF)
+            self.assertEqual((name, function), ("replacement", "initialize"))
+            self.assertEqual(args[-3:], (None, 28880, dict(network_id=NETWORK, sccp_operator=OPERATOR, commit=REV)))
+            self.assertEqual(deploy.read(self.state / "network.json")["network_id"], NETWORK)
+            return self.replaced(args)
+        self.remote.side_effect = remote
+        deploy.deploy(self.args)
+        self.assertEqual([call.args[-1] for call in self.local.call_args_list], ["transfer"])
+        self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NEXT})
+        attempt, = self.state.glob("attempt-*")
+        self.assertTrue(deploy.read(attempt / "completed.json")["fresh_genesis"])
+        self.assertEqual(deploy.read(attempt / "bpng-archive.json")["previous_network_id"], NETWORK)
+
+    def test_owner_exception_rejects_other_networks_missing_operators_and_reuse(self):
+        for network, key, reason in ((NEXT, OPERATOR, "one other Taira network"), (NETWORK, None, "Ed25519"),
+                                     (NETWORK, "ed0120" + "a"*64, "Ed25519"), (None, OPERATOR, "requires --replace")):
+            with self.subTest(reason=reason):
+                self.approve_exception(network, key)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    deploy.deploy(self.args)
+        self.approve_exception()
+        self.args.preserve_ledger = True
+        with self.assertRaisesRegex(RuntimeError, "preserve-ledger"):
+            deploy.deploy(self.args)
+        self.args.preserve_ledger = False
+        self.remote.assert_not_called()
+        # Vacant seats, a successor network and the running release all end the exception.
+        for observed in ({"action": "initialize"},
+                         dict(action="adopt", deployment=installation() | dict(network_id=NEXT),
+                              commissioning=PROOF | dict(network_id=NEXT))):
+            self.remote.return_value = observed
+            with self.assertRaisesRegex(RuntimeError, "named network installed"):
+                deploy.deploy(self.args)
+            (self.state / "network.json").unlink(missing_ok=True)
+        self.remote.return_value = {"action": "adopt", "deployment": installation(), "commissioning": PROOF}
+        self.head.return_value = (OLD, self.profile["signer"])
+        with self.assertRaisesRegex(RuntimeError, "different release"):
+            deploy.deploy(self.args)
+        self.build.assert_not_called()
+
+    def test_plan_names_the_replacement_and_refuses_any_other_network(self):
+        argv = ["deploy", "--plan-only", "--sccp-operator-public-key", OPERATOR, "--replace-network"]
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream), patch.object(sys, "argv", [*argv, host.guest.REPLACEABLE_TAIRA]):
+            deploy.main()
+        self.assertIn(f"Replace {host.guest.REPLACEABLE_TAIRA} with an empty genesis", stream.getvalue())
+        self.assertIn(OPERATOR, stream.getvalue())
+        for other in (NETWORK, NEXT):
+            with patch.object(sys, "argv", [*argv, other]), self.assertRaisesRegex(RuntimeError, "one other Taira"):
+                deploy.main()
+        self.remote.assert_not_called()
+
+    def test_failed_or_unproved_replacement_keeps_the_original_anchor(self):
+        self.approve_exception()
+        inspected = self.remote.return_value
+        bad = (dict(completed=False), dict(bpng_archive={"status": "unverified"}), dict(network_id=NETWORK),
+               dict(decision={"network_id": NETWORK, "sccp_operator": "ed0120" + "B"*64, "commit": REV}))
+        for change in (None, *bad):
+            def remote(route, attempt, name, function, *args):
+                if name == "inspection":
+                    return inspected
+                if change is None:
+                    raise RuntimeError("native preflight failed")
+                return self.replaced(args, **change)
+            self.remote.side_effect = remote
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                deploy.deploy(self.args)
+            self.assertEqual(deploy.read(self.state / "network.json")["network_id"], NETWORK)
+        self.assertFalse(list(self.state.glob("attempt-*/completed.json")))
+
     def test_first_install_rejects_replacement_receipts_before_pinning_a_network(self):
         result = dict(completed=True, commit=REV, qualification_scope="full_inrou", network_id=NEXT)
         for extra in (dict(previous_network_id=NETWORK), dict(bpng_archive={"status": "archived"})):
@@ -519,7 +609,7 @@ class Host(unittest.TestCase):
     def inspect(self, commit=OLD):
         return host.inspect_host(NETWORK, PORTS, RENDERER, commit)
 
-    def commission(self, *, updated=False):
+    def commission(self, *, updated=False, ports=PORTS):
         """Build root-equivalent evidence and exercise the real completion verifier offline."""
         attempt = host.RUNTIME / ("cutover-" + "4"*32)
         self.install(attempt=attempt.name)
@@ -558,7 +648,7 @@ class Host(unittest.TestCase):
             finals.append(dict(validator=role, sha256=hashlib.sha256(unit.read_bytes()).hexdigest()))
             validators.append(dict(slug=role, systemd_unit=unit.name, service_root=str(host.CONFIG / role),
                                    state_root=str(host.STATE / role), artifacts=artifacts))
-            clients.append(dict(slug=role, probe_origin=f"http://127.0.0.1:{PORTS[i]}/"))
+            clients.append(dict(slug=role, probe_origin=f"http://127.0.0.1:{ports[i]}/"))
         inventory = dict(schema="iroha.taira.public-reset.executor-inventory.v1", qualification_scope="full_inrou",
                          chain_id=deploy.constants.CHAIN_ID, chain_discriminant=369, next_genesis_hash="1"*64,
                          deployment_id=deployment_id, revision=dict(commit=OLD), authorization_nonce=nonce,
@@ -583,7 +673,7 @@ class Host(unittest.TestCase):
         self.receipt = write(self.terminal, receipt)
         write(self.proven, dict(receipt, status="sealing", phase="seal", next_step=12))
         if updated:
-            record = dict(installation(), network_id=NEXT, genesis_manifest=str(attempt / "network/genesis.json"))
+            record = dict(installation(), network_id=NEXT, ports=ports, genesis_manifest=str(attempt / "network/genesis.json"))
             plan, _ = incompatible_plan(record, "6"*64)
             plan["network_id"] = NEXT
             retained = host.RUNTIME / plan["operation"]
@@ -732,6 +822,145 @@ class Host(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "catalog8"):
             host.incompatible_installation(REV, "2"*64, DIGESTS, decision)
 
+    def catalog8(self):
+        """Model the original four processes with separate Kura locks and systemd projections."""
+        ports = host.api_ports(host.OVH_BASE_PORT)
+        self.commission(ports=ports)
+        self.enterContext(patch.object(host, "CATALOG_ROOT", self.root / "candidates"))
+        self.enterContext(patch.object(host, "PROC", self.root / "proc"))
+        self.genesis.side_effect = lambda role, height: (NETWORK[5:69].lower()
+                                                       if role.startswith("peer") else "1"*64)
+        base = host.CATALOG_ROOT / "old-catalog"
+        executable = base / f"releases/{REV}-{DIGESTS['iroha3d_taira']}/bin/iroha3d_taira"
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        mounts = "1 0 8:1 / / rw - ext4 /dev/disk rw\n"
+        (host.PROC / "self").mkdir(parents=True)
+        (host.PROC / "self/mountinfo").write_text(mounts)
+        self.props = {}
+        for i, name in enumerate(host.CATALOG_UNITS):
+            process = host.PROC / str(100 + i)
+            (process / "fd").mkdir(parents=True)
+            config = base / f"beacon/seat-{host.CATALOG_SEATS[i]}/live.toml"
+            config.parent.mkdir(parents=True)
+            config.touch()
+            cwd = base / f"network/state/peer{i}"
+            cwd.mkdir(parents=True)
+            lock = base / f"network/storage/peer{i}/.kura.lock"
+            lock.parent.mkdir(parents=True)
+            lock.touch()
+            (process / "fd/22").symlink_to(lock)
+            (process / "cwd").symlink_to(cwd)
+            (process / "root").symlink_to("/")
+            (process / "exe").symlink_to(executable)
+            (process / "cmdline").write_bytes(f"{executable}\0--config\0{config}\0--sora\0".encode())
+            masks = [f"2 1 0:9 / {base}/network/runtime/taira-runtime-signers rw - tmpfs tmpfs rw\n"]
+            for j, seat in enumerate(host.CATALOG_SEATS):
+                if j != i:
+                    for target in (f"beacon/seat-{seat}", f"network/state/peer{j}",
+                                   f"network/storage/peer{j}", f"network/storage/peer{j}-sumeragi-bodies"):
+                        masks.append(f"3 1 0:6 /systemd/inaccessible/dir {base}/{target} rw - tmpfs tmpfs rw\n")
+            # ReadWritePaths and BindPaths appear as identity mounts of this seat's own paths.
+            signer = base / f"network/runtime/taira-runtime-signers/peer{i}.private_key"
+            signer.parent.mkdir(parents=True, exist_ok=True)
+            signer.touch()
+            info = cwd.stat().st_dev
+            device = f"{os.major(info)}:{os.minor(info)}"
+            for path in (config.parent, config, signer, cwd, lock.parent):
+                masks.append(f"4 1 {device} {path} {path} rw - ext4 /dev/disk rw\n")
+            (process / "mountinfo").write_text(mounts + "".join(masks))
+            fragment = host.UNITS / name
+            fragment.touch()
+            drop = host.UNITS.with_name("system.control") / (name + ".d/50-MemoryMax.conf")
+            drop.parent.mkdir(parents=True)
+            drop.touch()
+            self.props[name] = dict(Id=name, LoadState="loaded", ActiveState="active", SubState="running",
+                MainPID=process.name, ControlPID="0", InvocationID=f"{i+1:032x}", FragmentPath=str(fragment),
+                DropInPaths=str(drop) if i else "", NeedDaemonReload="no", Job="", User="root",
+                WorkingDirectory=str(cwd), RootDirectory="", RootImage="", BindPaths="", PrivateMounts="no",
+                BindReadOnlyPaths="/etc/localtime")
+        def command(argv, **kwargs):
+            self.assertEqual(argv[:2], ["/usr/bin/systemctl", "show"])
+            return "\n".join(f"{k}={v}" for k, v in self.props[argv[-1]].items()).encode()
+        self.command.side_effect = command
+        return dict(installation(), network_id=NEXT, ports=ports)
+
+    def test_retained_catalog8_requires_its_complete_live_cohort(self):
+        self.assertIsNone(host.retained_catalog8())
+        self.catalog8()
+        rows = host.retained_catalog8()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({row[1] for row in rows}, {f"{REV}-{DIGESTS['iroha3d_taira']}"})
+        self.identity.assert_called_with(3, expected_commit=REV)
+        self.assertEqual(host.guest.NETWORK, None)
+        self.genesis.side_effect = lambda role, height: "7"*64
+        with self.assertRaisesRegex(RuntimeError, "retained genesis differs"):
+            host.retained_catalog8()
+        self.assertEqual(host.guest.NETWORK, None)
+        (host.UNITS / host.CATALOG_UNITS[3]).unlink()
+        with self.assertRaises((OSError, RuntimeError)):
+            host.retained_catalog8()
+
+    def test_catalog8_guard_rejects_unit_overrides_mount_aliases_and_lost_kura_custody(self):
+        self.catalog8()
+        first = self.props[host.CATALOG_UNITS[0]]
+        for key, value in (("ActiveState", "inactive"), ("FragmentPath", "/other"),
+                           ("BindPaths", "/mnt"), ("BindReadOnlyPaths", str(host.CONFIG)),
+                           ("RootDirectory", "/other"), ("WorkingDirectory", str(host.STATE / "native/peer0")),
+                           ("DropInPaths", "/etc/extra.conf")):
+            with self.subTest(key=key), patch.dict(first, {key:value}), self.assertRaises(RuntimeError):
+                host.retained_catalog8()
+        proc = host.PROC / "100"
+        mounts = proc / "mountinfo"
+        raw = mounts.read_text()
+        base = host.CATALOG_ROOT / "old-catalog"
+        for changed in (raw + f"2 1 8:1 {host.STATE} /alias rw - ext4 /dev/disk rw\n",
+                        raw + f"2 1 999:1 {base}/network/state/peer0 {base}/network/state/peer0 rw - ext4 /d rw\n",
+                        raw + f"2 1 8:1 {base}/network/state/peer1 {base}/network/state/peer1 rw - ext4 /d rw\n",
+                        raw.replace("peer1", "peer0"), raw.replace("inaccessible/dir", "other/dir"),
+                        raw.replace("old-catalog", "another-catalog")):
+            mounts.write_text(changed)
+            with self.assertRaisesRegex(RuntimeError, "mount overlaps"):
+                host.retained_catalog8()
+        mounts.write_text(raw)
+        (proc / "fd/22").unlink()
+        with self.assertRaisesRegex(RuntimeError, "own Kura store"):
+            host.retained_catalog8()
+
+    def test_approved_predecessor_uses_host_evidence_for_the_one_named_network(self):
+        deployment = self.catalog8()
+        request = dict(network_id=NEXT, sccp_operator=OPERATOR, commit=THIRD)
+        with self.assertRaisesRegex(RuntimeError, "one other Taira network"):
+            host.approved_predecessor(request, deployment["ports"], RENDERER)
+        self.locks.assert_not_called()
+        self.enterContext(patch.object(host.guest, "REPLACEABLE_TAIRA", NEXT))
+        for role in host.ROLES:
+            (host.STATE / role / host.JOURNALS[0]).write_bytes(b"h" * 96)
+        found, decision, neighbors = host.approved_predecessor(request, deployment["ports"], RENDERER)
+        self.assertEqual((found["network_id"], found["ports"]), (NEXT, deployment["ports"]))
+        self.assertEqual(len(neighbors), 4)
+        self.assertEqual(decision["decision"], "approved")
+        self.assertEqual([row["kura_tip"]["height"] for row in decision["tips"]], [3]*4)
+        with self.assertRaises(RuntimeError):
+            host.approved_predecessor(request, host.api_ports(18080), RENDERER)
+        self.props[host.CATALOG_UNITS[2]]["ActiveState"] = "failed"
+        with self.assertRaisesRegex(RuntimeError, "Catalog8 service binding"):
+            host.approved_predecessor(request, deployment["ports"], RENDERER)
+
+    def test_approved_predecessor_accepts_a_completed_routine_update(self):
+        ports = host.api_ports(28880)
+        self.commission(updated=True, ports=ports)
+        self.enterContext(patch.object(host.guest, "REPLACEABLE_TAIRA", NEXT))
+        for role in host.ROLES:
+            (host.STATE / role / host.JOURNALS[0]).write_bytes(b"h" * 64)
+        request = dict(network_id=NEXT, sccp_operator=OPERATOR, commit="c"*40)
+        found, decision, neighbors = host.approved_predecessor(request, ports, RENDERER)
+        self.assertIsNone(neighbors)
+        self.assertEqual(found["current"]["kind"], "completed-update")
+        self.assertEqual((found["config_release"], found["current"]["commit"]), (OLD, REV))
+        self.assertEqual(found["current"]["local_plan_sha256"], hashlib.sha256(
+            (host.RUNTIME / found["current"]["attempt_name"] / "intent.json").read_bytes()).hexdigest())
+
     def test_only_positive_vacancy_allows_fresh(self):
         self.assertEqual(self.inspect(), {"action": "initialize"})
         self.assertEqual(self.command.call_count, 8)
@@ -860,6 +1089,62 @@ class Host(unittest.TestCase):
             host.initialize(REV, "2"*64, operation, DIGESTS, decision)
         self.command.assert_not_called()
         self.assertFalse((host.RUNTIME / operation).exists())
+
+    def test_replacement_captures_history_then_applies_and_verifies_the_archive(self):
+        import taira_deploy_genesis as generator
+        import taira_deploy_history as history
+        import taira_deploy_reset as reset
+
+        directory = host.RUNTIME / f"release-import-{REV}-{'2'*64}"
+        source = directory / "source/source/scripts"
+        source.mkdir(mode=0o700, parents=True)
+        (source / "taira_validator_unit.py").write_bytes((SCRIPTS / "taira_validator_unit.py").read_bytes())
+        (directory / "completed.json").write_text("{}")
+        ports = host.api_ports(28880)
+        deployment = dict(installation(), ports=ports)
+        replacement = dict(network_id=NETWORK, sccp_operator=OPERATOR, commit=REV)
+        decision = {"approved": True}
+        events = []
+        def apply(*args, **kwargs):
+            self.assertEqual(kwargs, dict(apply=True, deployment=deployment))
+            events.append("apply")
+            return dict(completed=True, commit=REV, network_id=NEXT, previous_network_id=NETWORK,
+                        qualification_scope="full_inrou")
+        def run(digit, cohort=("same", "same", "same")):
+            events.clear()
+            self.command.side_effect = [REV.encode(), b""]
+            with patch.object(host, "retained_catalog8", side_effect=cohort[1:]):
+                return host.initialize(REV, "2"*64, "cutover-" + digit*32, DIGESTS, replacement=replacement)
+        with patch.object(host.guest, "require_ovh_host"), patch.object(sys, "path", sys.path.copy()), \
+             contextlib.chdir(self.root), patch.object(host.subprocess, "run"), \
+             patch.object(host, "approved_predecessor", return_value=(deployment, decision, "same")) as approved, \
+             patch.object(reset, "check_vacant") as vacant, patch.object(reset, "check_occupied") as occupied, \
+             patch.object(generator, "prepare_genesis", return_value={"network_id": NEXT}) as prepare, \
+             patch.object(history, "capture", side_effect=lambda *a: events.append("capture") or {"old": True}), \
+             patch.object(reset, "deploy_reset", side_effect=apply), \
+             patch.object(history, "verify_archive", side_effect=lambda *a: events.append("verify") or "archive"):
+            report = run("1")
+            self.assertEqual(events, ["capture", "apply", "verify"])
+            self.assertEqual((report["decision"], report["bpng_archive"], report["catalog8_undisturbed"]),
+                             (decision, "archive", True))
+            approved.assert_called_once_with(replacement, ports, RENDERER)
+            occupied.assert_called_once_with(host.RUNTIME / "authority", deployment)
+            vacant.assert_not_called()
+            self.bind.assert_not_called()
+            self.assertEqual(prepare.call_args.kwargs["sccp_operator"], OPERATOR)
+            # A changed neighbor stops the replacement beforehand and is reported afterwards.
+            with self.assertRaisesRegex(RuntimeError, "before the replacement"):
+                run("3", ("same", "other"))
+            self.assertEqual(events, ["capture"])
+            self.assertFalse(run("4", ("same", "same", RuntimeError("stopped")))["catalog8_undisturbed"])
+            prepare.return_value = {"network_id": NETWORK}
+            with self.assertRaisesRegex(RuntimeError, "identity did not change"):
+                run("5")
+            self.assertEqual(events, [])
+            for bad in (dict(replacement, commit=OLD), dict(replacement, sccp_operator="key"),
+                        dict(replacement, extra=1)):
+                with self.assertRaisesRegex(RuntimeError, "invalid approved"):
+                    host.initialize(REV, "2"*64, "cutover-" + "6"*32, DIGESTS, replacement=bad)
 
     def test_fresh_uses_the_verified_import_and_returns_only_the_native_outcome(self):
         import taira_deploy_genesis as generator
