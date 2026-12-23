@@ -562,11 +562,8 @@ async fn hosted_reads_follow_the_same_clients_writes() {
 async fn an_inactive_service_keeps_its_route_and_answers_503() {
     let mut hosted = HostedApplication::start(|_| GuestReply::ok("active")).await;
     mutate_hosted_http_deployment(&mut hosted.app, |deployment| {
-        deployment
-            .service_lease
-            .as_mut()
-            .expect("lease")
-            .lease_expires_height = 1;
+        deployment.service_lease.as_mut().expect("lease").status =
+            iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Exhausted;
     });
     let gateway = hosted.router();
     let send = async |host: &'static str| {
@@ -586,6 +583,160 @@ async fn an_inactive_service_keeps_its_route_and_answers_503() {
     );
     assert_eq!(send("other.sora").await.status(), StatusCode::NOT_FOUND);
     assert!(hosted.guest.requests().is_empty());
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn a_lapsed_lease_gives_its_route_back_and_an_exhausted_one_keeps_it() {
+    use iroha_data_model::soracloud::SoraServiceLeaseStatusV1;
+    let temp = tempfile::tempdir().expect("runtime directory");
+    let mut app = hosted_http_two_healthy_hosts(&temp);
+    let version = "2026.02.0".to_owned();
+    let nested: iroha_model_base::name::Name = "nested_portal".parse().expect("service name");
+    let (mut bundle, mut deployment) = {
+        let view = app.state.view();
+        let bundle = view
+            .world()
+            .soracloud_service_revisions()
+            .get(&("web_portal".to_owned(), version.clone()))
+            .cloned()
+            .expect("bundle");
+        let deployment = view
+            .world()
+            .soracloud_service_deployments()
+            .get(&bundle.service.service_name)
+            .cloned()
+            .expect("deployment");
+        (bundle, deployment)
+    };
+    // A second service holds a longer route below the first one's.
+    bundle.service.service_name = nested.clone();
+    bundle.service.route.as_mut().expect("route").path_prefix = "/api/v1".to_owned();
+    deployment.service_name = nested.clone();
+    let mut resolve = |change: fn(&mut iroha_data_model::soracloud::SoraServiceLeaseStateV1)| {
+        let mut deployment = deployment.clone();
+        change(deployment.service_lease.as_mut().expect("lease"));
+        let inner = Arc::get_mut(&mut app).expect("unique app");
+        let world = &mut Arc::get_mut(&mut inner.state).expect("unique state").world;
+        world
+            .soracloud_service_revisions_mut_for_testing()
+            .insert((nested.to_string(), version.clone()), bundle.clone());
+        world
+            .soracloud_service_deployments_mut_for_testing()
+            .insert(nested.clone(), deployment);
+        soracloud::resolve_public_route(&app, "portal.sora", "GET", "/api/v1/health")
+    };
+    assert_eq!(
+        resolve(|lease| lease.status = SoraServiceLeaseStatusV1::Exhausted),
+        Some(soracloud::PublicRouteMatch::Inactive(
+            "nested_portal".to_owned()
+        ))
+    );
+    // The committed height is 1, so this lease can never serve again.
+    let served = resolve(|lease| lease.lease_expires_height = 1);
+    assert!(
+        matches!(
+            &served,
+            Some(soracloud::PublicRouteMatch::HostedHttp(route))
+                if route.service_name == "web_portal" && route.request_path == "/v1/health"
+        ),
+        "{served:?}"
+    );
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn the_mount_path_belongs_to_the_application_with_and_without_a_slash() {
+    let hosted = HostedApplication::start(|_| GuestReply::ok("root")).await;
+    let gateway = hosted.router();
+    for path in ["/api", "/api/"] {
+        let response = gateway
+            .send(
+                hosted_client_request("GET", path)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await;
+        assert_served_by_slot(&response, "1");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    let requests = hosted.guest.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(request.starts_with("GET / HTTP/1.1\r\n"), "{request}");
+    }
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn browsers_can_read_what_torii_itself_answers_on_the_gateway() {
+    let hosted = HostedApplication::start(|_| GuestReply::ok("tenant")).await;
+    let gateway = hosted.router_with(|config| {
+        config.torii.cors.enabled = true;
+        config.torii.cors.allowed_origins = vec!["https://operator.example".to_owned()];
+        config.torii.cors.allowed_methods = vec!["GET".to_owned()];
+    });
+    let send = async |method: &str, host: &'static str| {
+        let mut request = hosted_client_request(method, "/api/v1/items")
+            .header("origin", "https://operator.example")
+            .header("access-control-request-method", "GET")
+            .body(Body::empty())
+            .expect("request");
+        request
+            .headers_mut()
+            .insert(axum::http::header::HOST, HeaderValue::from_static(host));
+        gateway.send(request).await
+    };
+    let operator = Some("https://operator.example");
+
+    // No service has this host, so Torii's own policy answers the preflight and the request.
+    let preflight = send("OPTIONS", "other.sora").await;
+    assert_eq!(preflight.status(), StatusCode::OK);
+    assert_eq!(
+        torii_response_header(&preflight, "access-control-allow-origin"),
+        operator
+    );
+    assert_eq!(
+        torii_response_header(&preflight, "access-control-allow-methods"),
+        Some("GET")
+    );
+    let refused = send("GET", "other.sora").await;
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        torii_response_header(&refused, "access-control-allow-origin"),
+        operator
+    );
+
+    // The application did not allow this origin, and Torii does not allow it in its place.
+    let tenant = send("GET", "portal.sora").await;
+    assert_served_by_slot(&tenant, "1");
+    assert_eq!(
+        torii_response_header(&tenant, "access-control-allow-origin"),
+        None
+    );
+
+    // Torii's refusal for an application is readable. A preflight that the application should
+    // have judged stays refused.
+    hosted.withdrawn.store(true, Ordering::SeqCst);
+    for method in ["GET", "OPTIONS"] {
+        let failure = send(method, "portal.sora").await;
+        assert_hosted_http_failure(
+            &failure,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hosted_http_not_dispatched",
+        );
+        assert_eq!(
+            torii_response_header(&failure, "access-control-allow-origin"),
+            operator,
+            "{method}"
+        );
+        assert_eq!(
+            torii_response_header(&failure, "access-control-expose-headers"),
+            Some("x-iroha-reject-code"),
+            "{method}"
+        );
+    }
+    assert_eq!(hosted.guest.requests().len(), 1);
 }
 
 #[cfg(feature = "app_api")]

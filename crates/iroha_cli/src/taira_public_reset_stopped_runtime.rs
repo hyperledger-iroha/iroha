@@ -2,9 +2,7 @@
 
 use super::*;
 #[cfg(any(target_os = "linux", all(test, unix)))]
-use iroha_inrou_owner::{
-    OwnerSlot, OwnerSlotLock, apply_stopped_owner, preflight_stopped_owner,
-};
+use iroha_inrou_owner::{OwnerSlot, OwnerSlotLock, apply_stopped_owner, preflight_stopped_owner};
 
 pub(in crate::taira_public_reset) fn validate_config_slot(
     slug: &str,

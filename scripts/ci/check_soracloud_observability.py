@@ -30,6 +30,8 @@ REQUIRED_SERIES = (
     "soracloud_local_replicas",
     "soracloud_local_replicas_without_egress",
     "soracloud_local_lease_remaining_blocks",
+    "soracloud_service_leases",
+    "soracloud_service_egress_remaining_percent",
     "soracloud_last_clean_pass_timestamp_seconds",
     "soracloud_runtime_passes_total",
     "soracloud_guest_starts_total",
@@ -224,6 +226,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.hosts < 1:
         parser.error("--hosts must be at least 1")
+    # Without this check a finished observation would be lost.
+    if args.out is not None and (args.out.is_symlink() or args.out.exists()):
+        print(f"ERROR: {args.out} already exists", file=sys.stderr)
+        return 1
+    if args.out is not None and not args.out.parent.is_dir():
+        print(f"ERROR: {args.out.parent} is not a directory", file=sys.stderr)
+        return 1
     try:
         server = Prometheus(args.prometheus_url)
         now = time.time()
@@ -243,9 +252,12 @@ def main(argv: list[str] | None = None) -> int:
             "alerts": alerts,
             "problems": problems,
         }
-        with args.out.open("x", encoding="utf-8") as output:
-            json.dump(observed, output, indent=2, sort_keys=True)
-            output.write("\n")
+        try:
+            with args.out.open("x", encoding="utf-8") as output:
+                json.dump(observed, output, indent=2, sort_keys=True)
+                output.write("\n")
+        except OSError as error:
+            problems.append(f"cannot write {args.out}: {error}")
     if problems:
         print("ERROR: SoraCloud is not observed as production requires:", file=sys.stderr)
         for problem in problems:

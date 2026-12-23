@@ -124,5 +124,14 @@ exactly empty body a length of zero.
 Torii marks a committed tenant response with a private response extension.
 Layers that rewrite errors, content types or CORS headers skip a marked
 response. Failures that Torii itself writes are unmarked and keep Torii's error
-contract. On the gateway routes, Torii also leaves `Accept` negotiation,
-preflights and trailing slashes to the application.
+contract and the operator's CORS policy. On the gateway routes, Torii also
+leaves `Accept` negotiation, preflights and trailing slashes to the application.
+
+The gateway marks a refused `OPTIONS` request that no tenant could have
+received, and the CORS layer then answers the preflight itself. Every other
+failed preflight stays a failure. The tenant might have refused it, and an
+approval would let the browser send what the tenant refuses.
+
+A tenant route shares its browser origin with whatever else its host serves.
+Operators must give tenants their own host names and never the API's. Torii does
+not enforce this.

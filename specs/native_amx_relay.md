@@ -423,8 +423,9 @@ independently certified Prepare, requires exactly one finalized attempt, audits
 principal and fees on the three roots and checks that the tips remain idle.
 The ordinary daemon has no crash selector.
 
-The silent-bank case requires the funded Expire to be the only input at the
-next Global height after the first Yes. It checks the escrow refund against that
+The silent-bank case checks that Global returns from restart at the first Yes
+while the signed deadline is still in the future. It requires the funded Expire
+to be the only input at the next Global height. It checks the escrow refund against that
 certified Abort before restarting the other bank. The returning bank still has
 an authorized Prepare in flight. A prior Settle holds Abort and the subsequent
 Prepare records No without a debit. If Prepare executes first, the funded leg

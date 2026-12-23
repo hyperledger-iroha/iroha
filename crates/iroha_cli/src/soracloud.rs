@@ -14,6 +14,7 @@
 //! single-link file with one visible ASCII token and an optional final LF.
 use crate::{Run, RunContext};
 use eyre::{Report, Result, WrapErr, eyre};
+use iroha::data_model::permission::Permission;
 #[cfg(test)]
 use iroha::data_model::{
     nexus::FeeDebitSource,
@@ -109,6 +110,7 @@ use iroha_config::{
     base::toml::{MAX_TOML_SOURCE_BYTES, TomlSource},
     parameters::actual,
 };
+use iroha_core::runtime::soracloud_service_permission::Operation as ServiceOperation;
 use iroha_crypto::{Hash, HashOf, KeyPair, PublicKey, Signature};
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
@@ -612,6 +614,7 @@ thread_local! {
         const { RefCell::new(None) };
 }
 mod availability;
+mod endpoints;
 mod lease_projection;
 pub(crate) mod readiness;
 mod revision;
@@ -1001,20 +1004,20 @@ impl ServiceCommand {
             }
             Self::Status(args) => context.print_data(&args.run()?),
             Self::ConfigSet(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
+                let output = args.run(&context.config().key_pair)?;
                 context.print_data(&output)
             }
             Self::ConfigDelete(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
+                let output = args.run(&context.config().key_pair)?;
                 context.print_data(&output)
             }
             Self::ConfigStatus(args) => context.print_data(&args.run()?),
             Self::SecretSet(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
+                let output = args.run(&context.config().key_pair)?;
                 context.print_data(&output)
             }
             Self::SecretDelete(args) => {
-                let output = args.run(&context.config().account, &context.config().key_pair)?;
+                let output = args.run(&context.config().key_pair)?;
                 context.print_data(&output)
             }
             Self::SecretStatus(args) => context.print_data(&args.run()?),
@@ -2126,6 +2129,7 @@ impl AppReleaseMutationArgs {
             mode,
             "Soracloud app infra",
         )?;
+        check_release_permission(&manifest.app_name, &[], (&torii_url, self.timeout_secs))?;
         let (_, service_preflight_status) =
             fetch_torii_soracloud_status(&torii_url, None, api_token, self.timeout_secs)?;
         let mode_label = mode.label_lowercase().to_owned();
@@ -4732,10 +4736,10 @@ macro_rules! define_live_mutation_args {
     };
 }
 macro_rules! post_live_mutation {
-    ($args:expr, $torii_url:expr, $path:expr, $request:expr) => {
+    ($args:expr, $torii_url:expr, $endpoint:expr, $request:expr) => {
         post_torii_soracloud_mutation(
             $torii_url,
-            $path,
+            $endpoint,
             $request,
             $args.api_token.as_deref(),
             $args.timeout_secs,
@@ -4846,16 +4850,22 @@ impl ServiceReleaseArgs {
             api_token,
             self.timeout_secs,
         )?;
+        let materials = revision::Materials {
+            configs: &initial_service_configs,
+            secrets: &initial_service_secrets,
+        };
+        let grants = match mode {
+            MutationMode::Deploy => Vec::new(),
+            MutationMode::Upgrade => service_upgrade_grants(&bundle, &materials),
+        };
+        check_release_permission(&service_name, &grants, (&torii_url, self.timeout_secs))?;
         let ReleasePreflight {
             precondition,
             guest_platform,
         } = preflight_service_release(
             &preflight_status,
             &bundle,
-            &revision::Materials {
-                configs: &initial_service_configs,
-                secrets: &initial_service_secrets,
-            },
+            &materials,
             mode,
             (&torii_url, api_token, self.timeout_secs),
             "Soracloud service",
@@ -5101,25 +5111,20 @@ fn redact_token_text(text: &str, token: &str) -> String {
         .replace(token, "[redacted x-api-token]")
 }
 
-/// `config-set` can carry private values, so its file-credential errors stay generic.
-fn with_config_api_token<T>(
-    inline: Option<&str>,
-    path: Option<&Path>,
-    post: impl FnOnce(Option<&str>) -> Result<T>,
-) -> Result<T> {
-    with_api_token(inline, path, |token| {
-        post(token).map_err(|error| {
-            if path.is_some() {
-                eyre!("Soracloud service config-set submission failed")
-            } else {
-                error
-            }
-        })
-    })
+/// Reduce the error of a `config-set` request with a file credential.
+///
+/// The request can carry a private value and the error can echo it. Only the hash of a transaction
+/// that may still commit is kept.
+fn hide_config_value(error: &eyre::Report) -> eyre::Report {
+    let failure = "Soracloud service config-set submission failed";
+    match error.downcast_ref::<UnconfirmedTransaction>() {
+        Some(transaction) => eyre!("{failure}: {transaction}"),
+        None => eyre!("{failure}"),
+    }
 }
 
 impl ConfigSetArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -5135,20 +5140,23 @@ impl ConfigSetArgs {
             &service_name,
             &self.config_name,
             value_json,
-            authority,
             key_pair,
         )?;
-        let (_, payload) = with_config_api_token(
+        let (_, payload) = with_api_token(
             self.api_token.as_deref(),
             self.api_token_file.as_deref(),
             |token| {
                 post_torii_soracloud_mutation(
                     torii_url,
-                    "v1/soracloud/service/config/set",
+                    endpoints::CONFIG_SET,
                     &request,
                     token,
                     self.timeout_secs,
                 )
+                .map_err(|error| match self.api_token_file {
+                    Some(_) => hide_config_value(&error),
+                    None => error,
+                })
             },
         )?;
         let mut payload = payload;
@@ -5175,7 +5183,7 @@ define_live_mutation_args! {
     }
 }
 impl ConfigDeleteArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -5185,18 +5193,10 @@ impl ConfigDeleteArgs {
             "iroha soracloud service config-delete",
         )?;
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let request = signed_service_config_delete_request(
-            &service_name,
-            &self.config_name,
-            authority,
-            key_pair,
-        )?;
-        let (_, payload) = post_live_mutation!(
-            self,
-            torii_url,
-            "v1/soracloud/service/config/delete",
-            &request
-        )?;
+        let request =
+            signed_service_config_delete_request(&service_name, &self.config_name, key_pair)?;
+        let (_, payload) =
+            post_live_mutation!(self, torii_url, endpoints::CONFIG_DELETE, &request)?;
         let mut payload = payload;
         attach_service_plan_to_output(&mut payload, service_plan)?;
         Ok(payload)
@@ -5267,7 +5267,7 @@ define_live_mutation_args! {
     }
 }
 impl SecretSetArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -5279,15 +5279,9 @@ impl SecretSetArgs {
         let secret: SecretEnvelopeV1 = load_json(&self.secret_file)?;
         secret.validate().wrap_err("invalid secret envelope")?;
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let request = signed_service_secret_set_request(
-            &service_name,
-            &self.secret_name,
-            secret,
-            authority,
-            key_pair,
-        )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/service/secret/set", &request)?;
+        let request =
+            signed_service_secret_set_request(&service_name, &self.secret_name, secret, key_pair)?;
+        let (_, payload) = post_live_mutation!(self, torii_url, endpoints::SECRET_SET, &request)?;
         let mut payload = payload;
         attach_service_plan_to_output(&mut payload, service_plan)?;
         Ok(payload)
@@ -5312,7 +5306,7 @@ define_live_mutation_args! {
     }
 }
 impl SecretDeleteArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -5322,18 +5316,10 @@ impl SecretDeleteArgs {
             "iroha soracloud service secret-delete",
         )?;
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let request = signed_service_secret_delete_request(
-            &service_name,
-            &self.secret_name,
-            authority,
-            key_pair,
-        )?;
-        let (_, payload) = post_live_mutation!(
-            self,
-            torii_url,
-            "v1/soracloud/service/secret/delete",
-            &request
-        )?;
+        let request =
+            signed_service_secret_delete_request(&service_name, &self.secret_name, key_pair)?;
+        let (_, payload) =
+            post_live_mutation!(self, torii_url, endpoints::SECRET_DELETE, &request)?;
         let mut payload = payload;
         attach_service_plan_to_output(&mut payload, service_plan)?;
         Ok(payload)
@@ -5461,7 +5447,7 @@ impl RollbackArgs {
         let mut output = submit_service_mutation(
             "Rollback",
             &service_name,
-            "v1/soracloud/rollback",
+            endpoints::ROLLBACK,
             &request,
             expected,
             receipt,
@@ -5550,7 +5536,7 @@ impl RolloutArgs {
             self.governance_tx_hash,
             key_pair,
         )?;
-        let (_, payload) = post_live_mutation!(self, torii_url, "v1/soracloud/rollout", &request)?;
+        let (_, payload) = post_live_mutation!(self, torii_url, endpoints::ROLLOUT, &request)?;
         let (_, status_payload) = fetch_torii_soracloud_status(
             torii_url,
             Some(&service_name),
@@ -5597,8 +5583,7 @@ impl AgentDeployArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/agent/deploy", &request)?;
+        let (_, payload) = post_live_mutation!(self, torii_url, endpoints::AGENT_DEPLOY, &request)?;
         let (_, status_payload) = fetch_torii_soracloud_agent_status(
             torii_url,
             Some(&apartment_name),
@@ -5633,7 +5618,7 @@ impl AgentLeaseRenewArgs {
             key_pair,
         )?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/agent/lease/renew", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::AGENT_LEASE_RENEW, &request)?;
         let (_, status_payload) = fetch_torii_soracloud_agent_status(
             torii_url,
             Some(&self.apartment_name),
@@ -5666,7 +5651,7 @@ impl AgentRestartArgs {
         let request =
             signed_agent_restart_request(&self.apartment_name, &self.reason, authority, key_pair)?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/agent/restart", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::AGENT_RESTART, &request)?;
         let (_, status_payload) = fetch_torii_soracloud_agent_status(
             torii_url,
             Some(&self.apartment_name),
@@ -5731,7 +5716,7 @@ impl AgentWalletSpendArgs {
             key_pair,
         )?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/agent/wallet/spend", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::AGENT_WALLET_SPEND, &request)?;
         let (_, status_payload) = fetch_torii_soracloud_agent_status(
             torii_url,
             Some(&self.apartment_name),
@@ -5767,12 +5752,8 @@ impl AgentWalletApproveArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) = post_live_mutation!(
-            self,
-            torii_url,
-            "v1/soracloud/agent/wallet/approve",
-            &request
-        )?;
+        let (_, payload) =
+            post_live_mutation!(self, torii_url, endpoints::AGENT_WALLET_APPROVE, &request)?;
         let (_, status_payload) = fetch_torii_soracloud_agent_status(
             torii_url,
             Some(&self.apartment_name),
@@ -5812,12 +5793,8 @@ impl AgentPolicyRevokeArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) = post_live_mutation!(
-            self,
-            torii_url,
-            "v1/soracloud/agent/policy/revoke",
-            &request
-        )?;
+        let (_, payload) =
+            post_live_mutation!(self, torii_url, endpoints::AGENT_POLICY_REVOKE, &request)?;
         let (_, status_payload) = fetch_torii_soracloud_agent_status(
             torii_url,
             Some(&self.apartment_name),
@@ -5869,7 +5846,7 @@ impl AgentMessageSendArgs {
             key_pair,
         )?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/agent/message/send", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::AGENT_MESSAGE_SEND, &request)?;
         let (_, mailbox_status_payload) = fetch_torii_soracloud_agent_mailbox_status(
             torii_url,
             &self.to_apartment,
@@ -5915,7 +5892,7 @@ impl AgentMessageAckArgs {
             key_pair,
         )?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/agent/message/ack", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::AGENT_MESSAGE_ACK, &request)?;
         let (_, mailbox_status_payload) = fetch_torii_soracloud_agent_mailbox_status(
             torii_url,
             &self.apartment_name,
@@ -5978,12 +5955,8 @@ impl AgentArtifactAllowArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) = post_live_mutation!(
-            self,
-            torii_url,
-            "v1/soracloud/agent/autonomy/allow",
-            &request
-        )?;
+        let (_, payload) =
+            post_live_mutation!(self, torii_url, endpoints::AGENT_AUTONOMY_ALLOW, &request)?;
         let (_, status_payload) = fetch_torii_soracloud_agent_status(
             torii_url,
             Some(&self.apartment_name),
@@ -6113,7 +6086,7 @@ impl TrainingJobStartArgs {
             key_pair,
         )?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/training/job/start", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::TRAINING_JOB_START, &request)?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6177,7 +6150,7 @@ impl TrainingJobCheckpointArgs {
         let (_, payload) = post_live_mutation!(
             self,
             torii_url,
-            "v1/soracloud/training/job/checkpoint",
+            endpoints::TRAINING_JOB_CHECKPOINT,
             &request
         )?;
         let mut output = payload;
@@ -6227,7 +6200,7 @@ impl TrainingJobRetryArgs {
             key_pair,
         )?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/training/job/retry", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::TRAINING_JOB_RETRY, &request)?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6340,7 +6313,7 @@ impl ModelArtifactRegisterArgs {
         let (_, payload) = post_live_mutation!(
             self,
             torii_url,
-            "v1/soracloud/model/artifact/register",
+            endpoints::MODEL_ARTIFACT_REGISTER,
             &request
         )?;
         let mut output = payload;
@@ -6460,12 +6433,8 @@ impl ModelWeightRegisterArgs {
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) = post_live_mutation!(
-            self,
-            torii_url,
-            "v1/soracloud/model/weight/register",
-            &request
-        )?;
+        let (_, payload) =
+            post_live_mutation!(self, torii_url, endpoints::MODEL_WEIGHT_REGISTER, &request)?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6520,12 +6489,8 @@ impl ModelWeightPromoteArgs {
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) = post_live_mutation!(
-            self,
-            torii_url,
-            "v1/soracloud/model/weight/promote",
-            &request
-        )?;
+        let (_, payload) =
+            post_live_mutation!(self, torii_url, endpoints::MODEL_WEIGHT_PROMOTE, &request)?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6576,12 +6541,8 @@ impl ModelWeightRollbackArgs {
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) = post_live_mutation!(
-            self,
-            torii_url,
-            "v1/soracloud/model/weight/rollback",
-            &request
-        )?;
+        let (_, payload) =
+            post_live_mutation!(self, torii_url, endpoints::MODEL_WEIGHT_ROLLBACK, &request)?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6673,12 +6634,8 @@ impl ModelUploadRegisterArgs {
         let request =
             signed_uploaded_model_register_request(bundle, &finalize, authority, key_pair)?;
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let (_, payload) = post_live_mutation!(
-            self,
-            torii_url,
-            "v1/soracloud/model/upload/register",
-            &request
-        )?;
+        let (_, payload) =
+            post_live_mutation!(self, torii_url, endpoints::MODEL_UPLOAD_REGISTER, &request)?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6815,7 +6772,7 @@ impl HfSharedLeaseJoinArgs {
             key_pair,
         )?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/hf/lease/join", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::HF_LEASE_JOIN, &request)?;
         let account_id = authority.to_string();
         let (_, status_payload) = fetch_torii_soracloud_hf_status(
             torii_url,
@@ -6936,7 +6893,7 @@ impl HfLeaseLeaveArgs {
             key_pair,
         )?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/hf/lease/leave", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::HF_LEASE_LEAVE, &request)?;
         let account_id = authority.to_string();
         let (_, status_payload) = fetch_torii_soracloud_hf_status(
             torii_url,
@@ -7015,7 +6972,7 @@ impl HfLeaseRenewArgs {
             key_pair,
         )?;
         let (_, payload) =
-            post_live_mutation!(self, torii_url, "v1/soracloud/hf/lease/renew", &request)?;
+            post_live_mutation!(self, torii_url, endpoints::HF_LEASE_RENEW, &request)?;
         let account_id = authority.to_string();
         let (_, status_payload) = fetch_torii_soracloud_hf_status(
             torii_url,
@@ -10845,34 +10802,57 @@ fn validate_inrou_upgrade_budget(
     Ok(())
 }
 
-/// Fail before packaging and paid SoraFS pins when the signer may not release the service.
+/// The direct grants that together allow this upgrade without the platform permission.
+fn service_upgrade_grants(
+    bundle: &UnpublishedDeploymentBundleV1,
+    materials: &revision::Materials<'_>,
+) -> Vec<Permission> {
+    let service = &bundle.service;
+    let mut operations = vec![ServiceOperation::Release];
+    // A public Inrou release stores its discovery document as one more config.
+    if !materials.configs.is_empty() || serves_public_inrou_http(bundle.container.runtime, service)
+    {
+        operations.push(ServiceOperation::Config);
+    }
+    if !materials.secrets.is_empty() {
+        operations.push(ServiceOperation::Secret);
+    }
+    operations
+        .into_iter()
+        .map(|operation| operation.token(&service.service_name))
+        .collect()
+}
+
+/// Fail before packaging and paid SoraFS pins when the signer may not release.
 ///
-/// Admission checks the permission last. Torii answers this signed read only for an account
-/// that manages Soracloud or holds a grant for the service, whether or not it is deployed.
+/// Admission checks the permission last. `grants` replace the platform permission if the account
+/// holds all of them. A new service and an app have no such grants.
 fn check_release_permission(
-    service: &Name,
-    mode: MutationMode,
-    (torii_url, api_token, timeout_secs): (&str, Option<&str>, u64),
+    release: &str,
+    grants: &[Permission],
+    (torii_url, timeout_secs): (&str, u64),
 ) -> Result<()> {
-    let endpoint = torii_soracloud_service_config_status_url(torii_url, service.as_ref(), None)?;
-    let context = "Soracloud release permission";
-    let (_, status, _, body) = send_torii_soracloud_authenticated_get(
-        endpoint,
-        api_token,
-        Duration::from_secs(timeout_secs.max(1)),
-        context,
-    )?;
-    if status != reqwest::StatusCode::FORBIDDEN {
+    let config = soracloud_submission_config()?;
+    let account = &config.account;
+    let held = soracloud_transaction_client(&config, torii_url, timeout_secs)?
+        .read_effective_permissions(account)
+        .wrap_err_with(|| format!("cannot read the permissions of account `{account}`"))?;
+    let platform = Permission::new("CanManageSoracloud".into(), Json::new(()));
+    let missing = grants
+        .iter()
+        .filter(|grant| !held.contains(*grant))
+        .map(|grant| format!("`{grant}`"))
+        .collect::<Vec<_>>();
+    if held.contains(&platform) || (!grants.is_empty() && missing.is_empty()) {
         return Ok(());
     }
-    let account = soracloud_submission_config()?.account;
-    let grant = match mode {
-        MutationMode::Deploy => "",
-        MutationMode::Upgrade => " or a release grant for this service",
+    let alternative = if grants.is_empty() {
+        String::new()
+    } else {
+        format!(" or the direct grants {}", missing.join(", "))
     };
     Err(eyre!(
-        "account `{account}` may not release `{service}`: it needs the `CanManageSoracloud` permission{grant}. Torii answered: {}",
-        String::from_utf8_lossy(&body[..body.len().min(512)])
+        "account `{account}` may not release `{release}`: it needs the `CanManageSoracloud` permission{alternative}"
     ))
 }
 
@@ -10911,7 +10891,6 @@ fn preflight_service_release(
             deployed.guest_platform().cloned()
         }
     };
-    check_release_permission(service, mode, (torii_url, api_token, timeout_secs))?;
     let deployed = mode == MutationMode::Upgrade;
     materials.check(
         &bundle.container,
@@ -11341,20 +11320,17 @@ pub fn prepare_taira_inrou_canary_operation(
         Some(&config.account),
         &config.key_pair,
     )?;
-    let endpoint_path = match mode {
-        MutationMode::Deploy => "v1/soracloud/deploy",
-        MutationMode::Upgrade => "v1/soracloud/upgrade",
-    };
+    let endpoint = endpoints::service_release(mode);
     let requested = request_torii_soracloud_mutation_draft(
         torii_url,
-        endpoint_path,
+        endpoint.path,
         &request,
         config,
         http_witness_file,
         api_token,
         timeout_secs,
     )?;
-    let service_instructions = decode_soracloud_tx_instructions(&requested.draft)?;
+    let service_instructions = decode_soracloud_tx_instructions(&requested.draft, endpoint)?;
     prepare_soracloud_draft_transaction(
         config,
         fee_payment,
@@ -14583,17 +14559,13 @@ fn run_signed_service_bundle_mutation(
     receipt: Option<wait::ReceiptOutput>,
 ) -> Result<norito::json::Value> {
     let service_name = request.bundle.service.service_name.to_string();
-    let endpoint_path = match mode {
-        MutationMode::Deploy => "v1/soracloud/deploy",
-        MutationMode::Upgrade => "v1/soracloud/upgrade",
-    };
     let expected = (request.bundle.container.runtime == SoraContainerRuntimeV1::Inrou)
         .then(|| readiness::ExpectedInrouRevision::new(&request.bundle, &request.precondition))
         .transpose()?;
     submit_service_mutation(
         mode.action(),
         &service_name,
-        endpoint_path,
+        endpoints::service_release(mode),
         request,
         expected,
         receipt,
@@ -14606,7 +14578,7 @@ fn run_signed_service_bundle_mutation(
 fn submit_service_mutation<T>(
     action: &str,
     service_name: &str,
-    endpoint_path: &str,
+    endpoint: endpoints::MutationEndpoint,
     request: &T,
     expected: Option<readiness::ExpectedInrouRevision>,
     receipt: Option<wait::ReceiptOutput>,
@@ -14616,7 +14588,7 @@ where
     T: JsonSerialize + ?Sized,
 {
     let submitted =
-        post_torii_soracloud_mutation(torii_url, endpoint_path, request, api_token, timeout_secs);
+        post_torii_soracloud_mutation(torii_url, endpoint, request, api_token, timeout_secs);
     let (_, payload) = wait::save_receipt(receipt, submitted, None, expected.as_slice())?;
     let (_, status_payload) =
         fetch_torii_soracloud_status(torii_url, Some(service_name), api_token, timeout_secs)
@@ -14655,10 +14627,6 @@ fn run_app_infra_mutation(
     timeout_secs: u64,
     receipt: Option<wait::ReceiptOutput>,
 ) -> Result<(norito::json::Value, Vec<readiness::ExpectedInrouRevision>)> {
-    let endpoint_path = match mode {
-        MutationMode::Deploy => "v1/soracloud/apps/deploy",
-        MutationMode::Upgrade => "v1/soracloud/apps/upgrade",
-    };
     let expected = request
         .deploy_services
         .iter()
@@ -14668,8 +14636,13 @@ fn run_app_infra_mutation(
             readiness::ExpectedInrouRevision::new(&service.bundle, &service.precondition)
         })
         .collect::<Result<Vec<_>>>()?;
-    let submitted =
-        post_torii_soracloud_mutation(torii_url, endpoint_path, request, api_token, timeout_secs);
+    let submitted = post_torii_soracloud_mutation(
+        torii_url,
+        endpoints::app_release(mode),
+        request,
+        api_token,
+        timeout_secs,
+    );
     let (endpoint, payload) =
         wait::save_receipt(receipt, submitted, Some(&request.manifest), &expected)?;
     decode_soracloud_submission_receipt(&payload)?;
@@ -14946,10 +14919,15 @@ fn verify_app_live_targets(
 }
 
 fn service_uses_public_inrou_http_route(bundle: &SoraDeploymentBundleV1) -> bool {
-    bundle.service.execution_plane == SoraServiceExecutionPlaneV1::HttpService
-        && bundle.container.runtime == SoraContainerRuntimeV1::Inrou
-        && bundle
-            .service
+    serves_public_inrou_http(bundle.container.runtime, &bundle.service)
+}
+fn serves_public_inrou_http(
+    runtime: SoraContainerRuntimeV1,
+    service: &SoraServiceManifestV1,
+) -> bool {
+    service.execution_plane == SoraServiceExecutionPlaneV1::HttpService
+        && runtime == SoraContainerRuntimeV1::Inrou
+        && service
             .route
             .as_ref()
             .is_some_and(|route| route.visibility == SoraRouteVisibilityV1::Public)
@@ -18217,7 +18195,6 @@ fn signed_service_config_set_request(
     service_name: &str,
     config_name: &str,
     value_json: norito::json::Value,
-    _authority: &AccountId,
     key_pair: &KeyPair,
 ) -> Result<SignedServiceConfigSetRequest> {
     let payload = ServiceConfigSetPayload {
@@ -18239,7 +18216,6 @@ fn signed_service_config_set_request(
 fn signed_service_config_delete_request(
     service_name: &str,
     config_name: &str,
-    _authority: &AccountId,
     key_pair: &KeyPair,
 ) -> Result<SignedServiceConfigDeleteRequest> {
     let payload = ServiceConfigDeletePayload {
@@ -18260,7 +18236,6 @@ fn signed_service_secret_set_request(
     service_name: &str,
     secret_name: &str,
     secret: SecretEnvelopeV1,
-    _authority: &AccountId,
     key_pair: &KeyPair,
 ) -> Result<SignedServiceSecretSetRequest> {
     let payload = ServiceSecretSetPayload {
@@ -18282,7 +18257,6 @@ fn signed_service_secret_set_request(
 fn signed_service_secret_delete_request(
     service_name: &str,
     secret_name: &str,
-    _authority: &AccountId,
     key_pair: &KeyPair,
 ) -> Result<SignedServiceSecretDeleteRequest> {
     let payload = ServiceSecretDeletePayload {
@@ -19697,24 +19671,22 @@ fn decode_soracloud_submission_receipt(
 }
 /// Decode the instructions that Torii drafted for one mutation.
 ///
-/// The caller signs them with its account key. An endpoint that returns any other kind of
-/// instruction, such as a transfer, must not obtain that signature.
+/// The caller signs them with its account key. A draft with an instruction that its endpoint does
+/// not exist for, such as a transfer or another service mutation, must not obtain that signature.
 fn decode_soracloud_tx_instructions(
     draft: &SoracloudMutationDraftResponse,
+    endpoint: endpoints::MutationEndpoint,
 ) -> Result<Vec<InstructionBox>> {
     draft
         .validate()
         .map_err(|error| eyre!("invalid Soracloud mutation draft response: {error}"))?;
     let mut decoded = Vec::with_capacity(draft.tx_instructions.len());
     for entry in &draft.tx_instructions {
-        let wire_id = entry.wire_id.as_str();
-        if !wire_id
-            .strip_prefix("iroha.instruction.v1::")
-            .unwrap_or(wire_id)
-            .starts_with("soracloud::")
-        {
+        if !endpoint.drafts(&entry.wire_id) {
             return Err(eyre!(
-                "Torii asked this account to sign `{wire_id}`, which is not a Soracloud instruction. No transaction was signed"
+                "Torii asked this account to sign `{}`, which `/{}` never drafts. No transaction was signed",
+                entry.wire_id,
+                endpoint.path
             ));
         }
         let payload_bytes = hex::decode(&entry.payload_hex)
@@ -20386,7 +20358,7 @@ where
 
 fn post_torii_soracloud_mutation<T>(
     torii_url: &str,
-    endpoint_path: &str,
+    endpoint: endpoints::MutationEndpoint,
     request_payload: &T,
     api_token: Option<&str>,
     timeout_secs: u64,
@@ -20397,14 +20369,14 @@ where
     let invocation = soracloud_invocation_context()?;
     let requested = request_torii_soracloud_mutation_draft(
         torii_url,
-        endpoint_path,
+        endpoint.path,
         request_payload,
         &invocation.submission_config,
         invocation.http_witness_file.as_deref(),
         api_token,
         timeout_secs,
     )?;
-    let instructions = decode_soracloud_tx_instructions(&requested.draft)?;
+    let instructions = decode_soracloud_tx_instructions(&requested.draft, endpoint)?;
     let submitted = submit_soracloud_draft_transaction(torii_url, timeout_secs, instructions);
     let receipt = |submitted_tx_hash| {
         json::to_value(&SoracloudMutationSubmissionReceiptV1 {

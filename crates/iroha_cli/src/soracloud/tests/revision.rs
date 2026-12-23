@@ -167,7 +167,12 @@ fn assert_only_reads(server: &MockHttpServer) {
     let requests = server.requests();
     assert!(!requests.is_empty());
     for request in requests {
-        assert_eq!(request.method, "GET", "{}", request.path);
+        assert!(
+            request.method == "GET" || request.path.ends_with(MOCK_PERMISSIONS_ROUTE),
+            "{} {}",
+            request.method,
+            request.path
+        );
     }
 }
 
@@ -186,7 +191,11 @@ fn upgrade_keeps_the_deployed_guest_for_a_later_epoch_and_another_publisher() {
         &workspace.dir,
         Some(&deployer),
         "/v1/soracloud/upgrade",
-        &mock_soracloud_draft_response(&AccountId::new(publisher.public_key().clone()), &publisher),
+        &mock_soracloud_draft_response(
+            "/v1/soracloud/upgrade",
+            &AccountId::new(publisher.public_key().clone()),
+            &publisher,
+        ),
         &mock_control_plane_status_payload(&[SERVICE]),
         "encode pin response",
         "encode draft response",
@@ -490,35 +499,98 @@ fn material_names_need_one_file_layout() {
 fn a_publisher_without_permission_stops_before_the_first_pin() {
     let (workspace, status) = ivm_workspace("revision_permission");
     let key = soracloud_fixture_key_pair(0x68);
-    let config_status = format!("/v1/soracloud/service/config/status?service_name={SERVICE}");
-    for (command, status, hint) in [
-        (
-            "deploy",
-            mock_control_plane_status_payload(&[]),
-            "permission. ",
-        ),
-        ("upgrade", status, "release grant for this service"),
+    let service: Name = SERVICE.parse().unwrap();
+    let release = ServiceOperation::Release.token(&service);
+    let config = ServiceOperation::Config.token(&service);
+    let other = ServiceOperation::Release.token(&"other_service".parse().unwrap());
+    let absent = mock_control_plane_status_payload(&[]);
+    for (command, status, held) in [
+        ("deploy", &absent, vec![]),
+        // A release grant covers an existing service only.
+        ("deploy", &absent, vec![release.clone(), config.clone()]),
+        ("upgrade", &status, vec![]),
+        ("upgrade", &status, vec![config.clone(), other]),
     ] {
         let server = MockHttpServer::start(BTreeMap::from([
-            (STATUS.to_owned(), page(&status)),
+            (STATUS.to_owned(), page(status)),
             (
-                config_status.clone(),
-                MockHttpResponse {
-                    status: "403 Forbidden",
-                    content_type: "text/plain",
-                    body: b"not a manager".to_vec(),
-                },
+                MOCK_PERMISSIONS_ROUTE.to_owned(),
+                mock_permission_page(&held),
             ),
         ]));
         let error = workspace
             .release(command, &key, "2000000000", &server.base_url, &[])
             .unwrap_err();
         let error = format!("{error:#}");
-        assert!(error.contains("CanManageSoracloud"), "{error}");
-        assert!(error.contains(hint), "{error}");
-        assert!(error.contains("not a manager"), "{error}");
+        assert!(error.contains("may not release"), "{error}");
+        assert!(error.contains("`CanManageSoracloud`"), "{error}");
+        assert_eq!(
+            error.contains("CanManageSoracloudService"),
+            command == "upgrade",
+            "{error}"
+        );
         assert_only_reads(&server);
     }
+}
+
+#[test]
+fn a_release_needs_the_platform_permission_or_every_grant_of_its_upgrade() {
+    let key = soracloud_fixture_key_pair(0x68);
+    let service: Name = SERVICE.parse().unwrap();
+    let grant = |operation: ServiceOperation| operation.token(&service);
+    install_mock_submission_config(&AccountId::new(key.public_key().clone()), &key);
+    let check = |held: &[Permission], grants: &[Permission]| {
+        let server = MockHttpServer::start(BTreeMap::from([(
+            MOCK_PERMISSIONS_ROUTE.to_owned(),
+            mock_permission_page(held),
+        )]));
+        check_release_permission(SERVICE, grants, (&server.base_url, 5))
+    };
+    let (release, config, secret) = (
+        grant(ServiceOperation::Release),
+        grant(ServiceOperation::Config),
+        grant(ServiceOperation::Secret),
+    );
+    check(&[mock_platform_permission()], &[]).expect("a manager releases everything");
+    check(&[release.clone()], &[release.clone()]).expect("a release grant");
+    let error = check(&[release.clone()], &[release.clone(), config.clone()]).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("\"config\""), "{error}");
+    assert!(!error.contains("\"release\""), "{error}");
+    let _ = check(&[release.clone()], &[]).expect_err("no grant creates a service");
+
+    // An upgrade needs one grant for each class of material that it writes.
+    let (workspace, _) = ivm_workspace("revision_upgrade_grants");
+    let bundle = |workspace: &Workspace| UnpublishedDeploymentBundleV1 {
+        container: load_json(&workspace.container).unwrap(),
+        service: load_json(&workspace.service).unwrap(),
+    };
+    let empty = (BTreeMap::new(), BTreeMap::new());
+    let configs = BTreeMap::from([("mode".to_owned(), Json::from(norito::json!(true)))]);
+    let envelope = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/soracloud/secret_envelope_v1.json"
+    );
+    let secrets = BTreeMap::from([("token".to_owned(), load_json(Path::new(envelope)).unwrap())]);
+    let none = revision::Materials {
+        configs: &empty.0,
+        secrets: &empty.1,
+    };
+    let ivm = bundle(&workspace);
+    assert_eq!(service_upgrade_grants(&ivm, &none), [release.clone()]);
+    let both = revision::Materials {
+        configs: &configs,
+        secrets: &secrets,
+    };
+    assert_eq!(
+        service_upgrade_grants(&ivm, &both),
+        [release.clone(), config.clone(), secret]
+    );
+    let public_guest = bundle(&Workspace::http("revision_upgrade_grants_guest"));
+    assert_eq!(
+        service_upgrade_grants(&public_guest, &none),
+        [release, config]
+    );
 }
 
 #[cfg(unix)]
@@ -686,7 +758,8 @@ fn rollback_leaves_a_receipt_that_wait_accepts_for_the_next_generation() {
     let route = "/v1/soracloud/rollback".to_owned();
     let current = deployed_status(&workspace.dir, &key);
     let restored = next_revision(&current, "0.8.0");
-    let draft = mock_soracloud_draft_response(&AccountId::new(key.public_key().clone()), &key);
+    let draft =
+        mock_soracloud_draft_response(&route, &AccountId::new(key.public_key().clone()), &key);
     let server = MockHttpServer::start_with_mutation_transition(
         BTreeMap::from([
             (STATUS.to_owned(), page(&restored)),
@@ -757,7 +830,8 @@ fn an_unconfirmed_submission_still_leaves_its_receipt() {
     let key = soracloud_fixture_key_pair(0x6E);
     let route = "/v1/soracloud/rollback".to_owned();
     let current = deployed_status(&workspace.dir, &key);
-    let draft = mock_soracloud_draft_response(&AccountId::new(key.public_key().clone()), &key);
+    let draft =
+        mock_soracloud_draft_response(&route, &AccountId::new(key.public_key().clone()), &key);
     let server = MockHttpServer::start_with_mutation_transition(
         BTreeMap::from([
             (STATUS.to_owned(), page(&next_revision(&current, "0.8.0"))),
@@ -797,6 +871,75 @@ fn an_unconfirmed_submission_still_leaves_its_receipt() {
             .and_then(Value::as_str),
         Some(transaction.to_string().as_str())
     );
+}
+
+#[test]
+fn config_set_hides_its_value_but_names_an_unknown_transaction() {
+    use iroha_fs::{PrivateDirectory, PublishMode};
+
+    let (_workspace, status) = ivm_workspace("revision_config_errors");
+    let key = soracloud_fixture_key_pair(0x71);
+    let authority = AccountId::new(key.public_key().clone());
+    let root = tempfile::tempdir().unwrap();
+    let private = PrivateDirectory::open_or_create(root.path().join("private")).unwrap();
+    private
+        .write_atomic("token", b"fixture-token\n", PublishMode::CreateNew)
+        .unwrap();
+    let token = private.path().join("token");
+    let route = "/v1/soracloud/service/config/set";
+    let failure = |response: MockHttpResponse, outcome| {
+        let server = MockHttpServer::start(BTreeMap::from([
+            (STATUS.to_owned(), page(&status)),
+            (route.to_owned(), response),
+        ]));
+        install_mock_submission_config(&authority, &key);
+        SORACLOUD_TEST_SUBMISSION.with(|slot| *slot.borrow_mut() = Some(outcome));
+        let error = parse(&[
+            "service",
+            "config-set",
+            "--service-name",
+            SERVICE,
+            "--config-name",
+            "setting",
+            "--value-json",
+            r#""private-value""#,
+            "--api-token-file",
+            text(&token),
+            "--torii-url",
+            &server.base_url,
+        ])
+        .run(&mut PublisherContext::new(&key, Some(sponsor())))
+        .unwrap_err();
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.path == route)
+        );
+        install_mock_submission_config(&authority, &key);
+        format!("{error:#}\n{error:?}")
+    };
+    let sent = Hash::new(b"dispatched without an answer");
+    let draft = mock_soracloud_draft_response(route, &authority, &key);
+    let unknown = failure(page(&draft), Err(sent));
+    assert!(unknown.contains(&sent.to_string()), "{unknown}");
+    assert!(unknown.contains("may still commit"), "{unknown}");
+    let refused = failure(
+        MockHttpResponse {
+            status: "400 Bad Request",
+            content_type: "text/plain",
+            body: b"cannot use private-value with fixture-token".to_vec(),
+        },
+        Ok(sent),
+    );
+    assert!(
+        refused.contains("config-set submission failed"),
+        "{refused}"
+    );
+    for error in [unknown, refused] {
+        assert!(!error.contains("private-value"), "{error}");
+        assert!(!error.contains("fixture-token"), "{error}");
+    }
 }
 
 #[test]

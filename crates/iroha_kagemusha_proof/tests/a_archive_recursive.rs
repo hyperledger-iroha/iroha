@@ -1253,7 +1253,7 @@ fn prove_chain(source: archive_q::ArchiveSource) {
     eprintln!(
         "NATIVE_ARCHIVE_PREDICATES evidence_signature={derived:?} exact_circuit_predicates=true no_synthetic_Q=true"
     );
-    let prepared = Arc::new(plan.prepare(input.clone(), MemoryBudget::DEFAULT).unwrap());
+    let prepared = plan.prepare(input.clone(), MemoryBudget::DEFAULT).unwrap();
     let (first_circuit, first_public) = prepared
         .first_circuit(common::public_fixture_tape(191), &FoldConfig::default())
         .unwrap();

@@ -18226,7 +18226,10 @@ pub mod isi {
                 }
                 // A root commits only runtime policies its lifecycle can read (§6, §7.1): the
                 // change-set notice, the change-set provenance and the emergency panel.
-                if crate::runtime::lifecycle_activation::owns_global_foundation(&state_transaction.world, custom.id())
+                if crate::runtime::lifecycle_activation::owns_global_foundation(
+                    &state_transaction.world,
+                    custom.id(),
+                )
                     || (custom.id() == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id()
                     && state_transaction.world.runtime_child_admin_state.get().is_some())
                 {

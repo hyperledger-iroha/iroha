@@ -23,9 +23,10 @@ mod checkpoint;
 use super::Error;
 use super::cells::{Cells, StageConfig};
 use super::identity::{BoundV1, ProverInstanceV1};
+pub use super::staged::{PredecessorInput, QInput};
 use super::support::{
-    artifact_metadata, decided_opening, object_digest, omega_instances, original_bounds, prove_a,
-    push_pallas, terminal_digest, trivial_vesta_words, vesta_words,
+    admit_original, artifact_metadata, object_digest, omega_instances, one_signal, prove_a,
+    push_pallas, terminal_digest, trivial_vesta_words, verified_opening, vesta_words,
 };
 use std::sync::Arc;
 
@@ -80,26 +81,6 @@ mod capacity;
 pub const SOURCE_RANGE_BUSES: usize = 3;
 /// Exact source schedule: one terminal A and no W continuation.
 pub const A_STAGE_COUNT: usize = 1;
-
-/// Exact original Q proof and columns, retained by the source native producer.
-#[derive(Clone, Debug)]
-pub struct QInput {
-    /// Descriptor-sized proof bytes.
-    pub proof: Vec<u8>,
-    /// Exact descriptor-shaped public columns; never a native acceptance verdict.
-    pub instances: Vec<Vec<Fq>>,
-}
-
-/// Actual predecessor Omega proof and both canonical transported accumulator originals.
-#[derive(Clone, Debug)]
-pub struct PredecessorInput {
-    /// Unframed, descriptor-sized predecessor Omega proof.
-    pub proof: Vec<u8>,
-    /// Exact544 canonical Pallas claim bytes.
-    pub pallas: [u8; 544],
-    /// Exact544 canonical Vesta claim bytes.
-    pub vesta: [u8; 544],
-}
 
 /// Post-Advance originals for complete native Load lineage composition.
 /// The G1 owner authenticates canonical custody objects before producing these typed
@@ -270,16 +251,7 @@ impl Plan {
         }
         let own = terminal_digest(&input.state.predecessor.lineage, &pallas.as_input())?;
         let public = omega_instances(own, &vesta)?;
-        iroha_plonk::verifier::verify_full_cancellable(
-            &self.pallas,
-            program.binding(),
-            &self.predecessor_key,
-            &public,
-            &input.predecessor.proof,
-            budget,
-            cancellation,
-        )?;
-        let opening = decided_opening(
+        let opening = verified_opening(
             &self.pallas,
             program.binding(),
             &self.predecessor_key,
@@ -291,16 +263,7 @@ impl Plan {
         let mut openings = Vec::new();
         for (index, q) in input.q.iter().enumerate() {
             let fixed = self.context.operation().q(index).ok_or(Error::Artifact)?;
-            iroha_plonk::verifier::verify_full_cancellable(
-                fixed.verifier().params(),
-                fixed.verifier().binding(),
-                &fixed.key,
-                &q.instances,
-                &q.proof,
-                budget,
-                cancellation,
-            )?;
-            openings.push(decided_opening(
+            openings.push(verified_opening(
                 fixed.verifier().params(),
                 fixed.verifier().binding(),
                 &fixed.key,
@@ -894,22 +857,15 @@ impl Prover {
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceAdmissionSealV2<Eq>, Error> {
         iroha_pasta::CancellationToken::checkpoint(cancellation)?;
-        original_bounds(original, self.terminal.binding().n(), config)?;
-        let source = self.plan.source_circuit()?;
-        let key = admission.admit(
+        admit_original(
+            &self.terminal,
             original,
-            self.terminal.binding(),
-            self.terminal.key(),
             &self.plan.vesta,
-            &source,
             config,
+            admission,
             cancellation,
-        )?;
-        self.terminal
-            .require_source_bound(&key.view())
-            .map_err(|_| Error::Artifact)?;
-        let (_, _, seal) = key.into_parts();
-        Ok(seal)
+            || self.plan.source_circuit(),
+        )
     }
 
     /// Bind a previously source-admitted seal to this exact installed terminal A.
@@ -1017,20 +973,12 @@ impl Session<'_> {
         randomness: ProverRandomness,
         config: ProverConfig,
     ) -> Result<Terminal, Error> {
-        let cancellation = config.cancellation.or(fold.cancellation.as_ref());
-        let config = ProverConfig {
-            cancellation,
-            ..config
-        };
-        let mut normalized_fold = fold.clone();
-        normalized_fold.cancellation = cancellation.cloned();
-        let fold = &normalized_fold;
-
+        let (fold, config) = one_signal(fold, config);
         self.prover
             .terminal
             .require_source_bound(key)
             .map_err(|_| Error::Artifact)?;
-        let (circuit, public, pallas) = self.prepared.stage(tape, fold)?;
+        let (circuit, public, pallas) = self.prepared.stage(tape, &fold)?;
         let (proof, opening) = prove_a(
             &self.prepared.plan.vesta,
             key,
@@ -1081,16 +1029,7 @@ impl Session<'_> {
             &source.predecessor.vesta.as_input(),
         )?;
         let key = &self.prover.terminal;
-        iroha_plonk::verifier::verify_full_cancellable(
-            &self.prepared.plan.vesta,
-            key.binding(),
-            key.key(),
-            std::slice::from_ref(&public),
-            &proof,
-            budget,
-            cancellation,
-        )?;
-        let opening = decided_opening(
+        let opening = verified_opening(
             &self.prepared.plan.vesta,
             key.binding(),
             key.key(),

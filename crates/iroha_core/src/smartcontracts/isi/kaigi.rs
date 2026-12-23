@@ -4776,6 +4776,19 @@ mod tests {
         assert!(validate_relay_hpke_public_key(&unknown_suite).is_err());
     }
     #[test]
+    fn a_stored_route_names_only_the_registered_relay_key() {
+        let registered = test_relay_hpke_key(0xAA);
+        let hash = Hash::new(&registered);
+        for key in [
+            RouteRelayKey::Complete(&registered),
+            RouteRelayKey::Hashed(&hash),
+        ] {
+            assert!(key.names(&registered));
+            assert!(!key.names(&test_relay_hpke_key(0xAB)));
+            assert!(!key.names(&registered[..registered.len() - 1]));
+        }
+    }
+    #[test]
     fn relay_manifest_validation_enforces_rules() {
         let manifest = KaigiRelayManifest {
             hops: Vec::new(),

@@ -61,27 +61,6 @@ fn homogeneous_frame_binds_high_foreign_challenge_limbs_and_fixed_trivial_slots(
 }
 
 #[test]
-fn original_bounds_reject_missing_oversized_and_over_domain_tables() {
-    let config = ReadConfig {
-        maximum_bytes: 16,
-        maximum_rows: 1 << 16,
-        coset_cache: iroha_plonk::keys::CosetCachePolicy::OnDemand,
-        msm_budget: MemoryBudget::DEFAULT,
-    };
-    assert_eq!(original_bounds(&[], 1 << 16, config), Err(Error::Artifact));
-    assert_eq!(
-        original_bounds(&[0; 17], 1 << 16, config),
-        Err(Error::Artifact)
-    );
-    assert_eq!(
-        original_bounds(&[0; 16], (1 << 16) + 1, config),
-        Err(Error::Artifact)
-    );
-    assert_eq!(original_bounds(&[0; 16], 1 << 16, config), Ok(()));
-    // Passing these bounds alone never parses or admits an original proving key.
-}
-
-#[test]
 fn identity_and_short_pallas_claims_keep_the_exact_frame_encoding() {
     let p = iroha_plonk::transcript::decode_generator::<Ep>(&[0; 32]).unwrap();
     let p = FoldInput::<Ep>::from_normalized(p, 16, [Fq::ONE; K]).unwrap();

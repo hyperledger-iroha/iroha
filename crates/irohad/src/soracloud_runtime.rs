@@ -132,8 +132,6 @@ use sorafs_car::{
     CarBuildPlan, CarChunk, CarWriter, FilePlan, compute_chunk_plan_digest_sha3, compute_por_root,
 };
 use sorafs_node::store::{StorageBackend, StoredManifest};
-#[cfg(target_os = "linux")]
-use std::io::BufRead as _;
 #[cfg(any(target_os = "linux", test))]
 use std::net::{Ipv4Addr, Shutdown, TcpListener};
 #[cfg(target_os = "linux")]
@@ -267,6 +265,28 @@ fn inrou_stock_self_executable_custody_is_admitted(
 #[cfg(not(target_os = "linux"))]
 pub fn dispatch_inrou_internal_launcher_if_requested() {}
 
+const INROU_PROGRAM_REPLACED: &str = "the program file of this daemon was removed or replaced, and only that program can start a guest; restart the daemon to host again";
+/// Whether the program file of this process was removed or replaced since the process started.
+///
+/// The launcher of a guest is this same file, and it refuses a file that has no name any more.
+#[cfg(target_os = "linux")]
+fn program_file_was_replaced() -> bool {
+    fs::read_link("/proc/self/exe").is_ok_and(|target| names_a_removed_file(&target))
+}
+/// Only the Linux launcher runs the program file again.
+#[cfg(not(target_os = "linux"))]
+fn program_file_was_replaced() -> bool {
+    false
+}
+/// Linux marks the target of a procfs link this way once the name of the file is gone.
+#[cfg(any(target_os = "linux", test))]
+fn names_a_removed_file(target: &Path) -> bool {
+    target
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(b" (deleted)")
+}
+
 const INROU_HOST_ADVERT_ATTEMPT_COOLDOWN_MS: u64 = 10_000;
 const INROU_HOST_HEARTBEAT_TTL_FLOOR_MS: u64 = 300_000;
 // Avoid rewriting authoritative adverts just to push the same heartbeat expiry forward.
@@ -330,14 +350,17 @@ const SORACLOUD_INROU_PROC_STATUS_MAX_BYTES: u64 = 64 * 1024;
 #[cfg(target_os = "linux")]
 const SORACLOUD_INROU_FIREWALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bound on one read-only census of the configured owner slot.
-#[cfg(target_os = "linux")]
 const SORACLOUD_INROU_OWNER_CENSUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time to stop a guest that ignores its shutdown grace: the powerdown request, forced
 /// termination of its cgroup and watchdog, log drains and the listener firewall.
 const SORACLOUD_INROU_FORCED_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bound on reclaiming everything a dead predecessor left in the owner slot.
-#[cfg(target_os = "linux")]
 const SORACLOUD_INROU_RECLAIM_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on each step of a later attempt to prove that no earlier guest is left. It is short,
+/// because the services that need no guest wait for it.
+const SORACLOUD_INROU_CUSTODY_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time between two such attempts.
+const SORACLOUD_INROU_CUSTODY_RETRY_DELAY: Duration = Duration::from_secs(30);
 #[cfg(any(target_os = "linux", test))]
 const SORACLOUD_INROU_BRIDGE_MAX_CONNECTIONS: usize = 256;
 #[cfg(any(target_os = "linux", test))]
@@ -402,7 +425,6 @@ const SORACLOUD_INROU_LOG_TRUNCATION_MARKER: &[u8] =
 const SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_MAX_REPLICAS: usize = 4_096;
 const SORACLOUD_RUNTIME_STATE_MAX_STRING_BYTES: usize = 4 * 1024;
-#[cfg(target_os = "linux")]
 const SORACLOUD_RUNTIME_STDERR_TAIL_BYTES: u64 = 64 * 1024;
 const SORACLOUD_ARTIFACT_CACHE_MAX_DIRECTORY_ENTRIES: usize = 65_536;
 const SORACLOUD_HYDRATION_MAX_REQUIRED_ARTIFACTS: usize = 65_536;
@@ -1010,20 +1032,30 @@ fn portable_vm_guest_machine_profile(
         },
     }
 }
+/// The guest of a startup probe. Only Linux runs one, so no other platform can hold it.
+#[cfg(not(target_os = "linux"))]
+enum InrouStartupProbe {}
+#[cfg(not(target_os = "linux"))]
+impl InrouStartupProbe {
+    fn stop(&mut self) -> eyre::Result<()> {
+        match *self {}
+    }
+}
 #[cfg(not(target_os = "linux"))]
 fn ensure_portable_vm_backend_available(
+    config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
+    _unproven: &mut Option<InrouStartupProbe>,
+) -> eyre::Result<()> {
+    ensure_portable_vm_backend_statically_available(config)
+}
+#[cfg(not(target_os = "linux"))]
+fn ensure_portable_vm_backend_statically_available(
     config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
 ) -> eyre::Result<()> {
     let _ = config;
     eyre::bail!(
         "Inrou PortableVM V1 hosting requires Linux KVM, private mount/network/IPC/UTS/PID/cgroup namespaces, an authenticated minimal runtime closure, exact cgroup-v2 limits, locked-identity procfs attestation, anonymous QMP, and QEMU seccomp"
     )
-}
-#[cfg(not(target_os = "linux"))]
-fn ensure_portable_vm_backend_statically_available(
-    config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
-) -> eyre::Result<()> {
-    ensure_portable_vm_backend_available(config)
 }
 #[cfg(target_os = "linux")]
 struct PortableVmBackendPreflight {
@@ -1052,77 +1084,78 @@ impl InrouWorkerTeardownAttestations {
         self.direct_child_exited && self.cgroup_empty
     }
 }
+/// The guest of a startup probe, with everything that can stop it and that it may still use.
 #[cfg(target_os = "linux")]
-fn terminate_inrou_confined_child_bounded(
-    child: &mut std::process::Child,
-    worker_cgroup: &mut inrou_cgroup::InrouWorkerCgroup,
-    firewall: &mut Option<InrouLoopbackOwnerFirewall>,
-    label: &str,
-) -> eyre::Result<std::process::ExitStatus> {
-    // Revoke the complete lifetime before waiting for the watchdog. Killing
-    // only the direct helper would remove the owner during namespace setup.
-    let cgroup_empty = worker_cgroup.kill_and_attest_empty_bounded();
-    let termination = if cgroup_empty.is_ok() {
-        terminate_inrou_child_bounded(child)
-    } else {
-        child.try_wait().map_err(Into::into).and_then(|status| {
-            status.ok_or_else(|| eyre::eyre!("retaining the live Inrou watchdog because complete cgroup termination is unproven"))
-        })
-    };
-    let attestations = InrouWorkerTeardownAttestations {
-        direct_child_exited: termination.is_ok(),
-        cgroup_empty: cgroup_empty.is_ok(),
-    };
-    match (termination, cgroup_empty) {
-        (Ok(status), Ok(empty)) => {
-            debug_assert!(attestations.release_authorized());
-            if let Err(error) = worker_cgroup.release_attested_empty(empty) {
-                if let Some(firewall) = firewall.take() {
-                    std::mem::forget(firewall);
-                }
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "{label} child exited with {status} and its cgroup was proved empty, but the confined cgroup could not be released"
-                    )
-                });
-            }
-            Ok(status)
+struct InrouStartupProbe {
+    child: std::process::Child,
+    cgroup: inrou_cgroup::InrouWorkerCgroup,
+    /// Also holds the slot lock.
+    firewall: Option<InrouLoopbackOwnerFirewall>,
+    /// Whether the end of the watchdog and of its whole cgroup is proven.
+    stopped: bool,
+}
+#[cfg(target_os = "linux")]
+impl InrouStartupProbe {
+    /// End the probe. After an error it keeps everything, so that a later call can try again.
+    fn stop(&mut self) -> eyre::Result<()> {
+        if self.stopped {
+            return Ok(());
         }
-        (termination, cgroup_empty) => {
-            debug_assert!(!attestations.release_authorized());
-            if let Some(firewall) = firewall.take() {
-                // Neither a direct-child termination error nor an uncleared
-                // worker cgroup is enough proof that every QEMU descendant is
-                // gone. Retain both the owner barrier and its slot lock until
-                // supervisor exit instead of exposing either loopback port.
-                std::mem::forget(firewall);
-            }
-            match (termination, cgroup_empty) {
-                (Err(termination), Ok(_)) => Err(termination).wrap_err(format!(
-                    "{label} cgroup is empty, but direct-child termination is unproven; retaining the cgroup"
-                )),
-                (Ok(status), Err(cgroup_empty)) => Err(cgroup_empty).wrap_err_with(|| {
+        // Revoke the complete lifetime before waiting for the watchdog. Killing
+        // only the direct helper would remove the owner during namespace setup.
+        let cgroup_empty = self.cgroup.kill_and_attest_empty_bounded();
+        let termination = if cgroup_empty.is_ok() {
+            terminate_inrou_child_bounded(&mut self.child)
+        } else {
+            self.child.try_wait().map_err(Into::into).and_then(|status| {
+                status.ok_or_else(|| eyre::eyre!("retaining the live Inrou watchdog because complete cgroup termination is unproven"))
+            })
+        };
+        let attestations = InrouWorkerTeardownAttestations {
+            direct_child_exited: termination.is_ok(),
+            cgroup_empty: cgroup_empty.is_ok(),
+        };
+        match (termination, cgroup_empty) {
+            (Ok(status), Ok(empty)) => {
+                debug_assert!(attestations.release_authorized());
+                self.cgroup.release_attested_empty(empty).wrap_err_with(|| {
                     format!(
-                        "{label} child exited with {status}, but its cgroup could not be proved empty"
+                        "Inrou startup probe child exited with {status} and its cgroup was proved empty, but the confined cgroup could not be released"
                     )
-                }),
-                (Err(termination), Err(cgroup_empty)) => Err(termination).wrap_err_with(|| {
-                    format!(
-                        "{label} direct-child termination and empty-cgroup attestation both failed: {cgroup_empty}"
-                    )
-                }),
-                (Ok(_), Ok(_)) => unreachable!("successful teardown returned above"),
+                })?;
+                self.stopped = true;
+                Ok(())
             }
+            (Err(termination), Ok(_)) => Err(termination).wrap_err(
+                "Inrou startup probe cgroup is empty, but direct-child termination is unproven; retaining the cgroup",
+            ),
+            (Ok(status), Err(cgroup_empty)) => Err(cgroup_empty).wrap_err_with(|| {
+                format!(
+                    "Inrou startup probe child exited with {status}, but its cgroup could not be proved empty"
+                )
+            }),
+            (Err(termination), Err(cgroup_empty)) => Err(termination).wrap_err_with(|| {
+                format!(
+                    "Inrou startup probe direct-child termination and empty-cgroup attestation both failed: {cgroup_empty}"
+                )
+            }),
         }
     }
 }
 #[cfg(target_os = "linux")]
-fn terminate_inrou_startup_probe_bounded(
-    child: &mut std::process::Child,
-    worker_cgroup: &mut inrou_cgroup::InrouWorkerCgroup,
-    firewall: &mut Option<InrouLoopbackOwnerFirewall>,
-) -> eyre::Result<std::process::ExitStatus> {
-    terminate_inrou_confined_child_bounded(child, worker_cgroup, firewall, "Inrou startup probe")
+impl Drop for InrouStartupProbe {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            iroha_logger::error!(
+                ?error,
+                "retaining the confinement of an Inrou startup probe whose end is unproven"
+            );
+            // Neither a direct-child error nor an uncleared cgroup proves that every QEMU
+            // descendant is gone. The cgroup destructor retains the subtree. Keep the owner
+            // barrier and its slot lock with it until this process exits.
+            std::mem::forget(self.firewall.take());
+        }
+    }
 }
 #[cfg(target_os = "linux")]
 fn portable_vm_backend_static_preflight(
@@ -1151,6 +1184,7 @@ fn portable_vm_backend_static_preflight(
 #[cfg(target_os = "linux")]
 fn ensure_portable_vm_backend_available(
     config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
+    unproven: &mut Option<InrouStartupProbe>,
 ) -> eyre::Result<()> {
     let preflight = portable_vm_backend_static_preflight(config)?;
     let slot = inrou_owner_slot(&preflight.child_identity)?;
@@ -1162,14 +1196,16 @@ fn ensure_portable_vm_backend_available(
     .wrap_err(
         "require no retained workers for this canonical Inrou owner under its exclusive slot lock",
     )?;
-    run_inrou_portable_vm_startup_probe(config, preflight, slot_lock)
+    run_inrou_portable_vm_startup_probe(config, preflight, slot_lock, unproven)
         .wrap_err("exercise the authenticated Inrou QEMU/KVM startup boundary")
 }
+/// Boot and stop one guest without artifacts. If its end cannot be proven, it goes to `unproven`.
 #[cfg(target_os = "linux")]
 fn run_inrou_portable_vm_startup_probe(
     config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
     preflight: PortableVmBackendPreflight,
     slot_lock: iroha_inrou_owner::OwnerSlotLock,
+    unproven: &mut Option<InrouStartupProbe>,
 ) -> eyre::Result<()> {
     const PROBE_GUEST_PORT: u16 = 9;
     let probe = inrou_startup_probe_shape(config)?;
@@ -1192,7 +1228,7 @@ fn run_inrou_portable_vm_startup_probe(
         .map(PathBuf::as_path)
         .collect::<Vec<_>>();
     let slot = inrou_owner_slot(&child_identity)?;
-    let mut worker_cgroup = inrou_cgroup::InrouWorkerCgroup::prepare(
+    let worker_cgroup = inrou_cgroup::InrouWorkerCgroup::prepare(
         inrou_cgroup::InrouCgroupWorkerKey {
             owner_slot: slot,
             service_name: "startup-probe",
@@ -1215,10 +1251,9 @@ fn run_inrou_portable_vm_startup_probe(
         expected_backend,
     } = build_portable_vm_network_plan(PROBE_GUEST_PORT)
         .wrap_err("prepare the Inrou startup-probe user-mode network")?;
-    let mut loopback_firewall = Some(
+    let loopback_firewall =
         InrouLoopbackOwnerFirewall::install_with_lock(&public_listener, &child_identity, slot_lock)
-            .wrap_err("exercise the canonical-slot Inrou loopback firewall")?,
-    );
+            .wrap_err("exercise the canonical-slot Inrou loopback firewall")?;
     ensure_portable_vm_identity_reserved(&child_identity)
         .wrap_err("recheck the locked Inrou QEMU identity under the startup-probe firewall")?;
     ensure_no_process_with_inrou_identity(&child_identity)
@@ -1241,203 +1276,100 @@ fn run_inrou_portable_vm_startup_probe(
     ensure_no_process_with_inrou_identity(&child_identity)
         .wrap_err("finalize the exclusive Inrou identity before the startup-probe spawn")?;
     drop(backend_reservation);
-    let mut child = command.spawn().wrap_err_with(|| {
+    let child = command.spawn().wrap_err_with(|| {
         format!(
             "spawn artifact-free Inrou QEMU/KVM probe via {}",
             namespace_plan.launcher().display()
         )
     })?;
+    let mut guest = InrouStartupProbe {
+        child,
+        cgroup: worker_cgroup,
+        firewall: Some(loopback_firewall),
+        stopped: false,
+    };
     drop(command);
     launch_barrier.child_spawned();
-    let stderr_drain = match thread::Builder::new()
-        .name("inrou-startup-probe-stderr".to_owned())
-        .spawn(move || drain_host_command_stdout_bounded(stderr_reader, 16 * 1024))
-    {
-        Ok(drain) => drain,
-        Err(error) => {
-            let termination = terminate_inrou_startup_probe_bounded(
-                &mut child,
-                &mut worker_cgroup,
-                &mut loopback_firewall,
-            );
-            return Err(error).wrap_err_with(|| {
-                format!(
-                    "start bounded Inrou startup-probe stderr capture{}",
-                    inrou_termination_error_suffix(&termination)
-                )
-            });
-        }
-    };
-    // Capture only the artifact-free helper/QEMU probe's diagnostics. Its
-    // environment is cleared, and no workload, signing, or secret inputs exist.
-    // Drain concurrently even after the retained bound to avoid pipe deadlock.
-    let result: eyre::Result<()> = (|| {
-        if let Err(error) = worker_cgroup.place_launcher(child.id()) {
-            let termination = terminate_inrou_startup_probe_bounded(
-                &mut child,
-                &mut worker_cgroup,
-                &mut loopback_firewall,
-            );
-            return Err(error).wrap_err_with(|| {
-                format!(
-                    "place and attest the Inrou startup-probe launcher{}",
-                    inrou_termination_error_suffix(&termination)
-                )
-            });
-        }
-        if let Err(error) = launch_barrier.release() {
-            let termination = terminate_inrou_startup_probe_bounded(
-                &mut child,
-                &mut worker_cgroup,
-                &mut loopback_firewall,
-            );
-            return Err(error).wrap_err_with(|| {
-                format!(
-                    "release the Inrou startup probe after cgroup placement{}",
-                    inrou_termination_error_suffix(&termination)
-                )
-            });
-        }
-        let (forward, mut qmp_control, namespace_attestation) = match query_inrou_qmp_host_forward(
-            &mut child,
+    let mut stderr_drain = None;
+    // Every step only returns its error. The guest is stopped in one place below.
+    let exercised = (|| -> eyre::Result<()> {
+        // Capture only the artifact-free helper/QEMU probe's diagnostics. Its
+        // environment is cleared, and no workload, signing, or secret inputs exist.
+        // Drain concurrently even after the retained bound to avoid pipe deadlock.
+        stderr_drain = Some(
+            thread::Builder::new()
+                .name("inrou-startup-probe-stderr".to_owned())
+                .spawn(move || drain_host_command_stdout_bounded(stderr_reader, 16 * 1024))
+                .wrap_err("start bounded Inrou startup-probe stderr capture")?,
+        );
+        guest
+            .cgroup
+            .place_launcher(guest.child.id())
+            .wrap_err("place and attest the Inrou startup-probe launcher")?;
+        launch_barrier
+            .release()
+            .wrap_err("release the Inrou startup probe after cgroup placement")?;
+        let (forward, mut qmp_control, namespace_attestation) = query_inrou_qmp_host_forward(
+            &mut guest.child,
             qmp_stream,
             &namespace_plan,
             &child_identity,
-            worker_cgroup.attestation(),
+            guest.cgroup.attestation(),
             PROBE_GUEST_PORT,
-        ) {
-            Ok(attested) => attested,
-            Err(error) => {
-                let termination = terminate_inrou_startup_probe_bounded(
-                    &mut child,
-                    &mut worker_cgroup,
-                    &mut loopback_firewall,
-                );
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "attest the artifact-free Inrou QEMU/KVM probe{}",
-                        inrou_termination_error_suffix(&termination)
-                    )
-                });
-            }
-        };
+        )
+        .wrap_err("attest the artifact-free Inrou QEMU/KVM probe")?;
         if forward != expected_backend {
-            let termination = terminate_inrou_startup_probe_bounded(
-                &mut child,
-                &mut worker_cgroup,
-                &mut loopback_firewall,
-            );
             eyre::bail!(
-                "Inrou startup probe published host forward {forward} instead of {expected_backend}{}",
-                inrou_termination_error_suffix(&termination)
+                "Inrou startup probe published host forward {forward} instead of {expected_backend}"
             );
         }
-        match namespace_attestation.connect_private_loopback(worker_cgroup.attestation(), forward) {
-            Ok(stream) => drop(stream),
-            Err(error) => {
-                let termination = terminate_inrou_startup_probe_bounded(
-                    &mut child,
-                    &mut worker_cgroup,
-                    &mut loopback_firewall,
-                );
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "exercise the attested Inrou private-network connector{}",
-                        inrou_termination_error_suffix(&termination)
-                    )
-                });
-            }
-        }
-        if let Err(error) = namespace_attestation.attest_live(worker_cgroup.attestation()) {
-            let termination = terminate_inrou_startup_probe_bounded(
-                &mut child,
-                &mut worker_cgroup,
-                &mut loopback_firewall,
-            );
-            return Err(error).wrap_err_with(|| {
-                format!(
-                    "re-attest the live Inrou startup probe before shutdown{}",
-                    inrou_termination_error_suffix(&termination)
-                )
-            });
-        }
-        if let Err(error) = qmp_control
+        drop(
+            namespace_attestation
+                .connect_private_loopback(guest.cgroup.attestation(), forward)
+                .wrap_err("exercise the attested Inrou private-network connector")?,
+        );
+        namespace_attestation
+            .attest_live(guest.cgroup.attestation())
+            .wrap_err("re-attest the live Inrou startup probe before shutdown")?;
+        qmp_control
             .quit(std::time::Instant::now() + SORACLOUD_INROU_QMP_POWERDOWN_REQUEST_TIMEOUT)
-        {
-            let termination = terminate_inrou_startup_probe_bounded(
-                &mut child,
-                &mut worker_cgroup,
-                &mut loopback_firewall,
-            );
-            return Err(error).wrap_err_with(|| {
-                format!(
-                    "shut down the Inrou startup probe over QMP{}",
-                    inrou_termination_error_suffix(&termination)
-                )
-            });
-        }
-        let status = match wait_for_inrou_child_exit_bounded(&mut child, || {
+            .wrap_err("shut down the Inrou startup probe over QMP")?;
+        let status = wait_for_inrou_child_exit_bounded(&mut guest.child, || {
             SORACLOUD_INROU_CHILD_STOP_TIMEOUT
-        }) {
-            Ok(Some(status)) => status,
-            Ok(None) => {
-                let termination = terminate_inrou_startup_probe_bounded(
-                    &mut child,
-                    &mut worker_cgroup,
-                    &mut loopback_firewall,
-                );
-                eyre::bail!(
-                    "Inrou startup probe ignored its QMP quit request{}",
-                    inrou_termination_error_suffix(&termination)
-                );
-            }
-            Err(error) => {
-                let termination = terminate_inrou_startup_probe_bounded(
-                    &mut child,
-                    &mut worker_cgroup,
-                    &mut loopback_firewall,
-                );
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "attest bounded Inrou startup-probe shutdown{}",
-                        inrou_termination_error_suffix(&termination)
-                    )
-                });
-            }
-        };
-        let empty_cgroup = match worker_cgroup.kill_and_attest_empty_bounded() {
-            Ok(empty_cgroup) => empty_cgroup,
-            Err(error) => {
-                if let Some(firewall) = loopback_firewall.take() {
-                    // QMP quit reaped the direct child, but an uncleared cgroup
-                    // leaves descendant termination unproven. Keep the barrier
-                    // fail-closed.
-                    std::mem::forget(firewall);
-                }
-                return Err(error)
-                    .wrap_err("prove the QMP-stopped Inrou startup-probe cgroup is empty");
-            }
-        };
-        if let Err(error) = worker_cgroup.release_attested_empty(empty_cgroup) {
-            if let Some(firewall) = loopback_firewall.take() {
-                std::mem::forget(firewall);
-            }
-            return Err(error).wrap_err(
-                "release the empty Inrou startup-probe cgroup after direct-child exit attestation",
-            );
-        }
+        })
+        .wrap_err("attest bounded Inrou startup-probe shutdown")?
+        .ok_or_else(|| eyre::eyre!("Inrou startup probe ignored its QMP quit request"))?;
         if !status.success() {
             eyre::bail!("Inrou startup probe exited with non-success status {status}");
         }
-        loopback_firewall
-            .as_mut()
-            .expect("startup-probe firewall remains installed")
-            .cleanup()
-            .wrap_err("remove the Inrou startup-probe firewall")?;
-        ensure_no_process_with_inrou_identity(&child_identity)
-            .wrap_err("prove the dedicated Inrou identity is vacant after startup qualification")?;
         Ok(())
     })();
+    let result = match guest.stop() {
+        Ok(()) => exercised.and_then(|()| {
+            guest
+                .firewall
+                .as_mut()
+                .expect("the firewall of a stopped startup probe remains installed")
+                .cleanup()
+                .wrap_err("remove the Inrou startup-probe firewall")?;
+            // The guest has ended, but its process entries stay until their parents reap them.
+            slot.wait_for_no_process(
+                std::time::Instant::now() + SORACLOUD_INROU_OWNER_CENSUS_TIMEOUT,
+            )
+            .wrap_err("prove the dedicated Inrou identity is vacant after startup qualification")
+        }),
+        Err(error) => {
+            // Its custody outlives this call, so that a later pass can prove the end.
+            *unproven = Some(guest);
+            Err(match exercised {
+                Ok(()) => error,
+                Err(cause) => error.wrap_err(format!("after the startup probe failed: {cause:#}")),
+            })
+        }
+    };
+    let Some(stderr_drain) = stderr_drain else {
+        return result;
+    };
     let diagnostics = finish_inrou_startup_probe_stderr_bounded(stderr_drain, &stderr_cancellation);
     match result {
         Ok(()) => diagnostics
@@ -1576,10 +1508,11 @@ fn validate_soracloud_runtime_manager_posture(
 }
 fn ensure_inrou_portable_vm_available(
     config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
+    unproven: &mut Option<InrouStartupProbe>,
 ) -> eyre::Result<()> {
     validate_inrou_portable_vm_v1_config(config)?;
     if config.enabled {
-        ensure_portable_vm_backend_available(config)
+        ensure_portable_vm_backend_available(config, unproven)
             .wrap_err("preflight mandatory Inrou PortableVM V1 runtime")?;
     }
     Ok(())
@@ -1592,13 +1525,12 @@ fn ensure_inrou_portable_vm_available(
 #[cfg(target_os = "linux")]
 fn reclaim_dead_inrou_owner(
     config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
+    timeout: Duration,
 ) -> eyre::Result<()> {
     let slot = configured_inrou_owner_slot(config)?;
     let lock = iroha_inrou_owner::OwnerSlotLock::acquire(slot, true)?;
-    let reclaimed = iroha_inrou_owner::reclaim_dead_owner(
-        &lock,
-        std::time::Instant::now() + SORACLOUD_INROU_RECLAIM_TIMEOUT,
-    )
+    let reclaimed =
+        iroha_inrou_owner::reclaim_dead_owner(&lock, std::time::Instant::now() + timeout)
     .wrap_err_with(|| {
         let slot = slot.index();
         format!(
@@ -1618,6 +1550,7 @@ fn reclaim_dead_inrou_owner(
 #[cfg(not(target_os = "linux"))]
 fn reclaim_dead_inrou_owner(
     _config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
+    _timeout: Duration,
 ) -> eyre::Result<()> {
     Ok(()) // Only Linux can host, so no other platform inherits a worker.
 }
@@ -1634,7 +1567,10 @@ fn configured_inrou_owner_slot(
 /// not prevent checking its configured owner independently of launch tools.
 fn attest_inrou_startup_vacancy(
     config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
+    timeout: Duration,
 ) -> eyre::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = timeout;
     if config.portable_vm_uid.is_none() || config.portable_vm_gid.is_none() {
         eyre::bail!("Inrou worker absence requires an exact configured slot");
     }
@@ -1642,9 +1578,9 @@ fn attest_inrou_startup_vacancy(
     {
         let slot = configured_inrou_owner_slot(config)?;
         let _lock = iroha_inrou_owner::OwnerSlotLock::acquire(slot, true)?;
-        let deadline = std::time::Instant::now() + SORACLOUD_INROU_OWNER_CENSUS_TIMEOUT;
+        let deadline = std::time::Instant::now() + timeout;
         iroha_inrou_owner::require_workers_absent(slot, deadline)?;
-        slot.require_no_process(deadline)?;
+        slot.wait_for_no_process(deadline)?;
     }
     // Other platforms cannot spawn or inherit an Inrou PortableVM worker.
     Ok(())
@@ -3835,6 +3771,11 @@ struct InrouLaunchOrder {
     cache_key: HostedHttpWorkerCacheKey,
     egress_accounting: PortableVmReplicaEgressAccounting,
 }
+/// A guest process that exists, and whether its supervisor controls all of it.
+struct InrouLaunch {
+    worker: HostedHttpWorker,
+    attached: eyre::Result<()>,
+}
 /// Why a replica has no worker now, and when to start it again.
 struct InrouLaunchBackoff {
     cache_key: HostedHttpWorkerCacheKey,
@@ -3855,6 +3796,8 @@ struct LocalFailures {
     services: BTreeMap<String, String>,
     apartments: BTreeMap<String, String>,
     maintenance: Option<String>,
+    /// Why this host starts no guest.
+    hosting: Option<String>,
 }
 impl LocalFailures {
     fn service(&mut self, service_name: &str, error: &eyre::Report) {
@@ -3881,6 +3824,14 @@ impl LocalFailures {
         iroha_logger::warn!(?error, "Soracloud maintenance failed; services continue");
         self.maintenance
             .get_or_insert_with(|| runtime_error_summary(error));
+    }
+    /// Record why this host starts no guest. The first reason of a pass stays.
+    fn hosting(&mut self, reason: impl Into<String>) {
+        self.hosting.get_or_insert_with(|| reason.into());
+    }
+    /// What the published snapshot says about this node as a whole.
+    fn node_reason(&self) -> Option<String> {
+        self.hosting.clone().or_else(|| self.maintenance.clone())
     }
     fn count(&self) -> usize {
         self.services.len() + self.apartments.len()
@@ -3946,11 +3897,30 @@ impl HostedHttpWorkerCacheKey {
         self == &desired
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HostedHttpWorkerShutdown {
-    Running,
-    Pending,
-    Attested,
+/// What a worker is doing. It only moves forward.
+enum InrouWorkerLifecycle {
+    /// The guest boots. Each pass probes it once, and nobody is sent to it.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    Starting(InrouGuestBoot),
+    Serving,
+    /// Its stop began and is not proven. Each pass tries again.
+    Stopping,
+    Stopped,
+}
+/// What a guest owes until it serves.
+struct InrouGuestBoot {
+    /// The end of its start grace.
+    deadline: std::time::Instant,
+    /// Checks its disks after the first healthy answer and records that they are formatted.
+    commit_disks: Box<dyn Fn() -> eyre::Result<()> + Send>,
+}
+/// What contains every process of one worker.
+#[cfg(target_os = "linux")]
+enum InrouWorkerConfinement {
+    Cgroup(inrou_cgroup::InrouWorkerCgroup),
+    /// A process of a test, which has no descendants.
+    #[cfg(test)]
+    DirectChild,
 }
 /// How long a guest may take to shut down by itself.
 #[derive(Clone, Debug)]
@@ -3972,7 +3942,7 @@ impl InrouStopGrace {
     }
 }
 struct HostedHttpWorker {
-    shutdown: HostedHttpWorkerShutdown,
+    lifecycle: InrouWorkerLifecycle,
     cache_key: HostedHttpWorkerCacheKey,
     child: std::process::Child,
     log_drains: Vec<thread::JoinHandle<()>>,
@@ -3988,7 +3958,7 @@ struct HostedHttpWorker {
     #[cfg(target_os = "linux")]
     loopback_firewall: Option<InrouLoopbackOwnerFirewall>,
     #[cfg(target_os = "linux")]
-    cgroup: Option<inrou_cgroup::InrouWorkerCgroup>,
+    confinement: Option<InrouWorkerConfinement>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HostedHttpLeaseUsageSubmissionAttempt {
@@ -4078,9 +4048,12 @@ impl InrouStartupCapabilitySnapshot {
         })
     }
 
-    fn qualify(config: &SoracloudRuntimeManagerConfig) -> eyre::Result<Option<Self>> {
+    fn qualify(
+        config: &SoracloudRuntimeManagerConfig,
+        unproven: &mut Option<InrouStartupProbe>,
+    ) -> eyre::Result<Option<Self>> {
         validate_soracloud_runtime_manager_posture(config)?;
-        ensure_inrou_portable_vm_available(&config.inrou)?;
+        ensure_inrou_portable_vm_available(&config.inrou, unproven)?;
         Ok(Self::from_validated_config(config))
     }
 
@@ -4092,6 +4065,25 @@ impl InrouStartupCapabilitySnapshot {
     ) -> eyre::Result<Option<Self>> {
         validate_inrou_portable_vm_v1_config(&config.inrou)?;
         Ok(Self::from_validated_config(config))
+    }
+}
+/// Why this process hosts nothing although its configuration asks for it.
+#[derive(Debug)]
+enum InrouStartupFence {
+    /// No earlier guest is left, but this host cannot run one. Only a restart checks it again.
+    HostUnavailable(String),
+    /// An earlier guest may still run and use its disks and its slot. Until its end is proven this
+    /// node launches, advertises and removes nothing and reports neither replicas nor final usage.
+    UnprovenCustody {
+        reason: String,
+        retry_at: std::time::Instant,
+    },
+}
+impl InrouStartupFence {
+    fn reason(&self) -> &str {
+        match self {
+            Self::HostUnavailable(reason) | Self::UnprovenCustody { reason, .. } => reason,
+        }
     }
 }
 pub struct SoracloudRuntimeManager {
@@ -4115,8 +4107,12 @@ pub struct SoracloudRuntimeManager {
     launch_backoff: Mutex<BTreeMap<HostedHttpReporterKey, InrouLaunchBackoff>>,
     /// Last submitted removal of each stale replica state, by submission time.
     last_runtime_state_clear_attempts: Mutex<BTreeMap<HostedHttpReplicaStateKey, u64>>,
-    /// Why hosting was fenced at startup.
-    startup_fence_reason: Option<String>,
+    /// Why the startup checks did not permit hosting.
+    startup_fence: Option<InrouStartupFence>,
+    /// The guest of a startup probe whose end is not proven.
+    unproven_startup_probe: Option<InrouStartupProbe>,
+    /// Where the operator preseed is, so that a later check can open it.
+    operator_preseed_storage: Option<sorafs_node::config::StorageConfig>,
     /// Daemon shutdown, observed by operations that would otherwise outlive it.
     shutdown_signal: ShutdownSignal,
     last_inrou_host_withdraw_attempt_ms: Mutex<Option<u64>>,
@@ -4677,7 +4673,9 @@ impl SoracloudRuntimeManager {
             launch_orders: Mutex::default(),
             launch_backoff: Mutex::default(),
             last_runtime_state_clear_attempts: Mutex::default(),
-            startup_fence_reason: None,
+            startup_fence: None,
+            unproven_startup_probe: None,
+            operator_preseed_storage: None,
             shutdown_signal: ShutdownSignal::new(),
             last_inrou_host_withdraw_attempt_ms: Mutex::new(None),
             last_inrou_placement_reconcile_attempt_ms: Mutex::new(None),
@@ -4699,12 +4697,22 @@ impl SoracloudRuntimeManager {
             }
             return Ok(());
         }
-        self.inrou_startup_capability = InrouStartupCapabilitySnapshot::qualify(&self.config)?;
+        self.inrou_startup_capability = InrouStartupCapabilitySnapshot::qualify(
+            &self.config,
+            &mut self.unproven_startup_probe,
+        )?;
         self.inrou_startup_checked_config = Some(self.config.clone());
         Ok(())
     }
-    /// Fail before consensus for invalid configuration or uncertain worker custody.
-    /// A local hosting failure with a vacant slot fences hosting until restart.
+    /// Check this host before consensus starts.
+    ///
+    /// Consensus must not depend on a tenant's process. A host that cannot run a guest, or whose
+    /// earlier guest cannot be proven dead, therefore starts with its hosting fenced.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid configuration, a missing local identity or local state that cannot be
+    /// read safely.
     pub(crate) fn preflight_startup(
         mut self,
         storage: &sorafs_node::config::StorageConfig,
@@ -4721,50 +4729,147 @@ impl SoracloudRuntimeManager {
             self.qualify_inrou_startup_capability()?;
             return Ok(self);
         }
-        let validator = self
-            .config
-            .local_validator_account_id
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("Inrou hosting requires a validator identity"))?;
-        let peer = self
-            .config
-            .local_peer_id
-            .as_deref()
-            .ok_or_else(|| eyre::eyre!("Inrou hosting requires a peer identity"))?;
-        let result = reclaim_dead_inrou_owner(&self.config.inrou)
-            .and_then(|()| QualifiedOperatorPreseedStore::open(storage, validator, peer))
-            .and_then(|store| {
-                self.operator_preseed_store = Some(Arc::new(OperatorPreseedView::new(
-                    store,
-                    Some(storage.max_capacity_bytes().0),
-                )));
-                self.ensure_trusted_inrou_guest_artifact_preseeded()
-            })
-            .and_then(|()| self.qualify_inrou_startup_capability());
-        if let Err(error) = result {
-            self.fence_failed_inrou_startup(error, attest_inrou_startup_vacancy)?;
+        if self.config.local_validator_account_id.is_none() {
+            eyre::bail!("Inrou hosting requires a validator identity");
         }
+        if self.config.local_peer_id.is_none() {
+            eyre::bail!("Inrou hosting requires a peer identity");
+        }
+        self.operator_preseed_storage = Some(storage.clone());
+        self.examine_inrou_startup(
+            |inrou| reclaim_dead_inrou_owner(inrou, SORACLOUD_INROU_RECLAIM_TIMEOUT),
+            |inrou| attest_inrou_startup_vacancy(inrou, SORACLOUD_INROU_OWNER_CENSUS_TIMEOUT),
+        );
         Ok(self)
     }
+    /// Prove that no guest of an earlier process is left, then check whether this host can run one.
+    fn examine_inrou_startup(
+        &mut self,
+        reclaim: impl FnOnce(
+            &iroha_config::parameters::actual::SoracloudRuntimeInrou,
+        ) -> eyre::Result<()>,
+        attest_vacancy: impl FnOnce(
+            &iroha_config::parameters::actual::SoracloudRuntimeInrou,
+        ) -> eyre::Result<()>,
+    ) {
+        let result = self
+            .finish_unproven_startup_probe()
+            .and_then(|()| reclaim(&self.config.inrou))
+            .and_then(|()| self.open_operator_preseed_store())
+            .and_then(|()| self.ensure_trusted_inrou_guest_artifact_preseeded())
+            .and_then(|()| self.qualify_inrou_startup_capability());
+        match result {
+            Ok(()) => self.startup_fence = None,
+            Err(error) => self.fence_failed_inrou_startup(error, attest_vacancy),
+        }
+    }
+    fn finish_unproven_startup_probe(&mut self) -> eyre::Result<()> {
+        if let Some(probe) = self.unproven_startup_probe.as_mut() {
+            probe
+                .stop()
+                .wrap_err("prove the end of the last Inrou startup probe")?;
+            self.unproven_startup_probe = None;
+        }
+        Ok(())
+    }
+    fn open_operator_preseed_store(&mut self) -> eyre::Result<()> {
+        let (Some(storage), Some(validator), Some(peer)) = (
+            self.operator_preseed_storage.as_ref(),
+            self.config.local_validator_account_id.as_ref(),
+            self.config.local_peer_id.as_deref(),
+        ) else {
+            eyre::bail!("Inrou hosting requires a preseed store, a validator and a peer identity");
+        };
+        let store = QualifiedOperatorPreseedStore::open(storage, validator, peer)?;
+        self.operator_preseed_store = Some(Arc::new(OperatorPreseedView::new(
+            store,
+            Some(storage.max_capacity_bytes().0),
+        )));
+        Ok(())
+    }
+    /// Fence hosting after `failure`. What this process may still do depends on whether an earlier
+    /// guest can be left.
     fn fence_failed_inrou_startup(
         &mut self,
         failure: eyre::Report,
         attest_vacancy: impl FnOnce(
             &iroha_config::parameters::actual::SoracloudRuntimeInrou,
         ) -> eyre::Result<()>,
-    ) -> eyre::Result<()> {
-        attest_vacancy(&self.config.inrou).wrap_err_with(|| {
-            format!("cannot prove Inrou worker absence after failed hosting preflight: {failure:#}")
-        })?;
+    ) {
+        let vacancy = if self.unproven_startup_probe.is_some() {
+            Err(eyre::eyre!("the guest of the startup probe did not end"))
+        } else {
+            attest_vacancy(&self.config.inrou)
+        };
+        if let Err(custody) = vacancy {
+            iroha_logger::warn!(?failure, "The Inrou startup check failed");
+            self.fence_unproven_custody(custody);
+            return;
+        }
         self.operator_preseed_store = None;
         self.inrou_startup_capability = None;
         self.inrou_startup_checked_config = Some(self.config.clone());
-        self.startup_fence_reason = Some(runtime_error_summary(&failure));
+        self.startup_fence = Some(InrouStartupFence::HostUnavailable(runtime_error_summary(
+            &failure,
+        )));
         iroha_logger::warn!(
             ?failure,
-            "Continuing validator startup with Inrou fenced until restart and requesting host withdrawal"
+            "Continuing without Inrou hosting until restart and requesting host withdrawal"
         );
-        Ok(())
+    }
+    /// Host nothing until a later attempt proves that no earlier guest is left.
+    fn fence_unproven_custody(&mut self, custody: eyre::Report) {
+        let custody = custody.wrap_err(
+            "an earlier Inrou guest may still run, so this node hosts nothing until its end is proven",
+        );
+        iroha_logger::warn!(
+            ?custody,
+            retry_after_secs = SORACLOUD_INROU_CUSTODY_RETRY_DELAY.as_secs(),
+            "Continuing with Inrou hosting fenced and requesting host withdrawal"
+        );
+        self.operator_preseed_store = None;
+        self.inrou_startup_capability = None;
+        // Only a completed check permits reports about what an earlier process hosted.
+        self.inrou_startup_checked_config = None;
+        self.startup_fence = Some(InrouStartupFence::UnprovenCustody {
+            reason: runtime_error_summary(&custody),
+            retry_at: std::time::Instant::now() + SORACLOUD_INROU_CUSTODY_RETRY_DELAY,
+        });
+    }
+    fn startup_custody_is_unproven(&self) -> bool {
+        matches!(
+            self.startup_fence,
+            Some(InrouStartupFence::UnprovenCustody { .. })
+        )
+    }
+    fn startup_custody_retry_is_due(&self) -> bool {
+        matches!(
+            self.startup_fence,
+            Some(InrouStartupFence::UnprovenCustody { retry_at, .. })
+                if std::time::Instant::now() >= retry_at
+        )
+    }
+    /// Run `examine` with exclusive access to the manager, which no pass uses at that time.
+    async fn retry_startup_custody(
+        mut manager: Arc<Self>,
+        examine: impl FnOnce(&mut Self) + Send + 'static,
+    ) -> Arc<Self> {
+        let check = crate::panic_recovery::spawn_blocking_recoverable(move || {
+            let Some(exclusive) = Arc::get_mut(&mut manager) else {
+                iroha_logger::error!(
+                    "cannot check for an earlier Inrou guest while the runtime manager is in use"
+                );
+                return manager;
+            };
+            // Caught here, because the manager has to outlive a check that panics.
+            if iroha_panic_hook::catch_unwind_suppressed(|| examine(exclusive)).is_err() {
+                exclusive.fence_unproven_custody(eyre::eyre!("the check for it panicked"));
+            }
+            manager
+        });
+        crate::panic_recovery::join_recoverable(check)
+            .await
+            .unwrap_or_else(|_| panic!("the Inrou custody check panicked outside its own boundary"))
     }
     #[cfg(windows)]
     fn retained_state_root(&self) -> io::Result<&iroha_fs::OwnerDirectory> {
@@ -4869,12 +4974,15 @@ impl SoracloudRuntimeManager {
                 .as_ref()
                 .is_some_and(sorafs_node::NodeHandle::is_enabled),
         )?;
-        if self.inrou_startup_checked_config.is_none() {
-            self.ensure_trusted_inrou_guest_artifact_preseeded()
-                .wrap_err("verify the exact operator-approved Inrou guest artifact preseed")?;
+        // Until no earlier guest is left, this node qualifies nothing. A later pass does.
+        if !self.startup_custody_is_unproven() {
+            if self.inrou_startup_checked_config.is_none() {
+                self.ensure_trusted_inrou_guest_artifact_preseeded()
+                    .wrap_err("verify the exact operator-approved Inrou guest artifact preseed")?;
+            }
+            self.qualify_inrou_startup_capability()
+                .wrap_err("qualify the immutable Inrou PortableVM V1 startup capability")?;
         }
-        self.qualify_inrou_startup_capability()
-            .wrap_err("qualify the immutable Inrou PortableVM V1 startup capability")?;
         remote_stream_token_auth::ensure_startup_binding(
             self.remote_stream_token_operator.as_ref(),
             self.state.network_id_ref(),
@@ -4894,7 +5002,9 @@ impl SoracloudRuntimeManager {
         self.shutdown_signal = shutdown_signal.clone();
         let mut manager = Arc::new(self);
         if let Err(error) = manager.initialize_for_startup() {
-            Self::retry_startup_without_inrou(&mut manager, error, attest_inrou_startup_vacancy)?;
+            Self::retry_startup_without_inrou(&mut manager, error, |inrou| {
+                attest_inrou_startup_vacancy(inrou, SORACLOUD_INROU_OWNER_CENSUS_TIMEOUT)
+            })?;
         }
         let handle = SoracloudRuntimeManagerHandle {
             snapshot: Arc::clone(&manager.snapshot),
@@ -4906,7 +5016,7 @@ impl SoracloudRuntimeManager {
             )),
         };
         let shutdown_budget = manager.shutdown_budget();
-        let task = Arc::clone(&manager).spawn_reconcile_task(shutdown_signal);
+        let task = manager.spawn_reconcile_task(shutdown_signal);
         Ok((handle, Child::new(task, OnShutdown::Wait(shutdown_budget))))
     }
     /// How long the supervisor waits for this manager after a shutdown request.
@@ -4958,7 +5068,7 @@ impl SoracloudRuntimeManager {
         let Some(exclusive) = Arc::get_mut(manager) else {
             return Err(error).wrap_err("cannot exclusively fence the Inrou startup manager");
         };
-        exclusive.fence_failed_inrou_startup(error, attest_vacancy)?;
+        exclusive.fence_failed_inrou_startup(error, attest_vacancy);
         manager.initialize_for_startup()
     }
     fn run_startup_reconcile(self: Arc<Self>) -> eyre::Result<()> {
@@ -4982,9 +5092,10 @@ impl SoracloudRuntimeManager {
         // Startup must have finished its fenced retry before the ingest worker
         // can retain the qualified store. It never receives a manager handle.
         #[cfg(unix)]
-        let live_preseed = live_preseed::Worker::start(&self, shutdown_signal.clone());
+        let mut live_preseed = live_preseed::Worker::start(&self, shutdown_signal.clone());
+        let mut current = self;
         tokio::task::spawn(async move {
-            let mut interval = tokio::time::interval(self.config.reconcile_interval);
+            let mut interval = tokio::time::interval(current.config.reconcile_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
@@ -4994,7 +5105,27 @@ impl SoracloudRuntimeManager {
                         break;
                     }
                     _ = interval.tick() => {
-                        let manager = Arc::clone(&self);
+                        if current.startup_custody_retry_is_due() {
+                            current = Self::retry_startup_custody(current, |manager| {
+                                manager.examine_inrou_startup(
+                                    |inrou| reclaim_dead_inrou_owner(
+                                        inrou,
+                                        SORACLOUD_INROU_CUSTODY_RETRY_TIMEOUT,
+                                    ),
+                                    |inrou| attest_inrou_startup_vacancy(
+                                        inrou,
+                                        SORACLOUD_INROU_CUSTODY_RETRY_TIMEOUT,
+                                    ),
+                                );
+                            })
+                            .await;
+                            #[cfg(unix)]
+                            if live_preseed.is_none() {
+                                live_preseed =
+                                    live_preseed::Worker::start(&current, shutdown_signal.clone());
+                            }
+                        }
+                        let manager = Arc::clone(&current);
                         match crate::panic_recovery::join_recoverable(
                             crate::panic_recovery::spawn_blocking_recoverable(move || {
                                 manager.reconcile_once()
@@ -5006,16 +5137,16 @@ impl SoracloudRuntimeManager {
                             Ok(Err(error)) => {
                                 iroha_logger::warn!(
                                     ?error,
-                                    state_dir = %self.config.state_dir.display(),
+                                    state_dir = %current.config.state_dir.display(),
                                     "Soracloud runtime-manager reconciliation failed"
                                 );
                             }
                             Err(_panic) => {
-                                self.quarantine_local_inrou_runtime(&eyre::eyre!(
+                                current.quarantine_local_inrou_runtime(&eyre::eyre!(
                                     "Soracloud runtime-manager reconciliation panicked"
                                 ));
                                 iroha_logger::warn!(
-                                    state_dir = %self.config.state_dir.display(),
+                                    state_dir = %current.config.state_dir.display(),
                                     "Soracloud runtime-manager reconciliation task panicked"
                                 );
                             }
@@ -5027,7 +5158,7 @@ impl SoracloudRuntimeManager {
             if let Some(worker) = live_preseed {
                 worker.shutdown().await;
             }
-            let manager = Arc::clone(&self);
+            let manager = current;
             if crate::panic_recovery::join_recoverable(
                 crate::panic_recovery::spawn_blocking_recoverable(move || {
                     manager.stop_local_workers_for_shutdown();
@@ -5158,6 +5289,14 @@ impl SoracloudRuntimeManager {
             },
             pass.map(|clean| (clean, soracloud_runtime_observed_at_ms() / 1_000)),
         );
+        let view = self.state.view();
+        registry.record_soracloud_service_leases(service_lease_metrics(
+            view.world()
+                .soracloud_service_deployments()
+                .iter()
+                .map(|(_, deployment)| deployment),
+            committed_height(&view),
+        ));
     }
     #[cfg(not(feature = "telemetry"))]
     #[expect(clippy::unused_self, reason = "the exporter needs the manager")]
@@ -5220,7 +5359,7 @@ impl SoracloudRuntimeManager {
         let mut every_stop_proven = true;
         self.hosted_http_workers.lock().retain(|key, worker| {
             let mut worker = worker.lock();
-            if worker.shutdown == HostedHttpWorkerShutdown::Running {
+            if worker.is_running() {
                 return true;
             }
             let Err(error) = worker.stop() else {
@@ -5228,7 +5367,9 @@ impl SoracloudRuntimeManager {
             };
             let error =
                 error.wrap_err("this host starts no guest until the previous one is proven dead");
-            self.failures.lock().service(&key.0, &error);
+            let mut failures = self.failures.lock();
+            failures.service(&key.0, &error);
+            failures.hosting(runtime_error_summary(&error));
             every_stop_proven = false;
             true
         });
@@ -5239,10 +5380,23 @@ impl SoracloudRuntimeManager {
         self.hosted_http_workers
             .lock()
             .values()
-            .all(|worker| worker.lock().shutdown == HostedHttpWorkerShutdown::Running)
+            .all(|worker| worker.lock().is_running())
     }
     fn reconcile_once_inner(&self, boot_guests: bool) -> eyre::Result<()> {
         let every_stop_proven = self.finish_unproven_inrou_stops();
+        if let Some(fence) = &self.startup_fence {
+            self.failures.lock().hosting(fence.reason());
+        }
+        // Guests that already run do not need the file. They continue until the restart.
+        if self.inrou_startup_capability.is_some() && program_file_was_replaced() {
+            if self.snapshot.read().last_error.as_deref() != Some(INROU_PROGRAM_REPLACED) {
+                iroha_logger::warn!(
+                    reason = INROU_PROGRAM_REPLACED,
+                    "this node starts no further Inrou guest"
+                );
+            }
+            self.failures.lock().hosting(INROU_PROGRAM_REPLACED);
+        }
         #[cfg(windows)]
         self.retained_state_root()?;
         fs::create_dir_all(self.services_root())
@@ -5307,6 +5461,10 @@ impl SoracloudRuntimeManager {
                 self.hydrate_missing_artifacts(&view, &plan.snapshot)?;
                 plan
             };
+            // The shutdown itself unpublishes and stops everything that this node runs.
+            if self.shutdown_signal.is_sent() {
+                return Ok(());
+            }
             if self.failures.lock().count() == known_failures
                 && let Some(targets) =
                     self.reconcile_hydrated_workers(hydrated, inrou_hosting_available)?
@@ -5317,10 +5475,11 @@ impl SoracloudRuntimeManager {
                     return Ok(());
                 }
                 // Readers and the ledger now know that these replicas are starting, and every
-                // other service is up to date. A boot can take minutes: it holds no state view,
-                // and the next iteration checks the current authority before it publishes.
+                // other service is up to date. A launch prepares disks and creates the process.
+                // It holds no state view, and the next iteration checks the current authority
+                // before it publishes. No pass waits for the guest: each one probes it once.
                 for order in orders {
-                    self.launch_worker(order);
+                    self.launch_worker(order)?;
                 }
                 authority_changes = 0;
                 if self.shutdown_signal.is_sent() {
@@ -5375,9 +5534,24 @@ impl SoracloudRuntimeManager {
         }
         // Withdrawal is asynchronous. A still-committed placement cannot authorize
         // a local worker or artifact fetch while this process is fenced.
-        if !inrou_hosting_available && self.inrou_startup_checked_config.is_some() {
+        if !inrou_hosting_available
+            && (self.inrou_startup_checked_config.is_some() || self.startup_fence.is_some())
+        {
             strip_inrou_runtime_plans(&mut snapshot);
         }
+        // Rows of the ledger that contradict each other fail the service that they describe.
+        for (service_name, versions) in &snapshot.services {
+            if let Err(error) = validate_service_inrou_runtime_plan(
+                view,
+                service_name,
+                versions,
+                self.config.local_validator_account_id.as_ref(),
+                self.config.local_peer_id.as_deref(),
+            ) {
+                self.failures.lock().service(service_name, &error);
+            }
+        }
+        self.failures.lock().apply_to(&mut snapshot);
         let mut targets = Vec::new();
         for reporter in self.desired_hosted_http_worker_keys(view, &snapshot)? {
             let (name, version, started, epoch, slot, incarnation) = &reporter;
@@ -5517,9 +5691,10 @@ impl SoracloudRuntimeManager {
         drop(latest);
         let mut snapshot = current.snapshot;
         // A failed stop retains the old worker and every materialization it
-        // owns. Prune only after attested shutdown and authority revalidation.
+        // owns, and so does a guest of an earlier process. Prune only after
+        // attested shutdown and authority revalidation.
         let mut pruned = self.prune_stale_apartment_materializations(&snapshot);
-        if self.every_inrou_worker_runs() {
+        if self.every_inrou_worker_runs() && !self.startup_custody_is_unproven() {
             pruned = pruned
                 .and_then(|()| self.prune_stale_service_materializations(&snapshot))
                 .and_then(|()| self.reclaim_inrou_storage(&view));
@@ -5528,12 +5703,7 @@ impl SoracloudRuntimeManager {
             self.failures.lock().maintenance(&error);
         }
         self.submit_http_service_runtime_state_updates(&view, &snapshot)?;
-        snapshot.last_error = self
-            .failures
-            .lock()
-            .maintenance
-            .clone()
-            .or_else(|| self.startup_fence_reason.clone());
+        snapshot.last_error = self.failures.lock().node_reason();
         self.persist_snapshot(&snapshot)?;
         *self.snapshot.write() = Arc::new(snapshot);
         Ok(true)
@@ -5591,12 +5761,14 @@ impl SoracloudRuntimeManager {
                     return false;
                 };
                 let mut worker = worker.lock();
-                if worker.shutdown != HostedHttpWorkerShutdown::Running
+                if !worker.is_running()
                     || Some(worker.cache_key.process_generation) != plan.process_generation
                     || replica.pid != Some(worker.pid())
-                    || replica.listen_base_url.as_deref() != Some(worker.listen_base_url.as_str())
+                    || replica.listen_base_url.as_deref() != worker.published_listener()
                     || !matches!(worker.try_wait(), Ok(None))
-                    || (healthy && !worker.egress_accounting.reporter.has_response_capacity())
+                    || (healthy
+                        && (worker.is_starting()
+                            || !worker.egress_accounting.reporter.has_response_capacity()))
                 {
                     return false;
                 }
@@ -5610,7 +5782,7 @@ impl SoracloudRuntimeManager {
         observed
             == workers
                 .values()
-                .filter(|worker| worker.lock().shutdown == HostedHttpWorkerShutdown::Running)
+                .filter(|worker| worker.lock().is_running())
                 .count()
     }
 
@@ -5619,6 +5791,10 @@ impl SoracloudRuntimeManager {
         view: &StateView<'_>,
         snapshot: &SoracloudRuntimeSnapshot,
     ) -> eyre::Result<()> {
+        if self.startup_custody_is_unproven() {
+            // The ledger's rows can still describe a guest of an earlier process.
+            return Ok(());
+        }
         let inrou_plans = collect_authoritative_single_revision_inrou_runtime_plans(
             view,
             snapshot,
@@ -6131,8 +6307,9 @@ impl SoracloudRuntimeManager {
         checkpoint: &iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1,
     ) -> io::Result<()> {
         let placement = &checkpoint.assignment.placement;
-        // A normal startup checks owner vacancy before reconciling. A daemon
-        // without this proof cannot issue terminal reports on a worker's behalf.
+        // Startup proves that no earlier guest is left before it sets this
+        // configuration. Without this proof the daemon cannot issue terminal
+        // reports on a worker's behalf.
         if checkpoint.finalize_reporter
             || !self.config.inrou.enabled
             || self.inrou_startup_checked_config.is_none()
@@ -7077,8 +7254,7 @@ impl SoracloudRuntimeManager {
             .iter()
             .filter(|(key, worker)| {
                 // The pass already retried an unproven stop, and nothing here depends on it.
-                !desired_keys.contains(*key)
-                    && worker.lock().shutdown == HostedHttpWorkerShutdown::Running
+                !desired_keys.contains(*key) && worker.lock().is_running()
             })
             .map(|(key, worker)| (key.clone(), Arc::clone(worker)))
             .collect::<Vec<_>>();
@@ -7117,12 +7293,16 @@ impl SoracloudRuntimeManager {
                 terminal,
             );
         }
+        // While a guest of an earlier process may still run, no usage is final.
+        let usage_can_be_final = !self.startup_custody_is_unproven();
         let pending_terminal_reporters = self
             .inrou_replica_egress_accounting
             .lock()
             .iter()
             .filter(|(key, _accounting)| {
-                !desired_keys.contains(*key) && !failed_services.contains(&key.0)
+                usage_can_be_final
+                    && !desired_keys.contains(*key)
+                    && !failed_services.contains(&key.0)
             })
             .map(|(key, accounting)| (key.clone(), accounting.clone()))
             .collect::<Vec<_>>();
@@ -7170,7 +7350,7 @@ impl SoracloudRuntimeManager {
                 replica_slot,
                 placement_incarnation_hash,
             );
-            match hosted_http_terminal_reporter_action(
+            let action = hosted_http_terminal_reporter_action(
                 authoritative,
                 local_accounted_egress_bytes,
             )
@@ -7178,8 +7358,11 @@ impl SoracloudRuntimeManager {
                 format!(
                     "validate terminal Inrou reporter `{service_name}` revision `{service_version}` replica {replica_slot}"
                 )
-            })? {
-                HostedHttpTerminalReporterAction::Retire => {
+            });
+            match action {
+                // The counters of this service contradict the ledger. Its reporter stays open.
+                Err(error) => self.fail_service(&service_name, &error)?,
+                Ok(HostedHttpTerminalReporterAction::Retire) => {
                     finalized_reporters.push((
                         service_name,
                         service_version,
@@ -7189,7 +7372,7 @@ impl SoracloudRuntimeManager {
                         placement_incarnation.clone(),
                     ));
                 }
-                HostedHttpTerminalReporterAction::Submit => {
+                Ok(HostedHttpTerminalReporterAction::Submit) => {
                     // A replacement can open at zero before an older revision's
                     // terminal report commits. Count each stopped reporter's
                     // unconfirmed bytes against this slot, even after restart.
@@ -7264,6 +7447,9 @@ impl SoracloudRuntimeManager {
             let Some(process_generation) = plan.process_generation else {
                 continue;
             };
+            if self.failures.lock().services.contains_key(service_name) {
+                continue;
+            }
             if let Err(error) = self.reconcile_service_workers(
                 view,
                 (service_name, service_version, process_generation),
@@ -7271,13 +7457,23 @@ impl SoracloudRuntimeManager {
                 &desired_keys,
                 &pending_slot_bytes,
             ) {
-                // An unproven stop is a custody failure of the whole host, not of one service.
-                self.stop_service_workers(service_name).wrap_err_with(|| {
-                    format!("stop Inrou service `{service_name}` after it failed: {error:#}")
-                })?;
-                self.failures.lock().service(service_name, &error);
+                self.fail_service(service_name, &error)?;
             }
         }
+        Ok(())
+    }
+    /// Withdraw one service from this host and record why. The other services continue.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the end of one of its guests cannot be proven. That is a custody failure of the
+    /// whole host, not of one service.
+    fn fail_service(&self, service_name: &str, error: &eyre::Report) -> eyre::Result<()> {
+        self.unpublish_service(service_name)?;
+        self.stop_service_workers(service_name).wrap_err_with(|| {
+            format!("stop Inrou service `{service_name}` after it failed: {error:#}")
+        })?;
+        self.failures.lock().service(service_name, error);
         Ok(())
     }
     /// Whether the counter of a stopped replica is final on disk, so that it can be reported as
@@ -7297,7 +7493,13 @@ impl SoracloudRuntimeManager {
             )));
         false
     }
-    fn launch_worker(&self, order: InrouLaunchOrder) {
+    /// Create the process of one guest and register it. Nothing here waits for the guest.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the launch went wrong and the end of its process cannot be proven. The worker then
+    /// stays registered, and this host starts nothing until a later pass has proven its end.
+    fn launch_worker(&self, order: InrouLaunchOrder) -> eyre::Result<()> {
         let InrouLaunchOrder {
             reporter,
             plan,
@@ -7306,18 +7508,20 @@ impl SoracloudRuntimeManager {
             egress_accounting,
         } = order;
         if self.shutdown_signal.is_sent() {
-            return;
+            return Ok(());
         }
-        let started =
-            self.start_hosted_http_worker(&plan, &bundle, cache_key.clone(), egress_accounting);
-        record_guest_start(started.is_ok());
-        match started {
-            Ok(worker) => {
-                self.hosted_http_workers
-                    .lock()
-                    .insert(reporter, Arc::new(Mutex::new(worker)));
+        match self.start_hosted_http_worker(&plan, &bundle, cache_key.clone(), egress_accounting) {
+            Ok(launch) => self.register_launch(reporter, launch),
+            Err(error) if self.shutdown_signal.is_sent() => {
+                iroha_logger::info!(
+                    ?error,
+                    service_name = %cache_key.service_name,
+                    "the shutdown ended the preparation of an Inrou guest"
+                );
+                Ok(())
             }
             Err(error) => {
+                // No process exists.
                 iroha_logger::warn!(
                     ?error,
                     service_name = %cache_key.service_name,
@@ -7325,9 +7529,107 @@ impl SoracloudRuntimeManager {
                     replica_slot = cache_key.replica_slot,
                     "failed to start hosted Soracloud HTTP service replica"
                 );
+                record_guest_start(false);
                 self.back_off_launch(reporter, cache_key, runtime_error_summary(&error));
+                Ok(())
             }
         }
+    }
+    /// Take custody of a new process before anything judges it.
+    fn register_launch(
+        &self,
+        reporter: HostedHttpReporterKey,
+        launch: InrouLaunch,
+    ) -> eyre::Result<()> {
+        let InrouLaunch { worker, attached } = launch;
+        let worker = Arc::new(Mutex::new(worker));
+        self.hosted_http_workers
+            .lock()
+            .insert(reporter.clone(), Arc::clone(&worker));
+        if let Err(error) = attached {
+            let failure = InrouWorkerFailure::NotReady(runtime_error_summary(&error));
+            self.retire_failed_worker(&reporter, &mut worker.lock(), &failure)?;
+            self.hosted_http_workers.lock().remove(&reporter);
+        }
+        Ok(())
+    }
+    /// Stop a worker that failed and delay its successor.
+    fn retire_failed_worker(
+        &self,
+        reporter: &HostedHttpReporterKey,
+        worker: &mut HostedHttpWorker,
+        failure: &InrouWorkerFailure,
+    ) -> eyre::Result<()> {
+        let served = !worker.is_starting();
+        let stopped = worker.stop();
+        let reason = if served {
+            record_guest_replacement(failure);
+            failure.to_string()
+        } else {
+            record_guest_start(false);
+            let stderr = stderr_log_excerpt(&worker.stderr_log_path);
+            let separator = if stderr.is_empty() { "" } else { ": " };
+            runtime_error_summary(&eyre::eyre!(
+                "the Inrou guest did not start: {failure}{separator}{stderr}"
+            ))
+        };
+        iroha_logger::warn!(
+            service_name = %worker.cache_key.service_name,
+            service_version = %worker.cache_key.service_version,
+            replica_slot = worker.cache_key.replica_slot,
+            served,
+            %reason,
+            "replacing a failed Inrou guest"
+        );
+        self.back_off_launch(reporter.clone(), worker.cache_key.clone(), reason);
+        stopped
+    }
+    /// Probe a worker once. Returns what this pass reports about it, or why it must go.
+    fn observe_worker(
+        &self,
+        reporter: &HostedHttpReporterKey,
+        worker: &mut HostedHttpWorker,
+        egress: &PortableVmEgressAccounting,
+    ) -> Result<(SoraServiceHealthStatusV1, Option<String>), InrouWorkerFailure> {
+        if let Some(failure) = worker.failure() {
+            return Err(failure);
+        }
+        // Without response capacity the probe itself cannot run. That is no guest fault.
+        let health = if egress.has_response_capacity() {
+            let health = probe_hosted_http_health(
+                &worker.listen_base_url,
+                worker.cache_key.healthcheck_path.as_deref(),
+            );
+            // If other responses spent the window during the probe, the answer of the guest may
+            // have been cut off. Such a probe says nothing about the guest.
+            if health.is_ok() || egress.has_response_capacity() {
+                if worker.record_probe(&health)? {
+                    record_guest_start(true);
+                }
+                if health.is_ok() {
+                    self.launch_backoff.lock().remove(reporter);
+                }
+            }
+            health
+        } else {
+            Err(eyre::eyre!(INROU_EGRESS_UNAVAILABLE))
+        };
+        if let Some(failure) = worker.failure() {
+            return Err(failure);
+        }
+        let (status, reason) = match health {
+            Ok(()) => (SoraServiceHealthStatusV1::Healthy, None),
+            // The reason stays the same during a boot, so its report is not repeated each pass.
+            Err(_) if worker.is_starting() && egress.has_response_capacity() => (
+                SoraServiceHealthStatusV1::Hydrating,
+                Some(INROU_GUEST_STARTING.to_owned()),
+            ),
+            Err(error) => (
+                SoraServiceHealthStatusV1::Degraded,
+                Some(runtime_error_summary(&error)),
+            ),
+        };
+        Ok(metered_inrou_health(Some(egress), status, reason))
     }
     fn back_off_launch(
         &self,
@@ -7719,61 +8021,34 @@ authoritative_reporter_checkpoint,
             };
             if let Some(worker) = existing_worker {
                 let mut guard = worker.lock();
-                let mut failure = guard.failure();
-                if failure.is_none() && guard.cache_key.can_reuse_for(&cache_key) {
-                    // Without response capacity the probe itself cannot run. That is no guest fault.
-                    let health = if reporter_egress_accounting.has_response_capacity() {
-                        let health = probe_hosted_http_health(
-                            &guard.listen_base_url,
-                            guard.cache_key.healthcheck_path.as_deref(),
-                        );
-                        if health.is_ok() {
-                            guard.failed_probes = 0;
-                            self.launch_backoff.lock().remove(&key);
-                        } else if reporter_egress_accounting.has_response_capacity() {
-                            guard.failed_probes = guard.failed_probes.saturating_add(1);
-                        }
-                        // Otherwise other responses spent the window during the probe, and the
-                        // answer of the guest may have been cut off.
-                        health
-                    } else {
-                        Err(eyre::eyre!(INROU_EGRESS_UNAVAILABLE))
-                    };
-                    failure = guard.failure();
-                    if failure.is_none() {
-                        let (health_status, last_error) = metered_inrou_health(
-                            Some(&reporter_egress_accounting),
-                            if health.is_ok() {
-                                SoraServiceHealthStatusV1::Healthy
-                            } else {
-                                SoraServiceHealthStatusV1::Degraded
-                            },
-                            health.err().map(|error| runtime_error_summary(&error)),
-                        );
+                let observed = if guard.cache_key.can_reuse_for(&cache_key) {
+                    self.observe_worker(&key, &mut guard, &reporter_egress_accounting)
+                        .map(Some)
+                } else {
+                    guard.failure().map_or(Ok(None), Err)
+                };
+                match observed {
+                    Ok(Some((health_status, last_error))) => {
                         replica_runtime_states.push(persist(
                             health_status,
-                            (Some(&guard.listen_base_url), Some(guard.pid())),
+                            (guard.published_listener(), Some(guard.pid())),
                             last_error,
                         )?);
                         submit_replica_usage();
                         continue;
                     }
+                    // The guest works, but the ledger now asks for another one.
+                    Ok(None) => {
+                        self.unpublish_service(service_name)?;
+                        guard.stop()?;
+                    }
+                    Err(failure) => {
+                        self.unpublish_service(service_name)?;
+                        self.retire_failed_worker(&key, &mut guard, &failure)?;
+                    }
                 }
-                self.unpublish_service(service_name)?;
-                guard.stop()?;
                 drop(guard);
                 self.hosted_http_workers.lock().remove(&key);
-                if let Some(failure) = failure {
-                    iroha_logger::warn!(
-                        service_name = %service_name,
-                        service_version = %service_version,
-                        replica_slot,
-                        %failure,
-                        "replacing a failed Inrou guest"
-                    );
-                    record_guest_replacement(&failure);
-                    self.back_off_launch(key.clone(), cache_key.clone(), failure.to_string());
-                }
                 // Shutdown drains sessions. Their final precharges must be
                 // committed before a replacement can start on this reporter.
                 if !reporter_can_launch() {
@@ -7792,12 +8067,13 @@ authoritative_reporter_checkpoint,
                 })
                 .map(|backoff| backoff.reason.clone());
             let occupied = self.hosted_http_workers.lock().len() + self.launch_orders.lock().len();
+            let no_guest_starts = self.failures.lock().hosting.clone();
             let (status, reason) = if !replica_plan.bundle_available_locally {
                 (
                     SoraServiceHealthStatusV1::Hydrating,
                     "inrou bundle is still hydrating".to_owned(),
                 )
-            } else if let Some(reason) = waiting {
+            } else if let Some(reason) = no_guest_starts.or(waiting) {
                 (SoraServiceHealthStatusV1::Degraded, reason)
             } else if occupied >= max_inrou_instances {
                 (
@@ -7814,7 +8090,7 @@ authoritative_reporter_checkpoint,
                 });
                 (
                     SoraServiceHealthStatusV1::Hydrating,
-                    "the Inrou guest is starting".to_owned(),
+                    INROU_GUEST_STARTING.to_owned(),
                 )
             };
             replica_runtime_states.push(persist(status, (None, None), Some(reason))?);
@@ -7843,7 +8119,7 @@ authoritative_reporter_checkpoint,
         bundle: &SoraDeploymentBundleV1,
         cache_key: HostedHttpWorkerCacheKey,
         egress_accounting: PortableVmReplicaEgressAccounting,
-    ) -> eyre::Result<HostedHttpWorker> {
+    ) -> eyre::Result<InrouLaunch> {
         if cache_key.runtime != SoraContainerRuntimeV1::Inrou {
             eyre::bail!(
                 "unsupported hosted HTTP runtime {:?}; Soracloud hosted HTTP services must use `Inrou`",
@@ -7858,7 +8134,7 @@ authoritative_reporter_checkpoint,
         bundle: &SoraDeploymentBundleV1,
         cache_key: HostedHttpWorkerCacheKey,
         egress_accounting: PortableVmReplicaEgressAccounting,
-    ) -> eyre::Result<HostedHttpWorker> {
+    ) -> eyre::Result<InrouLaunch> {
         validate_soracloud_runtime_manager_posture(&self.config)
             .wrap_err("enforce canonical Inrou PortableVM V1 admission before worker launch")?;
         plan.inrou
@@ -7877,11 +8153,15 @@ authoritative_reporter_checkpoint,
         _bundle: &SoraDeploymentBundleV1,
         _cache_key: HostedHttpWorkerCacheKey,
         _egress_accounting: PortableVmReplicaEgressAccounting,
-    ) -> eyre::Result<HostedHttpWorker> {
+    ) -> eyre::Result<InrouLaunch> {
         eyre::bail!(
             "Inrou PortableVM release hosting requires Linux procfs identity attestation, anonymous QMP capabilities, and QEMU seccomp"
         )
     }
+    /// Prepare the disks and create the guest process.
+    ///
+    /// An error means that no process exists. Afterwards every failure is in the returned launch,
+    /// together with the worker that holds the process.
     #[cfg(target_os = "linux")]
     fn start_inrou_worker_portable(
         &self,
@@ -7889,7 +8169,7 @@ authoritative_reporter_checkpoint,
         bundle: &SoraDeploymentBundleV1,
         cache_key: HostedHttpWorkerCacheKey,
         egress_accounting: PortableVmReplicaEgressAccounting,
-    ) -> eyre::Result<HostedHttpWorker> {
+    ) -> eyre::Result<InrouLaunch> {
         validate_inrou_v1_network_policy(&bundle.container.capabilities.network)?;
         let placement = exact_inrou_replica_placement(plan)?;
         let local_validator_account_id = self
@@ -8002,6 +8282,7 @@ authoritative_reporter_checkpoint,
             OsStr::new("inrou_bundle"),
             &bundle.container.entrypoint,
             archive_limits,
+            &self.shutdown_signal,
         )?;
         self.hydrate_published_inrou_guest_image_artifact(&bundle_root, bundle, inrou)?;
         ensure_inrou_entrypoint_present_at(&bundle_root, &bundle.container.entrypoint)?;
@@ -8046,7 +8327,6 @@ authoritative_reporter_checkpoint,
             None => eyre::bail!("Inrou runtime requires one PersistentRootLeaseVolume"),
         };
         let root_disk_path = prepared_root_disk.image_path.clone();
-        let root_disk_exact_bytes = prepared_root_disk.exact_bytes;
         let lease_disks =
             ensure_inrou_portable_lease_disks(plan).wrap_err("prepare PortableVm lease disks")?;
         require_inrou_disk_space(
@@ -8076,10 +8356,9 @@ authoritative_reporter_checkpoint,
             expected_backend,
         } = build_portable_vm_network_plan(guest_port)
             .wrap_err("prepare PortableVm user-mode networking")?;
-        let mut loopback_firewall = Some(
+        let loopback_firewall =
             InrouLoopbackOwnerFirewall::install(&public_listener, &child_identity)
-                .wrap_err("isolate Inrou loopback listeners by supervisor socket owner")?,
-        );
+                .wrap_err("isolate Inrou loopback listeners by supervisor socket owner")?;
         ensure_portable_vm_identity_reserved(&child_identity)
             .wrap_err("recheck the locked Inrou QEMU service identity under the firewall lock")?;
         ensure_no_process_with_inrou_identity(&child_identity).wrap_err(
@@ -8243,7 +8522,7 @@ authoritative_reporter_checkpoint,
             .iter()
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
-        let mut worker_cgroup = inrou_cgroup::InrouWorkerCgroup::prepare(
+        let worker_cgroup = inrou_cgroup::InrouWorkerCgroup::prepare(
             inrou_cgroup::InrouCgroupWorkerKey {
                 owner_slot: inrou_owner_slot(&child_identity)?,
                 service_name: &cache_key.service_name,
@@ -8353,257 +8632,103 @@ authoritative_reporter_checkpoint,
         // in its fresh private network namespace, so host processes cannot race
         // or impersonate the resulting endpoint.
         drop(backend_reservation);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "spawn Inrou PortableVM via {}",
-                        namespace_plan.launcher().display()
+        let child = command.spawn().wrap_err_with(|| {
+            format!(
+                "spawn Inrou PortableVM via {}",
+                namespace_plan.launcher().display()
+            )
+        })?;
+        // A process exists from here on. The worker owns everything that can stop it and that it
+        // may still use, so no later error can lose any of it.
+        let mut worker = HostedHttpWorker {
+            lifecycle: InrouWorkerLifecycle::Starting(InrouGuestBoot {
+                deadline: std::time::Instant::now() + startup_grace,
+                commit_disks: Box::new(move || {
+                    validate_inrou_disk_under_exact_custody_at(
+                        &prepared_root_disk.directory,
+                        &prepared_root_disk.image_name,
+                        &delegated_root_disk,
+                        prepared_root_disk.exact_bytes,
+                        delegated_disk_custody,
+                    )?;
+                    mark_inrou_portable_lease_disks_initialized(
+                        &lease_disks,
+                        &delegated_lease_disk_files,
+                        delegated_disk_custody,
                     )
-                });
-            }
+                }),
+            }),
+            cache_key,
+            child,
+            log_drains: Vec::new(),
+            listen_base_url,
+            egress_accounting,
+            stderr_log_path,
+            stop_grace: InrouStopGrace {
+                workload: stop_grace,
+                operator: self.config.inrou.stop_grace,
+                daemon_shutdown: self.shutdown_signal.clone(),
+            },
+            failed_probes: 0,
+            port_forward: None,
+            qmp_control: None,
+            loopback_firewall: Some(loopback_firewall),
+            confinement: Some(InrouWorkerConfinement::Cgroup(worker_cgroup)),
         };
         drop(command);
         launch_barrier.child_spawned();
-        if let Err(error) = worker_cgroup.place_launcher(child.id()) {
-            let termination = terminate_inrou_confined_child_bounded(
-                &mut child,
-                &mut worker_cgroup,
-                &mut loopback_firewall,
-                "Inrou PortableVM",
-            );
-            return Err(error).wrap_err_with(|| {
-                format!(
-                    "place and attest Inrou launcher before QEMU exec{}",
-                    inrou_termination_error_suffix(&termination)
-                )
-            });
-        }
-        if let Err(error) = launch_barrier.release() {
-            let termination = terminate_inrou_confined_child_bounded(
-                &mut child,
-                &mut worker_cgroup,
-                &mut loopback_firewall,
-                "Inrou PortableVM",
-            );
-            return Err(error).wrap_err_with(|| {
-                format!(
-                    "release Inrou QEMU only after cgroup placement{}",
-                    inrou_termination_error_suffix(&termination)
-                )
-            });
-        }
-        let mut log_drains = match attach_inrou_runtime_log_drains(&mut child, stderr_log) {
-            Ok(log_drains) => log_drains,
-            Err(error) => {
-                let termination = terminate_inrou_confined_child_bounded(
-                    &mut child,
-                    &mut worker_cgroup,
-                    &mut loopback_firewall,
-                    "Inrou PortableVM",
-                );
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "attach bounded Inrou PortableVm log drains{}",
-                        inrou_termination_error_suffix(&termination)
-                    )
-                });
-            }
-        };
-        let (qemu_forward, qmp_control, namespace_attestation) = match query_inrou_qmp_host_forward(
-            &mut child,
-            qmp_stream,
-            &namespace_plan,
-            &child_identity,
-            worker_cgroup.attestation(),
-            guest_port,
-        ) {
-            Ok(qemu_forward) => qemu_forward,
-            Err(error) => {
-                let termination = terminate_inrou_confined_child_bounded(
-                    &mut child,
-                    &mut worker_cgroup,
-                    &mut loopback_firewall,
-                    "Inrou PortableVM",
-                );
-                join_inrou_log_drains_bounded(&mut log_drains);
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "attest QEMU-owned Inrou host forwarding over QMP{}",
-                        inrou_termination_error_suffix(&termination)
-                    )
-                });
-            }
-        };
-        if qemu_forward != expected_backend {
-            let termination = terminate_inrou_confined_child_bounded(
-                &mut child,
-                &mut worker_cgroup,
-                &mut loopback_firewall,
-                "Inrou PortableVM",
-            );
-            join_inrou_log_drains_bounded(&mut log_drains);
-            eyre::bail!(
-                "QEMU published Inrou host forward {qemu_forward} instead of the reserved private-network endpoint {expected_backend}{}",
-                inrou_termination_error_suffix(&termination)
-            );
-        }
-        let qmp_control = Arc::new(Mutex::new(qmp_control));
-        let mut port_forward = match PortableVmLoopbackBridge::start(
-            public_listener,
-            qemu_forward,
-            egress_accounting.clone(),
-            Arc::clone(&qmp_control),
-            namespace_attestation,
-            worker_cgroup.attestation().clone(),
-            guest_port,
-        ) {
-            Ok(port_forward) => port_forward,
-            Err(error) => {
-                let termination = terminate_inrou_confined_child_bounded(
-                    &mut child,
-                    &mut worker_cgroup,
-                    &mut loopback_firewall,
-                    "Inrou PortableVM",
-                );
-                join_inrou_log_drains_bounded(&mut log_drains);
-                return Err(error).wrap_err_with(|| {
-                    format!(
-                        "start supervisor-owned Inrou loopback bridge{}",
-                        inrou_termination_error_suffix(&termination)
-                    )
-                });
-            }
-        };
-        let started_at = std::time::Instant::now();
-        loop {
-            let child_status = match child.try_wait() {
-                Ok(status) => status,
-                Err(error) => {
-                    port_forward.stop();
-                    let termination = terminate_inrou_confined_child_bounded(
-                        &mut child,
-                        &mut worker_cgroup,
-                        &mut loopback_firewall,
-                        "Inrou PortableVM",
-                    );
-                    join_inrou_log_drains_bounded(&mut log_drains);
-                    return Err(error).wrap_err_with(|| {
-                        format!(
-                            "poll Inrou PortableVm process during startup{}",
-                            inrou_termination_error_suffix(&termination)
-                        )
-                    });
-                }
+        let attached = (|| -> eyre::Result<()> {
+            let HostedHttpWorker {
+                child,
+                log_drains,
+                egress_accounting,
+                port_forward,
+                qmp_control,
+                confinement: Some(InrouWorkerConfinement::Cgroup(cgroup)),
+                ..
+            } = &mut worker
+            else {
+                eyre::bail!("Inrou worker lost its lifetime cgroup");
             };
-            if let Some(status) = child_status {
-                port_forward.stop();
-                let termination = terminate_inrou_confined_child_bounded(
-                    &mut child,
-                    &mut worker_cgroup,
-                    &mut loopback_firewall,
-                    "Inrou PortableVM",
-                );
-                join_inrou_log_drains_bounded(&mut log_drains);
-                let stderr = stderr_log_excerpt(&stderr_log_path);
+            cgroup
+                .place_launcher(child.id())
+                .wrap_err("place and attest Inrou launcher before QEMU exec")?;
+            launch_barrier
+                .release()
+                .wrap_err("release Inrou QEMU only after cgroup placement")?;
+            *log_drains = attach_inrou_runtime_log_drains(child, stderr_log)
+                .wrap_err("attach bounded Inrou PortableVm log drains")?;
+            let (qemu_forward, control, namespace_attestation) = query_inrou_qmp_host_forward(
+                child,
+                qmp_stream,
+                &namespace_plan,
+                &child_identity,
+                cgroup.attestation(),
+                guest_port,
+            )
+            .wrap_err("attest QEMU-owned Inrou host forwarding over QMP")?;
+            let control = Arc::new(Mutex::new(control));
+            *qmp_control = Some(Arc::clone(&control));
+            if qemu_forward != expected_backend {
                 eyre::bail!(
-                    "Inrou PortableVm process exited during startup with status {status}{}{}",
-                    if stderr.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {stderr}")
-                    },
-                    inrou_termination_error_suffix(&termination),
+                    "QEMU published Inrou host forward {qemu_forward} instead of the reserved private-network endpoint {expected_backend}"
                 );
             }
-            match probe_hosted_http_health(
-                &listen_base_url,
-                bundle.container.lifecycle.healthcheck_path.as_deref(),
-            ) {
-                Ok(()) => {
-                    let disk_commit = (|| -> eyre::Result<()> {
-                        validate_inrou_disk_under_exact_custody_at(
-                            &prepared_root_disk.directory,
-                            &prepared_root_disk.image_name,
-                            &delegated_root_disk,
-                            root_disk_exact_bytes,
-                            delegated_disk_custody,
-                        )?;
-                        mark_inrou_portable_lease_disks_initialized(
-                            &lease_disks,
-                            &delegated_lease_disk_files,
-                            delegated_disk_custody,
-                        )
-                    })();
-                    if let Err(error) = disk_commit {
-                        port_forward.stop();
-                        let termination = terminate_inrou_confined_child_bounded(
-                            &mut child,
-                            &mut worker_cgroup,
-                            &mut loopback_firewall,
-                            "Inrou PortableVM",
-                        );
-                        join_inrou_log_drains_bounded(&mut log_drains);
-                        return Err(error).wrap_err_with(|| {
-                            format!(
-                                "validate the authenticated Inrou root disk and commit lease-disk initialization after guest health{}",
-                                inrou_termination_error_suffix(&termination)
-                            )
-                        });
-                    }
-                    return Ok(HostedHttpWorker::new(
-                        cache_key,
-                        child,
-                        log_drains,
-                        listen_base_url,
-                        egress_accounting,
-                        stderr_log_path,
-                        InrouStopGrace {
-                            workload: stop_grace,
-                            operator: self.config.inrou.stop_grace,
-                            daemon_shutdown: self.shutdown_signal.clone(),
-                        },
-                        port_forward,
-                        qmp_control,
-                        loopback_firewall
-                            .take()
-                            .expect("installed Inrou loopback firewall"),
-                        worker_cgroup,
-                    ));
-                }
-                Err(_)
-                    if started_at.elapsed() < startup_grace && !self.shutdown_signal.is_sent() =>
-                {
-                    // A boot can outlast the heartbeat, which would withdraw the new guest.
-                    self.refresh_local_inrou_host_capability_if_needed(
-                        self.local_inrou_host_capability_refresh_candidate(&self.state.view()),
-                    );
-                    thread::sleep(Duration::from_millis(250));
-                }
-                Err(error) => {
-                    port_forward.stop();
-                    let termination = terminate_inrou_confined_child_bounded(
-                        &mut child,
-                        &mut worker_cgroup,
-                        &mut loopback_firewall,
-                        "Inrou PortableVM",
-                    );
-                    join_inrou_log_drains_bounded(&mut log_drains);
-                    let stderr = stderr_log_excerpt(&stderr_log_path);
-                    eyre::bail!(
-                        "Inrou PortableVm failed healthcheck during startup: {}{}{}",
-                        error,
-                        if stderr.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {stderr}")
-                        },
-                        inrou_termination_error_suffix(&termination),
-                    );
-                }
-            }
-        }
+            *port_forward = Some(
+                PortableVmLoopbackBridge::start(
+                    public_listener,
+                    qemu_forward,
+                    egress_accounting.clone(),
+                    control,
+                    namespace_attestation,
+                    cgroup.attestation().clone(),
+                    guest_port,
+                )
+                .wrap_err("start supervisor-owned Inrou loopback bridge")?,
+            );
+            Ok(())
+        })();
+        Ok(InrouLaunch { worker, attached })
     }
     fn services_root(&self) -> PathBuf {
         self.config.state_dir.join("services")
@@ -8830,8 +8955,21 @@ authoritative_reporter_checkpoint,
         }
         let tasks = required.into_values().collect::<Vec<_>>();
         run_bounded_hydration_tasks(&tasks, self.config.hydration_concurrency, |task| {
-            self.hydrate_for_services(&remote_sources, task, &task.preseeded_services, true);
-            self.hydrate_for_services(&remote_sources, task, &task.hydrated_services, false);
+            for (services, operator_preseed_required) in [
+                (&task.preseeded_services, true),
+                (&task.hydrated_services, false),
+            ] {
+                // The caller ends the pass. What is missing is no failure of any service.
+                if self.shutdown_signal.is_sent() {
+                    break;
+                }
+                self.hydrate_for_services(
+                    &remote_sources,
+                    task,
+                    services,
+                    operator_preseed_required,
+                );
+            }
             Ok(())
         })
     }
@@ -12353,6 +12491,42 @@ fn local_lease_remaining_blocks(snapshot: &SoracloudRuntimeSnapshot) -> u64 {
         .min()
         .unwrap_or(0)
 }
+/// The leases of `deployments` at `height`, which every validator reports alike.
+///
+/// A row whose accounting is invalid has no status. It counts nowhere, and its own service fails.
+#[cfg(feature = "telemetry")]
+fn service_lease_metrics<'state>(
+    deployments: impl Iterator<Item = &'state SoraServiceDeploymentStateV1>,
+    height: u64,
+) -> iroha_telemetry::metrics::SoracloudServiceLeaseMetricSnapshot {
+    use iroha_data_model::soracloud::SoraServiceLeaseStatusV1 as Status;
+
+    let mut leases = iroha_telemetry::metrics::SoracloudServiceLeaseMetricSnapshot::default();
+    for deployment in deployments {
+        let (Some(lease), Ok(Some(status)), Ok(storage)) = (
+            deployment.service_lease.as_ref(),
+            deployment.hosted_service_lease_status_at(height),
+            deployment.accounted_storage_bytes(),
+        ) else {
+            continue;
+        };
+        match status {
+            Status::Active => {
+                leases.active += 1;
+                // A share that cannot be computed must not look like a full allowance.
+                let left = u64::from(lease.egress_remaining_percent(storage).unwrap_or(0));
+                leases.least_egress_remaining_percent = Some(
+                    leases
+                        .least_egress_remaining_percent
+                        .map_or(left, |least| least.min(left)),
+                );
+            }
+            Status::Exhausted => leases.exhausted += 1,
+            Status::Expired => leases.expired += 1,
+        }
+    }
+    leases
+}
 fn strip_inrou_runtime_plans(snapshot: &mut SoracloudRuntimeSnapshot) -> bool {
     let mut removed = false;
     for versions in snapshot.services.values_mut() {
@@ -12370,37 +12544,197 @@ fn has_inrou_runtime_shape(plan: &SoracloudRuntimeServicePlan) -> bool {
         || !plan.local_replica_slots.is_empty()
         || !plan.local_replicas.is_empty()
 }
+/// The Inrou revision that the snapshot holds for one service, if any.
+fn single_revision_inrou_runtime_plan<'snapshot>(
+    service_name: &str,
+    versions: &'snapshot BTreeMap<String, SoracloudRuntimeServicePlan>,
+) -> eyre::Result<Option<(&'snapshot String, &'snapshot SoracloudRuntimeServicePlan)>> {
+    let mut inrou_versions = versions
+        .iter()
+        .filter(|(_, plan)| has_inrou_runtime_shape(plan));
+    let Some((service_version, plan)) = inrou_versions.next() else {
+        return Ok(None);
+    };
+    if versions.len() != 1 || inrou_versions.next().is_some() {
+        eyre::bail!(
+            "runtime snapshot for Inrou service `{service_name}` must contain exactly one revision"
+        );
+    }
+    if plan.role != SoracloudRuntimeRevisionRole::Active || plan.traffic_percent != 100 {
+        eyre::bail!(
+            "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` must be the sole active revision with 100 percent traffic"
+        );
+    }
+    if plan.service_name != *service_name || plan.service_version != *service_version {
+        eyre::bail!(
+            "runtime snapshot key `{service_name}`/`{service_version}` does not match embedded Inrou plan `{}`/`{}`",
+            plan.service_name,
+            plan.service_version
+        );
+    }
+    Ok(Some((service_version, plan)))
+}
 fn collect_single_revision_inrou_runtime_plans(
     snapshot: &SoracloudRuntimeSnapshot,
 ) -> eyre::Result<Vec<(&String, &String, &SoracloudRuntimeServicePlan)>> {
     let mut plans = Vec::new();
     for (service_name, versions) in &snapshot.services {
-        let mut inrou_versions = versions
-            .iter()
-            .filter(|(_, plan)| has_inrou_runtime_shape(plan));
-        let Some((service_version, plan)) = inrou_versions.next() else {
-            continue;
-        };
-        if versions.len() != 1 || inrou_versions.next().is_some() {
-            eyre::bail!(
-                "runtime snapshot for Inrou service `{service_name}` must contain exactly one revision"
-            );
+        if let Some((service_version, plan)) =
+            single_revision_inrou_runtime_plan(service_name, versions)?
+        {
+            plans.push((service_name, service_version, plan));
         }
-        if plan.role != SoracloudRuntimeRevisionRole::Active || plan.traffic_percent != 100 {
-            eyre::bail!(
-                "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` must be the sole active revision with 100 percent traffic"
-            );
-        }
-        if plan.service_name != *service_name || plan.service_version != *service_version {
-            eyre::bail!(
-                "runtime snapshot key `{service_name}`/`{service_version}` does not match embedded Inrou plan `{}`/`{}`",
-                plan.service_name,
-                plan.service_version
-            );
-        }
-        plans.push((service_name, service_version, plan));
     }
     Ok(plans)
+}
+/// Check the plan of one service against every ledger row that it was made from.
+///
+/// # Errors
+///
+/// Fails if these rows contradict each other or the plan. Only this service is then unusable.
+fn validate_service_inrou_runtime_plan(
+    view: &StateView<'_>,
+    service_name: &str,
+    versions: &BTreeMap<String, SoracloudRuntimeServicePlan>,
+    local_validator_account_id: Option<&AccountId>,
+    local_peer_id: Option<&str>,
+) -> eyre::Result<()> {
+    let Some((service_version, plan)) = single_revision_inrou_runtime_plan(service_name, versions)?
+    else {
+        return Ok(());
+    };
+    let world = view.world();
+    let current_height = committed_height(view);
+    let service_name_id = Name::from_str(service_name)
+        .wrap_err_with(|| format!("parse Inrou runtime snapshot service name `{service_name}`"))?;
+    let deployment = world
+        .soracloud_service_deployments()
+        .get(&service_name_id)
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "runtime snapshot for Inrou service `{service_name}` has no authoritative deployment"
+            )
+        })?;
+    if deployment.current_service_version != *service_version {
+        eyre::bail!(
+            "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` is not the authoritative current revision `{}`",
+            deployment.current_service_version
+        );
+    }
+    let bundle = world
+        .soracloud_service_revisions()
+        .get(&(service_name.to_owned(), service_version.clone()))
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` has no admitted bundle"
+            )
+        })?;
+    deployment
+        .validate_against_active_bundle(bundle)
+        .map_err(|error| eyre::eyre!(error.to_string()))
+        .wrap_err_with(|| {
+            format!(
+                "validate authoritative Inrou deployment `{service_name}` revision `{service_version}`"
+            )
+        })?;
+    if plan.runtime != SoraContainerRuntimeV1::Inrou
+        || bundle.container.runtime != SoraContainerRuntimeV1::Inrou
+        || bundle.service.execution_plane
+            != iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService
+        || plan.execution_plane != bundle.service.execution_plane
+        || plan.bundle_hash != bundle.container.bundle_hash.to_string()
+        || plan.bundle_path != bundle.container.bundle_path
+        || plan.entrypoint != bundle.container.entrypoint
+        || plan.desired_replica_count != bundle.service.replicas.get()
+    {
+        eyre::bail!(
+            "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` does not match its admitted bundle"
+        );
+    }
+    let active_placement = iroha_core::soracloud_runtime::resolve_active_inrou_placement_record(
+        world,
+        service_name,
+        service_version,
+        current_height,
+    )
+    .map_err(eyre::Report::msg)?;
+    let local_assignments = if active_placement.is_some() {
+        local_inrou_replica_placements(
+            world,
+            service_name,
+            service_version,
+            local_validator_account_id,
+            local_peer_id,
+            current_height,
+            |lane_id| view.is_lane_active_for_authority(lane_id),
+        )
+    } else {
+        Vec::new()
+    };
+    let expected_process_generation =
+        (!local_assignments.is_empty()).then_some(deployment.process_generation);
+    if plan.process_generation != expected_process_generation
+        || plan.config_generation != deployment.config_generation
+        || plan.secret_generation != deployment.secret_generation
+        || plan.rollout_handle.is_some()
+    {
+        eyre::bail!(
+            "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` does not match the authoritative process and material generations"
+        );
+    }
+    let mut projected_slots = plan
+        .local_replicas
+        .iter()
+        .map(|replica| replica.replica_slot)
+        .collect::<Vec<_>>();
+    projected_slots.sort_unstable();
+    if projected_slots != plan.local_replica_slots {
+        eyre::bail!(
+            "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` carries inconsistent local replica slots"
+        );
+    }
+    let expected_slots = local_assignments
+        .iter()
+        .map(|assignment| assignment.replica_slot)
+        .collect::<Vec<_>>();
+    if plan.local_replica_slots != expected_slots
+        || plan.local_replicas.len() != local_assignments.len()
+    {
+        eyre::bail!(
+            "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` does not contain the exact local authoritative replica set"
+        );
+    }
+    let expected_inrou_plan = build_inrou_runtime_plan(bundle, local_assignments.first());
+    if plan.inrou.as_ref() != expected_inrou_plan.as_ref() {
+        eyre::bail!(
+            "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` does not match the signed local guest plan"
+        );
+    }
+    for replica in &plan.local_replicas {
+        let assignment = local_assignments
+            .iter()
+            .find(|assignment| assignment.replica_slot == replica.replica_slot)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` replica {} has no active authoritative assignment",
+                    replica.replica_slot
+                )
+            })?;
+        if replica.lease_started_height != assignment.lease_started_height
+            || replica.placement_incarnation != assignment.placement_incarnation.to_string()
+            || replica.host_availability != assignment.host_availability
+            || replica.validator_account_id != assignment.validator_account_id.to_string()
+            || replica.peer_id != assignment.peer_id
+            || plan.inrou.as_ref().map(|inrou| inrou.selected_guest_isa)
+                != Some(assignment.selected_guest_isa)
+        {
+            eyre::bail!(
+                "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` replica {} does not match its active authoritative assignment",
+                replica.replica_slot
+            );
+        }
+    }
+    Ok(())
 }
 fn collect_authoritative_single_revision_inrou_runtime_plans<'snapshot>(
     view: &StateView<'_>,
@@ -12418,7 +12752,6 @@ fn collect_authoritative_single_revision_inrou_runtime_plans<'snapshot>(
     if plans.is_empty() {
         return Ok(plans);
     }
-    let world = view.world();
     let current_height = committed_height(view);
     let current_block_hash = view.latest_block_hash().map(|hash| hash.to_string());
     if snapshot.observed_height != current_height
@@ -12437,138 +12770,14 @@ fn collect_authoritative_single_revision_inrou_runtime_plans<'snapshot>(
             local_peer_id
         );
     }
-    for (service_name, service_version, plan) in &plans {
-        let service_name_id = Name::from_str(service_name.as_str()).wrap_err_with(|| {
-            format!("parse Inrou runtime snapshot service name `{service_name}`")
-        })?;
-        let deployment = world
-            .soracloud_service_deployments()
-            .get(&service_name_id)
-            .ok_or_else(|| {
-                eyre::eyre!(
-                    "runtime snapshot for Inrou service `{service_name}` has no authoritative deployment"
-                )
-            })?;
-        if deployment.current_service_version.as_str() != service_version.as_str() {
-            eyre::bail!(
-                "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` is not the authoritative current revision `{}`",
-                deployment.current_service_version
-            );
-        }
-        let bundle = world
-            .soracloud_service_revisions()
-            .get(&((*service_name).clone(), (*service_version).clone()))
-            .ok_or_else(|| {
-                eyre::eyre!(
-                    "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` has no admitted bundle"
-                )
-            })?;
-        deployment
-            .validate_against_active_bundle(bundle)
-            .map_err(|error| eyre::eyre!(error.to_string()))
-            .wrap_err_with(|| {
-                format!(
-                    "validate authoritative Inrou deployment `{service_name}` revision `{service_version}`"
-                )
-            })?;
-        if plan.runtime != SoraContainerRuntimeV1::Inrou
-            || bundle.container.runtime != SoraContainerRuntimeV1::Inrou
-            || bundle.service.execution_plane
-                != iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService
-            || plan.execution_plane != bundle.service.execution_plane
-            || plan.bundle_hash != bundle.container.bundle_hash.to_string()
-            || plan.bundle_path != bundle.container.bundle_path
-            || plan.entrypoint != bundle.container.entrypoint
-            || plan.desired_replica_count != bundle.service.replicas.get()
-        {
-            eyre::bail!(
-                "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` does not match its admitted bundle"
-            );
-        }
-        let active_placement =
-            iroha_core::soracloud_runtime::resolve_active_inrou_placement_record(
-                world,
-                service_name,
-                service_version,
-                current_height,
-            )
-            .map_err(eyre::Report::msg)?;
-        let local_assignments = if active_placement.is_some() {
-            local_inrou_replica_placements(
-                world,
-                service_name,
-                service_version,
-                local_validator_account_id,
-                local_peer_id,
-                current_height,
-                |lane_id| view.is_lane_active_for_authority(lane_id),
-            )
-        } else {
-            Vec::new()
-        };
-        let expected_process_generation =
-            (!local_assignments.is_empty()).then_some(deployment.process_generation);
-        if plan.process_generation != expected_process_generation
-            || plan.config_generation != deployment.config_generation
-            || plan.secret_generation != deployment.secret_generation
-            || plan.rollout_handle.is_some()
-        {
-            eyre::bail!(
-                "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` does not match the authoritative process and material generations"
-            );
-        }
-        let mut projected_slots = plan
-            .local_replicas
-            .iter()
-            .map(|replica| replica.replica_slot)
-            .collect::<Vec<_>>();
-        projected_slots.sort_unstable();
-        if projected_slots != plan.local_replica_slots {
-            eyre::bail!(
-                "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` carries inconsistent local replica slots"
-            );
-        }
-        let expected_slots = local_assignments
-            .iter()
-            .map(|assignment| assignment.replica_slot)
-            .collect::<Vec<_>>();
-        if plan.local_replica_slots != expected_slots
-            || plan.local_replicas.len() != local_assignments.len()
-        {
-            eyre::bail!(
-                "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` does not contain the exact local authoritative replica set"
-            );
-        }
-        let expected_inrou_plan = build_inrou_runtime_plan(bundle, local_assignments.first());
-        if plan.inrou.as_ref() != expected_inrou_plan.as_ref() {
-            eyre::bail!(
-                "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` does not match the signed local guest plan"
-            );
-        }
-        for replica in &plan.local_replicas {
-            let assignment = local_assignments
-                .iter()
-                .find(|assignment| assignment.replica_slot == replica.replica_slot)
-                .ok_or_else(|| {
-                    eyre::eyre!(
-                        "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` replica {} has no active authoritative assignment",
-                        replica.replica_slot
-                    )
-                })?;
-            if replica.lease_started_height != assignment.lease_started_height
-                || replica.placement_incarnation != assignment.placement_incarnation.to_string()
-                || replica.host_availability != assignment.host_availability
-                || replica.validator_account_id != assignment.validator_account_id.to_string()
-                || replica.peer_id != assignment.peer_id
-                || plan.inrou.as_ref().map(|inrou| inrou.selected_guest_isa)
-                    != Some(assignment.selected_guest_isa)
-            {
-                eyre::bail!(
-                    "runtime snapshot for Inrou service `{service_name}` revision `{service_version}` replica {} does not match its active authoritative assignment",
-                    replica.replica_slot
-                );
-            }
-        }
+    for (service_name, versions) in &snapshot.services {
+        validate_service_inrou_runtime_plan(
+            view,
+            service_name,
+            versions,
+            local_validator_account_id,
+            local_peer_id,
+        )?;
     }
     Ok(plans)
 }
@@ -13518,7 +13727,6 @@ fn join_inrou_log_drains_bounded(log_drains: &mut Vec<thread::JoinHandle<()>>) {
         }
     }
 }
-#[cfg(target_os = "linux")]
 fn stderr_log_excerpt(path: &Path) -> String {
     let Ok((mut file, metadata)) =
         open_soracloud_regular_file_no_follow(path, "runtime stderr log")
@@ -13584,20 +13792,24 @@ fn record_guest_replacement(failure: &InrouWorkerFailure) {
             InrouWorkerFailure::Exited(_) => "exit",
             InrouWorkerFailure::BridgeStopped => "bridge",
             InrouWorkerFailure::ProbesFailed(_) => "probes",
+            // Such a guest never served, so it counts as a failed start.
+            InrouWorkerFailure::NotReady(_) => return,
         });
     }
 }
-/// Why a running worker must be replaced.
+/// Why a worker must be replaced.
 #[derive(Debug)]
 enum InrouWorkerFailure {
     Exited(String),
     BridgeStopped,
     ProbesFailed(u32),
+    /// The guest did not get from its launch to serving.
+    NotReady(String),
 }
 impl std::fmt::Display for InrouWorkerFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Exited(reason) => f.write_str(reason),
+            Self::Exited(reason) | Self::NotReady(reason) => f.write_str(reason),
             Self::BridgeStopped => f.write_str("the Inrou loopback bridge stopped"),
             Self::ProbesFailed(probes) => {
                 write!(f, "the guest failed {probes} consecutive health probes")
@@ -13606,37 +13818,47 @@ impl std::fmt::Display for InrouWorkerFailure {
     }
 }
 impl HostedHttpWorker {
-    #[cfg(target_os = "linux")]
-    fn new(
-        cache_key: HostedHttpWorkerCacheKey,
-        child: std::process::Child,
-        log_drains: Vec<thread::JoinHandle<()>>,
-        listen_base_url: String,
-        egress_accounting: PortableVmReplicaEgressAccounting,
-        stderr_log_path: PathBuf,
-        stop_grace: InrouStopGrace,
-        port_forward: PortableVmLoopbackBridge,
-        qmp_control: Arc<Mutex<PortableVmQmpControl>>,
-        #[cfg(target_os = "linux")] loopback_firewall: InrouLoopbackOwnerFirewall,
-        #[cfg(target_os = "linux")] cgroup: inrou_cgroup::InrouWorkerCgroup,
-    ) -> Self {
-        Self {
-            shutdown: HostedHttpWorkerShutdown::Running,
-            cache_key,
-            child,
-            log_drains,
-            listen_base_url,
-            egress_accounting,
-            stderr_log_path,
-            stop_grace,
-            failed_probes: 0,
-            port_forward: Some(port_forward),
-            qmp_control: Some(qmp_control),
-            #[cfg(target_os = "linux")]
-            loopback_firewall: Some(loopback_firewall),
-            #[cfg(target_os = "linux")]
-            cgroup: Some(cgroup),
+    fn is_starting(&self) -> bool {
+        matches!(self.lifecycle, InrouWorkerLifecycle::Starting(_))
+    }
+    /// Whether nobody has tried to stop this worker.
+    fn is_running(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            InrouWorkerLifecycle::Starting(_) | InrouWorkerLifecycle::Serving
+        )
+    }
+    /// Where requests for this replica go. A guest that still boots gets none.
+    fn published_listener(&self) -> Option<&str> {
+        matches!(self.lifecycle, InrouWorkerLifecycle::Serving)
+            .then_some(self.listen_base_url.as_str())
+    }
+    /// Judge a probe that could run. Returns whether the guest began to serve with it.
+    fn record_probe(&mut self, health: &eyre::Result<()>) -> Result<bool, InrouWorkerFailure> {
+        let InrouWorkerLifecycle::Starting(boot) = &self.lifecycle else {
+            self.failed_probes = if health.is_ok() {
+                0
+            } else {
+                self.failed_probes.saturating_add(1)
+            };
+            return Ok(false);
+        };
+        match health {
+            Ok(()) => (boot.commit_disks)().map_err(|error| {
+                InrouWorkerFailure::NotReady(runtime_error_summary(
+                    &error.wrap_err("verify its disks after its first healthy answer"),
+                ))
+            })?,
+            Err(error) if std::time::Instant::now() >= boot.deadline => {
+                return Err(InrouWorkerFailure::NotReady(format!(
+                    "it did not become healthy within its start grace: {}",
+                    runtime_error_summary(error)
+                )));
+            }
+            Err(_) => return Ok(false),
         }
+        self.lifecycle = InrouWorkerLifecycle::Serving;
+        Ok(true)
     }
     fn pid(&self) -> u32 {
         self.child.id()
@@ -13675,24 +13897,36 @@ impl HostedHttpWorker {
     }
     fn force_stop_child(&mut self) -> eyre::Result<std::process::ExitStatus> {
         #[cfg(target_os = "linux")]
-        self.cgroup
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("Inrou worker lost its lifetime cgroup"))?
-            .kill_and_attest_empty_bounded()
-            .wrap_err("terminate the complete Inrou lifetime before reaping its watchdog")?;
+        match self.confinement.as_ref() {
+            None => eyre::bail!("Inrou worker lost its lifetime cgroup"),
+            #[cfg(test)]
+            Some(InrouWorkerConfinement::DirectChild) => {}
+            Some(InrouWorkerConfinement::Cgroup(cgroup)) => {
+                cgroup.kill_and_attest_empty_bounded().wrap_err(
+                    "terminate the complete Inrou lifetime before reaping its watchdog",
+                )?;
+            }
+        }
         terminate_inrou_child_bounded(&mut self.child)
     }
+    /// Stop the guest and prove its end. After an error the worker keeps everything that the guest
+    /// may still use, and a later call tries again.
+    ///
+    /// Only a guest that serves gets time to shut down by itself. One that still boots has no work
+    /// to finish, and a repeated stop has already given that time.
     fn stop(&mut self) -> eyre::Result<()> {
-        if self.shutdown == HostedHttpWorkerShutdown::Attested {
-            return Ok(());
-        }
-        self.shutdown = HostedHttpWorkerShutdown::Pending;
-        let _ = &self.stderr_log_path;
+        let served = match self.lifecycle {
+            InrouWorkerLifecycle::Stopped => return Ok(()),
+            InrouWorkerLifecycle::Serving => true,
+            InrouWorkerLifecycle::Starting(_) | InrouWorkerLifecycle::Stopping => false,
+        };
+        self.lifecycle = InrouWorkerLifecycle::Stopping;
         if let Some(mut port_forward) = self.port_forward.take() {
             port_forward.stop();
         }
         let termination = match self.child.try_wait() {
             Ok(Some(status)) => Ok(status),
+            Ok(None) if !served => self.force_stop_child(),
             Ok(None) => {
                 #[cfg(target_os = "linux")]
                 let graceful_request = self.qmp_control.as_ref().map_or_else(
@@ -13756,39 +13990,42 @@ impl HostedHttpWorker {
             }
         };
         #[cfg(target_os = "linux")]
-        let cgroup_cleanup = self.cgroup.as_mut().map(|cgroup| {
-            let cgroup_empty = cgroup.kill_and_attest_empty_bounded();
-            match (&termination, cgroup_empty) {
-                (Ok(status), Ok(empty)) => cgroup.release_attested_empty(empty).wrap_err_with(|| {
-                    format!(
-                        "release the empty Inrou worker cgroup after direct child exited with {status}"
-                    )
-                }),
-                (Err(termination), Ok(_)) => Err(eyre::eyre!(
-                    "Inrou worker cgroup is empty, but direct-child termination is unproven: {termination}"
-                )),
-                (Ok(status), Err(cgroup_empty)) => Err(cgroup_empty).wrap_err_with(|| {
-                    format!(
-                        "Inrou direct child exited with {status}, but its cgroup could not be proved empty"
-                    )
-                }),
-                (Err(termination), Err(cgroup_empty)) => {
-                    Err(cgroup_empty).wrap_err_with(|| {
+        let cgroup_cleanup = match self.confinement.as_mut() {
+            None => Err(eyre::eyre!("Inrou worker lost its lifetime cgroup")),
+            #[cfg(test)]
+            Some(InrouWorkerConfinement::DirectChild) => Ok(()),
+            Some(InrouWorkerConfinement::Cgroup(cgroup)) => {
+                let cgroup_empty = cgroup.kill_and_attest_empty_bounded();
+                match (&termination, cgroup_empty) {
+                    (Ok(status), Ok(empty)) => cgroup.release_attested_empty(empty).wrap_err_with(|| {
+                        format!(
+                            "release the empty Inrou worker cgroup after direct child exited with {status}"
+                        )
+                    }),
+                    (Err(termination), Ok(_)) => Err(eyre::eyre!(
+                        "Inrou worker cgroup is empty, but direct-child termination is unproven: {termination}"
+                    )),
+                    (Ok(status), Err(cgroup_empty)) => Err(cgroup_empty).wrap_err_with(|| {
+                        format!(
+                            "Inrou direct child exited with {status}, but its cgroup could not be proved empty"
+                        )
+                    }),
+                    (Err(termination), Err(cgroup_empty)) => Err(cgroup_empty).wrap_err_with(|| {
                         format!(
                             "Inrou direct-child termination and empty-cgroup attestation both failed: {termination}"
                         )
-                    })
+                    }),
                 }
             }
-        });
+        };
         join_inrou_log_drains_bounded(&mut self.log_drains);
         let _ = self.qmp_control.take();
         termination.wrap_err("attest Inrou direct-child exit")?;
         #[cfg(target_os = "linux")]
-        cgroup_cleanup.ok_or_else(|| eyre::eyre!("Inrou worker lost its lifetime cgroup"))??;
+        cgroup_cleanup?;
         #[cfg(target_os = "linux")]
         let _ = self.loopback_firewall.take();
-        self.shutdown = HostedHttpWorkerShutdown::Attested;
+        self.lifecycle = InrouWorkerLifecycle::Stopped;
         Ok(())
     }
 }
@@ -14918,6 +15155,8 @@ fn require_absent_inrou_egress_state(
     Ok(())
 }
 
+/// What a replica reports from its launch order until its guest serves.
+const INROU_GUEST_STARTING: &str = "the Inrou guest is starting";
 const INROU_EGRESS_UNAVAILABLE: &str =
     "awaiting committed Inrou egress capacity for metered readiness";
 
@@ -16333,6 +16572,8 @@ fn reclaim_inrou_qemu_file_if_present(
             path.display()
         )
     })?;
+    // The kernel grants this lease only while nobody else has the disk open. The scan therefore
+    // names a process that holds it, and may pass over a descriptor that it cannot inspect.
     ensure_no_process_open_file(&reclaimed, std::process::id(), file.as_raw_fd())?;
     let named_after = rustix::fs::statat(
         &directory.directory,
@@ -16359,6 +16600,19 @@ fn process_has_exited(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
         || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
+/// Whether an error of a procfs descriptor concerns a file that this host cannot reach.
+///
+/// Root can inspect the disks below its own state directory. A refusal comes from another
+/// filesystem, such as a user's FUSE mount, or from the isolation of another process.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn descriptor_is_out_of_reach(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    [Errno::ACCESS, Errno::PERM, Errno::NOTCONN, Errno::STALE]
+        .iter()
+        .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
+}
+/// Name a process that has `target` open. The caller holds the exclusive write lease of `target`,
+/// which already proves that no other descriptor of it exists.
 #[cfg(target_os = "linux")]
 fn ensure_no_process_open_file(
     target: &fs::Metadata,
@@ -16377,7 +16631,9 @@ fn ensure_no_process_open_file(
         };
         let descriptors = match fs::read_dir(process.path().join("fd")) {
             Ok(descriptors) => descriptors,
-            Err(error) if process_has_exited(&error) => continue,
+            Err(error) if process_has_exited(&error) || descriptor_is_out_of_reach(&error) => {
+                continue;
+            }
             Err(error) => {
                 return Err(error)
                     .wrap_err_with(|| format!("inspect procfs descriptors for process {pid}"));
@@ -16402,7 +16658,9 @@ fn ensure_no_process_open_file(
             }
             let opened = match fs::metadata(descriptor.path()) {
                 Ok(metadata) => metadata,
-                Err(error) if process_has_exited(&error) => continue,
+                Err(error) if process_has_exited(&error) || descriptor_is_out_of_reach(&error) => {
+                    continue;
+                }
                 Err(error) => {
                     return Err(error)
                         .wrap_err_with(|| format!("inspect procfs descriptor for process {pid}"));
@@ -20538,6 +20796,7 @@ fn ensure_native_bundle_extracted(
     root_name: &OsStr,
     entrypoint: &str,
     limits: BundleArchiveLimits,
+    shutdown: &ShutdownSignal,
 ) -> eyre::Result<PinnedInrouDirectory> {
     validate_inrou_single_component(root_name)?;
     recover_interrupted_inrou_bundle_swap(parent, root_name)?;
@@ -20558,6 +20817,9 @@ fn ensure_native_bundle_extracted(
             .wrap_err("create private Inrou bundle staging root")?;
     let transaction_result = (|| -> eyre::Result<PinnedInrouDirectory> {
         let summary = visit_gzip_ustar(&mut archive, limits, |entry, payload| {
+            if shutdown.is_sent() {
+                return Err(io::Error::other("the daemon is shutting down"));
+            }
             materialize_inrou_bundle_entry(&staging_root, entry, payload)
         })
         .map_err(|error| {

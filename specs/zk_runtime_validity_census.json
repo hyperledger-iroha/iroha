@@ -4531,7 +4531,7 @@
     ["crates/irohad/src/sccp_keeper/l5.rs", "activation", "activation", 5],
     ["crates/iroha_cli/src/sccp/monitor.rs", "activation", "activation", 1],
     ["crates/iroha_cli/src/sccp/reconcile/prepare.rs", "activation", "activation", 3],
-    ["crates/iroha_core/src/runtime.rs", "activation", "activation", 1],
+    ["crates/iroha_core/src/runtime/catalog.rs", "activation", "activation", 1],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "activation", 6],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients/recovery.rs", "activation", "activation", 2],
@@ -5056,7 +5056,7 @@
     ["crates/iroha_torii/src/soranet_privacy_ingress.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_torii/src/stream_token_custody_proof.rs", "unavailable", "unavailable", 5],
     ["crates/irohad/src/runtime_provider_broker/protocol/platform/operation_dispatch/privacy.rs", "unavailable", "unavailable", 6],
-    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unavailable", 39],
+    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unavailable", 40],
     ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unsupported", 7],
     ["crates/irohad/src/soracloud_runtime_signer.rs", "unavailable", "unavailable", 7],
     ["crates/irohad/src/soracloud_runtime_signer.rs", "unavailable", "unsupported", 4]

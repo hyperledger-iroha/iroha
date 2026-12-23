@@ -24,7 +24,7 @@ macro_rules! manifest_pair_submission_service_name_case {
             .expect("http-service init should succeed");
             let key_pair = soracloud_fixture_key_pair($seed);
             let authority = AccountId::new(key_pair.public_key().clone());
-            let response = mock_soracloud_draft_response(&authority, &key_pair);
+            let response = mock_soracloud_draft_response($endpoint, &authority, &key_pair);
             let server = MockHttpServer::start(BTreeMap::from([(
                 $endpoint.to_owned(),
                 MockHttpResponse {
@@ -359,19 +359,16 @@ fn sign_soracloud_payload_returns_verifiable_signature() {
 #[test]
 fn signed_request_builders_serialize_without_inline_signing_fields() {
     let key_pair = soracloud_fixture_key_pair(0x20);
-    let authority = AccountId::new(key_pair.public_key().clone());
     let config_set = signed_service_config_set_request(
         "web_portal",
         "runtime",
         norito::json!({"workers": 2}),
-        &authority,
         &key_pair,
     )
     .expect("signed service config set request");
     assert_request_has_no_inline_signing_fields(&config_set);
-    let config_delete =
-        signed_service_config_delete_request("web_portal", "runtime", &authority, &key_pair)
-            .expect("signed service config delete request");
+    let config_delete = signed_service_config_delete_request("web_portal", "runtime", &key_pair)
+        .expect("signed service config delete request");
     assert_request_has_no_inline_signing_fields(&config_delete);
     let secret = SecretEnvelopeV1 {
         schema_version: iroha::data_model::soracloud::prelude::SECRET_ENVELOPE_VERSION_V1,
@@ -384,12 +381,11 @@ fn signed_request_builders_serialize_without_inline_signing_fields() {
         aad_digest: None,
     };
     let secret_set =
-        signed_service_secret_set_request("web_portal", "api_token", secret, &authority, &key_pair)
+        signed_service_secret_set_request("web_portal", "api_token", secret, &key_pair)
             .expect("signed service secret set request");
     assert_request_has_no_inline_signing_fields(&secret_set);
-    let secret_delete =
-        signed_service_secret_delete_request("web_portal", "api_token", &authority, &key_pair)
-            .expect("signed service secret delete request");
+    let secret_delete = signed_service_secret_delete_request("web_portal", "api_token", &key_pair)
+        .expect("signed service secret delete request");
     assert_request_has_no_inline_signing_fields(&secret_delete);
     let app = signed_app_infra_request(
         MutationMode::Deploy,
@@ -2741,7 +2737,8 @@ fn deploy_returns_manifest_backed_service_projection() {
     let bundle_file = prepare_http_service_bundle(&dir, "deploy");
     let key_pair = soracloud_fixture_key_pair(0x20);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let deploy_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let deploy_response =
+        mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -2839,7 +2836,8 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
     fs::remove_file(dir.join("http-service/inrou/aarch64/rootfs.ext4"))
         .expect("remove one required guest-image member");
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -2896,7 +2894,8 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
 
     let key_pair = soracloud_fixture_key_pair(0x7B);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -2949,7 +2948,8 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
     fs::write(dir.join("http-service/inrou/aarch64/rootfs.ext4"), b"")
         .expect("truncate one required guest-image member");
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,

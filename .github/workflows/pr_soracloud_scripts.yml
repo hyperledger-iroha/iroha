@@ -2,32 +2,49 @@ name: Pull Request CI (SoraCloud Scripts)
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, optimizations]
+    # scripts/tests/pr_soracloud_scripts_workflow_test.py requires every file that these tests read.
     paths:
+      - ".github/workflows/inrou_guest_qualification.yml"
+      - ".github/workflows/pr_soracloud_scripts.yml"
+      - "scripts/build_release_image.sh"
+      - "scripts/cargo_fast.sh"
+      - "scripts/check_prometheus_rules.sh"
       - "scripts/inrou_guest_qualification.py"
+      - "scripts/requirements.txt"
       - "scripts/taira_devnet.py"
-      - "scripts/package_inrou_runtime_v1.py"
+      - "scripts/ci/*inrou*"
       - "scripts/ci/*soracloud*"
-      - "scripts/ci/prepare_inrou_portable_guest_assets.py"
+      - "scripts/ci/install_promtool.sh"
       - "scripts/tests/*inrou*"
       - "scripts/tests/*soracloud*"
       - "scripts/tests/taira_devnet_test.py"
-      - "scripts/requirements.txt"
+      - "configs/soranexus/taira/config.toml"
+      - "dashboards/**/*soracloud*"
       - "fixtures/soracloud/**"
-      - "crates/irohad/src/soracloud_runtime/**"
-      - "crates/irohad/src/soracloud_runtime.rs"
-      - "crates/iroha_cli/src/taira.rs"
-      - "crates/iroha_cli/src/soracloud.rs"
-      - "crates/iroha_cli/src/soracloud/taira_inrou_canary_server_v1.py"
-      - "dashboards/alerts/soracloud_rules.yml"
-      - ".github/workflows/pr_soracloud_scripts.yml"
+      # The readiness runner names tests in these packages.
+      - "crates/iroha_cli/**"
+      - "crates/iroha_config/**"
+      - "crates/iroha_core/**"
+      - "crates/iroha_data_model/**"
+      - "crates/iroha_inrou_owner/**"
+      - "crates/iroha_torii/**"
+      - "crates/irohad/**"
+      - "crates/sorafs_manifest/**"
+      - "crates/sorafs_node/**"
+      - "integration_tests/**"
+      # The tests compare names, limits and formats with these sources.
+      - "crates/iroha_deploy/src/sora_network.rs"
+      - "crates/iroha_telemetry/src/metrics/catalog_v2.tsv"
+      - "crates/iroha_wallet/src/faucet_pow.rs"
+      - "xtask/src/soracloud_inrou.rs"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Real guests need a dedicated root KVM host: scripts/inrou_guest_qualification.py runs there.
+  # Real guests need a dedicated root KVM host: inrou_guest_qualification.yml runs there on request.
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -51,5 +68,12 @@ jobs:
             scripts/tests/taira_inrou_canary_identity_source_test.py \
             scripts/tests/run_soracloud_production_readiness_test.py \
             scripts/tests/check_soracloud_observability_test.py \
+            scripts/tests/pr_soracloud_scripts_workflow_test.py \
             scripts/tests/irohad_soracloud_runtime_module_path_source_test.py \
             scripts/tests/iroha_cli_soracloud_command_source_test.py
+      - name: Install checksum-pinned Prometheus LTS promtool
+        run: bash scripts/ci/install_promtool.sh
+      - name: Check the SoraCloud alert rules and their fixtures
+        run: |
+          bash scripts/check_prometheus_rules.sh dashboards/alerts/soracloud_rules.yml
+          bash scripts/check_prometheus_rules.sh --test dashboards/alerts/tests/soracloud_rules.test.yml

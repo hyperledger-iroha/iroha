@@ -1,7 +1,9 @@
-//! Routine root-owned updater adapter for the shared stopped Inrou owner boundary.
+//! Root-owned adapter for the shared stopped Inrou owner boundary.
 //!
 //! This command carries no reset or signing authority. The live parent updater,
 //! its exclusive flock, and its retained public plan delimit routine maintenance.
+//! Without an updater, the command releases one slot whose validator is dead. The
+//! slot lock is the proof of that, as it is for a validator that starts again.
 // The root transaction runs on Linux only; other platforms compile these items solely for their
 // unit tests, which do not reach every Linux entry point.
 #![cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
@@ -10,11 +12,13 @@ use super::*;
 #[cfg(any(target_os = "linux", test))]
 use base64::Engine as _;
 #[cfg(any(target_os = "linux", test))]
-use sha2::{Digest as _, Sha256};
+use iroha_inrou_owner::{OwnerSlot, Reclaimed};
 #[cfg(target_os = "linux")]
 use iroha_inrou_owner::{
-    OwnerSlot, OwnerSlotLock, apply_stopped_owner, preflight_stopped_owner,
+    OwnerSlotLock, apply_stopped_owner, preflight_stopped_owner, reclaim_dead_owner,
 };
+#[cfg(any(target_os = "linux", test))]
+use sha2::{Digest as _, Sha256};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt as _;
 
@@ -22,13 +26,24 @@ use std::os::unix::fs::MetadataExt as _;
 const REQUEST_SCHEMA: &str = "taira.stopped-owner-maintenance.request.v1";
 #[cfg(any(target_os = "linux", test))]
 const RESULT_SCHEMA: &str = "taira.stopped-owner-maintenance.result.v1";
+#[cfg(any(target_os = "linux", test))]
+const DEAD_OWNER_RESULT_SCHEMA: &str = "taira.dead-owner-reclaim.result.v1";
+/// Time that a starting validator also takes at most to release its dead predecessor.
+#[cfg(target_os = "linux")]
+const DEAD_OWNER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Credential-free stopped-owner maintenance for the active routine updater.
+/// Credential-free maintenance of stopped or dead Inrou owners.
 #[derive(clap::Args, Debug)]
+#[group(required = true, multiple = false)]
 pub struct StoppedOwnerMaintenance {
-    /// Read the bounded root-owned public request from this inherited read-only descriptor.
-    #[arg(long)]
-    request_fd: u32,
+    /// Release all four stopped owners for the active routine updater, whose bounded root-owned
+    /// public request is read from this inherited read-only descriptor.
+    #[arg(long, value_name = "FD")]
+    request_fd: Option<u32>,
+    /// Kill the workers and remove the cgroups and the filter chain that a dead validator left in
+    /// this owner slot (0 to 3). A slot whose validator still runs is refused and left unchanged.
+    #[arg(long, value_name = "SLOT")]
+    dead_owner_slot: Option<usize>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -73,13 +88,22 @@ impl StoppedOwnerMaintenance {
             if rustix::process::geteuid().as_raw() != 0 {
                 return Err(eyre!("stopped-owner maintenance requires OS root"));
             }
-            let bytes = crate::client_config::read_inherited_private_file(
-                self.request_fd,
-                16_384,
-                "stopped-owner maintenance request",
-            )?;
-            let request: MaintenanceRequest = json::from_slice(&bytes)?;
-            let report = run_maintenance(&request)?;
+            let report = match (self.request_fd, self.dead_owner_slot) {
+                (Some(descriptor), None) => {
+                    let bytes = crate::client_config::read_inherited_private_file(
+                        descriptor,
+                        16_384,
+                        "stopped-owner maintenance request",
+                    )?;
+                    run_maintenance(&json::from_slice::<MaintenanceRequest>(&bytes)?)?
+                }
+                (None, Some(slot)) => reclaim_dead_slot(slot)?,
+                _ => {
+                    return Err(eyre!(
+                        "stopped-owner maintenance needs one request descriptor or one owner slot"
+                    ));
+                }
+            };
             output.write_all(&json::to_vec(&report)?)?;
             output.write_all(b"\n")?;
             Ok(())
@@ -90,6 +114,27 @@ impl StoppedOwnerMaintenance {
             Err(eyre!("stopped-owner maintenance requires Linux"))
         }
     }
+}
+
+/// Release what a dead validator left in one owner slot, as its next start would.
+#[cfg(target_os = "linux")]
+fn reclaim_dead_slot(index: usize) -> Result<json::Value> {
+    let slot = OwnerSlot::new(index)?;
+    // The kernel keeps this lock for as long as a validator that owns the slot lives.
+    let lock = OwnerSlotLock::acquire(slot, true)?;
+    let reclaimed = reclaim_dead_owner(&lock, Instant::now() + DEAD_OWNER_TIMEOUT)
+        .wrap_err_with(|| format!("reclaim Inrou owner slot {index}"))?;
+    Ok(dead_owner_report(slot, reclaimed))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn dead_owner_report(slot: OwnerSlot, reclaimed: Reclaimed) -> json::Value {
+    norito::json!({
+        "schema": DEAD_OWNER_RESULT_SCHEMA,
+        "slot": (slot.index()),
+        "removed_workers": (reclaimed.workers),
+        "removed_filter_chain": (reclaimed.firewall),
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -729,6 +774,51 @@ fn run_maintenance(request: &MaintenanceRequest) -> Result<json::Value> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[derive(clap::Parser, Debug)]
+    struct Cli {
+        #[command(flatten)]
+        maintenance: StoppedOwnerMaintenance,
+    }
+
+    #[test]
+    fn maintenance_names_either_the_updater_request_or_one_dead_owner() {
+        let parse = |arguments: &[&str]| {
+            <Cli as clap::Parser>::try_parse_from(
+                std::iter::once(&"maintenance").chain(arguments).copied(),
+            )
+            .map(|cli| (cli.maintenance.request_fd, cli.maintenance.dead_owner_slot))
+            .map_err(|error| error.kind())
+        };
+        assert_eq!(parse(&["--request-fd", "7"]), Ok((Some(7), None)));
+        assert_eq!(parse(&["--dead-owner-slot", "2"]), Ok((None, Some(2))));
+        assert_eq!(
+            parse(&[]),
+            Err(clap::error::ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(
+            parse(&["--request-fd", "7", "--dead-owner-slot", "2"]),
+            Err(clap::error::ErrorKind::ArgumentConflict)
+        );
+    }
+
+    #[test]
+    fn a_dead_owner_report_names_exactly_what_was_removed() -> Result<()> {
+        let reclaimed = Reclaimed {
+            workers: 1,
+            firewall: true,
+        };
+        assert_eq!(
+            dead_owner_report(OwnerSlot::new(3)?, reclaimed),
+            norito::json!({
+                "schema": "taira.dead-owner-reclaim.result.v1",
+                "slot": 3,
+                "removed_workers": 1,
+                "removed_filter_chain": true,
+            })
+        );
+        Ok(())
+    }
 
     fn fixture() -> (MaintenanceRequest, json::Value) {
         let operation = format!("update-{}", "a".repeat(32));

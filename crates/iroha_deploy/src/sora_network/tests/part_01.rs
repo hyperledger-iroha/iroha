@@ -598,8 +598,8 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
     assert_ne!(client_key.public_key(), http_key.public_key());
     let manifest = RawGenesisTransaction::from_path(temp.path().join("genesis.json"))
         .expect("parse generated Taira genesis");
-    // The fresh catalog carries no built-in application asset: XOR is the only definition, its
-    // public alias is the only binding, and every genesis domain stays in `universal`.
+    // The fresh catalog defines exactly the assets that SCCP routes lock, XOR and KUSD, each with
+    // its public alias. No participant asset exists, and every genesis domain stays in `universal`.
     let definitions = manifest
         .instructions()
         .filter_map(
@@ -609,7 +609,37 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             },
         )
         .collect::<Vec<_>>();
-    assert_eq!(definitions, vec![localnet_xor_asset_definition_id()]);
+    let kusd = sccp_taira_kusd_asset_definition_id();
+    assert_eq!(
+        definitions,
+        vec![localnet_xor_asset_definition_id(), kusd.clone()]
+    );
+    for network in iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1 {
+        let asset = iroha_data_model::sccp::escrow::sccp_route_asset_definition_id(network);
+        assert!(
+            definitions.contains(&asset.expect("route asset")),
+            "{network:?}"
+        );
+    }
+    // The deployment's client account holds the whole KUSD supply.
+    let kusd_mints = manifest
+        .instructions()
+        .filter_map(
+            |instruction| match instruction.as_any().downcast_ref::<MintBox>() {
+                Some(MintBox::Asset(mint)) if *mint.destination().definition() == kusd => {
+                    Some((mint.destination().account().clone(), mint.object().clone()))
+                }
+                _ => None,
+            },
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kusd_mints,
+        [(
+            operator_identity.account_id.clone(),
+            Quantity::from(1_000_000_000_u64)
+        )]
+    );
     let alias_bindings = manifest
         .instructions()
         .filter_map(|instruction| {
@@ -621,11 +651,11 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
         .collect::<Vec<_>>();
     assert_eq!(
         alias_bindings,
-        vec![Some(
-            crate::genesis::PUBLIC_XOR_ALIAS
+        [crate::genesis::PUBLIC_XOR_ALIAS, "kusd#universal"].map(|alias| Some(
+            alias
                 .parse::<AssetDefinitionAlias>()
-                .expect("canonical XOR alias")
-        )]
+                .expect("canonical alias")
+        ))
     );
     for instruction in manifest.instructions() {
         if let Some(RegisterBox::Domain(register)) =
@@ -643,7 +673,10 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
     assert!(!readme.contains("ds#boi.is"));
     assert!(readme.contains("Registered lanes: `0,1,2,3,4,5,6,7`"));
     assert!(readme.contains("Public validator lanes: `0,5`"));
-    assert!(readme.contains("Genesis registers no application assets"));
+    assert!(readme.contains(&format!(
+        "Genesis registers one application asset: KUSD `{kusd}` (`kusd#universal`), \
+         whose supply of 1000000000 the client account holds"
+    )));
     for (lane, alias, dataspace_id, restricted) in EXPECTED_TAIRA_PARTICIPANTS {
         assert!(readme.contains(&format!(
             "Lane `{lane}` `{alias}`: {}",

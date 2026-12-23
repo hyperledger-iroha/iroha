@@ -6795,7 +6795,13 @@ def test_kaigi_relay_refusals_use_the_same_owned_hc32_classifier():
     assert 'try_into_any_norito' not in manifest
     assert 'registration.relay_id != hop.relay_id' in manifest
     assert 'registration.bandwidth_class == 0' in manifest
-    assert 'registration.hpke_public_key != hop.hpke_public_key' in manifest
+    # Metadata records hold a relay's whole HPKE key, typed calls its hash. One check serves both.
+    assert 'ensure_route_relays_registered(state_transaction, &RouteRelays::from(manifest))' in manifest
+    assert manifest.count('if !hop.key.names(&registration.hpke_public_key) {') == 1
+    assert 'key: RouteRelayKey::Complete(&hop.hpke_public_key),' in manifest
+    assert 'key: RouteRelayKey::Hashed(&hop.hpke_key),' in manifest
+    assert 'Self::Complete(key) => *key == registered,' in manifest
+    assert 'Self::Hashed(hash) => **hash == Hash::new(registered),' in manifest
     assert gate.has_switch('HC32', core=True)
     for selector in required:
         owner = ('crates/iroha_core/src/state/deserialize_world_kaigi_relay_deferral_tests.rs'
@@ -6924,7 +6930,10 @@ def test_live_manifest_dependency_refusal_uses_original_world_bridge_and_hc32():
     assert source.count('validate_indexed_kaigi_dependency(') == 1
     assert '.attempt_error_to_instruction_error(error)' in source and 'state_transaction' in source and '.world' in source
     assert 'sumeragi_core_mutation' not in source
-    assert 'manifest.hops.iter().any(|hop| &hop.relay_id == relay_id)' in source
+    assert 'route.expiry_ms > now_ms && route.hops.iter().any(|hop| hop.relay_id == relay_id)' in source
+    # The guard reads the live route of a metadata record and of a typed call.
+    assert 'record.relay_manifest.as_ref().map(RouteRelays::from)' in source
+    assert 'call.relay_route.as_ref().map(RouteRelays::from)' in source
     tests = (owner.parent / 'relay_typed_deferral_tests.rs').read_text()
     assert tests.count('fn live_manifest_dependency_refusal_preserves_original_route_and_retry(') == 1
     assert 'RegisterKaigiRelay { relay: rotated' in tests

@@ -80,20 +80,21 @@ proxy_body_timeout_ms = 7000
 fn hosted_http_bounds_keep_room_beside_one_client() {
     let parse = |key: &str, limit: usize| {
         parse_actual_config(&format!(
-            "[torii.soracloud_hosted_http]\nmax_inflight_per_client = 4\n{key} = {limit}\n"
+            "[torii]\nsoracloud_hosted_http.max_inflight_per_client = 4\n{key} = {limit}\n"
         ))
     };
     for key in [
-        "max_inflight_per_service",
-        "proxy_max_inflight",
-        "proxy_max_inflight_per_service",
-        "proxy_max_inflight_per_peer",
+        "soracloud_public_max_inflight",
+        "soracloud_hosted_http.max_inflight_per_service",
+        "soracloud_hosted_http.proxy_max_inflight",
+        "soracloud_hosted_http.proxy_max_inflight_per_service",
+        "soracloud_hosted_http.proxy_max_inflight_per_peer",
     ] {
         parse(key, 5).expect("one place beside the client is enough");
         for limit in [3, 4] {
             let error = parse(key, limit).expect_err("one client could use up this limit");
             let expected = format!(
-                "torii.soracloud_hosted_http.max_inflight_per_client (4) must be smaller than torii.soracloud_hosted_http.{key} ({limit})"
+                "torii.soracloud_hosted_http.max_inflight_per_client (4) must be smaller than torii.{key} ({limit})"
             );
             assert!(error.contains(&expected), "{key} = {limit}: {error}");
         }

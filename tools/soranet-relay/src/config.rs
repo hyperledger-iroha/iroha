@@ -132,31 +132,6 @@ const fn descriptor_manifest_json_preflight_limits_v1() -> json::JsonPreflightLi
         DESCRIPTOR_MANIFEST_JSON_MAX_DEPTH_V1,
     )
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-compile_error!("soranet-relay requires a defined no-follow open flag on this Unix target");
 #[cfg(windows)]
 fn config_file_is_reparse_point(metadata: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
@@ -183,7 +158,9 @@ fn validate_direct_regular_file(metadata: &FileMetadata, artifact: &str) -> io::
 fn open_direct_regular_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut options = OpenOptions::new();
-    options.read(true).custom_flags(O_NOFOLLOW_FLAG);
+    options
+        .read(true)
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags());
     options.open(path)
 }
 #[cfg(windows)]

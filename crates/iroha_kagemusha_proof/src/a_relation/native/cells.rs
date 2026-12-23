@@ -33,6 +33,7 @@ use crate::{
     a_relation::{LineagePublicCells, ProofMessageCells, VestaClaimCells},
     admin_sigma::StateWitness,
     operation_relation::{
+        incoming_statement::IncomingStatementCells,
         map_effects::{InsertCells, RemoveCells},
         state::StateCells,
         statement::StatementCells,
@@ -273,6 +274,25 @@ impl Cells {
     ) -> Result<StatementCells, Error> {
         let fields = self.words(chip, region, fields)?;
         StatementCells::constrain_with_verifier(chip, region, variant, &fields)
+    }
+
+    /// Load the statement that arrived with incoming evidence of `variant`.
+    pub(super) fn incoming_statement(
+        self,
+        chip: &mut VerifierChip<Ep>,
+        region: &mut Region<'_, Fp>,
+        variant: Variant,
+        fields: &[Fp; STATEMENT_FIELDS],
+    ) -> Result<IncomingStatementCells, Error> {
+        let fields = self.words(chip, region, fields)?;
+        let lanes = chip.operation_lanes()?;
+        IncomingStatementCells::constrain(
+            &mut UintChip::new(lanes.glue, lanes.range),
+            lanes.hash,
+            region,
+            variant,
+            &fields,
+        )
     }
 
     /// Assign an indexed insertion: the low leaf's opening, then the empty slot's path.

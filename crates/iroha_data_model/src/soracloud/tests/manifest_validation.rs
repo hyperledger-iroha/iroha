@@ -2574,6 +2574,35 @@ fn hosted_service_lease_bills_only_canonical_elapsed_blocks() {
 }
 
 #[test]
+fn lease_remaining_percent_uses_full_term_and_aggregate_byte_allowance() {
+    let mut lease = sample_hosted_service_lease(3);
+    // Five blocks cost five units. The remaining ten buy exactly 100 MiB.
+    lease.prepaid_runtime_balance = "15".parse().unwrap();
+    lease.runtime_price_per_block = "1".parse().unwrap();
+    lease.storage_price_per_gib_block = "0".parse().unwrap();
+    lease.egress_price_per_mib = "0.1".parse().unwrap();
+    let mib = u128::from(SORA_NETWORK_BYTES_PER_MIB);
+    for (used, expected) in [
+        (0, 100),
+        (1, 99),
+        (90 * mib, 10),
+        (90 * mib + 1, 9),
+        (100 * mib, 0),
+        (u128::MAX, 0),
+    ] {
+        lease.settled_egress_bytes = used;
+        lease.refresh_accounted_egress_bytes().unwrap();
+        assert_eq!(lease.egress_remaining_percent(0).unwrap(), expected);
+    }
+    lease.settled_egress_bytes = 0;
+    lease.refresh_accounted_egress_bytes().unwrap();
+    lease.prepaid_runtime_balance = "5".parse().unwrap();
+    assert_eq!(lease.egress_remaining_percent(0).unwrap(), 0);
+    lease.prepaid_runtime_balance = "4".parse().unwrap();
+    assert!(lease.egress_remaining_percent(0).is_err());
+}
+
+#[test]
 fn deployment_storage_accounting_is_replica_exact_and_fails_on_overflow() {
     let mut deployment = sample_service_deployment_state();
     deployment.service_lease = Some(sample_hosted_service_lease(3));

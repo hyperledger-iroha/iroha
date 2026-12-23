@@ -244,6 +244,18 @@ fn relay_config_file_limit_accepts_exact_and_rejects_plus_one() {
         "unexpected error: {error:?}"
     );
 }
+/// The flag has a different value on ARM Linux, so the open itself must refuse, without the checks
+/// around it.
+#[cfg(unix)]
+#[test]
+fn a_direct_open_of_a_file_refuses_a_symlink() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+    std::fs::write(&target, b"ab").expect("target");
+    std::os::unix::fs::symlink(&target, &link).expect("link");
+    assert!(open_direct_regular_file(&target).is_ok());
+    assert!(open_direct_regular_file(&link).is_err());
+}
 #[cfg(unix)]
 #[test]
 fn relay_config_rejects_symlink_input() {

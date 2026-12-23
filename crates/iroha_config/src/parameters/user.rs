@@ -15119,7 +15119,9 @@ impl Torii {
                 .and_then(std::num::NonZeroU32::new),
             soracloud_public_max_inflight: self.soracloud_public_max_inflight,
             soracloud_public_max_response_bytes: self.soracloud_public_max_response_bytes,
-            soracloud_hosted_http: self.soracloud_hosted_http.parse(emitter),
+            soracloud_hosted_http: self
+                .soracloud_hosted_http
+                .parse(self.soracloud_public_max_inflight, emitter),
             soracloud_mutation_rate_per_account_origin_per_sec: self
                 .soracloud_mutation_rate_per_account_origin_per_sec
                 .or(super::defaults::torii::SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC)
@@ -19099,7 +19101,12 @@ impl Default for SoracloudHostedHttp {
     }
 }
 impl SoracloudHostedHttp {
-    fn parse(self, emitter: &mut Emitter<ParseError>) -> actual::SoracloudHostedHttp {
+    /// `public_max_inflight` bounds the whole gateway lane that this section divides.
+    fn parse(
+        self,
+        public_max_inflight: NonZeroUsize,
+        emitter: &mut Emitter<ParseError>,
+    ) -> actual::SoracloudHostedHttp {
         for (field, zero) in [
             ("max_request_bytes", self.max_request_bytes.get() == 0),
             (
@@ -19125,14 +19132,21 @@ impl SoracloudHostedHttp {
         // Otherwise one slow client could use up the share of a service, of a peer or of a whole
         // lane, and every other client of it would be refused.
         for (field, limit) in [
-            ("max_inflight_per_service", self.max_inflight_per_service),
-            ("proxy_max_inflight", self.proxy_max_inflight),
+            ("soracloud_public_max_inflight", public_max_inflight),
             (
-                "proxy_max_inflight_per_service",
+                "soracloud_hosted_http.max_inflight_per_service",
+                self.max_inflight_per_service,
+            ),
+            (
+                "soracloud_hosted_http.proxy_max_inflight",
+                self.proxy_max_inflight,
+            ),
+            (
+                "soracloud_hosted_http.proxy_max_inflight_per_service",
                 self.proxy_max_inflight_per_service,
             ),
             (
-                "proxy_max_inflight_per_peer",
+                "soracloud_hosted_http.proxy_max_inflight_per_peer",
                 self.proxy_max_inflight_per_peer,
             ),
         ] {
@@ -19140,7 +19154,7 @@ impl SoracloudHostedHttp {
                 emit_torii_config_error(
                     emitter,
                     format!(
-                        "torii.soracloud_hosted_http.max_inflight_per_client ({}) must be smaller than torii.soracloud_hosted_http.{field} ({limit}), so that one client leaves room for others",
+                        "torii.soracloud_hosted_http.max_inflight_per_client ({}) must be smaller than torii.{field} ({limit}), so that one client leaves room for others",
                         self.max_inflight_per_client
                     ),
                 );

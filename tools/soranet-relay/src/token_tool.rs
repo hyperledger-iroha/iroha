@@ -66,31 +66,6 @@ const fn revocation_list_preflight_limits_v1() -> json::JsonPreflightLimits {
         REVOCATION_LIST_MAX_NESTING_DEPTH_V1,
     )
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const REVOCATION_LIST_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const REVOCATION_LIST_O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const REVOCATION_LIST_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-compile_error!("SoraNet revocation-list loading requires a defined no-follow flag");
 #[cfg(windows)]
 fn revocation_file_is_reparse_point(metadata: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
@@ -162,7 +137,7 @@ fn open_revocation_file_direct(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .custom_flags(REVOCATION_LIST_O_NOFOLLOW_FLAG);
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags());
     options.open(path)
 }
 #[cfg(windows)]
@@ -423,7 +398,7 @@ impl RevocationFileLock {
             .write(true)
             .create(true)
             .mode(0o600)
-            .custom_flags(REVOCATION_LIST_O_NOFOLLOW_FLAG)
+            .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags())
             .open(&lock_path)?;
         let opened = FileMetadata::of(&file)?;
         validate_revocation_lock_metadata(&opened, owner)?;
@@ -1503,6 +1478,18 @@ mod tests {
             matches!(error, TokenToolError::Io(ref source) if source.kind() == io::ErrorKind::InvalidData),
             "unexpected error: {error:?}"
         );
+    }
+    /// The flag has a different value on ARM Linux, so the open itself must refuse, without the
+    /// checks around it.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_open_of_a_revocation_list_refuses_a_symlink() {
+        let dir = tempdir().expect("tempdir");
+        let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+        std::fs::write(&target, b"{}").expect("target");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert!(open_revocation_file_direct(&target).is_ok());
+        assert!(open_revocation_file_direct(&link).is_err());
     }
     #[cfg(unix)]
     #[test]

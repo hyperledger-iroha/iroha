@@ -74,8 +74,10 @@ groups:
           summary: "A SoraCloud replica has used its response allowance"
           description: |
             The replica answers no request until the ledger commits its next
-            egress checkpoint. If this persists, the lease has used up its
-            egress, or this node's usage reports do not reach the ledger.
+            egress checkpoint. If this persists, this node's usage reports do
+            not reach the ledger, this replica has used its share of the
+            allowance, or the node cannot write its egress counter. Read
+            `last_error` and the replica's state on the host.
       - alert: SoracloudLeaseEnding
         expr: soracloud_local_lease_remaining_blocks > 0 and soracloud_local_lease_remaining_blocks < 14400
         for: 5m
@@ -88,6 +90,40 @@ groups:
             lease left, about four hours at one block a second. Before it ends,
             upgrade the service to a revision with a longer `lease_duration_blocks`.
             After it ends the service stops for good and its name stays occupied.
+      - alert: SoracloudAllowanceEnding
+        expr: min by (job) (soracloud_service_egress_remaining_percent) < 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A SoraCloud service has almost used its egress allowance"
+          description: |
+            A service has less than a tenth of its egress allowance left. When it
+            is used up, the service stops. Before that, upgrade it to a revision
+            with a higher `prepaid_runtime_balance`. The status route names the
+            remaining bytes of each replica.
+      - alert: SoracloudServiceExhausted
+        expr: max by (job) (soracloud_service_leases{status="exhausted"}) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A SoraCloud service has used its whole egress allowance"
+          description: |
+            The service answers 503 everywhere. An upgrade to a revision with a
+            higher `prepaid_runtime_balance` restores it while its lease runs.
+            The status route names the service.
+      - alert: SoracloudServiceExpired
+        expr: quantile by (job) (0.5, delta(soracloud_service_leases{status="expired"}[1d])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The lease of a SoraCloud service has ended"
+          description: |
+            Within the last day the lease of a service ended. The service has
+            stopped for good and its name stays occupied. If it is still needed,
+            deploy it under a new name.
       - alert: SoracloudRequestsRefused
         expr: sum by (job, instance) (rate(torii_http_requests_total{error_code=~"hosted_http_not_dispatched|soracloud_public_busy"}[10m])) > 0.1
         for: 10m

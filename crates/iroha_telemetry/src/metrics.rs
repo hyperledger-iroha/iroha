@@ -113,6 +113,19 @@ pub struct SoracloudRuntimeMetricSnapshot {
     /// Blocks until the first lease of a service with a local replica ends. Zero without one.
     pub lease_remaining_blocks: u64,
 }
+/// The leases of all hosted services in the committed State. It names no service.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SoracloudServiceLeaseMetricSnapshot {
+    /// Services that may serve.
+    pub active: u64,
+    /// Services that have used their whole egress allowance and do not serve.
+    pub exhausted: u64,
+    /// Services whose lease has ended. They stay in the State, so this count does not fall.
+    pub expired: u64,
+    /// Smallest share of its egress allowance, in percent, that an active service has left.
+    /// `None` without an active service.
+    pub least_egress_remaining_percent: Option<u64>,
+}
 /// Values of the `state` label of `soracloud_hosting_state`.
 pub const SORACLOUD_HOSTING_STATES: [&str; 4] = ["disabled", "fenced", "hosting", "stopping"];
 /// Values of the `reason` label of `soracloud_guest_replacements_total`.
@@ -2711,11 +2724,15 @@ fields {
     pub soracloud_local_replicas_without_egress: gauge();
     /// Blocks until the first lease of a service with a replica on this node ends. Zero without one.
     pub soracloud_local_lease_remaining_blocks: gauge();
+    /// Hosted services on the ledger by the status of their lease: active, exhausted or expired.
+    pub soracloud_service_leases: gauge_vec(&["status"]);
+    /// Smallest percentage of its egress allowance that an active service has left. 100 without an active service.
+    pub soracloud_service_egress_remaining_percent: gauge();
     /// Unix time of the last runtime pass that ended without a node-wide error.
     pub soracloud_last_clean_pass_timestamp_seconds: gauge();
     /// SoraCloud runtime passes by result.
     pub soracloud_runtime_passes_total: int_counter_vec(&["result"]);
-    /// Inrou guest starts by result.
+    /// Inrou guest starts by result, counted when the guest first serves or fails.
     pub soracloud_guest_starts_total: int_counter_vec(&["result"]);
     /// Running Inrou guests that this node replaced, by reason.
     pub soracloud_guest_replacements_total: int_counter_vec(&["reason"]);
@@ -3842,7 +3859,8 @@ construct {
         sorafs_hedging_billing_runtime_ticks_total
         soracloud_hosting_state soracloud_failed_workloads
         soracloud_local_replicas soracloud_local_replicas_without_egress
-        soracloud_local_lease_remaining_blocks
+        soracloud_local_lease_remaining_blocks soracloud_service_leases
+        soracloud_service_egress_remaining_percent
         soracloud_last_clean_pass_timestamp_seconds soracloud_runtime_passes_total
         soracloud_guest_starts_total soracloud_guest_replacements_total
         torii_sorafs_fee_projection_nanos
@@ -4143,7 +4161,8 @@ initialize (metrics) {
         sorafs_hedging_billing_runtime_ticks_total
         soracloud_hosting_state soracloud_failed_workloads
         soracloud_local_replicas soracloud_local_replicas_without_egress
-        soracloud_local_lease_remaining_blocks
+        soracloud_local_lease_remaining_blocks soracloud_service_leases
+        soracloud_service_egress_remaining_percent
         soracloud_last_clean_pass_timestamp_seconds soracloud_runtime_passes_total
         soracloud_guest_starts_total soracloud_guest_replacements_total]
     sorafs_reputation_score_tracked_providers = Arc::new(RwLock::new(BTreeSet::new()));
@@ -4241,12 +4260,12 @@ epilogue {
 }
 const METRIC_CATALOG_V2: &str = include_str!("metrics/catalog_v2.tsv");
 const METRIC_CATALOG_V2_HEADER: &str = "# iroha-telemetry-metric-catalog-v2";
-const METRIC_CATALOG_V2_ROWS: usize = 662;
-const METRIC_CATALOG_V2_REGISTERED: usize = 629;
-const METRIC_CATALOG_V2_BYTES: usize = 90_448;
+const METRIC_CATALOG_V2_ROWS: usize = 664;
+const METRIC_CATALOG_V2_REGISTERED: usize = 631;
+const METRIC_CATALOG_V2_BYTES: usize = 90_848;
 #[cfg(test)]
 const METRIC_CATALOG_V2_BLAKE3: &str =
-    "4459330ba9e560cb1011bfc5b58215c6f0658ee88480e54ac66de861bf323fc1";
+    "3af15ed3ee9526cceaae8a4a654d43c44fbcf952a2f64c5eadb24ff5068524a6";
 
 #[derive(Clone, Copy)]
 struct MetricSpec {
@@ -6130,7 +6149,21 @@ impl Metrics {
                 .inc();
         }
     }
-    /// Count one attempt to start an Inrou guest.
+    /// Record the leases of all hosted services in the committed State.
+    pub fn record_soracloud_service_leases(&self, leases: SoracloudServiceLeaseMetricSnapshot) {
+        for (status, services) in [
+            ("active", leases.active),
+            ("exhausted", leases.exhausted),
+            ("expired", leases.expired),
+        ] {
+            self.soracloud_service_leases
+                .with_label_values(&[status])
+                .set(services);
+        }
+        self.soracloud_service_egress_remaining_percent
+            .set(leases.least_egress_remaining_percent.unwrap_or(100));
+    }
+    /// Count one attempt to start an Inrou guest, once the guest serves or has failed.
     pub fn inc_soracloud_guest_start(&self, started: bool) {
         self.soracloud_guest_starts_total
             .with_label_values(&[if started { "success" } else { "failure" }])

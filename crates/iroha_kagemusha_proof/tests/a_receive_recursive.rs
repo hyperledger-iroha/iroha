@@ -2329,8 +2329,9 @@ impl NativeCheckpoints {
     ) -> iroha_kagemusha_proof::a_relation::native::receive::Terminal {
         use iroha_kagemusha_proof::a_relation::native::{Error as NativeError, receive as native};
         let (plan, inputs) = native_inputs(source);
-        let a: [_; native::A_STAGE_COUNT] = self.a.try_into().ok().unwrap();
-        let w: [_; native::A_STAGE_COUNT - 1] = self.w.try_into().ok().unwrap();
+        let (a, w) = (self.a, self.w);
+        assert_eq!(a.len(), native::A_STAGE_COUNT);
+        assert_eq!(w.len(), native::W_STAGE_COUNT);
         let parity_keys = a.clone();
         let mut compared_proofs = 0usize;
         let mut compared_families = 0usize;

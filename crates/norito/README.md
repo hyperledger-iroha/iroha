@@ -86,7 +86,9 @@ The supported field-level attributes are:
 Container-level options are `rename_all`,
 `deny_unknown_fields`, `decode_from_slice`, `reuse_archived`, `validate`,
 `no_fast_from_json`, `tag`, and `content`. Enum variants support only
-`#[norito(rename = "other")]`.
+`#[norito(rename = "other")]`. On an enum, `rename_all` names the variants. The
+fields of a struct variant keep their Rust names unless they have their own
+`rename`.
 
 `#[norito(validate = "path::to::function")]` applies fallible validation after
 binary reconstruction. The function consumes the owner and returns

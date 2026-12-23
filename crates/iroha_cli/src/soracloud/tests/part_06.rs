@@ -14,7 +14,8 @@ fn app_deploy_uses_app_level_infra_endpoint_when_available() {
     sync_test_app_manifests(&dir);
     let key_pair = soracloud_fixture_key_pair(0x45);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["travel-ops_api"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -103,7 +104,8 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
         mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]);
     let key_pair = soracloud_fixture_key_pair(0x46);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         Some(&key_pair),
@@ -282,7 +284,8 @@ fn app_upgrade_split_app_cid_only_keeps_route_projection() {
         mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]);
     let key_pair = soracloud_fixture_key_pair(0x47);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/apps/upgrade", &authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         Some(&key_pair),

@@ -656,6 +656,16 @@ fn a_route_holds_its_relays_until_it_expires() {
         set(Some(manifest(&relays[..3], expiry))),
         "only the host may update",
     );
+    // A route names the key under which its relay is registered.
+    let other_key = crate::smartcontracts::isi::kaigi::test_relay_hpke_key(0xAB);
+    let mut wrong_key = manifest(&relays[..3], expiry);
+    wrong_key.hops[1].hpke_public_key.clone_from(&other_key);
+    room.refused(
+        &host,
+        set(Some(wrong_key)),
+        "does not match registered value",
+    );
+    assert_eq!(room.header().relay_route, None);
     room.ok(&host, set(Some(manifest(&relays[..3], expiry))));
     assert_eq!(room.header().relay_route.unwrap().hops.len(), 3);
     let shown = |room: &Room| {
@@ -669,6 +679,18 @@ fn a_route_holds_its_relays_until_it_expires() {
         relay_id: relay.clone(),
     };
     room.refused(&relays[0], retire(&relays[0]), "still references");
+    let rotate = |relay: &AccountId| RegisterKaigiRelay {
+        relay: KaigiRelayRegistration {
+            relay_id: relay.clone(),
+            hpke_public_key: other_key.clone(),
+            bandwidth_class: 1,
+        },
+    };
+    room.refused(
+        &relays[0],
+        rotate(&relays[0]),
+        "cannot rotate the HPKE key for",
+    );
     room.ok(
         &host,
         ReportKaigiRelayHealth {

@@ -5,7 +5,10 @@ use group::CurveAffine;
 use iroha_pasta::{EpAffine, EqAffine};
 use iroha_plonk::{
     check::{CheckMode, check_circuit},
+    cs::Fixed,
     frontend::{Circuit, SimpleFloorPlanner, synthesize},
+    keys::{KeygenConfigV2, keygen_vk_with_binding_v2},
+    pcs::ipa::PinnedParams,
 };
 
 #[derive(Clone)]
@@ -206,4 +209,72 @@ fn malformed_proofs_instances_and_frames_are_refused() {
     for loads in refused {
         assert_eq!(loads.run(), Err(Error::Synthesis));
     }
+}
+
+// Tiny genuine keys exercise only the witness view of an installed key. No plan admits
+// them: every family requires the k16 Omega profile.
+#[derive(Clone)]
+struct KeySourceFixture(Fq);
+impl Circuit<Fq> for KeySourceFixture {
+    type Config = Column<Fixed>;
+    type FloorPlanner = SimpleFloorPlanner;
+    type Params = ();
+    fn without_witnesses(&self) -> Self {
+        self.clone()
+    }
+    fn configure(meta: &mut ConstraintSystem<Fq>) -> Self::Config {
+        meta.advice_column();
+        meta.instance_column(1);
+        meta.fixed_column()
+    }
+    fn synthesize(
+        &self,
+        fixed: Self::Config,
+        mut layouter: impl Layouter<Fq>,
+    ) -> Result<(), Error> {
+        layouter.assign_region(
+            || "source-only fixed original",
+            |mut region| {
+                region.assign_fixed(fixed, 0, self.0)?;
+                Ok(())
+            },
+        )
+    }
+}
+
+#[test]
+fn key_values_are_unknown_in_a_key_source_and_exact_in_a_witness() {
+    let params = PinnedParams::<Ep>::derive(6).unwrap();
+    let config = KeygenConfigV2::pipa_r(vec![InstanceType::Bounded]);
+    let (binding, first) =
+        keygen_vk_with_binding_v2(&params, &KeySourceFixture(Fq::ONE), &config).unwrap();
+    let (second_binding, second) =
+        keygen_vk_with_binding_v2(&params, &KeySourceFixture(Fq::from(2)), &config).unwrap();
+    assert_eq!(binding, second_binding);
+    assert_ne!(first.to_bytes(), second.to_bytes());
+    assert_ne!(
+        first.kagemusha_digest(&binding).unwrap(),
+        second.kagemusha_digest(&binding).unwrap()
+    );
+    let a = Cells { known: false }.key_source(&first).unwrap();
+    let b = Cells { known: false }.key_source(&second).unwrap();
+    assert!(!a.representation.is_known());
+    assert!(!b.representation.is_known());
+    assert_eq!(a.fixed, b.fixed);
+    assert_eq!(a.permutation, b.permutation);
+    assert!(a.fixed.iter().chain(&a.permutation).all(|v| !v.is_known()));
+    let actual = Cells { known: true }.key_source(&first).unwrap();
+    assert!(actual.representation.is_known());
+    assert!(
+        actual
+            .fixed
+            .iter()
+            .chain(&actual.permutation)
+            .all(Value::is_known)
+    );
+    assert_eq!(actual.fixed.len(), first.fixed_commitments().len());
+    assert_eq!(
+        actual.permutation.len(),
+        first.permutation_commitments().len()
+    );
 }

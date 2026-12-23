@@ -1,10 +1,11 @@
 //! Native Receive input, exact original digest and deciding-selection rejection tests.
 
 use super::*;
-use crate::a_relation::native::support::decided_selection;
-use crate::a_relation::schedule::OperationTask;
+use crate::a_relation::{
+    native::{artifact::source_descriptor, send},
+    schedule::OperationTask,
+};
 use iroha_pasta::PastaAffine;
-use iroha_plonk_recursion::K;
 
 #[test]
 fn installed_transport_and_sigma_descriptors_must_fit_the_exact_payment_budget() {
@@ -298,12 +299,9 @@ fn mandatory_owner_schedule_proves_the_step_inline_beside_the_predecessor() {
 
 #[test]
 fn native_terminal_matches_current_catalog_profile_and_internal_is_exactly_distinct() {
-    let internal =
-        super::super::artifact::source_descriptor::<StageCircuit>(INTERNAL_RANGE_BUSES).unwrap();
-    let terminal =
-        super::super::artifact::source_descriptor::<StageCircuit>(TERMINAL_RANGE_BUSES).unwrap();
-    let send =
-        super::super::artifact::source_descriptor::<super::super::send::StageCircuit>(()).unwrap();
+    let internal = source_descriptor::<StageCircuit>(INTERNAL_RANGE_BUSES).unwrap();
+    let terminal = source_descriptor::<StageCircuit>(TERMINAL_RANGE_BUSES).unwrap();
+    let send = source_descriptor::<send::StageCircuit>(TERMINAL_RANGE_BUSES).unwrap();
     assert_eq!(terminal, send);
     assert_ne!(internal, terminal);
     assert_eq!(internal.descriptor().lookups.len(), 5);

@@ -1338,31 +1338,39 @@ fn sorafs_reliability_block_start_closes_an_overdue_replacement_of_a_live_pin() 
 fn sorafs_reliability_block_start_closes_a_limited_number_of_overdue_orders() {
     let state = reliability_state();
     let mut block = state.block(block_header());
-    let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
+    let mut tx = block.transaction();
     seed_recovery_spares(&mut tx, usize::from(default_policy().min_replicas));
+    tx.apply();
     let count = RELIABILITY_EXPIRIES_PER_BLOCK + 1;
     let mut orders = Vec::new();
-    for seed in 1..=u8::try_from(count).unwrap() {
-        let mut manifest = manifest_fixture(seed);
-        manifest.content_length = 1;
-        manifest.car_size = 4_096;
-        RegisterPinManifest {
-            manifest_payload: manifest.encode().unwrap(),
-            alias: None,
-            successor_of: None,
+    // Each paid source has a bounded transcript. Build the full backlog
+    // across independent sources, with every registration still executed.
+    let seeds: Vec<_> = (1..=u8::try_from(count).unwrap()).collect();
+    for group in seeds.chunks(8) {
+        let mut tx =
+            block.transaction_for_fastpq_testing(Hash::prehashed([group[0]; Hash::LENGTH]));
+        for &seed in group {
+            let mut manifest = manifest_fixture(seed);
+            manifest.content_length = 1;
+            manifest.car_size = 4_096;
+            RegisterPinManifest {
+                manifest_payload: manifest.encode().unwrap(),
+                alias: None,
+                successor_of: None,
+            }
+            .execute(&alice(), &mut tx)
+            .unwrap();
+            let digest = ManifestDigest::from_manifest(&manifest).unwrap();
+            orders.push(derive_sorafs_auto_replication_order_id_v1(&digest));
         }
-        .execute(&alice(), &mut tx)
-        .unwrap();
-        let digest = ManifestDigest::from_manifest(&manifest).unwrap();
-        orders.push(derive_sorafs_auto_replication_order_id_v1(&digest));
+        tx.apply();
     }
-    let deadline = tx
+    let deadline = block
         .world
         .replication_orders
         .get(&orders[0])
         .unwrap()
         .deadline_epoch;
-    tx.apply();
     block.commit_world_overlay_for_testing().unwrap();
 
     for (now, remaining) in [(deadline + 1, 1), (deadline + 2, 0)] {
@@ -1897,7 +1905,13 @@ fn sorafs_reliability_only_a_currently_admitted_provider_gets_a_new_copy() {
 #[test]
 fn sorafs_reliability_a_revoked_provider_gets_no_paid_slot_and_completes_none() {
     let state = with_reliability(make_state_with_completion_anchor());
-    let mut block = state.block(block_header());
+    let mut block = state.block(iroha_data_model::block::BlockHeader::new(
+        nonzero!(2_u64),
+        Some(completion_anchor_hash()),
+        None,
+        5_000,
+        0,
+    ));
     let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x51; Hash::LENGTH]));
     let (providers, pin, _) = seed_completed_recovery_placement(&mut tx);
     seed_recovery_spares(&mut tx, 2);

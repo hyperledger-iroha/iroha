@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -41,7 +42,9 @@ class FakeKernel:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.host = module.Host(proc=root / "proc", workers=root / "iroha-inrou-v1")
+        self.host = module.Host(
+            proc=root / "proc", workers=root / "iroha-inrou-v1", block_devices=root / "block"
+        )
         self.host.proc.mkdir(parents=True)
         self.host.workers.mkdir()
         self.programs = {}
@@ -60,6 +63,27 @@ class FakeKernel:
         self.process(BWRAP, WATCHDOG, "bwrap", namespace="1")
         self.process(REAPER, BWRAP, "bwrap", namespace="2")
         self.process(GUEST, REAPER, "qemu", namespace="2", uid=IDENTITY)
+        # The disk images are on a partition of 8:0, and the daemon limits that whole disk.
+        disk = root / "devices" / "sda"
+        (disk / "sda1").mkdir(parents=True)
+        (disk / "dev").write_text("8:0\n")
+        (disk / "sda1" / "dev").write_text("8:1\n")
+        (disk / "sda1" / "partition").write_text("1\n")
+        image = root / "rootfs.ext4"
+        image.write_bytes(b"disk")
+        device = image.stat().st_dev
+        self.host.block_devices.mkdir()
+        entry = self.host.block_devices / f"{os.major(device)}:{os.minor(device)}"
+        entry.symlink_to(disk / "sda1")
+        descriptors = self.host.proc / str(GUEST) / "fd"
+        descriptors.mkdir()
+        (descriptors / "0").symlink_to("/dev/null")
+        (descriptors / "9").symlink_to(image)
+        (descriptors / "10").symlink_to(root / "closed")
+        (self.host.proc / str(GUEST) / "maps").write_text(
+            "7f0000000000-7f0000001000 rw-s 00000000 00:01 7 /dev/zero (deleted)\n"
+            "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]\n"
+        )
         network = self.host.proc / str(GUEST) / "net"
         network.mkdir()
         (network / "dev").write_text("Inter-| Receive\n face |bytes\n    lo: 0 0\n")
@@ -110,7 +134,8 @@ def test_a_correct_worker_is_described(kernel: FakeKernel) -> None:
     observed = kernel.observe()
     assert observed["guest_pid"] == GUEST
     assert observed["members"] == [WATCHDOG, BWRAP, REAPER, GUEST]
-    assert observed["limited_devices"] == 1
+    assert observed["limited_devices"] == observed["used_devices"] == ["8:0"]
+    assert observed["namespaces"] == {name: f"{name}:[2]" for name in module.ISOLATED_NAMESPACES}
     assert observed["limits"]["memory.max"] == str(768 * 1024 * 1024)
     assert observed["limits"]["cpu.max"] == "75000 100000"
 
@@ -140,6 +165,8 @@ WORKER = f"iroha-inrou-v1/worker-{SLOT}-{'ab' * 32}"
         ("proc/913/net/dev", "    lo: 0 0\n", "    lo: 0 0\n  eth0: 0 0\n", "interfaces"),
         ("proc/913/net/route", "Gateway\n", "Gateway\neth0 0 0\n", "IPv4 routes"),
         ("proc/913/net/ipv6_route", "0 80 0 0 lo\n", "0 80 0 0 eth0\n", "IPv6 routes"),
+        # The disk images are on 8:0, but only another disk has a limit.
+        (f"{WORKER}/io.max", "8:0", "8:16", r"no I/O limit on \['8:0'\]"),
     ],
 )
 def test_each_weakened_isolation_property_is_refused(
@@ -157,6 +184,36 @@ def test_a_namespace_shared_with_the_validator_is_refused(kernel: FakeKernel, na
     link.symlink_to(f"{name}:[1]")
     with pytest.raises(devnet.DevnetError, match=f"{name} namespace"):
         kernel.observe()
+
+
+def test_every_disk_with_a_file_of_the_guest_needs_its_own_limit(kernel: FakeKernel) -> None:
+    second = kernel.host.block_devices / "259:0"
+    second.mkdir()
+    (second / "dev").write_text("259:0\n")
+    maps = kernel.host.proc / str(GUEST) / "maps"
+    mapped = "7f0000002000-7f0000003000 r-xp 00000000 103:00 12 /usr/bin/qemu-system-x86_64\n"
+    maps.write_text(maps.read_text() + mapped)
+    with pytest.raises(devnet.DevnetError, match=r"no I/O limit on \['259:0'\]"):
+        kernel.observe()
+    (kernel.worker / "io.max").write_text(kernel.io_max + kernel.io_max.replace("8:0", "259:0"))
+    assert kernel.observe()["used_devices"] == ["259:0", "8:0"]
+    # Without one observed file the limited devices would prove nothing.
+    maps.write_text("")
+    (kernel.host.proc / str(GUEST) / "fd" / "9").unlink()
+    with pytest.raises(devnet.DevnetError, match="no file on a block device"):
+        kernel.observe()
+
+
+@pytest.mark.parametrize("name", module.ISOLATED_NAMESPACES)
+def test_two_guests_that_share_a_namespace_are_refused(name: str) -> None:
+    guests = [
+        {"namespaces": {kind: f"{kind}:[{peer}]" for kind in module.ISOLATED_NAMESPACES}}
+        for peer in range(4)
+    ]
+    module.require_separate_workers(guests)
+    guests[3]["namespaces"][name] = guests[1]["namespaces"][name]
+    with pytest.raises(devnet.DevnetError, match=f"two guests share one {name} namespace"):
+        module.require_separate_workers(guests)
 
 
 def test_a_launcher_other_than_the_stock_daemon_is_refused(kernel: FakeKernel) -> None:
@@ -185,6 +242,71 @@ def listing(*lines: str):
     return run
 
 
+def installed_rules(slot: int, port: int) -> list[str]:
+    """The listing of one installed chain, built from the words in the daemon's own source."""
+    source = (REPO_ROOT / "crates/iroha_inrou_owner/src/firewall.rs").read_text()
+    [form] = re.findall(r'format!\("(IROHA_INROU_S[^"]*)", slot\.index\(\)\)', source)
+    chain = form.replace("{}", str(slot))
+    listener = source.split("fn listener_rule(")[1].split("fn ")[0]
+    listener = listener.replace("&chain(slot)", f'"{chain}"').replace("&port.to_string()", f'"{port}"')
+    rules = [
+        f"-N {chain}",
+        f"-A OUTPUT -j {chain}",
+        " ".join(re.findall(r'"([^"]*)"', listener)),
+        f"-A {chain} -m comment --comment iroha-inrou-owned-v1-slot-{slot} -j RETURN",
+    ]
+    assert rules[2].startswith(f"-A {chain} -d 127.0.0.1/32 ") and f"--dport {port} " in rules[2]
+    # The harness and the daemon ask `iptables` the same question.
+    assert 'words(&["-w", "5"])' in source and 'words(&["-S"])' in source
+    return rules
+
+
+def test_a_running_guest_needs_its_installed_filter_chain() -> None:
+    rules = installed_rules(SLOT, 41_000)
+    assert module.firewall_rules(listing(*rules, "-N DOCKER")) == rules
+    module.require_firewall(rules, SLOT, 41_000)
+    for missing in rules[:3]:
+        with pytest.raises(devnet.DevnetError, match="slot 2 has no filter rule"):
+            module.require_firewall([rule for rule in rules if rule != missing], SLOT, 41_000)
+    for slot, port in ((1, 41_000), (SLOT, 41_001)):
+        with pytest.raises(devnet.DevnetError, match="has no filter rule"):
+            module.require_firewall(rules, slot, port)
+
+
+def test_every_worker_is_examined_with_its_own_chain_and_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rules = [rule for slot in range(4) for rule in installed_rules(slot, 41_000 + slot)]
+
+    shared: dict[int, int] = {}
+
+    def observe(_host, slot, _daemon, _resources) -> dict:
+        names = {kind: f"{kind}:[{shared.get(slot, slot)}]" for kind in module.ISOLATED_NAMESPACES}
+        return {"slot": slot, "guest_pid": slot, "namespaces": names}
+
+    monkeypatch.setattr(module.Resources, "from_stage", lambda _stage: RESOURCES)
+    monkeypatch.setattr(module, "guest_port", lambda _stage: 8787)
+    monkeypatch.setattr(module, "observe_worker", observe)
+    monkeypatch.setattr(module, "worker_listener", lambda _target, peer: ("127.0.0.1", 41_000 + peer))
+    monkeypatch.setattr(module, "require_isolated_paths", lambda *_arguments: None)
+    monkeypatch.setattr(module, "guest_json", lambda address, _route: health(address[1] - 40_999))
+    monkeypatch.setattr(module, "require_guest_attestation", lambda *_arguments: None)
+    roots = [f"http://127.0.0.1:{29_080 + peer}" for peer in range(4)]
+
+    def examine(lines: list[str]) -> list[dict]:
+        return module.observe_network(
+            module.Host(), tmp_path, roots, [{}] * 4, subprocess.run, listing(*lines)
+        )
+
+    assert [row["slot"] for row in examine(rules)] == [0, 1, 2, 3]
+    with pytest.raises(devnet.DevnetError, match="guest of slot 3 has no filter rule"):
+        examine([rule for rule in rules if "S3" not in rule])
+    # Each guest alone is isolated from its validator, but two of them share their namespaces.
+    shared[3] = 1
+    with pytest.raises(devnet.DevnetError, match="two guests share one"):
+        examine(rules)
+
+
 def test_teardown_requires_processes_cgroups_and_rules_to_be_gone(kernel: FakeKernel) -> None:
     with pytest.raises(devnet.DevnetError, match="processes with the identity of slot 2"):
         module.require_vacant(kernel.host, listing())
@@ -192,9 +314,20 @@ def test_teardown_requires_processes_cgroups_and_rules_to_be_gone(kernel: FakeKe
     with pytest.raises(devnet.DevnetError, match="worker cgroups of slot 2"):
         module.require_vacant(kernel.host, listing())
     shutil.rmtree(kernel.worker)
-    with pytest.raises(devnet.DevnetError, match="filter rules"):
-        module.require_vacant(kernel.host, listing("-N IROHA_INROU_S2_V1"))
+    for slot in (2, 9):
+        with pytest.raises(devnet.DevnetError, match=f"filter rules of slot {slot}"):
+            module.require_vacant(kernel.host, listing(f"-N IROHA_INROU_S{slot}_V1"))
     module.require_vacant(kernel.host, listing("-N DOCKER"))
+
+
+def test_a_process_name_with_other_bytes_does_not_stop_the_census(kernel: FakeKernel) -> None:
+    kernel.process(77, 1, "bwrap", namespace="1", cgroup="/user.slice")
+    status = kernel.host.proc / "77" / "status"
+    status.write_bytes(status.read_bytes().replace(b"Name:\tx", b"Name:\tcaf\xc3\xa9 \xff"))
+    assert kernel.host.slot_processes(SLOT) == [GUEST]
+    status.write_bytes(status.read_bytes().replace(b"Uid:\t0", f"Uid:\t{IDENTITY}".encode()))
+    assert kernel.host.slot_processes(SLOT) == [77, GUEST]
+    assert kernel.host.status(77)["PPid"] == "1"
 
 
 def test_a_guest_that_outlives_its_validator_fails(
@@ -423,6 +556,28 @@ def test_host_limits_match_the_daemons_constants() -> None:
     assert marker.removesuffix("\\\n") in daemon
 
 
+def test_evidence_that_cannot_be_published_is_not_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def refuse(*_arguments: object) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    path = tmp_path / "evidence.json"
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", refuse)
+        with pytest.raises(devnet.DevnetError, match="Operation not permitted.*kept in (.*)") as error:
+            module.write_evidence(path, {"result": "passed"})
+    [kept] = tmp_path.iterdir()
+    assert str(kept) in str(error.value)
+    assert json.loads(kept.read_text()) == {"result": "passed"}
+    kept.unlink()
+    monkeypatch.setattr(os, "fsync", refuse)
+    with pytest.raises(devnet.DevnetError, match="printed above"):
+        module.write_evidence(path, {"result": "passed"})
+    assert json.loads(capsys.readouterr().out) == {"result": "passed"}
+    assert not list(tmp_path.iterdir())
+
+
 def test_evidence_is_published_once_and_only_by_its_owner(tmp_path: Path) -> None:
     path = tmp_path / "evidence.json"
     module.write_evidence(path, {"result": "passed"})
@@ -454,6 +609,48 @@ def test_guest_images_need_the_preparers_completion_record(tmp_path: Path) -> No
         module.guest_images(tmp_path)
 
 
+def test_an_altered_guest_image_must_be_replaced_by_the_signed_one(tmp_path: Path) -> None:
+    signed = tmp_path / devnet.INROU_STAGE_DIRECTORY / devnet.INROU_STAGE_GUEST_PAYLOAD
+    signed = signed / "x86_64" / "vmlinux"
+    replica = tmp_path / "state" / "peer2" / "services" / "web" / "v1" / "replicas" / "slot-3"
+    kernel = replica / "inrou_bundle" / "inrou" / "x86_64" / "vmlinux"
+    (tmp_path / "peer2.toml").write_text(
+        f'[soracloud_runtime]\nstate_dir = "{tmp_path / "state" / "peer2"}"\n'
+    )
+    for path in (signed, kernel):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"signed kernel")
+    change = module.alter_unpacked_kernel(tmp_path, 2)
+    assert change["offset"] == 6 and len(kernel.read_bytes()) == len(b"signed kernel")
+    assert change["altered_sha256"] == module.sha256_file(kernel) != change["signed_sha256"]
+    # A daemon that boots from what it finds leaves the changed byte there.
+    with pytest.raises(devnet.DevnetError, match="guest kernel after the restart"):
+        module.require_signed_kernel(tmp_path, 2, change)
+    with pytest.raises(devnet.DevnetError, match="the killed validator had booted"):
+        module.alter_unpacked_kernel(tmp_path, 2)
+    kernel.write_bytes(b"signed kernel")
+    module.require_signed_kernel(tmp_path, 2, change)
+    kernel.unlink()
+    with pytest.raises(devnet.DevnetError, match="0 unpacked guest kernels"):
+        module.require_signed_kernel(tmp_path, 2, change)
+    daemon = (REPO_ROOT / "crates/irohad/src/soracloud_runtime.rs").read_text()
+    assert 'OsStr::new("inrou_bundle")' in daemon
+    assert 'reset_inrou_child_directory(bundle_root, OsStr::new("inrou"), 0o700)' in daemon
+
+
+def test_only_the_dead_owner_command_releases_a_slot(tmp_path: Path) -> None:
+    assert module.reclaim_command("/b/iroha", 2) == [
+        "/b/iroha", "taira", "stopped-owner-maintenance", "--dead-owner-slot", "2",
+    ]
+    source = (REPO_ROOT / "crates/iroha_cli/src/taira_stopped_owner_maintenance.rs").read_text()
+    assert "    dead_owner_slot: Option<usize>," in source
+    assert module.compiled_cli(tmp_path) is None
+    built = tmp_path / "x86_64-unknown-linux-gnu" / devnet.TAIRA_BUILD_PROFILE / "iroha"
+    built.parent.mkdir(parents=True)
+    built.touch()
+    assert module.compiled_cli(tmp_path) == built
+
+
 class FakeNetwork:
     """Replaces only the devnet operations; the qualification order stays real."""
 
@@ -462,7 +659,13 @@ class FakeNetwork:
         self.root = root
         self.target = devnet.network_dir(root)
         self.recovered = health(3, 3, "b")
-        self.vacant = True
+        self.remains: dict[int, str] = {}
+        self.alive: set[int] = set()
+        self.commands: list[list[str]] = []
+        cli = root / "cargo-target" / "x86_64-unknown-linux-gnu" / devnet.TAIRA_BUILD_PROFILE
+        cli.mkdir(parents=True)
+        self.cli = cli / "iroha"
+        self.cli.touch()
         program = {"path": "/bin/true"}
         self.report = {
             "torii_roots": [f"http://127.0.0.1:{29_080 + peer}/" for peer in range(4)],
@@ -483,14 +686,17 @@ class FakeNetwork:
         monkeypatch.setattr(devnet, "up", self.step("up", self.start))
         monkeypatch.setattr(devnet, "down", self.step("down"))
         monkeypatch.setattr(devnet, "stop_network", self.step("stop_network", lambda: True))
+        monkeypatch.setattr(devnet, "_matching_taira_processes", lambda _target: {0: [], 1: []})
         monkeypatch.setattr(devnet, "require_running_cohort", lambda *_a: ({}, {}, {}, {}))
         monkeypatch.setattr(
             devnet, "start_peer_after_restart", self.step("start_peer", lambda: ({}, {}, {}, {}))
         )
         monkeypatch.setattr(devnet, "run_inrou_check", self.step("check", lambda: ({}, 1, 2)))
-        monkeypatch.setattr(module, "require_vacant", self.step("vacant", self.require_vacant))
+        monkeypatch.setattr(module, "slot_remains", self.step("remains", lambda: dict(self.remains)))
         monkeypatch.setattr(module, "observe_network", self.step("observe", self.observe))
         monkeypatch.setattr(module, "crash_validator", self.step("crash", lambda: 0.25))
+        monkeypatch.setattr(module, "alter_unpacked_kernel", self.step("alter", lambda: {"offset": 1}))
+        monkeypatch.setattr(module, "require_signed_kernel", self.step("signed"))
 
     def step(self, name: str, result=lambda: None):
         def call(*_arguments, **_options):
@@ -510,15 +716,20 @@ class FakeNetwork:
             result[2] = {"peer": 2, "members": [99], "health": self.recovered}
         return result
 
-    def require_vacant(self) -> None:
-        if self.calls.count("vacant") == 2 and not self.vacant:
-            devnet.fail("Inrou filter rules remain")
+    def run(self, command: list[str], **_options: object) -> None:
+        self.calls.append("run")
+        self.commands.append(command)
+        if command[2:4] == ["stopped-owner-maintenance", "--dead-owner-slot"]:
+            slot = int(command[4])
+            if slot in self.alive:
+                devnet.fail("another supervisor for that canonical identity is still running")
+            del self.remains[slot]
 
     def qualify(self) -> dict:
         args = module.parser().parse_args(
             ["--inrou-canary-dir", "/canary", "--evidence", "/e", "--dir", str(self.root)]
         )
-        return module.qualify(args, run=self.step("run"))
+        return module.qualify(args, run=self.run)
 
 
 def test_a_complete_pass_runs_every_step_in_order(
@@ -528,35 +739,93 @@ def test_a_complete_pass_runs_every_step_in_order(
     evidence = network.qualify()
     assert network.calls == [
         "require_inrou_qualification_host",
-        "vacant",
+        "remains",
         "up",
         "observe",
         "crash",
+        "alter",
         "run",
         "start_peer",
         "wait_for_cluster",
         "check",
         "require_inrou_live_continuity",
         "observe",
+        "signed",
         "down",
-        "vacant",
+        "remains",
     ]
     assert evidence["result"] == "passed"
     assert evidence["crashed_peer"] == 2
+    assert evidence["guest_kernel_altered_after_crash"] == {"offset": 1}
 
 
-@pytest.mark.parametrize("failure", ["recovery", "vacancy"])
+@pytest.mark.parametrize("failure", ["recovery", "image", "vacancy"])
 def test_a_failed_step_stops_the_network_and_yields_no_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     network = FakeNetwork(tmp_path, monkeypatch)
     if failure == "recovery":
         network.recovered = health(3, 2, "a")
+    elif failure == "image":
+        refuse = lambda: devnet.fail("guest kernel after the restart")
+        monkeypatch.setattr(module, "require_signed_kernel", network.step("signed", refuse))
     else:
-        network.vacant = False
-    with pytest.raises(devnet.DevnetError):
+        leave = lambda: network.remains.update({1: "filter rules of slot 1"})
+        monkeypatch.setattr(devnet, "down", network.step("down", leave))
+    reason = {
+        "recovery": "durable boot sequence",
+        "image": "guest kernel after the restart",
+        "vacancy": "still has filter rules of slot 1",
+    }
+    with pytest.raises(devnet.DevnetError, match=reason[failure]):
         network.qualify()
-    assert network.calls[-2:] == ["dump_logs", "stop_network"]
+    stopped = network.calls.index("dump_logs")
+    assert network.calls[stopped + 1] == "stop_network"
+    assert set(network.calls[stopped + 2 :]) <= {"remains", "run"}
+
+
+@pytest.mark.parametrize("failure", [devnet.DevnetError("no restart"), KeyboardInterrupt()])
+def test_a_failure_after_the_crash_releases_the_dead_validators_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: BaseException,
+) -> None:
+    network = FakeNetwork(tmp_path, monkeypatch)
+
+    def restart(*_arguments: object, **_options: object) -> None:
+        network.remains[2] = "worker cgroups of slot 2: ['worker-2-ab']; filter rules of slot 2: [..]"
+        raise failure
+
+    monkeypatch.setattr(module, "restart_crashed_validator", restart)
+    with pytest.raises(type(failure)):
+        network.qualify()
+    assert network.commands == [module.reclaim_command(network.cli, 2)]
+    assert network.calls.index("stop_network") < network.calls.index("run")
+    assert not network.remains
+    assert "No Inrou process, cgroup or filter rule is left" in capsys.readouterr().err
+
+
+def test_a_slot_that_cannot_be_released_is_reported_with_the_command_that_does_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    network = FakeNetwork(tmp_path, monkeypatch)
+    network.recovered = health(3, 2, "a")
+    network.alive = {3}
+    observe = network.observe
+
+    def leave() -> list[dict]:
+        network.remains = {2: "worker cgroups of slot 2", 3: "processes of slot 3"}
+        return observe()
+
+    monkeypatch.setattr(module, "observe_network", network.step("observe", leave))
+    with pytest.raises(devnet.DevnetError, match="durable boot sequence"):
+        network.qualify()
+    assert network.remains == {3: "processes of slot 3"}
+    error = capsys.readouterr().err
+    assert "could not release owner slot 3: another supervisor" in error
+    assert f"still has processes of slot 3. {module.reclaim_advice(network.cli, [3])}" in error
+    assert "No Inrou process" not in error
 
 
 def test_a_network_that_never_started_is_handled_once_by_the_devnet(
@@ -576,15 +845,38 @@ def test_a_network_that_never_started_is_handled_once_by_the_devnet(
     assert options["keep_failed_network"] is True
     assert "stop_network" not in network.calls and "dump_logs" not in network.calls
     assert network.target.is_dir()
+    # Its teardown stops the peers, but a peer that had to be killed leaves its slot behind.
+    network.commands.clear()
+
+    def refuse_and_leave(up, **_options):
+        network.remains[0] = "worker cgroups of slot 0"
+        devnet.fail("four peers did not converge")
+
+    monkeypatch.setattr(devnet, "up", refuse_and_leave)
+    with pytest.raises(devnet.DevnetError, match="did not converge"):
+        network.qualify()
+    assert network.commands == [module.reclaim_command(network.cli, 0)]
 
 
-def test_a_busy_host_is_refused_with_the_command_that_clears_it(
-    kernel: FakeKernel, tmp_path: Path
+def test_a_busy_host_is_refused_with_the_commands_that_clear_it(
+    kernel: FakeKernel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    root = tmp_path / "net"
     with pytest.raises(devnet.DevnetError) as refused:
-        module.require_unused_host(kernel.host, tmp_path / "net", listing())
-    assert "worker cgroups of slot 2" in str(refused.value) or "processes with" in str(refused.value)
-    assert f"scripts/taira_devnet.py --dir {tmp_path / 'net'} down" in str(refused.value)
+        module.require_unused_host(kernel.host, root, tmp_path / "target", listing())
+    assert "worker cgroups of slot 2" in str(refused.value) and "processes with" in str(refused.value)
+    assert f"scripts/taira_devnet.py --dir {root} down" in str(refused.value)
+    assert module.reclaim_advice("iroha", [2]) in str(refused.value)
+    # A network of this tool without a guest is refused too: starting would stop and delete it.
+    shutil.rmtree(kernel.host.proc / str(GUEST))
+    shutil.rmtree(kernel.worker)
+    running = {0: [812], 1: []}
+    monkeypatch.setattr(devnet, "_matching_taira_processes", lambda _target: running)
+    with pytest.raises(devnet.DevnetError, match=r"still runs as processes \[812\]") as refused:
+        module.require_unused_host(kernel.host, root, tmp_path / "target", listing())
+    assert f"scripts/taira_devnet.py --dir {root} down" in str(refused.value)
+    running[0] = []
+    module.require_unused_host(kernel.host, root, tmp_path / "target", listing())
 
 
 def test_an_unsuitable_host_is_refused_before_anything_else(

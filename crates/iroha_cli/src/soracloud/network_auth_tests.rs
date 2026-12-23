@@ -5,7 +5,7 @@ use base64::Engine as _;
 fn post_torii_mutation_rejects_invalid_url() {
     install_mock_protected_read_signer();
     let payload = norito::json!({ "noop": true });
-    let err = post_torii_soracloud_mutation("not-a-url", "v1/soracloud/deploy", &payload, None, 5)
+    let err = post_torii_soracloud_mutation("not-a-url", endpoints::DEPLOY, &payload, None, 5)
         .expect_err("invalid URL must fail");
     assert!(err.to_string().contains("invalid --torii-url"));
 }
@@ -486,7 +486,7 @@ fn post_torii_mutation_does_not_follow_signed_body_redirects() {
     });
     let error = post_torii_soracloud_mutation(
         &format!("http://{address}"),
-        "v1/soracloud/deploy",
+        endpoints::DEPLOY,
         &norito::json!({ "noop": true }),
         None,
         1,

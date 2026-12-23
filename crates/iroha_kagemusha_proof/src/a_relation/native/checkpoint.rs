@@ -12,12 +12,12 @@
 use core::marker::PhantomData;
 
 use ff::PrimeField;
-use iroha_pasta::{Ep, Eq, PastaCurve};
+use iroha_pasta::PastaCurve;
 use iroha_plonk::Protocol;
 use iroha_plonk_recursion::ACCUMULATOR_BYTES;
 use norito::{NoritoDeserialize, NoritoSchema, NoritoSerialize};
 
-use super::{Error, artifact::KeyArtifact};
+use super::{Error, artifact::KeyArtifact, staged::StagedRelation};
 
 pub(super) mod terminal;
 
@@ -91,49 +91,6 @@ pub(super) fn encode_exact<P: NoritoSerialize>(
     Ok(bytes)
 }
 
-/// An installed prover whose stages alternate between A proofs and W continuations.
-pub(super) trait StagedOwner: Sized {
-    /// Frame identity that keeps one owner's payloads out of every other owner.
-    const FRAME: &'static str;
-    /// Every A stage count this owner's compiled schedules can have.
-    const A_STAGES: &'static [usize];
-
-    /// Installed A stage keys in execution order.
-    fn a_keys(&self) -> &[KeyArtifact<Eq>];
-    /// Installed W stage keys in execution order.
-    fn w_keys(&self) -> &[KeyArtifact<Ep>];
-
-    /// Layout of one installed stage.
-    fn checkpoint_layout(
-        &self,
-        kind: CheckpointKind,
-        stage: usize,
-    ) -> Result<CheckpointLayout, Error> {
-        let a_stages = self.a_keys().len();
-        match kind {
-            CheckpointKind::A => {
-                CheckpointLayout::installed::<Self, _>(kind, stage, a_stages, self.a_keys())
-            }
-            CheckpointKind::W => {
-                CheckpointLayout::installed::<Self, _>(kind, stage, a_stages, self.w_keys())
-            }
-        }
-    }
-
-    /// Every A/W layout in execution order.
-    fn staged_layouts(&self) -> Result<Vec<CheckpointLayout>, Error> {
-        let (a_stages, w_stages) = (self.a_keys().len(), self.w_keys().len());
-        let mut layouts = Vec::with_capacity(a_stages + w_stages);
-        for stage in 0..a_stages {
-            layouts.push(self.checkpoint_layout(CheckpointKind::A, stage)?);
-            if stage < w_stages {
-                layouts.push(self.checkpoint_layout(CheckpointKind::W, stage)?);
-            }
-        }
-        Ok(layouts)
-    }
-}
-
 /// Fixed native stage kind; no transported kind selects a circuit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckpointKind {
@@ -187,7 +144,8 @@ impl CheckpointLayout {
         self.payload_bytes
     }
 
-    fn installed<O: StagedOwner, C: PastaCurve>(
+    /// Layout of one installed stage of a schedule with `a_stages` A stages.
+    pub(super) fn installed<R: StagedRelation, C: PastaCurve>(
         kind: CheckpointKind,
         stage: usize,
         a_stages: usize,
@@ -195,7 +153,7 @@ impl CheckpointLayout {
     ) -> Result<Self, Error> {
         let (descriptor_digest, verifying_key_digest, proof_bytes) =
             installed_identity(keys.get(stage).ok_or(Error::Artifact)?)?;
-        Self::new::<O>(
+        Self::new::<R>(
             kind,
             stage,
             a_stages,
@@ -205,7 +163,7 @@ impl CheckpointLayout {
         )
     }
 
-    fn new<O: StagedOwner>(
+    fn new<R: StagedRelation>(
         kind: CheckpointKind,
         stage: usize,
         a_stages: usize,
@@ -213,7 +171,7 @@ impl CheckpointLayout {
         verifying_key_digest: [u8; 32],
         proof_bytes: usize,
     ) -> Result<Self, Error> {
-        if !O::A_STAGES.contains(&a_stages) {
+        if !R::A_STAGES.contains(&a_stages) {
             return Err(Error::Artifact);
         }
         let limit = match kind {
@@ -224,7 +182,7 @@ impl CheckpointLayout {
             return Err(Error::Artifact);
         }
         let stage = u32::try_from(stage).map_err(|_| Error::Artifact)?;
-        let payload_bytes = counted_payload_bytes(proof_bytes, |proof| Payload::<O> {
+        let payload_bytes = counted_payload_bytes(proof_bytes, |proof| Payload::<R> {
             version: 1,
             kind: kind.tag(),
             stage,
@@ -248,7 +206,7 @@ impl CheckpointLayout {
 
 /// Transported original bytes of one stage; never authority over a proof.
 #[derive(NoritoSerialize, NoritoDeserialize)]
-pub(super) struct Payload<O> {
+pub(super) struct Payload<R> {
     version: u16,
     kind: u8,
     stage: u32,
@@ -261,20 +219,20 @@ pub(super) struct Payload<O> {
     /// Canonical obligation the stage carries to the next one.
     pub(super) accumulator: [u8; ACCUMULATOR_BYTES],
     #[norito(skip)]
-    owner: PhantomData<O>,
+    owner: PhantomData<R>,
 }
-impl<O: StagedOwner> NoritoSchema for Payload<O> {
+impl<R: StagedRelation> NoritoSchema for Payload<R> {
     fn nominal_name() -> String {
-        O::FRAME.to_owned()
+        R::FRAME.to_owned()
     }
     fn static_nominal_name() -> Option<&'static str> {
-        Some(O::FRAME)
+        Some(R::FRAME)
     }
     fn static_frame_name() -> Option<&'static str> {
-        Some(O::FRAME)
+        Some(R::FRAME)
     }
 }
-impl<O: StagedOwner> Payload<O> {
+impl<R: StagedRelation> Payload<R> {
     fn check(&self, layout: &CheckpointLayout) -> Result<(), Error> {
         if self.version != 1
             || self.kind != layout.kind.tag()

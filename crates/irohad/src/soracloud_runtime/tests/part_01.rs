@@ -1163,6 +1163,7 @@ fn native_inrou_bundle_extraction_replaces_stale_root_transactionally() -> Resul
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )?;
     assert_eq!(
         fs::read(bundle_root.join("app/service"))?,
@@ -1188,6 +1189,7 @@ fn native_inrou_bundle_extraction_replaces_stale_root_transactionally() -> Resul
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )?;
     assert_eq!(
         fs::read(bundle_root.join("app/service"))?,
@@ -1213,9 +1215,41 @@ fn native_inrou_bundle_rejection_preserves_live_root() -> Result<()> {
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )
     .expect_err("a bundle without its declared entrypoint must fail");
     assert!(error.to_string().contains("entrypoint"));
+    assert_eq!(fs::read(bundle_root.join("live.txt"))?, b"keep-live");
+    assert!(!bundle_root.join("app").exists());
+    assert_no_inrou_transaction_paths(temp_dir.path(), "bundle-root")
+}
+#[cfg(unix)]
+#[test]
+fn a_shutdown_stops_an_extraction_and_keeps_the_live_root() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let parent = secure_test_inrou_disk_directory(&temp_dir)?;
+    let cache_path = temp_dir.path().join("bundle.tgz");
+    let bundle_root = temp_dir.path().join("bundle-root");
+    let archive = canonical_inrou_test_archive(&[("app/service", 0o755, b"new-service")])?;
+    fs::write(&cache_path, &archive)?;
+    fs::create_dir(&bundle_root)?;
+    fs::write(bundle_root.join("live.txt"), b"keep-live")?;
+    let shutdown = ShutdownSignal::new();
+    shutdown.send();
+    let error = ensure_native_bundle_extracted(
+        &cache_path,
+        Hash::new(&archive),
+        &parent,
+        OsStr::new("bundle-root"),
+        "/app/service",
+        canonical_inrou_test_archive_limits(),
+        &shutdown,
+    )
+    .expect_err("a shutdown must not wait for the rest of an archive");
+    assert!(
+        error.to_string().contains("the daemon is shutting down"),
+        "{error:?}"
+    );
     assert_eq!(fs::read(bundle_root.join("live.txt"))?, b"keep-live");
     assert!(!bundle_root.join("app").exists());
     assert_no_inrou_transaction_paths(temp_dir.path(), "bundle-root")
@@ -1240,6 +1274,7 @@ fn native_inrou_bundle_rejects_linked_live_root_without_touching_target() -> Res
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )
     .expect_err("a linked live root must fail closed");
     let error_chain = format!("{error:?}");
@@ -1272,6 +1307,7 @@ fn native_inrou_bundle_recovers_one_interrupted_backup_before_installing() -> Re
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )?;
     assert_eq!(
         fs::read(bundle_root.join("app/service"))?,

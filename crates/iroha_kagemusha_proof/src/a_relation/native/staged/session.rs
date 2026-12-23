@@ -36,7 +36,7 @@ use crate::{
 /// key before verification and decisions.
 #[derive(Clone)]
 pub struct Prover<R: StagedRelation> {
-    pub(super) plan: Plan<R>,
+    pub(in crate::a_relation::native) plan: Plan<R>,
     pub(super) a: Vec<KeyArtifact<Eq>>,
     pub(super) w: Vec<KeyArtifact<Ep>>,
     pub(super) wrappers: Vec<WKey>,

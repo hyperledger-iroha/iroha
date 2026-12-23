@@ -3023,7 +3023,22 @@ signatures. Require separate owner authorization and all four incumbent
 validator attestations to the exact source and signed destination, fresh
 stores, verified restart and certified successor replay before handover.
 An offline rehearsal grants no installation authority. Empty genesis remains
-limited to a verified vacant installation.
+limited to a verified vacant installation, with the one exception below.
+
+**Owner exception, 2026-12-23.** The public network founded on 2026-12-22,
+`hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5`,
+may be replaced once by a genesis that carries none of its State over. It has
+no SCCP test-network operator and no binding ballot, so it cannot approve a
+bridge route, and an operator can only be set at genesis
+([`sccp.md`](sccp.md) §4.14.8). The replacement must seat an operator. The
+exception:
+
+- names that network alone, in `REPLACEABLE_TAIRA`, and ends with it;
+- keeps the original Taira network (`4978D0BD…`) with BOI and BPNG running,
+  verified before and after the replacement;
+- archives the four complete state directories and checks every retained block,
+  and restores the predecessor if the new network does not start;
+- needs the owner's separate go-ahead for the cutover itself.
 
 The [Core rehearsal](../crates/iroha_core/src/snapshot/taira_genesis.rs)
 uses a four-seat founding committee, World commitment and inactive

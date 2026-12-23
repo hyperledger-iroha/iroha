@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import threading
 import tomllib
 import types
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from unittest import mock
 
@@ -577,6 +579,7 @@ class FakeRuntime:
         self.doctor_fails = False
         self.inrou_check_fails = False
         self.leave_peer_running_on_stop = False
+        self.interrupt_start_after: int | None = None
         self.process_commands = self.process_ops.process_commands
         self.start_env: dict[str, str] | None = None
         self.mcp_protocol_version = module.MCP_PROTOCOL_VERSION
@@ -1384,6 +1387,8 @@ class FakeRuntime:
                 self.process_ops.add(observation)
                 if targeted:
                     self._advance_restarted_guest(index)
+                elif self.interrupt_start_after == index + 1:
+                    raise KeyboardInterrupt
             if targeted:
                 self.targeted_restart_started = True
         elif values[0] == "/bin/bash" and values[1].endswith("/stop.sh"):
@@ -4268,17 +4273,80 @@ class TairaDevnetTests(unittest.TestCase):
             "import taira_devnet as devnet\n"
             "devnet.stop_peers_when_terminated()\n"
             "try:\n"
-            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    os.kill(os.getpid(), int(sys.argv[1]))\n"
             "    signal.pause()\n"
             "except KeyboardInterrupt:\n"
-            "    for number in (signal.SIGTERM, signal.SIGHUP):\n"
+            "    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n"
             "        os.kill(os.getpid(), number)\n"
-            "    print('peers stopped')\n"
+            # A second Ctrl-C also reaches the script that stops the peers.
+            "    script = 'for name in INT TERM HUP; do kill -$name $$; done; echo peers stopped'\n"
+            "    subprocess.run(['/bin/bash', '-c', script], check=True)\n"
+        ).replace("import os, signal, sys", "import os, signal, subprocess, sys")
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(first=number.name):
+                completed = subprocess.run(
+                    [sys.executable, "-c", program, str(int(number))],
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual((completed.returncode, completed.stdout), (0, "peers stopped\n"))
+
+    def test_a_start_script_records_its_peers_before_a_signal_unwinds(self) -> None:
+        program = (
+            "import os, subprocess, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
+            "import taira_devnet as devnet\n"
+            "devnet.stop_peers_when_terminated()\n"
+            "script = f'kill -TERM {os.getpid()}; sleep 1; echo recorded'\n"
+            "try:\n"
+            "    with devnet.signals_held():\n"
+            "        subprocess.run(['/bin/bash', '-c', script], check=True)\n"
+            "    print('not interrupted')\n"
+            "except KeyboardInterrupt:\n"
+            "    print('teardown')\n"
         )
         completed = subprocess.run(
             [sys.executable, "-c", program], capture_output=True, text=True, timeout=60
         )
-        self.assertEqual((completed.returncode, completed.stdout), (0, "peers stopped\n"))
+        self.assertEqual((completed.returncode, completed.stdout), (0, "recorded\nteardown\n"))
+
+    def test_an_interrupted_start_stops_every_peer_that_it_recorded(self) -> None:
+        for started in range(1, module.PEER_COUNT + 1):
+            with self.subTest(started=started):
+                runtime = FakeRuntime()
+                runtime.interrupt_start_after = started
+                with self.assertRaisesRegex(module.DevnetError, "startup was interrupted"):
+                    module.up(self.up_args(), run=runtime.run, request=runtime.request)
+                target = self.root / "state" / "network"
+                self.assertEqual(runtime.peer_pids, {})
+                self.assertFalse(runtime.process_commands)
+                self.assertFalse(target.exists())
+                stops = [
+                    command[2:] for command in runtime.commands
+                    if command[:2] == ("/bin/bash", str(target / "stop.sh"))
+                ]
+                self.assertEqual(
+                    stops, [("--peer-index", str(index)) for index in range(started)]
+                )
+
+    def test_an_interrupted_start_leaves_a_process_that_no_record_binds(self) -> None:
+        runtime = FakeRuntime()
+        runtime.interrupt_start_after = 2
+        run = runtime.run
+
+        def forget_first(command: Sequence[str], **options: object) -> object:
+            try:
+                return run(command, **options)
+            except KeyboardInterrupt:
+                (self.root / "state" / "network" / "peer0.process.json").unlink()
+                raise
+
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            with self.assertRaisesRegex(module.DevnetError, "startup was interrupted"):
+                module.up(self.up_args(), run=forget_first, request=runtime.request)
+        self.assertEqual(set(runtime.peer_pids), {0})
+        self.assertIn("left managed peer processes running", output.getvalue())
+        self.assertTrue((self.root / "state" / "network").is_dir())
 
     def test_interrupted_startup_stops_the_generated_cohort(self) -> None:
         runtime = FakeRuntime()

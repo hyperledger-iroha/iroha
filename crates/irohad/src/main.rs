@@ -3723,8 +3723,9 @@ impl Iroha {
                 |signer| signer.authority(),
             );
         let soracloud_local_peer_id = config.common.trusted_peers.value().myself.id().to_string();
-        // Unproven worker custody must fail before consensus can emit WAL.
-        // A safely fenced host can still validate and submit its withdrawal.
+        // An invalid configuration must fail before consensus can emit WAL. A host whose hosting
+        // is fenced, also because an earlier guest may still run, validates like any other and
+        // submits its withdrawal.
         let prepared_soracloud_runtime = if emergency_fast {
             None
         } else {

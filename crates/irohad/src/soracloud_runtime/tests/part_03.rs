@@ -474,7 +474,7 @@ fn programmatic_manager_rejects_nonproduction_inrou_before_writes() {
     let error = validate_soracloud_runtime_manager_posture(&config)
         .expect_err("programmatic config must not bypass production posture");
     assert!(error.to_string().contains("production_mode = true"));
-    let error = InrouStartupCapabilitySnapshot::qualify(&config)
+    let error = InrouStartupCapabilitySnapshot::qualify(&config, &mut None)
         .expect_err("startup qualification must reject posture before live host effects");
     assert!(error.to_string().contains("production_mode = true"));
 
@@ -1011,20 +1011,26 @@ async fn live_preseed_requires_opt_in_qualified_host_and_disabled_provider() -> 
     Ok(())
 }
 #[test]
-fn inrou_validator_preflight_rejects_uncertain_custody_and_invalid_configuration() -> Result<()> {
+fn inrou_validator_preflight_fences_uncertain_custody_and_rejects_invalid_configuration()
+-> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?)
         .with_local_host_identity(ALICE_ID.clone(), canonical_inrou_test_peer_id());
     let mut manager = SoracloudRuntimeManager::new(config, test_state());
-    let error = manager
-        .fence_failed_inrou_startup(eyre::eyre!("probe failed"), |_| {
-            eyre::bail!("worker remains")
-        })
-        .expect_err("startup must fail when worker custody is uncertain");
-    assert!(format!("{error:#}").contains("worker remains"));
-    assert!(manager.inrou_startup_checked_config.is_none());
+    manager.fence_failed_inrou_startup(eyre::eyre!("probe failed"), |_| {
+        eyre::bail!("worker remains")
+    });
+    assert!(manager.startup_custody_is_unproven());
+    assert!(manager.inrou_startup_capability.is_none());
+    assert!(
+        manager.inrou_startup_checked_config.is_none(),
+        "reports about an earlier process need a completed check"
+    );
+    let reason = manager.startup_fence.as_ref().expect("fence").reason();
+    assert!(reason.contains("may still run"), "{reason}");
+    assert!(reason.contains("worker remains"), "{reason}");
     manager.config.inrou.portable_vm_gid = None;
-    assert!(attest_inrou_startup_vacancy(&manager.config.inrou).is_err());
+    assert!(attest_inrou_startup_vacancy(&manager.config.inrou, Duration::ZERO).is_err());
     let storage = StorageConfig::builder().enabled(false).build();
     assert!(manager.preflight_startup(&storage).is_err());
     Ok(())
@@ -1057,7 +1063,7 @@ async fn inrou_failed_preflight_fences_still_assigned_host_and_submits_withdrawa
     let manager = {
         let mut manager = manager;
         // The privileged cgroup and slot-lock checks run only in the KVM suite.
-        manager.fence_failed_inrou_startup(eyre::eyre!("missing receipts"), |_| Ok(()))?;
+        manager.fence_failed_inrou_startup(eyre::eyre!("missing receipts"), |_| Ok(()));
         manager
     };
     // An ordinary repeated check must never re-enable a fenced process.
@@ -1176,13 +1182,23 @@ fn inrou_stale_application_preseed_fails_only_its_service_and_a_host_error_fence
     }
 
     let host_error = || eyre::eyre!("this host cannot run any guest");
-    let blocked =
-        SoracloudRuntimeManager::retry_startup_without_inrou(&mut manager, host_error(), |_| {
-            eyre::bail!("unproven worker custody")
-        })
-        .expect_err("a hosting failure cannot excuse an unproven shutdown");
-    assert_report_contains(&blocked, "unproven worker custody");
-    SoracloudRuntimeManager::retry_startup_without_inrou(&mut manager, host_error(), |_| Ok(()))?;
+    // Consensus does not wait for the end of an earlier guest. Only hosting does.
+    SoracloudRuntimeManager::retry_startup_without_inrou(&mut manager, host_error(), |_| {
+        eyre::bail!("unproven worker custody")
+    })?;
+    assert!(manager.startup_custody_is_unproven());
+    {
+        let snapshot = manager.snapshot.read();
+        assert!(!snapshot.services.contains_key(&service_name));
+        assert!(snapshot.services.contains_key(&deterministic_name));
+        assert_eq!(snapshot.hosting, SoracloudRuntimeHostingStateV1::Fenced);
+        let reason = snapshot.last_error.as_deref().expect("reason");
+        assert!(reason.contains("unproven worker custody"), "{reason}");
+    }
+    Arc::get_mut(&mut manager)
+        .expect("the startup pass has ended")
+        .fence_failed_inrou_startup(host_error(), |_| Ok(()));
+    manager.initialize_for_startup()?;
     assert_eq!(manager.hosted_http_concurrency_limit(), 0);
     assert!(manager.operator_preseed_store.is_none());
     assert_eq!(sink.submitted_inrou_host_withdrawals(), 1);
@@ -1226,6 +1242,114 @@ fn startup_retry_without_hosting_keeps_independent_startup_errors() -> Result<()
     })
     .expect_err("the error stays fatal");
     assert_report_contains(&error, "journals");
+    // Unproven custody excuses no damaged local state either.
+    let mut manager = Arc::new(inrou_capability_unit_test_manager(
+        manager.config.clone(),
+        test_state(),
+    ));
+    let error = SoracloudRuntimeManager::retry_startup_without_inrou(&mut manager, error, |_| {
+        eyre::bail!("unproven worker custody")
+    })
+    .expect_err("the fenced retry meets the same error");
+    assert!(manager.startup_custody_is_unproven());
+    assert_report_contains(&error, "journals");
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_validator_starts_while_an_earlier_guest_may_still_run() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?)
+        .with_local_host_identity(ALICE_ID.clone(), canonical_inrou_test_peer_id());
+    let mut manager = SoracloudRuntimeManager::new(config, test_state());
+    manager.fence_failed_inrou_startup(eyre::eyre!("no guest can be started"), |_| {
+        eyre::bail!("a process still uses the slot")
+    });
+    let mut supervisor = Supervisor::new();
+    let shutdown = supervisor.shutdown_signal();
+    let (handle, child) = manager
+        .with_mutation_sink(Arc::new(StartupQualifiedSmokeRuntimeMutationSink::default()))
+        .start(shutdown.clone())?;
+    supervisor.monitor(child);
+    {
+        let snapshot = handle.snapshot.read();
+        assert_eq!(snapshot.hosting, SoracloudRuntimeHostingStateV1::Fenced);
+        let reason = snapshot.last_error.as_deref().expect("reason");
+        assert!(reason.contains("a process still uses the slot"), "{reason}");
+    }
+    shutdown.send();
+    supervisor
+        .start()
+        .await
+        .map_err(|error| eyre::eyre!("{error:?}"))?;
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custody_check_has_the_manager_for_itself_and_survives_a_panic() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let manager = Arc::new(SoracloudRuntimeManager::new(
+        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?),
+        test_state(),
+    ));
+    let manager =
+        SoracloudRuntimeManager::retry_startup_custody(manager, |_| panic!("injected")).await;
+    assert!(manager.startup_custody_is_unproven());
+    assert!(!manager.startup_custody_retry_is_due(), "not at once");
+    let reason = manager.startup_fence.as_ref().expect("fence").reason();
+    assert!(reason.contains("the check for it panicked"), "{reason}");
+
+    let in_use = Arc::clone(&manager);
+    let manager = SoracloudRuntimeManager::retry_startup_custody(manager, |_| {
+        panic!("a check must not run beside a pass")
+    })
+    .await;
+    drop(in_use);
+    assert!(manager.startup_custody_is_unproven());
+
+    let mut manager = SoracloudRuntimeManager::retry_startup_custody(manager, |manager| {
+        manager.examine_inrou_startup(|_| Ok(()), |_| Ok(()));
+    })
+    .await;
+    assert!(!manager.startup_custody_is_unproven());
+    let exclusive = Arc::get_mut(&mut manager).expect("the check has ended");
+    exclusive.fence_unproven_custody(eyre::eyre!("again"));
+    let Some(InrouStartupFence::UnprovenCustody { retry_at, .. }) =
+        exclusive.startup_fence.as_mut()
+    else {
+        panic!("custody is unproven again");
+    };
+    *retry_at = std::time::Instant::now();
+    assert!(manager.startup_custody_retry_is_due());
+    Ok(())
+}
+// On Linux the check needs the root-owned slot, which only the KVM suite has.
+#[cfg(not(target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reconcile_task_checks_unproven_custody_again() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let mut config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?);
+    config.reconcile_interval = Duration::from_millis(10);
+    let mut manager = SoracloudRuntimeManager::new(config, test_state());
+    manager.startup_fence = Some(InrouStartupFence::UnprovenCustody {
+        reason: "an earlier Inrou guest may still run".to_owned(),
+        retry_at: std::time::Instant::now(),
+    });
+    let snapshot = Arc::clone(&manager.snapshot);
+    let shutdown = ShutdownSignal::new();
+    let task = Arc::new(manager).spawn_reconcile_task(shutdown.clone());
+    // Nothing is left of the earlier process, but this host has no preseed store.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !snapshot
+            .read()
+            .last_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("requires a preseed store"))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    shutdown.send();
+    task.await?;
     Ok(())
 }
 #[test]
@@ -2189,6 +2313,53 @@ fn build_runtime_snapshot_projects_authoritative_inrou_placement() -> Result<()>
     assert_eq!(local_lease_remaining_blocks(&leases), 0);
     Ok(())
 }
+/// The exported leases are those of the whole ledger, also when none of them runs here.
+#[cfg(feature = "telemetry")]
+#[test]
+fn every_lease_of_the_ledger_counts_once_and_the_scarcest_active_one_is_exported() -> Result<()> {
+    const MIB: u128 = 1024 * 1024;
+    let deployment = sample_deployment_state(&sample_inrou_test_bundle()?);
+    // Ten units pay for exactly 100 MiB, whatever the term.
+    let with_lease = |settled_mib: u128, end: u64| {
+        let mut deployment = deployment.clone();
+        let lease = deployment.service_lease.as_mut().expect("hosted lease");
+        lease.prepaid_runtime_balance = "10".parse().expect("balance");
+        lease.runtime_price_per_block = "0".parse().expect("runtime price");
+        lease.storage_price_per_gib_block = "0".parse().expect("storage price");
+        lease.egress_price_per_mib = "0.1".parse().expect("egress price");
+        lease.settled_egress_bytes = settled_mib * MIB;
+        lease.accounted_egress_bytes = lease.settled_egress_bytes;
+        lease.lease_expires_height = end;
+        deployment
+    };
+    let mut without_lease = deployment.clone();
+    without_lease.service_lease = None;
+    let mut contradictory = with_lease(1, 100);
+    contradictory
+        .service_lease
+        .as_mut()
+        .expect("hosted lease")
+        .accounted_egress_bytes = 0;
+    let deployments = [
+        with_lease(0, 100),
+        with_lease(90, 100),
+        with_lease(50, 100),
+        with_lease(100, 100),
+        with_lease(0, 10),
+        with_lease(100, 10),
+        without_lease,
+        contradictory,
+    ];
+
+    let leases = service_lease_metrics(deployments.iter(), 10);
+    assert_eq!((leases.active, leases.exhausted, leases.expired), (3, 1, 2));
+    assert_eq!(leases.least_egress_remaining_percent, Some(10));
+    // Without an active service there is no share to report.
+    let ended = service_lease_metrics(deployments.iter(), 100);
+    assert_eq!((ended.active, ended.exhausted, ended.expired), (0, 0, 7));
+    assert_eq!(ended.least_egress_remaining_percent, None);
+    Ok(())
+}
 #[test]
 fn materialize_inrou_replica_plan_rejects_stale_manifest_hash() -> Result<()> {
     let mut bundle = sample_inrou_test_bundle()?;
@@ -2613,7 +2784,6 @@ fn inrou_handoff_scrubs_persisted_health_even_after_failed_retry() -> Result<()>
 struct LocalInrouWorkerFixture {
     manager: SoracloudRuntimeManager,
     sink: Arc<RecordingRuntimeMutationSink>,
-    state: Arc<State>,
     state_dir: PathBuf,
     child_pid: u32,
     _temp_dir: tempfile::TempDir,
@@ -2729,7 +2899,7 @@ fn local_inrou_worker_fixture() -> Result<LocalInrouWorkerFixture> {
     };
     let child_pid = child.id();
     let worker = HostedHttpWorker {
-        shutdown: HostedHttpWorkerShutdown::Running,
+        lifecycle: InrouWorkerLifecycle::Serving,
         cache_key,
         child,
         log_drains: Vec::new(),
@@ -2750,11 +2920,10 @@ fn local_inrou_worker_fixture() -> Result<LocalInrouWorkerFixture> {
         #[cfg(target_os = "linux")]
         loopback_firewall: None,
         #[cfg(target_os = "linux")]
-        cgroup: None,
+        confinement: None,
     };
     let sink = Arc::new(RecordingRuntimeMutationSink::default());
-    let manager =
-        SoracloudRuntimeManager::new(config, Arc::clone(&state)).with_mutation_sink(sink.clone());
+    let manager = SoracloudRuntimeManager::new(config, state).with_mutation_sink(sink.clone());
     *manager.snapshot.write() = Arc::new(snapshot);
     manager
         .hosted_http_workers
@@ -2763,7 +2932,6 @@ fn local_inrou_worker_fixture() -> Result<LocalInrouWorkerFixture> {
     Ok(LocalInrouWorkerFixture {
         manager,
         sink,
-        state,
         state_dir,
         child_pid,
         _temp_dir: temp_dir,
@@ -2777,11 +2945,14 @@ fn reconcile_error_quarantines_existing_inrou_worker_and_snapshot_plan() -> Resu
         manager, state_dir, ..
     } = &fixture;
     #[cfg(target_os = "linux")]
-    let LocalInrouWorkerFixture { sink, state, .. } = &fixture;
+    let sink = &fixture.sink;
     #[cfg(target_os = "linux")]
     {
         let error = manager
-            .reconcile_hosted_http_workers(&state.view(), &SoracloudRuntimeSnapshot::default())
+            .reconcile_hosted_http_workers(
+                &manager.state.view(),
+                &SoracloudRuntimeSnapshot::default(),
+            )
             .expect_err("terminal reporting requires proven cgroup teardown");
         assert!(format!("{error:#}").contains("lifetime cgroup"));
         assert!(sink.submitted_service_lease_usage().is_empty());

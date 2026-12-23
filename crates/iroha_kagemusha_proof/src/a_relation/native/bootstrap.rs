@@ -22,9 +22,10 @@ use super::Error;
 use super::artifact::KeyArtifact;
 use super::cells::{Cells, StageConfig};
 use super::identity::{BoundV1, ProverInstanceV1};
+pub use super::staged::QInput;
 use super::support::{
-    artifact_metadata, decided_opening, object_digest, original_bounds, push_pallas,
-    trivial_vesta_words,
+    admit_original, artifact_metadata, decided_opening, object_digest, push_pallas,
+    trivial_vesta_words, verified_opening,
 };
 use std::sync::Arc;
 
@@ -63,16 +64,6 @@ use crate::{
 /// The fixed source profile measured with the complete Bootstrap/Load catalog.
 /// A witness cannot select another bus count or a generic fallback profile.
 pub const SOURCE_RANGE_BUSES: usize = 3;
-
-/// One original Q proof and the exact public columns that proof authenticates.
-/// Public instance values are witnesses, never a native acceptance verdict.
-#[derive(Clone, Debug)]
-pub struct QInput {
-    /// Descriptor-sized proof bytes retained by the owning native producer.
-    pub proof: Vec<u8>,
-    /// Exact descriptor-shaped public columns.
-    pub instances: Vec<Vec<Fq>>,
-}
 
 /// Original post-Advance inputs for Bootstrap's complete lineage composition.
 /// The native G1 owner validates enrollment, canonical objects and custody before
@@ -332,22 +323,15 @@ impl Prover {
         cancellation: Option<&iroha_pasta::CancellationToken>,
     ) -> Result<SourceAdmissionSealV2<Eq>, Error> {
         iroha_pasta::CancellationToken::checkpoint(cancellation)?;
-        original_bounds(original, self.terminal.binding().n(), config)?;
-        let source = self.plan.source_circuit()?;
-        let key = admission.admit(
+        admit_original(
+            &self.terminal,
             original,
-            self.terminal.binding(),
-            self.terminal.key(),
             &self.plan.vesta,
-            &source,
             config,
+            admission,
             cancellation,
-        )?;
-        self.terminal
-            .require_source_bound(&key.view())
-            .map_err(|_| Error::Artifact)?;
-        let (_, _, seal) = key.into_parts();
-        Ok(seal)
+            || self.plan.source_circuit(),
+        )
     }
 
     /// Verify source inputs and create a session using only this installed key.
@@ -478,16 +462,7 @@ impl Session<'_> {
         let public = self.prepared.public()?;
         let source = &self.prover.terminal;
         let instances = std::slice::from_ref(&public);
-        iroha_plonk::verifier::verify_full_cancellable(
-            &self.prepared.plan.vesta,
-            source.binding(),
-            source.key(),
-            instances,
-            &proof,
-            budget,
-            cancellation,
-        )?;
-        let opening = decided_opening(
+        let opening = verified_opening(
             &self.prepared.plan.vesta,
             source.binding(),
             source.key(),

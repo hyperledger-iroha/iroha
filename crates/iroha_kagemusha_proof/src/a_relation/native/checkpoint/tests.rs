@@ -7,14 +7,14 @@ use crate::a_relation::native::{archive, receive, refresh, send};
 /// Run one control for all four owners.
 macro_rules! every_owner {
     ($control:ident) => {
-        $control::<send::Prover>();
-        $control::<refresh::Prover>();
-        $control::<receive::Prover>();
-        $control::<archive::Prover>();
+        $control::<send::Relation>();
+        $control::<refresh::Relation>();
+        $control::<receive::Relation>();
+        $control::<archive::Relation>();
     };
 }
 
-fn layout<O: StagedOwner>(
+fn layout<O: StagedRelation>(
     kind: CheckpointKind,
     stage: usize,
     a_stages: usize,
@@ -23,7 +23,7 @@ fn layout<O: StagedOwner>(
     CheckpointLayout::new::<O>(kind, stage, a_stages, [1; 32], [2; 32], proof_bytes)
 }
 
-fn payload<O: StagedOwner>(layout: &CheckpointLayout) -> Payload<O> {
+fn payload<O: StagedRelation>(layout: &CheckpointLayout) -> Payload<O> {
     Payload {
         version: 1,
         kind: layout.kind.tag(),
@@ -37,12 +37,12 @@ fn payload<O: StagedOwner>(layout: &CheckpointLayout) -> Payload<O> {
     }
 }
 
-fn encoded<O: StagedOwner>(layout: &CheckpointLayout) -> Vec<u8> {
+fn encoded<O: StagedRelation>(layout: &CheckpointLayout) -> Vec<u8> {
     let proof = vec![4; layout.proof_bytes()];
     Payload::<O>::encode(layout, [3; 32], proof, [5; ACCUMULATOR_BYTES]).unwrap()
 }
 
-fn read_refusal_preserves_original_and_exact_retry<O: StagedOwner>() {
+fn read_refusal_preserves_original_and_exact_retry<O: StagedRelation>() {
     for a_stages in O::A_STAGES {
         for kind in [CheckpointKind::A, CheckpointKind::W] {
             let layout = layout::<O>(kind, 0, *a_stages, 64).unwrap();
@@ -98,7 +98,7 @@ fn checkpoint_read_refusal_preserves_original_and_exact_retry() {
     every_owner!(read_refusal_preserves_original_and_exact_retry);
 }
 
-fn layouts_cover_exactly_the_compiled_stages<O: StagedOwner>() {
+fn layouts_cover_exactly_the_compiled_stages<O: StagedRelation>() {
     for &a_stages in O::A_STAGES {
         for stage in 0..a_stages {
             let layout = layout::<O>(CheckpointKind::A, stage, a_stages, 8480).unwrap();
@@ -124,14 +124,14 @@ fn layouts_cover_exactly_the_compiled_stages<O: StagedOwner>() {
 
 #[test]
 fn counting_layout_preserves_every_fixed_stage_and_rejects_overflow() {
-    assert_eq!(send::Prover::A_STAGES, [2, 3]);
-    assert_eq!(refresh::Prover::A_STAGES, [4, 7]);
-    assert_eq!(receive::Prover::A_STAGES, [5]);
-    assert_eq!(archive::Prover::A_STAGES, [9, 8]);
+    assert_eq!(send::Relation::A_STAGES, [2, 3]);
+    assert_eq!(refresh::Relation::A_STAGES, [4, 7]);
+    assert_eq!(receive::Relation::A_STAGES, [5]);
+    assert_eq!(archive::Relation::A_STAGES, [9, 8]);
     every_owner!(layouts_cover_exactly_the_compiled_stages);
 }
 
-fn metadata_selects_nothing_else<O: StagedOwner>() {
+fn metadata_selects_nothing_else<O: StagedRelation>() {
     let a_stages = O::A_STAGES[0];
     // The preceding A ordinal stays valid for the cross-stage control.
     let stage = a_stages - 1;
@@ -220,36 +220,36 @@ fn every_owner_keeps_its_own_frame_identity_and_the_declared_field_order() {
         }};
     }
     let frames = [
-        declared!(send::Prover, "iroha.kagemusha.native.send.checkpoint.v1"),
+        declared!(send::Relation, "iroha.kagemusha.native.send.checkpoint.v1"),
         declared!(
-            refresh::Prover,
+            refresh::Relation,
             "iroha.kagemusha.native.refresh.checkpoint.v1"
         ),
         declared!(
-            receive::Prover,
+            receive::Relation,
             "iroha.kagemusha.native.receive.checkpoint.v1"
         ),
         declared!(
-            archive::Prover,
+            archive::Relation,
             "iroha.kagemusha.native.archive.checkpoint.v1"
         ),
     ];
     // Equal metadata and length do not let one owner read another owner's frame.
     for (index, (layout, bytes)) in frames.iter().enumerate() {
         assert_eq!(
-            Payload::<send::Prover>::decode(bytes, layout).is_ok(),
+            Payload::<send::Relation>::decode(bytes, layout).is_ok(),
             index == 0
         );
         assert_eq!(
-            Payload::<refresh::Prover>::decode(bytes, layout).is_ok(),
+            Payload::<refresh::Relation>::decode(bytes, layout).is_ok(),
             index == 1
         );
         assert_eq!(
-            Payload::<receive::Prover>::decode(bytes, layout).is_ok(),
+            Payload::<receive::Relation>::decode(bytes, layout).is_ok(),
             index == 2
         );
         assert_eq!(
-            Payload::<archive::Prover>::decode(bytes, layout).is_ok(),
+            Payload::<archive::Relation>::decode(bytes, layout).is_ok(),
             index == 3
         );
     }

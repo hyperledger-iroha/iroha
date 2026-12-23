@@ -496,25 +496,43 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
     ChildRuntimeFoundationV1::from_custom_parameter(&parameter).unwrap();
 }
 
+/// Every optional universal foundation, by the marker its release tool signs.
+fn markers() -> [CustomParameter; 3] {
+    [
+        crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sorafs_reliability_genesis_parameter_v1().unwrap(),
+    ]
+}
+
 #[test]
 fn global_foundation_requires_one_exact_signed_global_selection() {
-    let [swap, reliability] = global_recipes();
+    let markers = markers();
     let global = SumeragiRootScope::Global;
-    for (marker, other) in [(&swap, &reliability), (&reliability, &swap)] {
+    for (index, marker) in markers.iter().enumerate() {
         assert!(!crate::state::is_consensus_owned_custom_parameter(
             marker.id()
         ));
-        // Another foundation's selection is as wrong as arbitrary text.
-        for wrong in [
-            iroha_primitives::json::Json::new("other selection"),
-            other.payload().clone(),
-        ] {
-            let wrong = CustomParameter::new(marker.id().clone(), wrong);
-            assert_refused(global, &[wrong]);
+        assert_refused(
+            global,
+            &[CustomParameter::new(
+                marker.id().clone(),
+                iroha_primitives::json::Json::new("other selection"),
+            )],
+        );
+        // Two recipes cannot be combined, and neither name accepts the other's selection.
+        for (_, other) in markers.iter().enumerate().filter(|(at, _)| *at != index) {
+            assert_refused(
+                global,
+                &[CustomParameter::new(
+                    marker.id().clone(),
+                    other.payload().clone(),
+                )],
+            );
+            assert_refused(global, &[marker.clone(), other.clone()]);
         }
         assert_refused(scope(), std::slice::from_ref(marker));
         assert_refused(global, &[marker.clone(), marker.clone()]);
-        assert_refused(global, &[marker.clone(), other.clone()]);
         assert_refused(
             global,
             &[recipe().to_custom_parameter().unwrap(), marker.clone()],
@@ -528,9 +546,11 @@ fn global_foundation_requires_one_exact_signed_global_selection() {
             .unwrap()
             .is_none()
     );
-    let block = signed_source(global, &[swap]);
-    assert!(source.initial_runtime_foundation(&block).is_err());
-    assert!(authenticate_genesis_block_intents(&block, &iroha_test_samples::ALICE_ID).is_err());
+    for marker in markers {
+        let block = signed_source(global, &[marker]);
+        assert!(source.initial_runtime_foundation(&block).is_err());
+        assert!(authenticate_genesis_block_intents(&block, &iroha_test_samples::ALICE_ID).is_err());
+    }
 }
 
 #[test]
@@ -538,10 +558,11 @@ fn a_foundation_name_that_this_release_does_not_publish_is_refused() {
     let named = |name: &str, payload: &CustomParameter| {
         CustomParameter::new(name.parse().unwrap(), payload.payload().clone())
     };
-    let [_, reliability] = global_recipes();
+    let [_, _, reliability] = markers();
     for name in [
         "runtime_sorafs_reliabillity_foundation_v1",
         "runtime_sorafs_reliability_foundation_v2",
+        "runtime_sccp_foundation_v2",
         "runtime_from_a_later_release_foundation_v1",
     ] {
         for root in [SumeragiRootScope::Global, scope()] {
@@ -549,7 +570,7 @@ fn a_foundation_name_that_this_release_does_not_publish_is_refused() {
         }
     }
     // Every published recipe has the reserved form, and other runtime parameters do not.
-    for id in global_recipes()
+    for id in markers()
         .iter()
         .map(CustomParameter::id)
         .chain([ChildRuntimeFoundationV1::parameter_id()])
@@ -571,13 +592,6 @@ fn a_foundation_name_that_this_release_does_not_publish_is_refused() {
     }
 }
 
-fn global_recipes() -> [CustomParameter; 2] {
-    [
-        crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
-        crate::runtime::catalog::sorafs_reliability_genesis_parameter_v1().unwrap(),
-    ]
-}
-
 fn assert_refused(root: SumeragiRootScope, parameters: &[CustomParameter]) {
     let block = signed_source(root, parameters);
     let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
@@ -586,7 +600,7 @@ fn assert_refused(root: SumeragiRootScope, parameters: &[CustomParameter]) {
 
 #[test]
 fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
-    let [parameter, _] = global_recipes();
+    let [parameter, _, _] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     assert_eq!(
@@ -597,8 +611,45 @@ fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
 }
 
 #[test]
+fn an_sccp_foundation_adds_only_accounting_and_the_second_ton_testnet_verifier() {
+    use crate::smartcontracts::isi::sccp::risk;
+    use iroha_data_model::bridge::SccpNetworkV1;
+    use iroha_sccp::light_client::profile::{
+        SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1, SccpLcProfileRefV1,
+    };
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let [_, marker, _] = markers();
+    let found = catalog.global_foundation(marker.id()).unwrap();
+    assert!(!risk::selected(&catalog.baseline));
+    assert!(risk::selected(&found.selection));
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len() + 2
+    );
+    assert_eq!(
+        found.selection.installed_storage.len(),
+        catalog.baseline.installed_storage.len() + 2
+    );
+    let profiles = SccpLcProfileCatalogV1::compiled();
+    for network in SCCP_LC_PROFILE_NETWORKS_V1 {
+        for version in 2..=profiles.latest_version(network) {
+            let profile = SccpLcProfileRefV1 {
+                version,
+                profile_hash: profiles.profile_hash(network, version).unwrap(),
+            };
+            assert_eq!(
+                crate::runtime::catalog::sccp::selected(&found.selection, network, profile),
+                (network, version) == (SccpNetworkV1::TonTestnet, 2)
+            );
+        }
+    }
+    assert_eq!(catalog.unsupported(&found.selection), None);
+    global_installation_is_pristine_scoped_and_rollback_safe(marker);
+}
+
+#[test]
 fn sorafs_reliability_installation_is_pristine_scoped_and_rollback_safe() {
-    let [_, parameter] = global_recipes();
+    let [_, _, parameter] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     // The bundle rebinds existing instructions and adds no interface.
@@ -647,7 +698,7 @@ fn global_installation_is_pristine_scoped_and_rollback_safe(parameter: CustomPar
             let prepared = selected.prepare_installation(&block, overlay, &state, generation)?;
             assert!(prepared.authority.is_none());
             prepared.install(overlay);
-            for marker in global_recipes() {
+            for marker in markers() {
                 assert_eq!(
                     crate::runtime::lifecycle_activation::owns_global_foundation(
                         &overlay.world,

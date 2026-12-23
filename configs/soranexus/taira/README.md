@@ -27,8 +27,8 @@ installed release verifies it. Compatible releases retain the existing chain.
 
 The controller generates a signed `full_inrou` genesis only for four verified
 vacant seats. A new genesis for an occupied network requires separate
-authorization and proof of full State preservation. This command cannot
-install it.
+authorization and proof of full State preservation. The command installs
+one only for [the network the owner approved](../../../docs/source/taira_release.md#replace-the-one-approved-network).
 
 Use the [lower-level updater](../../../docs/source/taira_release.md#lower-level-updater-and-recovery)
 with the same `--expected-signer` used for preparation. It stops before
@@ -878,8 +878,9 @@ genesis-only `CanProposeSccpRouteGovernance` only to the account of
 `scripts/taira_devnet.py` grants it to its client account). Nobody receives
 `CanManageParliament`. A test-network reset that must run SCCP before the
 Parliament's binding ballot exists can add `--sccp-operator-public-key`: the
-command seats that registered account in the structured genesis parameters
-under `sccp_test_network_operator`. The payload is the canonical I105 account
+command seats that account in the structured genesis parameters under
+`sccp_test_network_operator`, and registers it without funds if the generated
+genesis does not have it. The payload is the canonical I105 account
 address as a JSON string. Core enacts that account's `iroha sccp governance
 propose` immediately (§4.14.8 of `specs/sccp.md`). The operator is fixed for
 the life of the network and visible in the `custom` map at `/v1/parameters`.
@@ -1062,10 +1063,11 @@ The Taira rollout asset is Digital Shekel `7ZepsJTHCVLKsrFFNZGSRGZgvBhv`
 the transaction-fee asset.
 
 KUSD `4wunkFvKZdcBcHKFCQ9QHfAMy3p4` (`kusd#universal`, scale 9) is a test asset
-native to Taira. Genesis defines it and mints its whole supply of 1 000 000 000
-to the account that also holds the genesis XOR and Digital Shekel. SCCP carries
-it to TON testnet on the `ton-testnet-kusd` route (`specs/sccp.md` §2.3), whose
-Taira escrow accepts exactly this definition.
+native to Taira. Genesis defines it and mints its whole supply of 1 000 000 000.
+A generated deployment gives it to the account of `client.toml`, which also
+funds the faucet; the template gives it to the account that holds the genesis
+XOR and Digital Shekel. SCCP carries it to TON testnet on the `ton-testnet-kusd`
+route (`specs/sccp.md` §2.3), whose Taira escrow accepts exactly this definition.
 
 The offline `taira inrou-stage` command assigns the canary an immutable
 `artifact-<digest>` service version derived from the complete canonical bundle

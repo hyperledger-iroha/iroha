@@ -25,6 +25,27 @@ hashes decoded through Norito JSON, including each hash literal's type tag and
 checksum. Bare hexadecimal strings and malformed literals fail before artifact
 publication or mutation signing.
 
+A rollback, a rollout step and a config or secret change name the state that
+their signer observed, in `precondition`, `expected_updated_sequence` or
+`expected_generation`. A client reads these values from the status.
+`expected_generation` is `config_generation` for a config and
+`secret_generation` for a secret. It is zero if the service never had an entry
+of that class. The requests have the same fields on every network, but
+`hosting_rules_active` in the status decides what their provenance signature
+covers:
+
+- `true`: the signature covers the observed state, and Torii drafts the
+  instruction of the [hosting rules](manifest_schemas.md#hosting-rules). The
+  ledger refuses it if the state has changed.
+- `false`: the signature covers the baseline payload, and Torii drafts the
+  baseline instruction. Neither names the observed state. Torii compares it with
+  the committed state of its node and answers 409 if they differ. This check is
+  only advice, because the state can change before the transaction executes.
+
+Torii answers 401 to a signature for the other rules. If the network activates
+the hosting rules after the draft, the ledger refuses the baseline instruction,
+and the client has to read the status and sign again.
+
 Aggregate, status, config, secret, health, training, model, host, and agent
 GETs use the same exact-network canonical account boundary. The CLI signs the
 final method, path, sorted query, and empty body with its configured NetworkId
@@ -63,7 +84,11 @@ generic embedded store; a storage-disabled validator returns not found.
 - Guests need the hosting rules of the governed addition
   `iroha.soracloud.hosting.v1`. A new network selects them in genesis with
   `--runtime-foundation soracloud-hosting`. A running network activates them
-  through a change set. Until then every host reports its hosting as `Fenced`.
+  through a change set. Until then every host reports its hosting as `Fenced`,
+  names this reason in `last_error` and withdraws an advert that it still has on
+  the ledger, so that no placement stays with it. The CLI refuses an Inrou
+  release before it signs or pays for anything.
+  Every other command works before and after the activation.
 - Hosted topology uses authoritative longest-prefix routing.
 - Readiness requires a successful HTTP response from the declared healthcheck
   path. The supervisor owns the listener while the guest boots. The launch
@@ -113,6 +138,13 @@ generic embedded store; a storage-disabled validator returns not found.
   disk, so the host starts a new one and keeps the last interrupted one beside it
   as `lease.raw.interrupted-format`. It refuses a filesystem with another UUID
   and logs which `lease.raw` the operator must delete to start over.
+  In rare cases the superblock with the expected UUID reaches the disk before
+  the rest of the new filesystem. The guest then fails at every start, because it
+  cannot mount the volume. The host cannot prove that such a disk never held
+  data: the marker is written only after the first healthy probe, and a guest can
+  store data before that. It therefore keeps the disk. If the volume never served
+  a healthy guest, or its data is not needed, the operator stops the node,
+  deletes that `lease.raw` and starts the node again.
   Shared authoritative writes can use client-submitted IVM transactions.
   Confidential volumes require application-encrypted or FHE payloads. The
   local ext4 disk itself provides no secrecy from the host operator.
@@ -131,11 +163,25 @@ generic embedded store; a storage-disabled validator returns not found.
   during one pass waits for the next pass, and the others continue.
   A healthy report requires an owned running worker and the matching open
   usage reporter. Disk handoff waits for confirmed shutdown of the old worker.
-  While a shutdown is unconfirmed, the host is withdrawn and starts no guest.
-  It retries in every pass, and services that need no guest continue.
+  While a shutdown is unconfirmed, also that of a failed launch, the host is
+  withdrawn and starts no guest. It retries in every pass, and services that
+  need no guest continue.
 - A host brings every other service up to date and reports the replica as
-  `Hydrating` before it boots a guest. Validator startup never waits for a
-  guest boot.
+  `Hydrating` before it launches a guest. Neither validator startup nor a pass
+  waits for the guest to boot. Each pass probes a booting guest once, and the
+  replica stays `Hydrating`, with a process but without a listener, so it gets
+  no request. The first healthy probe verifies the disks, records that they are
+  formatted and publishes the listener. A guest without a healthy probe within
+  its start grace is stopped and started again later, like a failed one. A guest
+  that is stopped while it boots gets no stop grace, because it has no work to
+  finish.
+- The daemon starts a guest through its own program file. If an update removes or
+  replaces that file, running guests continue, but no guest can start until the
+  daemon restarts. `last_error` and each waiting replica then say so. Restart the
+  daemon soon after an update.
+- At shutdown the daemon does not finish the preparation of a guest. It stops
+  before the next artifact and before the next file of an archive, and keeps the
+  previous contents.
 - A guest that exits, loses its bridge or fails six health probes in a row is
   withdrawn from routing, stopped and started again. The first restart waits 5
   seconds. Each further failure doubles the wait, up to 5 minutes, until a
@@ -339,6 +385,10 @@ All service deploy, upgrade, rollback, rollout, status, config, secret, HF
 lease, training-job, model registry/status, app release, app upgrade, and app
 status commands are Torii-backed and require `--torii-url`.
 
+Torii drafts the instructions of each mutation and the CLI signs them. The CLI
+knows the exact instruction types of every endpoint. It signs nothing if a draft
+holds any other type.
+
 Before it packages or pins anything, a release applies Core's own rules to
 committed status. It stops if:
 
@@ -348,7 +398,9 @@ committed status. It stops if:
   state bindings or guest images
 - a required config or secret is missing, or two names cannot share one file
   layout
-- Torii refuses the account that signs
+- the account that signs holds neither `CanManageSoracloud` nor the direct
+  grants that replace it for an upgrade: `release`, `config` if the release
+  writes configs or is a public guest service, and `secret` if it writes secrets
 - the ledger state of the service is inconsistent
 
 Status lists only recent audit events. A version that left this list is
@@ -561,6 +613,12 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
   - accept `--service-name` directly or resolve the owning service from
     `--container` plus `--service`
   - keep service-scoped material operations aligned with manifest workspaces
+  - a write reads status first and signs `config_generation` or
+    `secret_generation` as the generation that it replaces, so a concurrent
+    write makes the transaction fail. While `hosting_rules_active` is false the
+    CLI signs the baseline write, which names no generation
+  - with `--api-token-file` a failed `config-set` prints no detail, because the
+    error could repeat the value. It still names a transaction that may commit
   - when driven by `--container` plus `--service`, attach the same local
     `service_plan` projection that `plan` reports
 - `iroha soracloud service rollback` and `iroha soracloud service rollout`
@@ -571,6 +629,10 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
   - read status first and sign the exact current revision (`rollback`) or the
     exact rollout sequence (`rollout`), so a concurrent change makes the
     transaction fail
+  - sign the baseline step while `hosting_rules_active` is false in status. That
+    step names no observed state, so nothing protects it from a concurrent
+    change. Use it to finish or abandon an active rollout, because the
+    activation of the hosting rules waits for that
   - rollback starts a new process generation. For an Inrou service it accepts
     `--receipt-out` for `soracloud wait`
   - keep rollback and rollout control aligned with manifest workspaces
@@ -695,18 +757,28 @@ validator can continue only after the supervisor locks the configured slot,
 proves no worker cgroup remains and confirms the dedicated identity is vacant.
 The runtime requests host withdrawal and placement reconciliation and withholds
 local replicas even while stale assignments remain committed. Invalid runtime
-configuration, uncertain worker custody and failed signer qualification still
-prevent normal startup. Hosting on Linux still requires a root supervisor.
+configuration, damaged local state and failed signer qualification still prevent
+normal startup. Hosting on Linux still requires a root supervisor.
+
+Consensus never depends on a tenant's process. If the supervisor cannot prove
+that no earlier guest is left, the validator starts with hosting fenced. It then
+launches and advertises nothing, reports neither replica states nor final usage,
+and removes no guest file, because that guest may still use its disks and its
+slot. It requests host withdrawal, and `last_error` names the cause. The daemon
+repeats the check every 30 seconds. Once the check proves that no guest is left,
+the normal hosting checks run, and hosting starts without a restart if they pass.
 
 A daemon that crashes, or is killed before its guest stops, leaves a worker
 cgroup and a listener firewall chain in its slot. The guest is already dead:
 its watchdog holds the supervisor's pidfd and kills the whole worker cgroup when
 the supervisor exits. The next start takes the exclusive slot lock, which proves
-the previous supervisor is gone. It kills and removes that slot's worker cgroups,
-proves the dedicated identity is vacant, then removes the slot's own firewall
-chain. It never touches a sibling slot or anything it does not recognize, and
-reports what it could not resolve. Unproven worker death still prevents startup.
-An unresolved chain only fences hosting.
+the previous supervisor is gone. It kills that slot's worker cgroups and removes
+each one that is proven empty. It then waits until no process has the dedicated
+identity, because a killed process keeps its entry until its parent reaps it, and
+removes the slot's own firewall chain. All of this takes at most 30 seconds. It
+never touches a sibling slot or anything it does not recognize, and reports what
+it could not resolve. Unproven worker death fences hosting until it is proven. An
+unresolved chain fences hosting until restart.
 
 On shutdown a hosting daemon unpublishes its local replicas, asks the guest to
 power down for `stop_grace`, then forces and verifies the stop within 60 seconds.
@@ -716,21 +788,26 @@ Give the service manager at least `stop_grace` plus 60 seconds before it sends
 
 A failure that belongs to one service or apartment stays with it. Examples are
 an application without a matching operator preseed, an artifact that cannot be
-fetched, a missing revision, or damaged local state. The node withdraws that
-service, stops its guest, keeps its durable usage counters and retries on every
-pass. Startup, the other services and the host advertisement continue. The
-runtime snapshot lists the reasons in `service_failures` and
-`apartment_failures`.
+fetched, a missing revision, damaged local state, ledger rows of the service
+that contradict each other, or a usage counter that contradicts the ledger. The
+node withdraws that service, stops its guest, keeps its durable usage counters
+and retries on every pass. Startup, the other services and the host
+advertisement continue. The runtime snapshot lists the reasons in
+`service_failures` and `apartment_failures`.
 
 An error that the node cannot attribute to one service withdraws every local
-guest and is reported as `last_error`. During startup the node verifies that no
-worker is left, fences hosting and retries once without local Inrou workloads;
-an error that recurs aborts startup. `hosting` in the snapshot is `Disabled`,
-`Fenced`, `Hosting` or `Stopping`. Startup discards the snapshot of the previous
-process, because its claims are not evidence about the new one. A fenced host
-recovers unreported usage from its durable counters and submits a terminal
-report only after the exact on-chain assignment loses eligibility, even if the
-service version is unchanged.
+guest and is reported as `last_error`. The sum of all reservations of a host is
+such a case: if the ledger cannot calculate it, no assignment is certain. During
+startup the node fences hosting and retries once without local Inrou workloads;
+an error that recurs aborts startup.
+`hosting` in the snapshot is `Disabled`, `Fenced`, `Hosting` or `Stopping`.
+`last_error` says why the node starts no guest. If it can start guests, it names
+the failed maintenance of the latest pass, if any.
+Startup discards the snapshot of the previous process, because its claims are not
+evidence about the new one. Once no earlier guest is left, a fenced host recovers
+unreported usage from its durable counters. It submits a terminal report only
+after the exact on-chain assignment loses eligibility, even if the service
+version is unchanged.
 
 When an Inrou application bundle is already cached, the runtime checks its
 length against the cache budget and the current operator-preseed manifests.
@@ -826,38 +903,64 @@ shutdown, and cleanup all use bounded deadlines.
 ### Guest qualification
 
 `scripts/inrou_guest_qualification.py` is the only qualification of real guests.
-`cargo xtask inrou-guest-qualification` and the full readiness profile run the
-same file. It needs a dedicated root Linux/KVM x86_64 host with the sealed
-runtime closure installed, and it refuses to start while any Inrou process,
-cgroup or filter rule exists there. No Rust test boots a guest: only the
+`iroha taira inrou-guest-qualification --source-root <checkout>`,
+`cargo xtask inrou-guest-qualification`, the manual workflow
+`.github/workflows/inrou_guest_qualification.yml` and the full readiness profile
+all run this file with the caller's arguments. It needs a dedicated root
+Linux/KVM x86_64 host with the sealed runtime closure installed. It refuses to
+start while any Inrou process, cgroup or filter rule exists there, or while a
+network runs in its managed directory. No Rust test boots a guest: only the
 root-custodied stock daemon can arm the supervisor's self-exec dispatcher, so
 the harness drives stock daemons.
 
 1. `taira_devnet.py up` starts four `iroha3d_taira` validators, preseeds the
    authenticated artifacts, submits the signed deployment and proves four
    distinct routed replicas. It then restarts one validator gracefully and
-   proves the same durable data after a new guest boot.
+   proves the same durable data after a new guest boot. A replica reports
+   `Hydrating` with "the Inrou guest is starting" until its guest serves, so every
+   step after a launch waits for four answering replicas first.
 2. For every validator the harness reads the worker's processes, cgroup limits,
    uid, capabilities, seccomp mode, namespaces, interfaces and routes from the
-   kernel. A connection that works from the host must fail from the worker's
-   network namespace. The worker listener must accept root and refuse any other
-   user.
+   kernel. No guest shares a namespace with the validator or with another guest.
+   Every disk that holds an open or mapped file of the VMM has the I/O limit. The
+   slot's filter chain must be installed, as shown by the listing that later
+   proves its absence. A connection that works from the host must fail from the
+   worker's network namespace. The worker listener must accept root and refuse any
+   other user.
 3. Through each validator's own bridge it reads `/attestation-v1` from the
    guest. The canary server reports the limits and hardening that the guest
    kernel applies, and the harness compares them with the signed manifest. The
    report holds no secret and accepts no input.
 4. It kills a different validator with `SIGKILL`. The watchdog must empty that
-   worker within 30 seconds. The restarted validator must reclaim its slot and
-   serve the same durable marker with the boot sequence advanced by one. The
-   other three guests must keep running unchanged.
+   worker within 30 seconds. While that validator is down, the harness changes one
+   byte of the guest kernel that it had unpacked. The restarted validator must
+   reclaim its slot and serve the same durable marker with the boot sequence
+   advanced by one. A launch never trusts an unpacked image: it writes the images
+   again from the authenticated store, so the kernel must have its signed digest
+   again. The other three guests must keep running unchanged.
 5. It stops the network and requires that no Inrou process, cgroup or filter
    rule remains.
 
 The evidence file must not exist beforehand. It is written once, after every
 step has passed, and names the source revision, the program digests and what was
-observed on each host. A failed run stops the network, keeps its files and
-writes no evidence. Linux/AArch64 has no guest qualification yet, because the
-Taira canary image is x86_64 only.
+observed on each host. A failed or interrupted run stops the network, keeps its
+files and writes no evidence. The first Ctrl-C, `SIGTERM` or `SIGHUP` starts that
+teardown and later ones do not cut it short. Linux/AArch64 has no guest
+qualification yet, because the Taira canary image is x86_64 only.
+
+A validator that is killed cannot release its owner slot. Its next start does
+that. When it does not start again, this command releases the slot (0 to 3) by the
+same rule:
+
+```bash
+iroha taira stopped-owner-maintenance --dead-owner-slot 2
+```
+
+It runs as root and takes the slot's lock first, so it refuses the slot of a
+validator that is still alive. It kills what is left of the worker, then removes
+its cgroup and filter chain, and refuses a chain that somebody else has changed. A
+failed qualification runs it for every slot that is still occupied and reports
+what remains.
 
 ### Guest images
 
@@ -988,12 +1091,19 @@ pass. None names a tenant.
 | `soracloud_local_replicas{health}` | Replicas assigned to this node, by last observed health |
 | `soracloud_local_replicas_without_egress` | Running replicas that can send no response: they wait for their next committed egress checkpoint, or their local counter cannot be written |
 | `soracloud_local_lease_remaining_blocks` | Blocks until the first lease of a service with a replica here ends, or 0 without one |
-| `soracloud_guest_starts_total{result}` | Guest starts |
+| `soracloud_service_leases{status}` | All services on the ledger with an `active`, `exhausted` or `expired` lease |
+| `soracloud_service_egress_remaining_percent` | Smallest share of its egress allowance that an active service has left, or 100 without one |
+| `soracloud_guest_starts_total{result}` | Guest starts, counted when the guest first serves or fails |
 | `soracloud_guest_replacements_total{reason}` | Running guests replaced after an `exit`, a lost `bridge` or failed `probes` |
 
 `SoracloudLeaseEnding` alerts when fewer than 14,400 blocks of a lease remain.
 Only an upgrade to a revision with a longer `lease_duration_blocks` extends a
-lease, and only before it ends.
+lease, and only before it ends. A service that stops loses its replicas, so its
+local series end with it. The two ledger-wide series still report it:
+`SoracloudAllowanceEnding` alerts when a service has less than 10 percent of its
+egress allowance left, `SoracloudServiceExhausted` while one has none, and
+`SoracloudServiceExpired` for one day after a lease has ended. Expired services
+stay on the ledger, so their count never returns to zero.
 
 Refused and failed hosted requests appear in `torii_http_requests_total` under
 the `error_code` values listed in [Outcomes](#outcomes). Load
@@ -1011,8 +1121,16 @@ where alerts are delivered.
 
 A client sends a hosted request to any Torii node. Torii matches the host and
 the longest route prefix first, and then checks whether that service can serve.
-A service whose lease or volumes are inactive keeps its paths and answers 503.
-Its paths never fall through to a shorter route of another service.
+A service with an exhausted lease or inactive volumes keeps its paths and
+answers 503. Its paths never fall through to a shorter route of another service.
+A service whose lease has lapsed holds no route, neither here nor on the ledger.
+Its paths go to the next holder, and without one Torii answers 404.
+
+Hosted routes begin with `/api` on every host name that reaches a node. A route
+therefore shares its browser origin with everything else that its host serves.
+Give each tenant host names of its own, and never the host name of the node's
+API. Otherwise a tenant's pages can call `/v1` as that origin, and its cookies
+and `Clear-Site-Data` apply there too. Torii does not check this.
 
 The replica runs on the receiving node or on a peer. Limits, headers and
 failures are the same in both cases. The exceptions are streams and slow
@@ -1041,7 +1159,13 @@ Torii returns the application's status, body, content type, CORS headers and
 headers, the headers that a `Connection` header names, and every header in
 Torii's own namespaces (such as `x-iroha-*`), in both directions. It adds the
 served-revision headers to the response. An application therefore sets its own
-CORS policy. The operator's `torii.cors` applies only to Torii's own routes.
+CORS policy.
+
+The operator's `torii.cors` applies to every response that Torii itself writes,
+also under `/api`. A page can then read the status and `x-iroha-reject-code` of
+a refusal. A preflight goes to the application if its service can receive
+requests, and Torii never answers in its place. If no service owns the path, or
+its lease or volumes are inactive, Torii answers under its own policy.
 
 The application receives three headers that only Torii writes:
 
@@ -1107,9 +1231,10 @@ address, and so one share.
 A client and a service get the same share whichever node hosts the replica. A
 request that goes to another node counts on the way there and again at the
 hosting node. `max_inflight_per_client` must be smaller than
-`max_inflight_per_service`, `proxy_max_inflight_per_service`,
-`proxy_max_inflight_per_peer` and `proxy_max_inflight`. Torii refuses other
-values, because one slow client could then use up what others share.
+`torii.soracloud_public_max_inflight`, `max_inflight_per_service`,
+`proxy_max_inflight_per_service`, `proxy_max_inflight_per_peer` and
+`proxy_max_inflight`. Torii refuses other values, because one slow client could
+then use up what others share.
 
 Hosted requests hold their own permits on the receiving node and on the hosting
 node. They never take permits from transactions, queries or other proxied
@@ -1153,10 +1278,12 @@ hosts that the named service reserves are unknown.
 `runtime_manager.snapshot` describes the node's own replicas without paths,
 process ids, listener addresses or environment values. `hosting` is `Disabled`,
 `Fenced`, `Hosting` or `Stopping`. A `Fenced` node is configured to host but
-runs no guest, because it cannot prove that hosting is safe. `failed_services`
-and `failed_apartments` name what the node cannot run, and `last_pass_clean` is
-false after an error of the node itself. The reasons can name host paths, so
-only the node's log and its local snapshot file show them.
+runs no guest, because the network has not activated the hosting rules or the
+node cannot prove that hosting is safe. `failed_services` and
+`failed_apartments` name what the node cannot run. `last_pass_clean` is false
+after an error of the node itself and while the node cannot start a guest. The
+reasons can name host paths, so only the node's log and its local snapshot file
+show them.
 
 The service configuration status is separate. Only an account that manages
 Soracloud, or that holds a `Config` or `Release` grant for the service, can

@@ -102,6 +102,7 @@ DEFAULT_OPERATION_TIMEOUT_SECONDS = 300
 # The generated stop script gives one hosting validator 90 s to stop its guest
 # and 5 s to die after SIGKILL. It stops the peers one after another.
 STOP_PEER_TIMEOUT_SECONDS = 100
+TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A five-second signed block cadence gives four optimized daemons and the guest
 # workload qualification headroom over Kagami's one-second localnet default.
 DEFAULT_BLOCK_CADENCE_MS = 5_000
@@ -1881,6 +1882,28 @@ def require_partial_restart_cohort(
             _PROCESS_OPS.close_pidfd(descriptor)
 
 
+@contextlib.contextmanager
+def signals_held() -> Iterator[None]:
+    """Let a generated start script finish before a termination signal unwinds this process.
+
+    The script records each peer that it starts. Killed in between, it leaves a child that starts
+    one more peer after the teardown has looked for them.
+    """
+
+    received: list[int] = []
+    handlers = {
+        number: signal.signal(number, lambda number, _frame: received.append(number))
+        for number in TERMINATION_SIGNALS
+    }
+    try:
+        yield
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+        if received:
+            signal.raise_signal(received[0])
+
+
 def stop_peer_for_restart(
     target: Path,
     peer_index: int,
@@ -1913,13 +1936,14 @@ def start_peer_after_restart(
     require_partial_restart_cohort(target, peer_index, expected_processes, run)
     start = target / "start.sh"
     generated_script_sha256(start)
-    run(
-        ["/bin/bash", str(start), "--peer-index", str(peer_index)],
-        cwd=target,
-        env=env,
-        timeout=60,
-        capture_output=False,
-    )
+    with signals_held():
+        run(
+            ["/bin/bash", str(start), "--peer-index", str(peer_index)],
+            cwd=target,
+            env=env,
+            timeout=60,
+            capture_output=False,
+        )
     current = require_running_cohort(target, run)
     before = expected_processes[peer_index]
     after = current[peer_index]
@@ -1951,15 +1975,41 @@ def require_stopped_cohort(target: Path, run: Runner) -> None:
         fail(f"Taira teardown left managed peer processes running: {residual}")
 
 
+def _stop_recorded_peers(target: Path, stop: Path, run: Runner) -> None:
+    """Stop each peer that an unfinished start has recorded, if its record binds the process."""
+
+    matches = _matching_taira_processes(target)
+    for index in range(PEER_COUNT):
+        record = _taira_process_record_path(target, index)
+        if not record.exists() and not record.is_symlink():
+            continue
+        identity = read_taira_process_identity(target, index)
+        descriptor = _bind_taira_process_identity(identity)
+        if descriptor is not None:
+            _PROCESS_OPS.close_pidfd(descriptor)
+        # Anything else is left alone, and the final census of the caller reports it.
+        if matches[index] == ([] if descriptor is None else [identity["pid"]]):
+            run(
+                ["/bin/bash", str(stop), "--peer-index", str(index)],
+                cwd=target,
+                timeout=STOP_PEER_TIMEOUT_SECONDS,
+            )
+
+
 def stop_network(
     root: Path,
     run: Runner,
     *,
     tolerate_failure: bool = False,
+    interrupted_start: bool = False,
     expected_partial_peer_index: int | None = None,
     expected_partial_processes: Sequence[dict[str, object]] | None = None,
 ) -> bool:
-    """Stop only peers owned by the generated Kagami bundle."""
+    """Stop only peers owned by the generated Kagami bundle.
+
+    `interrupted_start` says that the caller's own start script did not finish, so any part of the
+    cohort may run.
+    """
 
     try:
         _PROCESS_OPS.require_supported()
@@ -1978,6 +2028,13 @@ def stop_network(
             path for path in record_paths if path.exists() or path.is_symlink()
         ]
         if not present_record_paths:
+            require_stopped_cohort(target, run)
+            return True
+        stop = target / "stop.sh"
+        if stop.is_symlink() or not stop.is_file():
+            fail(f"generated Taira network is incomplete: missing safe {stop.name}")
+        if interrupted_start:
+            _stop_recorded_peers(target, stop, run)
             require_stopped_cohort(target, run)
             return True
         if len(present_record_paths) == PEER_COUNT:
@@ -2011,9 +2068,6 @@ def stop_network(
                 expected_partial_processes,
                 run,
             )
-        stop = target / "stop.sh"
-        if stop.is_symlink() or not stop.is_file():
-            fail(f"generated Taira network is incomplete: missing safe {stop.name}")
         run(
             ["/bin/bash", str(stop)],
             cwd=stop.parent,
@@ -8449,6 +8503,7 @@ def up(
     inrou_canary_outcome: dict[str, Any]
     restart_cleanup_peer_index: int | None = None
     restart_cleanup_processes: tuple[dict[str, object], ...] | None = None
+    starting = False
     try:
         print("Generating a fresh four-validator Taira network...", flush=True)
         generate_network(
@@ -8493,14 +8548,17 @@ def up(
                 # state, so that retry loop only delays the authoritative smoke.
             }
         )
-        run(
-            ["/bin/bash", str(target / "start.sh")],
-            cwd=target,
-            env=env,
-            timeout=60,
-            capture_output=False,
-        )
+        starting = True
+        with signals_held():
+            run(
+                ["/bin/bash", str(target / "start.sh")],
+                cwd=target,
+                env=env,
+                timeout=60,
+                capture_output=False,
+            )
         initial_processes = require_running_cohort(target, run)
+        starting = False
         # Health/readiness can become available before genesis is committed.
         # Do not quote or submit a signed transaction against the empty height-0
         # state, where the freshly generated authority is not registered yet.
@@ -8654,6 +8712,7 @@ def up(
             root,
             run,
             tolerate_failure=True,
+            interrupted_start=starting,
             expected_partial_peer_index=restart_cleanup_peer_index,
             expected_partial_processes=restart_cleanup_processes,
         )
@@ -9053,21 +9112,19 @@ def parser() -> argparse.ArgumentParser:
 
 
 def stop_peers_when_terminated() -> None:
-    """Let the first SIGTERM or SIGHUP unwind like Ctrl-C.
+    """Let the first Ctrl-C, SIGTERM or SIGHUP unwind this process, and ignore every later one.
 
     The peers and their guests run in sessions of their own, so they would otherwise outlive
-    this process. Later signals must not interrupt the teardown that the first one started.
+    this process. The scripts of the teardown inherit that later signals are ignored, because a
+    second Ctrl-C reaches the whole foreground process group.
     """
 
-    seen = False
-
     def interrupt(_number: int, _frame: object) -> None:
-        nonlocal seen
-        if not seen:
-            seen = True
-            raise KeyboardInterrupt
+        for number in TERMINATION_SIGNALS:
+            signal.signal(number, signal.SIG_IGN)
+        raise KeyboardInterrupt
 
-    for number in (signal.SIGTERM, signal.SIGHUP):
+    for number in TERMINATION_SIGNALS:
         signal.signal(number, interrupt)
 
 

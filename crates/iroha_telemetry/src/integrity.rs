@@ -43,7 +43,17 @@ static OWNER_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const TELEMETRY_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub const TELEMETRY_O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
+pub const TELEMETRY_O_NOFOLLOW_FLAG: i32 = if cfg!(any(
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "m68k",
+    target_arch = "powerpc",
+    target_arch = "powerpc64"
+)) {
+    0x8000
+} else {
+    0x0002_0000
+};
 #[cfg(any(
     target_os = "freebsd",
     target_os = "netbsd",
@@ -982,6 +992,26 @@ mod tests {
             signing_key: None,
             signing_key_id: None,
         }
+    }
+
+    /// The flag has a different value on ARM Linux.
+    #[cfg(unix)]
+    #[test]
+    fn the_open_flag_refuses_a_symlink() {
+        let dir = temp_dir("no-follow");
+        std::fs::create_dir(&dir).expect("temporary directory");
+        let (target, link) = (dir.join("target"), dir.join("link"));
+        std::fs::write(&target, b"ab").expect("target");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        let open = |path| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(TELEMETRY_O_NOFOLLOW_FLAG)
+                .open(path)
+        };
+        assert!(open(&target).is_ok());
+        assert!(open(&link).is_err());
+        std::fs::remove_dir_all(&dir).expect("remove temporary directory");
     }
 
     fn test_chain(

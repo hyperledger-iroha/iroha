@@ -62104,23 +62104,12 @@
               "payload": {
                 "additionalProperties": false,
                 "properties": {
-                  "payout_lifecycle_proposal_id": {
-                    "oneOf": [
-                      {
-                        "$ref": "#/components/schemas/GovernanceParliamentFixedBytes32V1"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
                   "policy": {
                     "$ref": "#/components/schemas/JsonValue"
                   }
                 },
                 "required": [
-                  "policy",
-                  "payout_lifecycle_proposal_id"
+                  "policy"
                 ],
                 "type": "object"
               }

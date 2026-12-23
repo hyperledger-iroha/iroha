@@ -485,11 +485,7 @@ pub(super) fn wrapper_source<C: Circuit<Fp>>(
 }
 
 /// Refuse an empty or over-limit original before decoding it.
-pub(super) fn original_bounds(
-    original: &[u8],
-    rows: usize,
-    config: ReadConfig,
-) -> Result<(), Error> {
+fn original_bounds(original: &[u8], rows: usize, config: ReadConfig) -> Result<(), Error> {
     if original.is_empty() || original.len() > config.maximum_bytes || rows > config.maximum_rows {
         return Err(Error::Artifact);
     }

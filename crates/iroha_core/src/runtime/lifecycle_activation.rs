@@ -7,6 +7,7 @@ use super::{
 use crate::state::{StorageReadOnly, WorldReadOnly};
 use iroha_data_model::{
     NetworkId,
+    parameter::CustomParameterId,
     runtime::{
         definition::SelectionId,
         lifecycle::{
@@ -126,10 +127,7 @@ struct FoundedLineage {
 
 /// Whether this root was founded on the global selection whose recipe `id` names, which makes
 /// that parameter immutable.
-pub(crate) fn owns_global_foundation(
-    world: &impl WorldReadOnly,
-    id: &iroha_data_model::parameter::CustomParameterId,
-) -> bool {
+pub(crate) fn owns_global_foundation(world: &impl WorldReadOnly, id: &CustomParameterId) -> bool {
     names_global_foundation(id)
         && release_catalog().is_ok_and(|catalog| {
             catalog

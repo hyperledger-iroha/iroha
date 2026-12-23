@@ -5670,6 +5670,15 @@ pub fn resolve_public_route(
         }
     };
     for (service_id, deployment) in world.soracloud_service_deployments().iter() {
+        // The ledger lets another service claim the route of a lapsed lease, which nothing can
+        // renew. Follow it here, or the lapsed service would hide the paths of the next holder.
+        if deployment
+            .service_lease
+            .as_ref()
+            .is_some_and(|lease| current_height >= lease.lease_expires_height)
+        {
+            continue;
+        }
         let service_name = service_id.to_string();
         let Some(bundle) = world.soracloud_service_revisions().get(&(
             service_name.clone(),
@@ -5698,9 +5707,9 @@ pub fn resolve_public_route(
                 continue;
             };
             let route_len = route.path_prefix.len();
-            // Match the path before the service state. Skipping an inactive service would give
-            // its paths to a shorter route of a different application, or answer 404 for a
-            // service that only needs its lease renewed.
+            // Match the path before the service state. An exhausted lease and inactive volumes keep
+            // the route on the ledger. Skipping such a service would give its paths to a shorter
+            // route of a different application.
             let active =
                 iroha_core::soracloud_runtime::validate_soracloud_deployment_lease_volume_bindings(
                     deployment, bundle,

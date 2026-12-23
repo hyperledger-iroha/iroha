@@ -1,6 +1,6 @@
 //! The compliance log on disk: custody checks, rotation and the shipping spool.
 use super::{ComplianceError, timestamp_string, writer::RecordSink};
-use crate::config::{ComplianceConfig, O_NOFOLLOW_FLAG, effective_uid};
+use crate::config::{ComplianceConfig, effective_uid};
 use norito::json;
 use std::{
     fs::{self, File, OpenOptions},
@@ -291,7 +291,7 @@ fn open_log(path: &Path, owner: u32) -> Result<(File, u64, bool), ComplianceErro
         .read(true)
         .append(true)
         .mode(FILE_MODE)
-        .custom_flags(O_NOFOLLOW_FLAG)
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags())
         .open(path)
         .map_err(failed)?;
     let opened = file.metadata().map_err(failed)?;

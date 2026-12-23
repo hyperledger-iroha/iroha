@@ -208,8 +208,10 @@ tests:
               summary: "A SoraCloud replica has used its response allowance"
               description: |
                 The replica answers no request until the ledger commits its next
-                egress checkpoint. If this persists, the lease has used up its
-                egress, or this node's usage reports do not reach the ledger.
+                egress checkpoint. If this persists, this node's usage reports do
+                not reach the ledger, this replica has used its share of the
+                allowance, or the node cannot write its egress counter. Read
+                `last_error` and the replica's state on the host.
   - name: a lease alerts while it can still be extended
     interval: 1m
     input_series:
@@ -237,6 +239,122 @@ tests:
                 lease left, about four hours at one block a second. Before it ends,
                 upgrade the service to a revision with a longer `lease_duration_blocks`.
                 After it ends the service stops for good and its name stays occupied.
+  - name: a service that stops at the end of its lease alerts when its own series are gone
+    interval: 1m
+    input_series:
+      - series: 'soracloud_local_lease_remaining_blocks{job="iroha",instance="n1"}'
+        values: '600-60x9 0x2000'
+      - series: 'soracloud_service_leases{job="iroha",instance="n1",status="expired"}'
+        values: '4x9 5x2000'
+      - series: 'soracloud_service_leases{job="iroha",instance="n2",status="expired"}'
+        values: '4x9 5x2000'
+      - series: 'soracloud_service_leases{job="iroha",instance="n3",status="expired"}'
+        values: '4x9 5x2000'
+    alert_rule_test:
+      - alertname: SoracloudServiceExpired
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoracloudLeaseEnding
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: SoracloudServiceExpired
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+            exp_annotations:
+              summary: "The lease of a SoraCloud service has ended"
+              description: |
+                Within the last day the lease of a service ended. The service has
+                stopped for good and its name stays occupied. If it is still needed,
+                deploy it under a new name.
+      - alertname: SoracloudServiceExpired
+        eval_time: 23h
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+            exp_annotations:
+              summary: "The lease of a SoraCloud service has ended"
+              description: |
+                Within the last day the lease of a service ended. The service has
+                stopped for good and its name stays occupied. If it is still needed,
+                deploy it under a new name.
+      - alertname: SoracloudServiceExpired
+        eval_time: 25h
+        exp_alerts: []
+  - name: a new node that replays old leases does not alert
+    interval: 1m
+    input_series:
+      - series: 'soracloud_service_leases{job="iroha",instance="n1",status="expired"}'
+        values: '5x60'
+      - series: 'soracloud_service_leases{job="iroha",instance="n2",status="expired"}'
+        values: '5x60'
+      - series: 'soracloud_service_leases{job="iroha",instance="n3",status="expired"}'
+        values: '0+1x5 5x55'
+    alert_rule_test:
+      - alertname: SoracloudServiceExpired
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: SoracloudServiceExpired
+        eval_time: 50m
+        exp_alerts: []
+  - name: an exhausted service alerts until an upgrade restores it
+    interval: 1m
+    input_series:
+      - series: 'soracloud_service_leases{job="iroha",instance="n1",status="exhausted"}'
+        values: '0x5 1x20 0x20'
+      - series: 'soracloud_service_leases{job="iroha",instance="n2",status="exhausted"}'
+        values: '0x5 1x20 0x20'
+      - series: 'soracloud_service_leases{job="iroha",instance="n1",status="active"}'
+        values: '2x5 1x20 2x20'
+    alert_rule_test:
+      - alertname: SoracloudServiceExhausted
+        eval_time: 8m
+        exp_alerts: []
+      - alertname: SoracloudServiceExhausted
+        eval_time: 14m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: iroha
+            exp_annotations:
+              summary: "A SoraCloud service has used its whole egress allowance"
+              description: |
+                The service answers 503 everywhere. An upgrade to a revision with a
+                higher `prepaid_runtime_balance` restores it while its lease runs.
+                The status route names the service.
+      - alertname: SoracloudServiceExhausted
+        eval_time: 30m
+        exp_alerts: []
+  - name: an allowance alerts before it is used up
+    interval: 1m
+    input_series:
+      - series: 'soracloud_service_egress_remaining_percent{job="iroha",instance="n1"}'
+        values: '20-1x18 100x20'
+      - series: 'soracloud_service_egress_remaining_percent{job="iroha",instance="n2"}'
+        values: '20-1x18 100x20'
+    alert_rule_test:
+      - alertname: SoracloudAllowanceEnding
+        eval_time: 14m
+        exp_alerts: []
+      - alertname: SoracloudAllowanceEnding
+        eval_time: 17m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+            exp_annotations:
+              summary: "A SoraCloud service has almost used its egress allowance"
+              description: |
+                A service has less than a tenth of its egress allowance left. When it
+                is used up, the service stops. Before that, upgrade it to a revision
+                with a higher `prepaid_runtime_balance`. The status route names the
+                remaining bytes of each replica.
+      - alertname: SoracloudAllowanceEnding
+        eval_time: 25m
+        exp_alerts: []
   - name: refused hosted requests alert, other errors do not
     interval: 1m
     input_series:

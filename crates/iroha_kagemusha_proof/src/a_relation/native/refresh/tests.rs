@@ -5,7 +5,7 @@ use crate::a_relation::native::{
     artifact::source_descriptor,
     support::{
         DESCRIPTOR_MAX_BYTES, VERIFYING_KEY_MAX_BYTES, internal_public, omega_instances,
-        terminal_digest,
+        push_pallas, terminal_digest, vesta_words,
     },
 };
 use iroha_pasta::PastaAffine;

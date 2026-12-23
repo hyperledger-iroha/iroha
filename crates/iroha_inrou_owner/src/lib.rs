@@ -8,12 +8,13 @@
 //! Those things outlive a supervisor that is killed. This crate is the only place that decides
 //! whether they may be removed. Two callers share it: the daemon, which reclaims its own dead
 //! predecessor before it hosts again, and the Taira maintenance command, which cleans a stopped
-//! cohort. Both hold the exclusive slot lock first, so neither can act on a live supervisor.
+//! cohort or the slot of one dead owner. Both hold the exclusive slot lock first, so neither can
+//! act on a live supervisor.
 //!
-//! Removal is exact. Worker names, custody, emptiness and process absence are proved before a
-//! group is released, and a chain is removed only when its complete contents are one of the states
-//! that installing or clearing it can leave behind. Everything else fails closed, and other slots
-//! are read but never changed.
+//! Removal is exact. Worker names, custody and emptiness are proved before a group is released, and
+//! process absence before a chain is removed. A chain is removed only when its complete contents are
+//! one of the states that installing or clearing it can leave behind. Everything else fails closed,
+//! and other slots are read but never changed.
 //!
 //! The kernel interfaces exist only on Linux. The crate compiles on other Unix hosts so its
 //! decisions can be tested there; every entry point then fails when it reaches a missing interface.

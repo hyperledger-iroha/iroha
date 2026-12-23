@@ -135,38 +135,30 @@ fn config_set_token_file_bounds_and_failures_precede_submission() {
     let dir = PrivateDirectory::open_or_create(root.path().join("private")).unwrap();
     let path = dir.path().join("synthetic-token");
     let post = |_: Option<&str>| -> Result<()> { panic!("unexpected submission") };
-    let error = with_config_api_token(None, Some(&path), post).unwrap_err();
+    let error = with_api_token(None, Some(&path), post).unwrap_err();
     assert_eq!(
         format!("{error:#}"),
         "failed to read private --api-token-file"
     );
     dir.write_atomic("synthetic-token", b"fixture+X/9=\n", PublishMode::CreateNew)
         .unwrap();
-    with_config_api_token(None, Some(&path), |token| {
+    with_api_token(None, Some(&path), |token| {
         assert_eq!(token, Some("fixture+X/9="));
         Ok(())
     })
     .unwrap();
-    assert!(with_config_api_token(Some("inline"), Some(&path), post).is_err());
+    assert!(with_api_token(Some("inline"), Some(&path), post).is_err());
     for inline in [None, Some("inline")] {
-        with_config_api_token(inline, None, |token| {
+        with_api_token(inline, None, |token| {
             assert_eq!(token, inline);
             Ok(())
         })
         .unwrap();
     }
-    let error = with_config_api_token::<()>(None, Some(&path), |token| {
-        Err(eyre!("reflected {}", token.unwrap()))
-    })
-    .unwrap_err();
-    assert_eq!(
-        format!("{error:#}"),
-        "Soracloud service config-set submission failed"
-    );
     let mut bytes = vec![b'x'; MAX_API_TOKEN_FILE_BYTES];
     dir.write_atomic("synthetic-token", &bytes, PublishMode::Replace)
         .unwrap();
-    with_config_api_token(None, Some(&path), |token| {
+    with_api_token(None, Some(&path), |token| {
         assert_eq!(token.unwrap().as_bytes(), bytes);
         Ok(())
     })
@@ -174,10 +166,10 @@ fn config_set_token_file_bounds_and_failures_precede_submission() {
     bytes.push(b'\n');
     dir.write_atomic("synthetic-token", &bytes, PublishMode::Replace)
         .unwrap();
-    assert!(with_config_api_token(None, Some(&path), post).is_err());
+    assert!(with_api_token(None, Some(&path), post).is_err());
     dir.write_atomic("synthetic-token", b"bad\r\n", PublishMode::Replace)
         .unwrap();
-    let error = with_config_api_token(None, Some(&path), post).unwrap_err();
+    let error = with_api_token(None, Some(&path), post).unwrap_err();
     assert_eq!(format!("{error:#}"), "invalid --api-token-file contents");
 }
 
@@ -222,19 +214,19 @@ fn config_set_token_file_refuses_shared_permissions_and_links() {
     let post = |_: Option<&str>| -> Result<()> { panic!("unexpected submission") };
     fs::write(&path, b"fixture").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-    assert!(with_config_api_token(None, Some(&path), post).is_err());
+    assert!(with_api_token(None, Some(&path), post).is_err());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    with_config_api_token(None, Some(&path), |token| {
+    with_api_token(None, Some(&path), |token| {
         assert_eq!(token, Some("fixture"));
         Ok(())
     })
     .unwrap();
     symlink(&path, &alias).unwrap();
-    assert!(with_config_api_token(None, Some(&alias), post).is_err());
+    assert!(with_api_token(None, Some(&alias), post).is_err());
     fs::remove_file(&alias).unwrap();
     fs::hard_link(&path, &alias).unwrap();
     for linked in [&path, &alias] {
-        assert!(with_config_api_token(None, Some(linked), post).is_err());
+        assert!(with_api_token(None, Some(linked), post).is_err());
     }
 }
 

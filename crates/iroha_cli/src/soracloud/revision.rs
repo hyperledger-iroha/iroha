@@ -13,8 +13,8 @@ use super::*;
 pub(super) struct Deployed<'a> {
     service: &'a ServiceStatusOutput,
     revision: &'a ControlPlaneServiceRevision,
-    /// Recent lifecycle events, newest first. They name versions that Core already admitted.
-    events: &'a [NetworkControlPlaneAuditEventV1],
+    /// Committed status of the network. Its audit events name versions that Core already admitted.
+    snapshot: &'a NetworkControlPlaneSnapshotV1,
 }
 
 impl<'a> Deployed<'a> {
@@ -51,7 +51,7 @@ impl<'a> Deployed<'a> {
         Ok(Some(Self {
             service: status,
             revision,
-            events: &snapshot.recent_audit_events,
+            snapshot,
         }))
     }
 
@@ -117,7 +117,7 @@ impl<'a> Deployed<'a> {
     fn check_version(&self, version: &str) -> Result<()> {
         let name = &self.service.service_name;
         let admitted = version == self.revision.service_version
-            || self.events.iter().any(|event| {
+            || self.snapshot.recent_audit_events.iter().any(|event| {
                 &event.service_name == name
                     && (event.to_version == version
                         || event.from_version.as_deref() == Some(version))

@@ -773,6 +773,7 @@ pub struct SoracloudRuntimeInrou {
     pub stop_grace: Duration,
     /// How long the host keeps the disks of an ended lease before it removes them.
     ///
+    /// This is time of the committed ledger, so a wrong clock of the host removes nothing early.
     /// No later lease can use them. They exist only for recovery by the operator, and only while
     /// they together use at most `max_storage_bytes`.
     pub ended_lease_retention: Duration,

@@ -610,7 +610,14 @@ equations and outstanding controls. Proof geometry and limits are unchanged.
 The full-batch CPU joined transform admits AVX2 for registered eight-column
 shapes with a deterministic scalar fallback.
 
-The [macOS maximum](docs/validation/maximum_x509_macos.md) for X509 profile `bcec5f69` on image `36a4b77e` independently replays 9,436,144 bytes on a loaded M1 Ultra. Proving took 1,272.22 seconds at four workers and 1,147.15 at sixteen against 300. Both stayed within 12 GiB RSS and failed phase detail. Darwin supplies no Linux address-space evidence. The [Linux maximum](docs/validation/maximum_x509_intel.md) for the earlier `f5d2b994` profile met the RSS and enforced hard/soft 32 GiB address-space limits but failed the proving deadline and phase detail. Current platform qualification remains open.
+The [macOS maximum proofs](docs/validation/maximum_x509_macos.md) for X509
+profile `bcec5f69` on image `5d439742` each replayed independently at
+9,436,144 bytes. On a loaded M1 Ultra, proving took 1,747.57 seconds with
+four workers and 1,477.78 with sixteen against a 300-second deadline. Both
+met the RSS and unattributed-time limits. The largest undivided operations
+accounted for 64,448 and 57,687 ppm against a 10,000 ppm limit. The earlier
+[Linux measurement](docs/validation/maximum_x509_intel.md) covers a different
+profile. Current Linux address-space and platform qualification remain open.
 
 Holder release remains refused when its deadline expires; a retained proof does not authorize submission. The joint round-by-round/Fiat-Shamir reduction, correlated-opening hiding and whole-prover side-channel review remain incomplete, and consensus verification retains `JointSecurityReductionIncomplete`. A constraint-coverage read ([ledger](specs/zk_x509_relation_coverage.md)) found two soundness defects, closed in source by the Projection input join and the serial comparison census. A second read covered the DER, SHA-256, P-256, calendar and lookup sections and found that non-minimal SHA-256 padding was accepted, which let one certificate publish up to 29 different nullifiers; that gap is closed by a minimal-padding residue (committed), `FixedByte` addresses are now anchored, which also masks the BIT STRING unused-bit gap, and each certificate's and the CRL's `r` and `s` are parsed from the document's strict-DER `signatureValue` and joined to their P-256 sink. A third read found the fixed-schedule evaluators equal to the prover's tables and their binding incomplete; that gap is closed in source. The current sibling-order and CRL count checks still require full forged-proof controls. Shipping holder/SDK integration, physical platform and device checks, integrated resource qualification and four-validator delivery remain open. q=136 and the 9 MiB proof, 300-second proving and 12 GiB RSS limits are unchanged. Earlier profile timings do not qualify the current candidate.
 

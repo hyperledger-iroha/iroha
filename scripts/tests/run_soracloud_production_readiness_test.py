@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
+import shlex
+import signal
 import subprocess
 import sys
+import time
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -106,12 +112,25 @@ for _ in range(args.count("-p") if "--lib" in args else args.count("--bin") + ar
     }
 
 
-def accept_every_gate(tmp_path: Path) -> None:
-    """Replace Python so that only the runner itself is exercised and each harness call is shown."""
+SHOW_CALL = 'printf "%s\\n" "$@"'
+# A harness that needs longer than an ordinary step to stop its validators.
+HANG_AND_CLEAN_UP = (
+    "trap 'sleep 12; echo validators stopped; exit 130' INT TERM HUP; "
+    "echo harness started; while :; do sleep 0.1; done"
+)
+
+
+def accept_every_gate(tmp_path: Path, harness: str = SHOW_CALL) -> None:
+    """Accept each gate, so that only the runner and its supervision run, and show harness calls."""
     program = tmp_path / "bin" / "python3"
     program.unlink()
     program.write_text(
-        '#!/bin/bash\ncase "$1" in *inrou_guest_qualification.py) printf "%s\\n" "$@" ;; esac\n',
+        "#!/bin/bash\n"
+        'case "$1" in\n'
+        f'  -) exec {sys.executable} "$@" ;;\n'
+        "  *inrou_guest_qualification.py)\n"
+        f"    {harness} ;;\n"
+        "esac\n",
         encoding="utf-8",
     )
     program.chmod(0o755)
@@ -235,6 +254,87 @@ def test_config_fixture_gate_uses_the_consolidated_integration_target() -> None:
 
     assert "--test iroha_config_integration -- fixtures::" in source
     assert "--test fixtures" not in source
+
+
+RUST_TEST = re.compile(
+    r"(?m)^(?:pub(?:\([a-z]+\))? )?mod (?P<module>[a-z0-9_]+) \{"
+    r"|^ *#\[(?P<attribute>(?:tokio::)?test|ignore)\b"
+    r"|^ *(?:pub(?:\([a-z]+\))? )?(?:async )?fn (?P<function>[a-z0-9_]+)"
+    r"|^state_test! \{ [a-z_]+ (?P<state_test>[a-z0-9_]+)"
+)
+RUST_MODULE_FILE = re.compile(r'(?m)^ *#\[path = "([^"]+)"\]\n *(?:pub(?:\([a-z]+\))? )?mod ([a-z0-9_]+);')
+
+
+@cache
+def crate_tests(package: str) -> dict[str, bool]:
+    """Path of every test in one package's sources, and whether it is ignored.
+
+    The sources are not compiled. A path holds the last segments of the name that libtest prints:
+    the module of the file, one inline module and the function.
+    """
+    manifests = [*ROOT.glob("crates/*/Cargo.toml"), ROOT / "integration_tests/Cargo.toml"]
+    [root] = [
+        manifest.parent for manifest in manifests
+        if re.search(rf'(?m)^name = "{re.escape(package)}"$', manifest.read_text(encoding="utf-8"))
+    ]
+    texts = {source: source.read_text(encoding="utf-8") for source in sorted(root.rglob("*.rs"))}
+    names = {
+        source.parent / path: name
+        for source, text in texts.items()
+        for path, name in RUST_MODULE_FILE.findall(text)
+    }
+    tests = {}
+    for source, text in texts.items():
+        relative = source.relative_to(root).with_suffix("").parts
+        modules = "::".join(part for part in relative if part not in {"src", "mod", "lib", "main"})
+        modules = names.get(source, modules)
+        inline, attributes = "", set()
+        for item in RUST_TEST.finditer(text):
+            if item["module"]:
+                inline = f"::{item['module']}"
+            elif item["attribute"]:
+                attributes.add(item["attribute"].removeprefix("tokio::"))
+            elif item["state_test"]:
+                tests[f"{modules}{inline}::{item['state_test']}"] = "ignore" in attributes
+                attributes.clear()
+            else:
+                if "test" in attributes:
+                    tests[f"{modules}{inline}::{item['function']}"] = "ignore" in attributes
+                attributes.clear()
+    return tests
+
+
+def runner_selections() -> list[tuple[list[str], list[str]]]:
+    """The packages and filters of every Cargo gate in the runner."""
+    source = RUNNER.read_text(encoding="utf-8").replace("\\\n", " ")
+    commands = re.findall(r'"python3 scripts/ci/run_soracloud_test_gate\.py ([^"]*)"', source)
+    assert len(commands) == source.count("run_soracloud_test_gate.py") > 15
+    selections = []
+    for command in map(shlex.split, commands):
+        if command == ["--preseed-interop"]:
+            continue
+        split = command.index("--")
+        packages = [name for flag, name in zip(command, command[1:split]) if flag == "-p"]
+        selections.append((packages, command[split + 1 :]))
+    return selections
+
+
+def test_every_filter_selects_a_real_test() -> None:
+    """The fake Cargo accepts any name, so compare the names with the Rust sources."""
+    missing = [
+        f"{package}: {name}"
+        for packages, filters in runner_selections()
+        for package in packages
+        for name in filters
+        if not any(name in test for test, ignored in crate_tests(package).items() if not ignored)
+    ]
+    assert not missing
+    gate = GATE.read_text(encoding="utf-8")
+    interop = re.search(r'(?m)^INTEROP = "([a-z0-9_:]+)"$', gate)[1]
+    assert any(
+        interop.rsplit("::", 1)[1] in test and ignored
+        for test, ignored in crate_tests("iroha_cli_lib").items()
+    )
 
 
 def test_retired_allow_open_blockers_flag_is_rejected() -> None:
@@ -409,23 +509,60 @@ def test_guest_harness_receives_prepared_or_fresh_images(tmp_path: Path) -> None
 
 def test_the_guest_harness_may_stop_its_validators_after_the_time_limit(tmp_path: Path) -> None:
     env = readiness_environment(tmp_path)
-    accept_every_gate(tmp_path)
-    program = tmp_path / "bin" / "python3"
-    # The runner's own time limit needs a real Python; every gate stays accepted.
-    program.write_text(
-        "#!/bin/bash\n"
-        'case "$1" in\n'
-        f'  -) exec {sys.executable} "$@" ;;\n'
-        "  *inrou_guest_qualification.py)\n"
-        "    trap 'sleep 12; echo validators stopped; exit 130' TERM\n"
-        "    while :; do sleep 0.1; done ;;\n"
-        "esac\n",
-        encoding="utf-8",
-    )
+    accept_every_gate(tmp_path, HANG_AND_CLEAN_UP)
     steps = full_report(tmp_path, env, "--skip-integration", "--step-timeout-seconds", "3")
     status, log = steps[GUEST_STEP]
     assert status == "fail(124)"
     assert "validators stopped" in log
+
+
+@pytest.mark.parametrize(
+    ("number", "whole_group", "status"),
+    [
+        # Ctrl-C reaches every process of the terminal's foreground group.
+        (signal.SIGINT, True, 130),
+        (signal.SIGTERM, False, 143),
+        (signal.SIGHUP, False, 129),
+    ],
+)
+def test_a_stopped_runner_waits_until_the_guest_harness_has_cleaned_up(
+    tmp_path: Path, number: signal.Signals, whole_group: bool, status: int
+) -> None:
+    env = readiness_environment(tmp_path)
+    accept_every_gate(tmp_path, HANG_AND_CLEAN_UP)
+    runner = subprocess.Popen(
+        ["/bin/bash", str(RUNNER), "--profile", "full", "--out", "report"],
+        cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        # A shell cannot trap a signal that it inherits as ignored, which a background job does.
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+    )
+    log = None
+    deadline = time.monotonic() + HANG_SECONDS
+    try:
+        while log is None or "harness started" not in log.read_text(encoding="utf-8"):
+            assert time.monotonic() < deadline and runner.poll() is None
+            time.sleep(0.1)
+            log = next((tmp_path / "report/logs").glob("*-stock-daemon-guest-*.log"), None)
+        stop = os.killpg if whole_group else os.kill
+        stop(runner.pid, number)
+        time.sleep(1)
+        assert runner.poll() is None, "the harness is still cleaning up"
+        # Further signals cut neither the cleanup nor the report short.
+        while runner.poll() is None and time.monotonic() < deadline:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                stop(runner.pid, number)
+            time.sleep(0.05)
+        assert runner.poll() == status
+    finally:
+        if runner.poll() is None:
+            runner.kill()
+            runner.wait()
+    assert "validators stopped" in log.read_text(encoding="utf-8")
+    rows = (tmp_path / "report/soracloud_production_readiness.tsv").read_text().splitlines()
+    assert rows[-1].startswith(f"{GUEST_STEP}\tinterrupted({status})\t")
+    report = (tmp_path / "report/soracloud_production_readiness.md").read_text()
+    assert "was stopped before profile `full` was complete" in report
 
 
 def test_full_runner_blocks_unsupported_host_before_guest_preparation(tmp_path: Path) -> None:

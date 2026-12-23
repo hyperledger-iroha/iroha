@@ -2166,6 +2166,44 @@ fn status_snapshot_reports_node_build_and_crypto_capabilities() {
     assert!(status.crypto.sm_openssl_preview_enabled);
 }
 #[test]
+fn records_the_leases_of_hosted_services() {
+    let metrics = Metrics::default();
+    let mut leases = SoracloudServiceLeaseMetricSnapshot {
+        active: 3,
+        exhausted: 1,
+        expired: 2,
+        least_egress_remaining_percent: Some(7),
+    };
+    let exported = |series: [&str; 4]| {
+        let exposition = metrics.try_to_string().expect("exposition");
+        for line in series {
+            assert!(
+                exposition.lines().any(|exported| exported == line),
+                "{line} is not exported"
+            );
+        }
+    };
+    metrics.record_soracloud_service_leases(leases);
+    exported([
+        r#"soracloud_service_leases{status="active"} 3"#,
+        r#"soracloud_service_leases{status="exhausted"} 1"#,
+        r#"soracloud_service_leases{status="expired"} 2"#,
+        "soracloud_service_egress_remaining_percent 7",
+    ]);
+    // An upgrade restores the exhausted service, and later every service ends.
+    leases = SoracloudServiceLeaseMetricSnapshot {
+        expired: 6,
+        ..Default::default()
+    };
+    metrics.record_soracloud_service_leases(leases);
+    exported([
+        r#"soracloud_service_leases{status="active"} 0"#,
+        r#"soracloud_service_leases{status="exhausted"} 0"#,
+        r#"soracloud_service_leases{status="expired"} 6"#,
+        "soracloud_service_egress_remaining_percent 100",
+    ]);
+}
+#[test]
 fn records_soracloud_runtime_metrics() {
     let metrics = Metrics::default();
     let hosting = SoracloudRuntimeMetricSnapshot {

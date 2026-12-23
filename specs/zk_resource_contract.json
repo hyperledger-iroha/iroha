@@ -20070,7 +20070,7 @@
         ]
       },
       {
-        "reason": "The SoraFS storage product in the node: decode, State-record, payload and query-read ceilings of its instruction handlers (pin registry, moderation, orderbook, proof-of-possession registry, proof outcomes, reputation, reserve and repair), and the history, row and frame ceilings of the node's finalized-source readers for final promotion, signer custody, stream-token authority and gateway, provider ingest and reputation. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. A history or read ceiling bounds one local replay or query and never decides the validity of a block. The reservation lifetime of a native stream-token operation (60,000 ms) is found by use. It is a validity window like the reservation lifetimes of final promotion and topology in the data model, not a byte, count or work bound.",
+        "reason": "The SoraFS storage product in the node: decode, State-record, payload and query-read ceilings of its instruction handlers (pin registry, moderation, orderbook, proof-of-possession registry, proof outcomes, reputation, reserve and repair), and the history, row and frame ceilings of the node's finalized-source readers for final promotion, signer custody, stream-token authority and gateway, provider ingest and reputation. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. A history or read ceiling bounds one local replay or query and never decides the validity of a block. The reservation lifetime of a native stream-token operation (60,000 ms) is found by use. It is a validity window like the reservation lifetimes of final promotion and topology in the data model, not a byte, count or work bound. A pin holds at most sixteen pending or completed replacement orders for each replica it paid for. That count decides whether one more replacement may be ordered, like the replica count itself, and it bounds the recovery scan of one pin.",
         "files": [
           {
             "path": "crates/iroha_core/src/query/final_promotion_authority/observation/completed_source.rs",
@@ -20295,6 +20295,15 @@
             }
           },
           {
+            "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery.rs",
+            "symbols": [
+              "MAX_REPLACEMENTS_PER_COPY"
+            ],
+            "exprs": {
+              "MAX_REPLACEMENTS_PER_COPY": "16"
+            }
+          },
+          {
             "path": "crates/iroha_core/src/smartcontracts/isi/sorafs_moderation.rs",
             "symbols": [
               "STATE_MAX_BYTES",
@@ -20397,7 +20406,7 @@
         ]
       },
       {
-        "reason": "The SoraFS services of Torii: request, response, page, scan, cache, queue, timing and file ceilings of its gateway, registry, moderation, orderbook, proof-of-possession, proof-of-retrievability, reserve, publication-proof, discovery, delegated-routing, evidence-viewer and billing endpoints and of their background workers. They are local serving limits of one HTTP service: a refused request can be sent again or to another node, and none decides validity. Two buffer sizes are found by use: the chunk in which a stream-token response body is handed to the HTTP stack (64 KiB) and the read buffer of the compliance feed transport (8 KiB, also its first allocation when a response states no length). Neither refuses anything. The paid stream-token path stores the unsigned original of one resumable signed-account request in at most 8 KiB, and one paid grant refreshes the current signer state at most eight times while the chain advances before it is refused as unavailable.",
+        "reason": "The SoraFS services of Torii: request, response, page, scan, cache, queue, timing and file ceilings of its gateway, registry, moderation, orderbook, proof-of-possession, proof-of-retrievability, reserve, publication-proof, discovery, delegated-routing, evidence-viewer and billing endpoints and of their background workers. They are local serving limits of one HTTP service: a refused request can be sent again or to another node, and none decides validity. Two buffer sizes are found by use: the chunk in which a stream-token response body is handed to the HTTP stack (64 KiB) and the read buffer of the compliance feed transport (8 KiB, also its first allocation when a response states no length). Neither refuses anything. The paid stream-token path stores the unsigned original of one resumable signed-account request in at most 8 KiB, and one paid grant refreshes the current signer state at most eight times while the chain advances before it is refused as unavailable. A routing lookup computes its answer at most three times while the routing state changes under it.",
         "files": [
           {
             "path": "crates/iroha_torii/src/routing.rs",
@@ -20534,7 +20543,8 @@
               "MAX_FILTER_TERM_BYTES",
               "MAX_ACCEPT_BYTES",
               "MAX_ACCEPT_RANGES",
-              "MAX_ENDPOINT_BYTES"
+              "MAX_ENDPOINT_BYTES",
+              "LOOKUP_ATTEMPTS"
             ],
             "exprs": {
               "JSON_RESULT_LIMIT": "100",
@@ -20546,7 +20556,8 @@
               "MAX_FILTER_TERM_BYTES": "63",
               "MAX_ACCEPT_BYTES": "1_024",
               "MAX_ACCEPT_RANGES": "32",
-              "MAX_ENDPOINT_BYTES": "512"
+              "MAX_ENDPOINT_BYTES": "512",
+              "LOOKUP_ATTEMPTS": "3"
             }
           },
           {
@@ -33641,13 +33652,6 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery.rs",
-              "sites": {
-                "outcome.finalized_at_unix_ms / 1000 > order.issued_at": 1,
-                "ReplicationOrderStatus::Completed(at) if at <= outcome.finalized_at_unix_ms / 1000": 1
-              }
-            },
-            {
               "path": "crates/iroha_core/src/query/provider_admission.rs",
               "sites": {
                 "admission_time_secs.max(ledger_ms / 1_000)": 1
@@ -33656,8 +33660,8 @@
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery/planning.rs",
               "sites": {
-                "target.submitted_at_unix_ms / 1_000 <= receipt.completion_epoch": 1,
-                "report.submitted_at_unix > target.submitted_at_unix_ms / 1_000": 1
+                "report.submitted_at_unix > target.submitted_at_unix_ms / 1_000": 1,
+                ".submitted_at_unix .min(target.submitted_at_unix_ms / 1_000)": 1
               }
             },
             {
@@ -35082,6 +35086,17 @@
               "path": "crates/iroha_core/src/state/taira_successor.rs",
               "sites": {
                 "prefix.len().saturating_add(tip.len()) > 500_000": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The base of the fixed-width hexadecimal time in a State key. The key orders the open replication orders of the SoraFS ledger by deadline, and the parsed deadline is compared with the block time. The literal is a number base, not a byte, count or work bound.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability.rs",
+              "sites": {
+                "u64::from_str_radix(deadline, 16).map_err(|_| invalid())? >= now": 1
               }
             }
           ]

@@ -750,6 +750,8 @@ fn execute_prepare_with_transfer(
         custody: &source.custody,
         settled: None,
     });
+    #[cfg(test)]
+    retry_probe::before_candidate(budget);
     let mut candidate = Candidate::copy(source, budget, 1, 0, record, None).map_err(|error| {
         #[cfg(test)]
         retry_probe::candidate_refused(&error);

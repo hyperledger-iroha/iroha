@@ -2425,6 +2425,40 @@ impl SoraServiceLeaseStateV1 {
                 .is_ok_and(|cost| &cost <= budget)
     }
 
+    /// Whole percent of the lifetime byte allowance remaining across all replicas.
+    /// Includes settled traffic and reserves the fixed costs of the full lease.
+    /// This aggregate observation cannot authorize traffic on a particular slot.
+    ///
+    /// # Errors
+    /// Returns an error when the fixed costs exceed the decimal domain or quota.
+    pub fn egress_remaining_percent(
+        &self,
+        accounted_storage_bytes: u64,
+    ) -> Result<u8, NumericOperationError> {
+        let budget = self.egress_budget(accounted_storage_bytes)?;
+        let used = self.accounted_egress_bytes;
+        if used == 0 {
+            return Ok(if self.covers_egress_total(&budget, 1) { 100 } else { 0 });
+        }
+        // At least p percent remains iff the lease covers ceil(used * 100 / (100 - p))
+        // bytes. Divide first so the intermediate product need not fit u128. The
+        // existing admission predicate applies the single aggregate MiB rounding.
+        let (mut low, mut high) = (0_u8, 99_u8);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let divisor = u128::from(100 - mid);
+            let required = (used / divisor)
+                .checked_mul(100)
+                .and_then(|whole| whole.checked_add(((used % divisor) * 100).div_ceil(divisor)));
+            if required.is_some_and(|total| self.covers_egress_total(&budget, total)) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        Ok(low)
+    }
+
     /// Whether the proposed revision can serve another byte on this slot. A fresh
     /// roster that must roll over can repartition the exact terminal total. Open
     /// reporters and returning revisions retain the current slot allowances.

@@ -11,7 +11,7 @@ SKIP_GUEST=0
 SKIP_INTEGRATION=0
 PROMETHEUS_URL=""
 PROMETHEUS_JOB="iroha"
-# After its time limit a step gets this long to clean up before SIGKILL.
+# A step that is stopped early gets this long to clean up before SIGKILL.
 STEP_CLEANUP_SECONDS=10
 STEP_TIMEOUT_SECONDS="${SORACLOUD_READINESS_STEP_TIMEOUT_SECONDS:-7200}"
 CARGO_TARGET_DIR_OVERRIDE="${SORACLOUD_READINESS_CARGO_TARGET_DIR:-}"
@@ -145,7 +145,9 @@ EOF
 
 FAILED=0
 BLOCKED=0
+INTERRUPTED=0
 STEP_INDEX=0
+STEP_PID=""
 OPEN_BLOCKERS=()
 
 slugify() {
@@ -177,45 +179,71 @@ record_step() {
   } >> "$REPORT" || exit 1
 }
 
-run_command_with_timeout() {
-  local timeout_seconds="$1"
-  local command="$2"
-  if [ "$timeout_seconds" -eq 0 ]; then
-    bash -lc "$command"
-    return $?
-  fi
-  python3 - "$timeout_seconds" "$STEP_CLEANUP_SECONDS" "$command" <<'PY'
+# The step runs in a session of its own. When it takes too long, or when this runner is told to stop,
+# its process group gets the signal and STEP_CLEANUP_SECONDS to clean up, and is then killed.
+# Further signals do not shorten that time.
+supervise_step() {
+  cd "$ROOT_DIR" || exit 1
+  exec python3 - "$STEP_TIMEOUT_SECONDS" "$STEP_CLEANUP_SECONDS" "$1" <<'PY'
 import os
 import signal
 import subprocess
 import sys
+import time
 
 timeout_seconds, cleanup_seconds = map(int, sys.argv[1:3])
-command = sys.argv[3]
-process = subprocess.Popen(["bash", "-lc", command], start_new_session=True)
-
-try:
-    raise SystemExit(process.wait(timeout=timeout_seconds))
-except subprocess.TimeoutExpired:
-    print(
-        f"ERROR: step timed out after {timeout_seconds}s; terminating child process group",
-        file=sys.stderr,
-    )
+received = []
+for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(number, lambda number, _frame: received.append(number))
+process = subprocess.Popen(["bash", "-lc", sys.argv[3]], start_new_session=True)
+started = time.monotonic()
+while True:
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        raise SystemExit(process.wait(timeout=0.2))
+    except subprocess.TimeoutExpired:
+        pass
+    if received:
+        number, status = received[0], 128 + received[0]
+        reason = f"was stopped by {signal.Signals(number).name}"
+        break
+    if timeout_seconds and time.monotonic() - started >= timeout_seconds:
+        number, status = signal.SIGTERM, 124
+        reason = f"timed out after {timeout_seconds}s"
+        break
+
+
+def signal_group(number):
+    try:
+        os.killpg(process.pid, number)
     except ProcessLookupError:
         pass
-    try:
-        process.wait(timeout=cleanup_seconds)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-    raise SystemExit(124)
+
+
+print(
+    f"ERROR: step {reason}; its process group has {cleanup_seconds}s to clean up",
+    file=sys.stderr,
+    flush=True,
+)
+signal_group(number)
+try:
+    process.wait(timeout=cleanup_seconds)
+except subprocess.TimeoutExpired:
+    signal_group(signal.SIGKILL)
+    process.wait()
+raise SystemExit(status)
 PY
 }
+
+interrupt() {
+  INTERRUPTED="$1"
+  # The first signal already ends the run. A later one must not cut the cleanup or the report short.
+  trap '' HUP INT TERM
+  # SIGTERM also ends a supervisor that has not started its step yet. It may ignore SIGINT then.
+  [ -z "$STEP_PID" ] || kill -TERM "$STEP_PID" 2>/dev/null
+}
+trap 'interrupt 129' HUP
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
 
 run_step() {
   local label="$1"
@@ -227,16 +255,27 @@ run_step() {
   printf -v log_path '%s/logs/%02d-%s.log' "$OUT_DIR" "$STEP_INDEX" "$slug"
   local start
   start="$(date -u +%s)"
-  {
-    printf '+ %s\n' "$command"
-    printf '\n'
-    (cd "$ROOT_DIR" && run_command_with_timeout "$STEP_TIMEOUT_SECONDS" "$command")
-  } >"$log_path" 2>&1
-  local status=$?
+  printf '+ %s\n\n' "$command" > "$log_path" || exit 1
+  local status=0
+  if [ "$INTERRUPTED" -eq 0 ]; then
+    supervise_step "$command" >> "$log_path" 2>&1 &
+    STEP_PID=$!
+    # A trapped signal ends `wait` early, while the step still cleans up.
+    while :; do
+      wait "$STEP_PID"
+      status=$?
+      kill -0 "$STEP_PID" 2>/dev/null || break
+    done
+    STEP_PID=""
+  fi
   local end
   end="$(date -u +%s)"
   local duration=$((end - start))
-  if [ "$status" -eq 0 ]; then
+  if [ "$INTERRUPTED" -ne 0 ]; then
+    FAILED=1
+    record_step "$label" "interrupted(${INTERRUPTED})" "$duration" "$log_path"
+    finish_report
+  elif [ "$status" -eq 0 ]; then
     record_step "$label" "pass" "$duration" "$log_path"
   else
     FAILED=1
@@ -329,8 +368,26 @@ run_focused_gates() {
         ensure_inrou_portable_lease_disks inrou_failed_preflight inrou_lease_disk_binding \
         hosted_http_readiness_requires_guest inrou_bridge_caps_unconfirmed inrou_bridge_splits_remaining \
         inrou_restart_reserves_uncommitted inrou_hosts_at_different_committed_heights inrou_slot_waits_for_a_foreign \
-        inrou_placement_reconcile_accepts_inactive inrou_stale_application_preseed inrou_hydration_retry \
+        inrou_placement_reconcile_accepts_inactive inrou_stale_application_preseed startup_retry_without_hosting \
         fenced_inrou_restart submit_http_service_runtime_state_retries durable_inrou_egress"
+  run_step "guest start, fault isolation and startup custody" \
+    "python3 scripts/ci/run_soracloud_test_gate.py -p irohad_lib --lib -- \
+        a_booting_guest_is_probed a_booting_guest_ends_with a_guest_that_never_gets_ready \
+        a_guest_whose_disks_fail a_guest_that_loses_its_bridge a_guest_that_stops_answering \
+        a_guest_that_cannot_be_proven_dead a_failed_launch_whose_end_is_unproven a_failed_launch_waits_longer \
+        a_failed_service_stops_but_keeps a_lost_local_counter_fails_only a_contradictory_ledger_row_fails_only \
+        a_contradictory_usage_counter_fails_only an_unreadable_egress_record a_replaced_program_file \
+        a_shutdown_ends_the_preparation a_shutdown_stops_an_extraction unproven_startup_custody_reports \
+        a_validator_starts_while_an_earlier_guest a_custody_check_has_the_manager \
+        the_reconcile_task_checks_unproven_custody inrou_validator_preflight_fences \
+        every_lease_of_the_ledger_counts_once"
+  run_step "metered egress and storage of ended leases" \
+    "python3 scripts/ci/run_soracloud_test_gate.py -p irohad_lib --lib -- \
+        an_inrou_window_is_spent a_probe_that_loses_its_metering a_terminal_report_waits small_inrou_responses \
+        a_descriptor_on_a_filesystem a_guest_needs_free_space inrou_storage::"
+  run_step "orphaned worker custody and reclaim" \
+    "python3 scripts/ci/run_soracloud_test_gate.py -p iroha_inrou_owner --lib -- \
+        slot:: command:: custody:: workers:: firewall:: reclaim::"
   if [ "$HOST_OS" = Linux ]; then
     run_step "Linux worker launch and network isolation" \
       "python3 scripts/ci/run_soracloud_test_gate.py -p irohad_lib --lib -- \
@@ -398,6 +455,44 @@ run_observability_gate() {
         --job $(printf '%q' "$PROMETHEUS_JOB") --out $(quote_input_path "$OUT_DIR/observability.json")"
 }
 
+finish_report() {
+  if [ "$PROFILE" = full ]; then
+    SCOPE_NOTE="A public Taira cutover needs its own evidence; this local runner does not execute or satisfy it."
+  else
+    SCOPE_NOTE="Real guests on a Linux/KVM host and a public Taira cutover need their own evidence; this profile does not execute or satisfy them."
+  fi
+
+  {
+    printf "## Summary\n\n"
+    if [ "$INTERRUPTED" -ne 0 ]; then
+      printf "The runner was stopped before profile \`%s\` was complete. It proves nothing.\n" "$PROFILE"
+    elif [ "$FAILED" -eq 0 ] && [ "$BLOCKED" -eq 0 ]; then
+      printf "Local Soracloud/Inrou readiness profile \`%s\` passed.\n" "$PROFILE"
+    elif [ "$FAILED" -eq 0 ]; then
+      printf "All runnable Soracloud readiness gates passed for profile \`%s\`, but production readiness is blocked by missing required gates.\n" "$PROFILE"
+    else
+      printf "One or more Soracloud production readiness gates failed for profile \`%s\`. Inspect the logs above.\n" "$PROFILE"
+    fi
+    printf "\n%s\n" "$SCOPE_NOTE"
+    if [ "$BLOCKED" -ne 0 ]; then
+      printf "\n### Open Blockers\n\n"
+      for blocker in "${OPEN_BLOCKERS[@]}"; do
+        printf -- "- %s\n" "$blocker"
+      done
+    fi
+    printf "\n- TSV: \`%s\`\n" "$TSV"
+  } >> "$REPORT" || exit 1
+
+  printf 'Soracloud readiness report: %s\n' "$REPORT"
+  printf 'Soracloud readiness TSV: %s\n' "$TSV"
+
+  [ "$INTERRUPTED" -eq 0 ] || exit "$INTERRUPTED"
+  if [ "$FAILED" -ne 0 ] || [ "$BLOCKED" -ne 0 ]; then
+    exit 1
+  fi
+  exit 0
+}
+
 run_focused_gates
 
 case "$PROFILE" in
@@ -414,34 +509,4 @@ case "$PROFILE" in
     ;;
 esac
 
-if [ "$PROFILE" = full ]; then
-  SCOPE_NOTE="A public Taira cutover needs its own evidence; this local runner does not execute or satisfy it."
-else
-  SCOPE_NOTE="Real guests on a Linux/KVM host and a public Taira cutover need their own evidence; this profile does not execute or satisfy them."
-fi
-
-{
-  printf "## Summary\n\n"
-  if [ "$FAILED" -eq 0 ] && [ "$BLOCKED" -eq 0 ]; then
-    printf "Local Soracloud/Inrou readiness profile \`%s\` passed.\n" "$PROFILE"
-  elif [ "$FAILED" -eq 0 ]; then
-    printf "All runnable Soracloud readiness gates passed for profile \`%s\`, but production readiness is blocked by missing required gates.\n" "$PROFILE"
-  else
-    printf "One or more Soracloud production readiness gates failed for profile \`%s\`. Inspect the logs above.\n" "$PROFILE"
-  fi
-  printf "\n%s\n" "$SCOPE_NOTE"
-  if [ "$BLOCKED" -ne 0 ]; then
-    printf "\n### Open Blockers\n\n"
-    for blocker in "${OPEN_BLOCKERS[@]}"; do
-      printf -- "- %s\n" "$blocker"
-    done
-  fi
-  printf "\n- TSV: \`%s\`\n" "$TSV"
-} >> "$REPORT" || exit 1
-
-printf 'Soracloud readiness report: %s\n' "$REPORT"
-printf 'Soracloud readiness TSV: %s\n' "$TSV"
-
-if [ "$FAILED" -ne 0 ] || [ "$BLOCKED" -ne 0 ]; then
-  exit 1
-fi
+finish_report

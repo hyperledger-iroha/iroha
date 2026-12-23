@@ -23,6 +23,8 @@ const SUITES = Object.freeze([
 // These entries are the native ABI checker's exact Node inventory.
 // A source contract control must keep this projection bound to that sole owner.
 const ABI_SYMBOLS = Object.freeze([
+  "parliamentWalletCancelV1", "parliamentWalletDisclosureV1", "parliamentWalletFinishV1",
+  "parliamentWalletStartBallotV1", "parliamentWalletStartRegistrationV1",
   "connectNoritoBridgeAbiVersion", "inspectSorafsOrderbookSubmissionForDiscriminantV1",
   "privateSettlementVerifyAuditApprovalResponseV1", "privateSettlementVerifyAuditorCapsuleResponseWithRequestV1",
   "privateSettlementVerifyCommitteeProofResponseV1", "privateSettlementVerifyRetainedCapsuleResponseV1",

@@ -39552,6 +39552,7 @@ impl Torii {
         mount_catalog_route_rows!(
             builder, soracloud_gateway;
             LOCAL_ROOT => unauthenticated_any(handler_soracloud_public_local_read);
+            LOCAL_ROOT_SLASH => unauthenticated_any(handler_soracloud_public_local_read);
             LOCAL_PATH => unauthenticated_any(handler_soracloud_public_local_read);
         );
     }
@@ -42143,19 +42144,22 @@ ingress,
         }
         let allowed_headers =
             Self::parse_cors_headers("cors.allowed_headers", &self.cors.allowed_headers)?;
-        let exposed_headers =
+        let mut exposed_headers =
             Self::parse_cors_headers("cors.exposed_headers", &self.cors.exposed_headers)?;
+        // A page has to learn why Torii refused its request, whatever else the operator exposes.
+        let reject_code = HeaderName::from_static("x-iroha-reject-code");
+        if !exposed_headers.contains(&reject_code) {
+            exposed_headers.push(reject_code);
+        }
         let mut layer = CorsLayer::new()
             .allow_origin(origins)
+            .expose_headers(exposed_headers)
             .max_age(Duration::from_secs(self.cors.max_age_secs));
         if !methods.is_empty() {
             layer = layer.allow_methods(methods);
         }
         if !allowed_headers.is_empty() {
             layer = layer.allow_headers(allowed_headers);
-        }
-        if !exposed_headers.is_empty() {
-            layer = layer.expose_headers(exposed_headers);
         }
         Ok(Some(layer))
     }
@@ -42951,7 +42955,7 @@ ingress,
         let onboarding_api_token = tower::layer::util::Identity::new();
         let cors_layer = cors_layer.map_or_else(
             || tower::util::Either::Right(tower::layer::util::Identity::new()),
-            |cors| tower::util::Either::Left(tenant_gateway::OwnRoutesCorsLayer(cors)),
+            |cors| tower::util::Either::Left(tenant_gateway::OwnResponsesCorsLayer(cors)),
         );
         let global_layers = tower::ServiceBuilder::new()
             // The deployment-wide API-token policy is runtime configuration rather

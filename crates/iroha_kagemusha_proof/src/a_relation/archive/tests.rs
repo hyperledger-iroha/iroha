@@ -399,10 +399,9 @@ fn native_archive_intake_preserves_full_soft_originals_without_certifying_them()
                 native::STATUS_A_STAGE_COUNT
             }
         );
-        assert_eq!(plan.stage().context().schema(), plan.context().schema());
-        assert_eq!(plan.predecessor_key().to_bytes(), key.to_bytes());
-        plan.pallas().require_k(16).unwrap();
-        plan.vesta().require_k(16).unwrap();
+        assert_eq!(plan.predecessor_key.to_bytes(), key.to_bytes());
+        plan.pallas.require_k(16).unwrap();
+        plan.vesta.require_k(16).unwrap();
         assert!(
             native::Plan::new(
                 operation,

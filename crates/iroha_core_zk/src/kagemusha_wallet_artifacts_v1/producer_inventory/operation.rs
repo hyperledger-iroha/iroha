@@ -194,7 +194,7 @@ impl Plan {
                 send::Prover::from_artifacts(p, a, w),
             )?)),
             Self::Receive(p) => QualifiedOperationOwnerV1::Receive(Arc::new(source(
-                receive::Prover::from_artifacts(p, source(a.try_into())?, source(w.try_into())?),
+                receive::Prover::from_artifacts(p, a, w),
             )?)),
             // Archive's stage count follows its evidence variant (nine or eight A stages).
             Self::Archive(p) => QualifiedOperationOwnerV1::Archive(Box::new(source(

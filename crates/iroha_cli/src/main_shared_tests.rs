@@ -1820,6 +1820,32 @@ fn taira_inrou_workspace_cli_requires_explicit_assets_and_output() {
 }
 #[cfg(unix)]
 #[test]
+fn taira_inrou_guest_qualification_needs_a_checkout_and_no_client_options() {
+    let command = ["iroha", "taira", "inrou-guest-qualification"];
+    let error = Args::try_parse_from(command.into_iter().chain(["--evidence", "e.json"]))
+        .expect_err("the checkout is never guessed");
+    assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+
+    let harness = ["--source-root", "/src/iroha", "--evidence", "e.json"];
+    let args = Args::try_parse_from(command.into_iter().chain(harness)).expect("parse");
+    assert!(matches!(
+        args.command,
+        Command::Taira(crate::taira::Command::InrouGuestQualification(_))
+    ));
+    reject_irrelevant_local_tool_globals(&args, "taira inrou-guest-qualification")
+        .expect("no client option was given");
+    let args = Args::try_parse_from(
+        ["iroha", "--config", "client.toml"]
+            .into_iter()
+            .chain(command.into_iter().skip(1))
+            .chain(harness),
+    )
+    .expect("parse");
+    reject_irrelevant_local_tool_globals(&args, "taira inrou-guest-qualification")
+        .expect_err("a client configuration has no use here");
+}
+#[cfg(unix)]
+#[test]
 fn taira_inrou_workspace_runs_offline_in_empty_cwd() {
     const CHILD: &str = "IROHA_TEST_INROU_WORKSPACE_ROOT";
     if let Some(root) = std::env::var_os(CHILD) {

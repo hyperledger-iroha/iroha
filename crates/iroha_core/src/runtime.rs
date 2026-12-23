@@ -383,16 +383,6 @@ fn draft_addition_for_selection(
             reason,
         });
     }
-    if module.starts_with(catalog::sccp::PREFIX) {
-        return release_catalog()?.sccp_activation(
-            module,
-            world.runtime_selection(),
-            &published,
-            network,
-            effective_height,
-            qualification,
-        );
-    }
     if module == catalog::parameters::MODULE {
         return release_catalog()?.parameter_activation(
             world.runtime_selection(),

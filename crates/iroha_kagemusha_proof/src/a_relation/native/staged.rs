@@ -14,6 +14,7 @@
 use core::fmt::Debug;
 use std::sync::Arc;
 
+use ff::PrimeField;
 use iroha_pasta::{
     CancellationToken, Ep, Eq, EqAffine, Fp, Fq, msm::MemoryBudget, poseidon::hash_with_domain,
 };
@@ -184,9 +185,9 @@ pub trait StagedRelation: Clone + Debug {
 #[derive(Clone, Debug)]
 pub struct Plan<R: StagedRelation> {
     pub(super) relation: R,
-    pub(super) predecessor_key: VerifyingKey<Ep>,
-    pub(super) pallas: PinnedParams<Ep>,
-    pub(super) vesta: PinnedParams<Eq>,
+    pub(in crate::a_relation) predecessor_key: VerifyingKey<Ep>,
+    pub(in crate::a_relation) pallas: PinnedParams<Ep>,
+    pub(in crate::a_relation) vesta: PinnedParams<Eq>,
 }
 
 impl<R: StagedRelation> Plan<R> {

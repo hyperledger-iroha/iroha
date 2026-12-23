@@ -9,22 +9,8 @@ use iroha_pasta::{CancellationToken, msm::MemoryBudget};
 use super::{ACheckpoint, Prover, Session, StagedRelation, WCheckpoint};
 use crate::a_relation::native::{
     Error,
-    checkpoint::{self, CheckpointKind, CheckpointLayout},
+    checkpoint::{CheckpointKind, CheckpointLayout, Payload},
 };
-
-type Payload<R> = checkpoint::Payload<Prover<R>>;
-
-impl<R: StagedRelation> checkpoint::StagedOwner for Prover<R> {
-    const FRAME: &'static str = R::FRAME;
-    const A_STAGES: &'static [usize] = R::A_STAGES;
-
-    fn a_keys(&self) -> &[crate::a_relation::native::artifact::KeyArtifact<iroha_pasta::Eq>] {
-        &self.a
-    }
-    fn w_keys(&self) -> &[crate::a_relation::native::artifact::KeyArtifact<iroha_pasta::Ep>] {
-        &self.w
-    }
-}
 
 impl<R: StagedRelation> Prover<R> {
     /// Exact custody layout of every A and W payload, in execution order.
@@ -32,11 +18,22 @@ impl<R: StagedRelation> Prover<R> {
     /// # Errors
     /// An installed key cannot define the fixed canonical payload.
     pub fn checkpoint_layouts(&self) -> Result<Vec<CheckpointLayout>, Error> {
-        checkpoint::StagedOwner::staged_layouts(self)
+        let mut layouts = Vec::with_capacity(self.a.len() + self.w.len());
+        for stage in 0..self.a.len() {
+            layouts.push(self.layout(CheckpointKind::A, stage)?);
+            if stage < self.w.len() {
+                layouts.push(self.layout(CheckpointKind::W, stage)?);
+            }
+        }
+        Ok(layouts)
     }
 
     fn layout(&self, kind: CheckpointKind, stage: usize) -> Result<CheckpointLayout, Error> {
-        checkpoint::StagedOwner::checkpoint_layout(self, kind, stage)
+        let count = self.a.len();
+        match kind {
+            CheckpointKind::A => CheckpointLayout::installed::<R, _>(kind, stage, count, &self.a),
+            CheckpointKind::W => CheckpointLayout::installed::<R, _>(kind, stage, count, &self.w),
+        }
     }
 }
 

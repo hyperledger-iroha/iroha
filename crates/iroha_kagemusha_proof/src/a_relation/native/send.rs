@@ -463,13 +463,15 @@ impl StagedRelation for Relation {
                         }),
                         // A1 proves the step relation itself beside the hard predecessor.
                         // Key generation lays out the same relation unknown.
-                        transition: tasks.contains(&OperationTask::SendTransition).then(|| TransitionInputs {
-                            shape: relation.shape(),
-                            witness: originals
-                                .step
-                                .as_ref()
-                                .filter(|_| circuit.known)
-                                .map(|(step, native)| (step, native)),
+                        transition: tasks.contains(&OperationTask::SendTransition).then(|| {
+                            TransitionInputs {
+                                shape: relation.shape(),
+                                witness: originals
+                                    .step
+                                    .as_ref()
+                                    .filter(|_| circuit.known)
+                                    .map(|(step, native)| (step, native)),
+                            }
                         }),
                     },
                 )?;

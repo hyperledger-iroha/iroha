@@ -1,26 +1,29 @@
 // Failure, replacement and maintenance behavior of a host that already serves a guest.
 
 /// Answers every health probe with the status that the test selects.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 struct HealthEndpoint {
     base_url: String,
     healthy: Arc<AtomicBool>,
+    requests: Arc<AtomicUsize>,
     /// Runs once, between the next request and its answer.
     before_answer: Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 impl HealthEndpoint {
     fn start() -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let base_url = format!("http://{}/", listener.local_addr()?);
         let healthy = Arc::new(AtomicBool::new(true));
+        let requests = Arc::new(AtomicUsize::new(0));
         let before_answer = Arc::new(parking_lot::Mutex::new(None::<Box<dyn FnOnce() + Send>>));
         let stop = Arc::new(AtomicBool::new(false));
         let (answer, ended) = (Arc::clone(&healthy), Arc::clone(&stop));
         let before = Arc::clone(&before_answer);
+        let received = Arc::clone(&requests);
         let server = thread::spawn(move || {
             use std::io::BufRead as _;
             for stream in listener.incoming() {
@@ -33,6 +36,7 @@ impl HealthEndpoint {
                     .next()
                     .is_some_and(|line| line.is_ok_and(|line| !line.is_empty()))
                 {}
+                received.fetch_add(1, AtomicOrdering::AcqRel);
                 if let Some(run) = before.lock().take() {
                     run();
                 }
@@ -47,6 +51,7 @@ impl HealthEndpoint {
         Ok(Self {
             base_url,
             healthy,
+            requests,
             before_answer,
             stop,
             server: Some(server),
@@ -54,7 +59,7 @@ impl HealthEndpoint {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 impl Drop for HealthEndpoint {
     fn drop(&mut self) {
         self.stop.store(true, AtomicOrdering::Release);
@@ -70,7 +75,7 @@ impl Drop for HealthEndpoint {
 }
 
 /// A host whose ledger state lets it serve one replica, with the replica's reporter open.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 fn serving_host_fixture(
     temp: &tempfile::TempDir,
     sink: Arc<RecordingRuntimeMutationSink>,
@@ -121,7 +126,7 @@ fn serving_host_fixture(
 }
 
 /// One pass over the workers. Returns the state that it recorded for the replica.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 fn reconcile_replica(
     manager: &SoracloudRuntimeManager,
     bundle: &SoraDeploymentBundleV1,
@@ -143,18 +148,17 @@ fn reconcile_replica(
     )
 }
 
-/// Registers a process as the running worker of `order`. Returns its process ID.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn insert_worker(
+/// A process that takes the place of the guest of `order`.
+#[cfg(unix)]
+fn worker_fixture(
     manager: &SoracloudRuntimeManager,
     order: &InrouLaunchOrder,
     endpoint: &HealthEndpoint,
-    port_forward: Option<PortableVmLoopbackBridge>,
-) -> Result<u32> {
+    lifecycle: InrouWorkerLifecycle,
+) -> Result<HostedHttpWorker> {
     let child = Command::new("/bin/sleep").arg("60").spawn()?;
-    let child_pid = child.id();
-    let worker = HostedHttpWorker {
-        shutdown: HostedHttpWorkerShutdown::Running,
+    Ok(HostedHttpWorker {
+        lifecycle,
         cache_key: order.cache_key.clone(),
         child,
         log_drains: Vec::new(),
@@ -167,9 +171,26 @@ fn insert_worker(
             daemon_shutdown: ShutdownSignal::new(),
         },
         failed_probes: 0,
-        port_forward,
+        port_forward: None,
         qmp_control: None,
-    };
+        #[cfg(target_os = "linux")]
+        loopback_firewall: None,
+        #[cfg(target_os = "linux")]
+        confinement: Some(InrouWorkerConfinement::DirectChild),
+    })
+}
+
+/// Registers a process as the serving worker of `order`. Returns its process ID.
+#[cfg(unix)]
+fn insert_worker(
+    manager: &SoracloudRuntimeManager,
+    order: &InrouLaunchOrder,
+    endpoint: &HealthEndpoint,
+    port_forward: Option<PortableVmLoopbackBridge>,
+) -> Result<u32> {
+    let mut worker = worker_fixture(manager, order, endpoint, InrouWorkerLifecycle::Serving)?;
+    worker.port_forward = port_forward;
+    let child_pid = worker.pid();
     manager.hosted_http_workers.lock().insert(
         order.reporter.clone(),
         Arc::new(parking_lot::Mutex::new(worker)),
@@ -177,7 +198,385 @@ fn insert_worker(
     Ok(child_pid)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// The state of a guest that has `grace` left to answer its first probe.
+#[cfg(unix)]
+fn booting(
+    grace: Duration,
+    commit_disks: impl Fn() -> eyre::Result<()> + Send + 'static,
+) -> InrouWorkerLifecycle {
+    InrouWorkerLifecycle::Starting(InrouGuestBoot {
+        deadline: std::time::Instant::now() + grace,
+        commit_disks: Box::new(commit_disks),
+    })
+}
+
+/// Registers a process as the worker that `order` has just launched. Returns its process ID.
+#[cfg(unix)]
+fn launch_fixture(
+    manager: &SoracloudRuntimeManager,
+    order: &InrouLaunchOrder,
+    endpoint: &HealthEndpoint,
+    lifecycle: InrouWorkerLifecycle,
+) -> Result<u32> {
+    let worker = worker_fixture(manager, order, endpoint, lifecycle)?;
+    let child_pid = worker.pid();
+    manager.register_launch(
+        order.reporter.clone(),
+        InrouLaunch {
+            worker,
+            attached: Ok(()),
+        },
+    )?;
+    Ok(child_pid)
+}
+
+#[cfg(unix)]
+fn process_runs(pid: u32) -> Result<bool> {
+    let process =
+        rustix::process::Pid::from_raw(i32::try_from(pid)?).expect("a process ID is not zero");
+    Ok(rustix::process::test_kill_process(process).is_ok())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_booting_guest_is_probed_once_per_pass_until_it_serves() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    endpoint.healthy.store(false, AtomicOrdering::Release);
+    let commits = Arc::new(AtomicUsize::new(0));
+    let committed = Arc::clone(&commits);
+    let child_pid = launch_fixture(
+        &manager,
+        &order,
+        &endpoint,
+        booting(Duration::from_secs(600), move || {
+            committed.fetch_add(1, AtomicOrdering::AcqRel);
+            Ok(())
+        }),
+    )?;
+    // More failed probes than a serving guest may have.
+    let passes = usize::try_from(SORACLOUD_INROU_MAX_FAILED_PROBES)? + 2;
+    for pass in 1..=passes {
+        let state = reconcile_replica(&manager, &bundle)?;
+        assert_eq!(
+            endpoint.requests.load(AtomicOrdering::Acquire),
+            pass,
+            "a pass must not wait for a guest"
+        );
+        assert_eq!(state.health_status, SoraServiceHealthStatusV1::Hydrating);
+        let replica = &state.replicas[0];
+        assert_eq!(replica.pid, Some(child_pid));
+        assert_eq!(replica.listen_base_url, None, "nobody is sent to it yet");
+        assert_eq!(replica.last_error.as_deref(), Some(INROU_GUEST_STARTING));
+    }
+    assert_eq!(commits.load(AtomicOrdering::Acquire), 0);
+    assert!(manager.launch_orders.lock().is_empty());
+    let matches_projection = || -> Result<bool> {
+        let view = manager.state.view();
+        let plan = manager.runtime_reconcile_plan(&view, true)?;
+        let now_ms = view
+            .world()
+            .soracloud_inrou_host_capabilities()
+            .get(&*ALICE_ID)
+            .expect("host advert")
+            .advertised_at_ms;
+        Ok(manager.inrou_workers_match_projection(&plan, &view, now_ms))
+    };
+    assert!(matches_projection()?);
+    let worker = manager.hosted_http_workers.lock()[&order.reporter].clone();
+    worker.lock().cache_key.process_generation += 1;
+    assert!(!matches_projection()?, "a boot of another generation");
+    worker.lock().cache_key.process_generation -= 1;
+
+    manager.back_off_launch(
+        order.reporter.clone(),
+        order.cache_key.clone(),
+        "an earlier start failed".to_owned(),
+    );
+    endpoint.healthy.store(true, AtomicOrdering::Release);
+    for _ in 0..2 {
+        let state = reconcile_replica(&manager, &bundle)?;
+        assert_eq!(state.health_status, SoraServiceHealthStatusV1::Healthy);
+        assert_eq!(state.pid, Some(child_pid));
+        assert_eq!(
+            state.listen_base_url.as_deref(),
+            Some(endpoint.base_url.as_str())
+        );
+        assert!(matches_projection()?);
+    }
+    assert_eq!(commits.load(AtomicOrdering::Acquire), 1);
+    assert!(manager.launch_backoff.lock().is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_guest_that_never_gets_ready_is_stopped_at_the_end_of_its_grace() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    endpoint.healthy.store(false, AtomicOrdering::Release);
+    let child_pid = launch_fixture(
+        &manager,
+        &order,
+        &endpoint,
+        booting(Duration::ZERO, || Ok(())),
+    )?;
+    fs::write(
+        manager.config.state_dir.join("worker.stderr.log"),
+        b"no bootable device\n",
+    )?;
+    // Without metering no probe can run, and the guest is not to blame for that.
+    break_egress_checkpoints(&manager.config.state_dir)?;
+    order
+        .egress_accounting
+        .precharge(1)
+        .expect_err("the byte cannot be covered");
+    let unmetered = reconcile_replica(&manager, &bundle)?;
+    assert_eq!(
+        unmetered.health_status,
+        SoraServiceHealthStatusV1::Unavailable
+    );
+    assert_eq!(unmetered.replicas[0].pid, Some(child_pid));
+    assert_eq!(endpoint.requests.load(AtomicOrdering::Acquire), 0);
+    repair_egress_checkpoints(&manager.config.state_dir)?;
+
+    let stopped = reconcile_replica(&manager, &bundle)?;
+    assert_eq!(stopped.health_status, SoraServiceHealthStatusV1::Degraded);
+    assert_eq!(stopped.replicas[0].pid, None);
+    let reason = stopped.last_error.expect("reason");
+    assert!(reason.contains("within its start grace"), "{reason}");
+    assert!(reason.contains("no bootable device"), "{reason}");
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    assert!(!process_runs(child_pid)?);
+    assert_eq!(manager.launch_backoff.lock()[&order.reporter].failures, 1);
+    assert!(manager.launch_orders.lock().is_empty(), "not at once");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_guest_whose_disks_fail_verification_never_serves() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let child_pid = launch_fixture(
+        &manager,
+        &order,
+        &endpoint,
+        booting(Duration::from_secs(600), || {
+            eyre::bail!("the root disk was replaced")
+        }),
+    )?;
+    let state = reconcile_replica(&manager, &bundle)?;
+    assert_eq!(state.health_status, SoraServiceHealthStatusV1::Degraded);
+    assert_eq!((state.pid, &state.listen_base_url), (None, &None));
+    let reason = state.last_error.expect("reason");
+    assert!(reason.contains("the root disk was replaced"), "{reason}");
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    assert!(!process_runs(child_pid)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_booting_guest_ends_with_its_process_its_plan_or_the_daemon() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let boot = || booting(Duration::from_secs(600), || Ok(()));
+
+    let exited = launch_fixture(&manager, &order, &endpoint, boot())?;
+    let process =
+        rustix::process::Pid::from_raw(i32::try_from(exited)?).expect("a process ID is not zero");
+    rustix::process::kill_process(process, rustix::process::Signal::KILL)?;
+    let worker = manager.hosted_http_workers.lock()[&order.reporter].clone();
+    worker.lock().child.wait()?;
+    drop(worker);
+    let state = reconcile_replica(&manager, &bundle)?;
+    let reason = state.last_error.expect("reason");
+    assert!(reason.contains("did not start: inrou exited"), "{reason}");
+    assert!(manager.launch_orders.lock().is_empty(), "not at once");
+    manager.launch_backoff.lock().clear();
+
+    let superseded = launch_fixture(&manager, &order, &endpoint, boot())?;
+    let worker = manager.hosted_http_workers.lock()[&order.reporter].clone();
+    worker.lock().cache_key.entrypoint = "/another/revision".to_owned();
+    drop(worker);
+    let state = reconcile_replica(&manager, &bundle)?;
+    assert_eq!(state.health_status, SoraServiceHealthStatusV1::Hydrating);
+    assert_eq!(state.replicas[0].pid, None);
+    assert!(!process_runs(superseded)?);
+    assert!(manager.launch_backoff.lock().is_empty(), "it did not fail");
+    let order = manager.launch_orders.lock().pop().expect("the next launch");
+
+    let ended = launch_fixture(&manager, &order, &endpoint, boot())?;
+    manager.stop_local_workers_for_shutdown();
+    assert!(!process_runs(ended)?);
+    Ok(())
+}
+
+/// Takes away what proves the end of a worker, or gives it back.
+#[cfg(unix)]
+fn set_end_is_provable(worker: &mut HostedHttpWorker, provable: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        worker.confinement = provable.then_some(InrouWorkerConfinement::DirectChild);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if provable {
+        worker.child = Command::new("/bin/sleep").arg("60").spawn()?;
+    } else {
+        // Its exit status is gone, so the worker cannot learn whether it ended.
+        let child = rustix::process::Pid::from_raw(i32::try_from(worker.pid())?)
+            .expect("a process ID is not zero");
+        rustix::process::kill_process(child, rustix::process::Signal::KILL)?;
+        rustix::process::waitpid(Some(child), rustix::process::WaitOptions::empty())?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_launch_whose_end_is_unproven_keeps_the_host_fenced() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (mut manager, bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    manager.inrou_startup_checked_config = Some(manager.config.clone());
+    let service_name = bundle.service.service_name.to_string();
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let mut worker = worker_fixture(
+        &manager,
+        &order,
+        &endpoint,
+        booting(Duration::from_secs(600), || Ok(())),
+    )?;
+    set_end_is_provable(&mut worker, false)?;
+    manager
+        .register_launch(
+            order.reporter.clone(),
+            InrouLaunch {
+                worker,
+                attached: Err(eyre::eyre!("QMP did not answer")),
+            },
+        )
+        .expect_err("the pass must not go on");
+    let failed = manager.launch_backoff.lock()[&order.reporter]
+        .reason
+        .clone();
+    assert!(failed.contains("QMP did not answer"), "{failed}");
+
+    for _ in 0..2 {
+        manager.reconcile_once()?;
+        assert_eq!(manager.hosted_http_workers.lock().len(), 1);
+        assert!(manager.launch_orders.lock().is_empty());
+        let snapshot = Arc::clone(&manager.snapshot.read());
+        assert_eq!(snapshot.hosting, SoracloudRuntimeHostingStateV1::Fenced);
+        let reason = &snapshot.service_failures[&service_name];
+        assert!(
+            reason.contains("until the previous one is proven dead"),
+            "{reason}"
+        );
+    }
+    assert_eq!(sink.submitted_inrou_host_withdrawals(), 1);
+    assert!(
+        sink.submitted_service_lease_usage()
+            .iter()
+            .all(|report| !report.finalize_reporter),
+        "a guest that may still run has no final usage"
+    );
+
+    let worker = manager.hosted_http_workers.lock()[&order.reporter].clone();
+    set_end_is_provable(&mut worker.lock(), true)?;
+    manager.reconcile_once()?;
+    assert!(!worker.lock().is_running());
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    assert!(manager.snapshot.read().service_failures.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unproven_startup_custody_reports_and_removes_nothing_until_it_is_proven() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (mut manager, bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    let service_name = bundle.service.service_name.to_string();
+    let materialization = manager
+        .services_root()
+        .join(storage_path_component(&service_name))
+        .join("retained");
+    fs::create_dir_all(&materialization)?;
+    let ended = inrou_storage::lease_directory(
+        &native_service_data_root(&manager.config.state_dir)
+            .join(storage_path_component(&service_name)),
+        0,
+    );
+    fs::create_dir_all(ended.join("volumes"))?;
+    manager.config.inrou.ended_lease_retention = Duration::ZERO;
+    manager.fence_failed_inrou_startup(eyre::eyre!("no guest can be started"), |_| {
+        eyre::bail!("a worker cgroup is populated")
+    });
+    assert!(!manager.startup_custody_retry_is_due(), "not at once");
+    let assert_fenced = |manager: &SoracloudRuntimeManager| {
+        let snapshot = Arc::clone(&manager.snapshot.read());
+        assert_eq!(snapshot.hosting, SoracloudRuntimeHostingStateV1::Fenced);
+        assert!(!snapshot.services.contains_key(&service_name));
+        let reason = snapshot.last_error.as_deref().expect("reason");
+        assert!(reason.contains("a worker cgroup is populated"), "{reason}");
+        assert!(manager.launch_orders.lock().is_empty());
+        assert!(materialization.is_dir() && ended.is_dir());
+        assert!(sink.submitted_inrou_host_capabilities().is_empty());
+        assert!(sink.submitted_inrou_replica_runtime_states().is_empty());
+        assert!(
+            sink.submitted_inrou_replica_runtime_state_clears()
+                .is_empty()
+        );
+        assert!(sink.submitted_service_lease_usage().is_empty());
+        assert_eq!(sink.submitted_inrou_host_withdrawals(), 1);
+    };
+    manager.reconcile_once()?;
+    assert_fenced(&manager);
+    // The ledger ends the assignment. Proven custody would now permit the last usage report.
+    *Arc::get_mut(&mut manager.state)
+        .expect("unique test state")
+        .world
+        .soracloud_inrou_host_capabilities_mut_for_testing() = Default::default();
+    push_committed_test_block_hash(&mut manager.state, 3)?;
+    manager.reconcile_once()?;
+    assert_fenced(&manager);
+
+    // A later check proves the end. This host still cannot run a guest of its own.
+    manager.examine_inrou_startup(|_| Ok(()), |_| Ok(()));
+    assert!(!manager.startup_custody_is_unproven());
+    manager.reconcile_once()?;
+    let reports = sink.submitted_service_lease_usage();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].finalize_reporter);
+    assert!(!materialization.exists() && !ended.exists());
+    let snapshot = Arc::clone(&manager.snapshot.read());
+    assert_eq!(snapshot.hosting, SoracloudRuntimeHostingStateV1::Fenced);
+    let reason = snapshot.last_error.as_deref().expect("reason");
+    assert!(reason.contains("requires a preseed store"), "{reason}");
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn a_guest_that_loses_its_bridge_is_replaced_at_once() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
@@ -210,20 +609,20 @@ fn a_guest_that_loses_its_bridge_is_replaced_at_once() -> Result<()> {
 }
 
 /// Makes every write of an egress checkpoint fail until `repair_egress_checkpoints`.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 fn break_egress_checkpoints(state_dir: &Path) -> io::Result<()> {
     let directory = state_dir.join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR);
     fs::rename(&directory, state_dir.join("set-aside-checkpoints"))?;
     fs::write(&directory, b"block atomic checkpoint writes")
 }
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 fn repair_egress_checkpoints(state_dir: &Path) -> io::Result<()> {
     let directory = state_dir.join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR);
     fs::remove_file(&directory)?;
     fs::rename(state_dir.join("set-aside-checkpoints"), &directory)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 #[test]
 fn a_probe_that_loses_its_metering_is_no_failed_probe() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
@@ -266,7 +665,7 @@ fn a_probe_that_loses_its_metering_is_no_failed_probe() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 #[test]
 fn a_terminal_report_waits_until_the_exact_counter_is_on_disk() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
@@ -327,7 +726,7 @@ fn a_terminal_report_waits_until_the_exact_counter_is_on_disk() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 #[test]
 fn a_failed_service_stops_but_keeps_its_reporter_open() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
@@ -364,7 +763,7 @@ fn a_failed_service_stops_but_keeps_its_reporter_open() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 #[test]
 fn a_lost_local_counter_fails_only_its_own_service() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
@@ -397,7 +796,7 @@ fn a_lost_local_counter_fails_only_its_own_service() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 #[test]
 fn storage_of_an_ended_lease_is_reclaimed_after_its_retention() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
@@ -445,7 +844,7 @@ fn a_ledger_error_names_no_host_path() {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 #[test]
 fn a_guest_that_stops_answering_is_replaced_after_a_delay() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
@@ -517,7 +916,7 @@ fn a_guest_that_stops_answering_is_replaced_after_a_delay() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 #[test]
 fn a_failed_launch_waits_longer_each_time_until_the_plan_changes() -> Result<()> {
     assert_eq!(
@@ -623,6 +1022,19 @@ fn a_process_that_exits_during_a_scan_is_not_an_error() {
     )));
     assert!(process_has_exited(&rustix::io::Errno::SRCH.into()));
     assert!(!process_has_exited(&rustix::io::Errno::ACCESS.into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_descriptor_on_a_filesystem_out_of_reach_does_not_block_a_disk() {
+    use rustix::io::Errno;
+    for errno in [Errno::ACCESS, Errno::PERM, Errno::NOTCONN, Errno::STALE] {
+        assert!(descriptor_is_out_of_reach(&errno.into()), "{errno:?}");
+    }
+    for errno in [Errno::SRCH, Errno::NOENT, Errno::IO, Errno::MFILE] {
+        assert!(!descriptor_is_out_of_reach(&errno.into()), "{errno:?}");
+    }
+    assert!(!descriptor_is_out_of_reach(&io::Error::other("unknown")));
 }
 
 #[test]
@@ -863,6 +1275,210 @@ fn local_state_outlives_a_ledger_that_is_being_rebuilt() -> Result<()> {
     assert!(
         at_height(5).is_err(),
         "an unknown height permits no removal"
+    );
+    Ok(())
+}
+
+/// Adds another admitted Inrou service, without a replica on this host.
+#[cfg(unix)]
+fn insert_second_inrou_service(
+    manager: &mut SoracloudRuntimeManager,
+    bundle: &SoraDeploymentBundleV1,
+    change: impl FnOnce(&mut SoraServiceDeploymentStateV1),
+) -> Result<String> {
+    let mut second = bundle.clone();
+    second.service.service_name = "second_service".parse()?;
+    second.validate_for_admission()?;
+    let mut deployment = sample_deployment_state(&second);
+    change(&mut deployment);
+    let world = &mut Arc::get_mut(&mut manager.state)
+        .expect("unique test state")
+        .world;
+    insert_service_revision_fixture(world, &second);
+    insert_service_deployment_fixture(world, &second, deployment);
+    Ok(second.service.service_name.to_string())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_contradictory_ledger_row_fails_only_its_own_service() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (mut manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let child_pid = insert_worker(&manager, &order, &endpoint, None)?;
+    let second = insert_second_inrou_service(&mut manager, &bundle, |deployment| {
+        deployment.current_service_manifest_hash = Hash::new(b"another manifest");
+    })?;
+
+    let view = manager.state.view();
+    let plan = manager.runtime_reconcile_plan(&view, true)?;
+    assert_eq!(plan.targets.len(), 1);
+    assert_eq!(plan.targets[0].reporter, order.reporter);
+    assert_eq!(
+        plan.snapshot.service_failures.keys().collect::<Vec<_>>(),
+        [&second]
+    );
+    let reason = &plan.snapshot.service_failures[&second];
+    assert!(
+        reason.contains("validate authoritative Inrou deployment"),
+        "{reason}"
+    );
+    assert!(!plan.snapshot.services.contains_key(&second));
+    manager.reconcile_hosted_http_workers(&view, &plan.snapshot)?;
+    manager.submit_http_service_runtime_state_updates(&view, &plan.snapshot)?;
+    let workers = manager.hosted_http_workers.lock();
+    assert_eq!(workers.keys().collect::<Vec<_>>(), [&order.reporter]);
+    assert!(workers[&order.reporter].lock().is_running());
+    drop(workers);
+    assert!(process_runs(child_pid)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_contradictory_usage_counter_fails_only_its_own_service() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (mut manager, bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let child_pid = insert_worker(&manager, &order, &endpoint, None)?;
+    let second = insert_second_inrou_service(&mut manager, &bundle, |_| ())?;
+    let service = bundle.service.service_name.to_string();
+    // The ledger has never admitted these reporters, so their usage cannot be explained.
+    let retired = |service_name: &str| -> HostedHttpReporterKey {
+        (
+            service_name.to_owned(),
+            "2026.01.0".to_owned(),
+            1,
+            1,
+            1,
+            Hash::new(b"placement-1").to_string(),
+        )
+    };
+    let pass = |manager: &SoracloudRuntimeManager| -> Result<()> {
+        let view = manager.state.view();
+        let plan = manager.runtime_reconcile_plan(&view, true)?;
+        manager.launch_orders.lock().clear();
+        manager.reconcile_hosted_http_workers(&view, &plan.snapshot)
+    };
+    let failed = |manager: &SoracloudRuntimeManager| {
+        manager
+            .failures
+            .lock()
+            .services
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    manager
+        .inrou_replica_egress_accounting
+        .lock()
+        .insert(retired(&second), PortableVmEgressAccounting::new(5));
+    for _ in 0..2 {
+        pass(&manager)?;
+        assert_eq!(failed(&manager), [second.clone()]);
+        assert!(process_runs(child_pid)?);
+    }
+
+    manager
+        .inrou_replica_egress_accounting
+        .lock()
+        .insert(retired(&service), PortableVmEgressAccounting::new(5));
+    for _ in 0..2 {
+        pass(&manager)?;
+        assert!(failed(&manager).contains(&service));
+        assert!(manager.hosted_http_workers.lock().is_empty());
+        assert!(!process_runs(child_pid)?);
+        assert!(manager.launch_orders.lock().is_empty());
+        let reporters = manager.inrou_replica_egress_accounting.lock();
+        assert!(reporters.contains_key(&retired(&service)));
+        assert!(reporters.contains_key(&order.reporter));
+    }
+    assert!(
+        sink.submitted_service_lease_usage()
+            .iter()
+            .all(|report| !report.finalize_reporter),
+        "the reporters of a failed service stay open"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shutdown_ends_the_preparation_of_a_pass_without_a_failure() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (manager, _bundle) = inrou_handoff_fixture(&temp, Arc::clone(&sink))?;
+    fs::create_dir_all(manager.artifacts_root())?;
+    manager.shutdown_signal.send();
+    let view = manager.state.view();
+    let prepared = manager.runtime_reconcile_plan(&view, true)?;
+    assert_eq!(prepared.targets.len(), 1);
+    manager.hydrate_missing_artifacts(&view, &prepared.snapshot)?;
+    drop(view);
+    assert!(fs::read_dir(manager.artifacts_root())?.next().is_none());
+    assert_eq!(manager.failures.lock().count(), 0);
+
+    let published = Arc::clone(&manager.snapshot.read());
+    manager.reconcile_once()?;
+    assert_eq!(manager.failures.lock().count(), 0);
+    assert_eq!(
+        *manager.snapshot.read(),
+        published,
+        "the shutdown unpublishes the guests"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_program_file_is_named_before_a_launch_is_tried() -> Result<()> {
+    for (target, removed) in [
+        ("/usr/bin/iroha3d", false),
+        ("/usr/bin/iroha3d (deleted)", true),
+        ("/usr/bin (deleted)/iroha3d", false),
+    ] {
+        assert_eq!(names_a_removed_file(Path::new(target)), removed, "{target}");
+    }
+    assert!(INROU_PROGRAM_REPLACED.contains("restart the daemon to host again"));
+
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let child_pid = insert_worker(&manager, &order, &endpoint, None)?;
+    manager.failures.lock().hosting(INROU_PROGRAM_REPLACED);
+    let serving = reconcile_replica(&manager, &bundle)?;
+    assert_eq!(serving.health_status, SoraServiceHealthStatusV1::Healthy);
+    assert_eq!(serving.pid, Some(child_pid), "a running guest continues");
+
+    let worker = manager
+        .hosted_http_workers
+        .lock()
+        .remove(&order.reporter)
+        .expect("serving worker");
+    worker.lock().stop()?;
+    let refused = reconcile_replica(&manager, &bundle)?;
+    assert_eq!(refused.health_status, SoraServiceHealthStatusV1::Degraded);
+    assert_eq!(refused.last_error.as_deref(), Some(INROU_PROGRAM_REPLACED));
+    assert!(manager.launch_orders.lock().is_empty());
+
+    let mut failures = LocalFailures::default();
+    failures.maintenance(&eyre::eyre!("a full disk"));
+    assert_eq!(failures.node_reason().as_deref(), Some("a full disk"));
+    failures.hosting(INROU_PROGRAM_REPLACED);
+    failures.hosting("a later reason");
+    assert_eq!(
+        failures.node_reason().as_deref(),
+        Some(INROU_PROGRAM_REPLACED)
     );
     Ok(())
 }

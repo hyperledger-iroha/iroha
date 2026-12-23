@@ -1927,20 +1927,17 @@ mod tests {
         for variant in variants {
             assert_ne!(inrou_cgroup_worker_name(variant), name);
         }
-        for (rejected, expected_error) in [
-            ("worker-0-../escape", "must contain one lowercase hash"),
-            ("worker-0-ABCDEF", "must contain one lowercase hash"),
-            ("worker-0-00", "must contain one lowercase hash"),
-            (
-                "other-0000000000000000000000000000000000000000000000000000000000000000",
-                "lacks the fixed worker prefix",
-            ),
+        for rejected in [
+            "worker-0-../escape",
+            "worker-0-ABCDEF",
+            "worker-0-00",
+            "other-0000000000000000000000000000000000000000000000000000000000000000",
         ] {
             let error = OwnerSlot::from_worker_name(rejected)
                 .expect_err("non-canonical worker names must fail closed");
-            assert!(
-                error.to_string().contains(expected_error),
-                "unexpected rejection for {rejected}: {error:?}"
+            assert_eq!(
+                error.to_string(),
+                format!("`{rejected}` is not a canonical Inrou worker cgroup name")
             );
         }
         Ok(())

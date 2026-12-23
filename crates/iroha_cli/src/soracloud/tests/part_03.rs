@@ -1372,9 +1372,14 @@ fn mock_ready_slots(
         })
         .collect()
 }
-fn mock_soracloud_draft_response(authority: &AccountId, key_pair: &KeyPair) -> norito::json::Value {
-    json::to_value(&draft_with_instruction(
-        &mock_soracloud_instruction(key_pair),
+/// The mutation draft that Torii returns at `path`.
+fn mock_soracloud_draft_response(
+    path: &str,
+    authority: &AccountId,
+    key_pair: &KeyPair,
+) -> norito::json::Value {
+    json::to_value(&draft_with_instructions(
+        &mock_soracloud_instructions(path, key_pair),
         authority,
         key_pair,
     ))
@@ -2509,7 +2514,8 @@ fn rollback_args_can_resolve_service_name_from_manifest_pair() {
     let authority = AccountId::new(key_pair.public_key().clone());
     let status_payload =
         mock_prior_service_status(&dir, &mock_control_plane_status_payload(&["echo_console"]));
-    let rollback_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let rollback_response =
+        mock_soracloud_draft_response("/v1/soracloud/rollback", &authority, &key_pair);
     let server = MockHttpServer::start(BTreeMap::from([
         (
             "/v1/soracloud/rollback".to_owned(),
@@ -2579,7 +2585,8 @@ fn rollout_args_accept_deterministic_ivm_manifest_pair() {
         })
         .expect("encode exact rollout state"),
     );
-    let rollout_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let rollout_response =
+        mock_soracloud_draft_response("/v1/soracloud/rollout", &authority, &key_pair);
     let server = MockHttpServer::start(BTreeMap::from([
         (
             "/v1/soracloud/rollout".to_owned(),
@@ -2687,7 +2694,8 @@ fn hf_shared_lease_join_args_can_resolve_service_name_from_manifest_pair() {
         Some(&authority_id),
     );
     let status_payload = hf_status_fixture();
-    let deploy_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let deploy_response =
+        mock_soracloud_draft_response("/v1/soracloud/hf/lease/join", &authority, &key_pair);
     let server = MockHttpServer::start(BTreeMap::from([
         (
             "/v1/soracloud/hf/lease/join".to_owned(),
@@ -2817,7 +2825,8 @@ fn hf_lease_leave_args_can_resolve_service_name_from_manifest_pair() {
         Some(&authority_id),
     );
     let status_payload = hf_status_fixture();
-    let leave_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let leave_response =
+        mock_soracloud_draft_response("/v1/soracloud/hf/lease/leave", &authority, &key_pair);
     let server = MockHttpServer::start(BTreeMap::from([
         (
             "/v1/soracloud/hf/lease/leave".to_owned(),
@@ -2874,7 +2883,8 @@ fn hf_lease_renew_args_can_resolve_service_name_from_manifest_pair() {
         Some(&authority_id),
     );
     let status_payload = hf_status_fixture();
-    let renew_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let renew_response =
+        mock_soracloud_draft_response("/v1/soracloud/hf/lease/renew", &authority, &key_pair);
     let server = MockHttpServer::start(BTreeMap::from([
         (
             "/v1/soracloud/hf/lease/renew".to_owned(),

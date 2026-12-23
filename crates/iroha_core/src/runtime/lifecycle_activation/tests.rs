@@ -718,7 +718,7 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
         parameter::{CustomParameter, Parameter},
     };
     let catalog = release_catalog().unwrap();
-    assert_eq!(catalog.global_foundations().len(), 2);
+    assert_eq!(catalog.global_foundations().len(), 3);
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::new(b"ordinary global custom parameter"),
     ));
@@ -730,9 +730,6 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
         [recipe.parameter.clone(), ordinary].map(|marker| (recipe, marker))
     });
     for (recipe, marker) in markers {
-        let module = catalog
-            .native_module(&recipe.implementation)
-            .expect("a foundation publishes one native module");
         let world = crate::sumeragi::lanes::routing::test_support::world(SumeragiRootScope::Global);
         let mut block = world.block();
         block
@@ -752,49 +749,46 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
 
         // Exercise the same selected closure through a retained activation edge. A copied
         // parameter, even an exact one, must never let a foreign activation pass as genesis.
-        let mut block = world.block();
-        let published = super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
-        let change = catalog
-            .activation(
-                module,
-                &catalog.baseline,
-                &published,
-                network,
-                3,
-                [0x61; 32],
-            )
-            .unwrap();
-        let applied = change.apply(&catalog.baseline, &published).unwrap();
-        assert_eq!(applied.selection, recipe.selection);
-        for (id, descriptor) in applied.published {
-            block.runtime_definitions.insert(id, descriptor);
-        }
-        let id = change.id().unwrap();
-        block.runtime_change_sets.insert(
-            id,
-            ChangeSetRecordV1 {
-                change_set: change,
-                status: ChangeSetStatusV1::Activated(3),
-                proposed_ms: 1,
-                approved_height: 1,
-                approved_ms: 1,
-                notice: RuntimeNoticeV1 {
-                    blocks: 1,
-                    ms: 0,
-                    approval_cushion_ms: 0,
+        let mut selection = catalog.baseline.clone();
+        for (height, module) in (3..).zip(recipe.modules) {
+            let mut block = world.block();
+            let published =
+                super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
+            let change = catalog
+                .activation(module, &selection, &published, network, height, [0x61; 32])
+                .unwrap();
+            let applied = change.apply(&selection, &published).unwrap();
+            for (id, descriptor) in applied.published {
+                block.runtime_definitions.insert(id, descriptor);
+            }
+            let id = change.id().unwrap();
+            block.runtime_change_sets.insert(
+                id,
+                ChangeSetRecordV1 {
+                    change_set: change,
+                    status: ChangeSetStatusV1::Activated(height),
+                    proposed_ms: 1,
+                    approved_height: 1,
+                    approved_ms: 1,
+                    notice: RuntimeNoticeV1 {
+                        blocks: 1,
+                        ms: 0,
+                        approval_cushion_ms: 0,
+                    },
+                    support_window_blocks: NonZeroU64::MIN,
+                    attestations: Vec::new(),
                 },
-                support_window_blocks: NonZeroU64::MIN,
-                attestations: Vec::new(),
-            },
-        );
-        *block.runtime_selection.get_mut() = applied.selection;
-        block.commit();
-        assert!(!owns_global_foundation(
-            &world.view(),
-            recipe.parameter.id()
-        ));
+            );
+            *block.runtime_selection.get_mut() = applied.selection.clone();
+            selection = applied.selection;
+            block.commit();
+            for other in catalog.global_foundations() {
+                assert!(!owns_global_foundation(&world.view(), other.parameter.id()));
+            }
+        }
+        assert_eq!(selection, recipe.selection);
         assert_eq!(
-            committed_policy(&world.view(), network, 3)
+            committed_policy(&world.view(), network, 4)
                 .unwrap()
                 .selection,
             recipe.identity

@@ -1936,8 +1936,8 @@ fn native_installed_send_differential(
         ));
         assert!(matches!(
             session.wrapper(
-                &foreign_current,
                 &key,
+                &foreign_current,
                 common::public_fixture_tape(124),
                 &fold,
                 common::fresh_randomness(),
@@ -1947,8 +1947,8 @@ fn native_installed_send_differential(
         ));
         let generated_w = session
             .wrapper(
-                &current,
                 &key,
+                &current,
                 common::public_fixture_tape(124 + stage as u64),
                 &fold,
                 common::fresh_randomness(),
@@ -1998,8 +1998,8 @@ fn native_installed_send_differential(
             let foreign = installed.bind_a(0, &foreign_seal, None).unwrap();
             assert!(matches!(
                 session.advance(
-                    &restored_w,
                     &foreign,
+                    &restored_w,
                     common::public_fixture_tape(125),
                     &fold,
                     common::fresh_randomness(),
@@ -2014,8 +2014,8 @@ fn native_installed_send_differential(
         let key = installed.bind_a(stage + 1, &key_seal, None).unwrap();
         let generated_a = session
             .advance(
-                &restored_w,
                 &key,
+                &restored_w,
                 common::public_fixture_tape(125 + stage as u64),
                 &fold,
                 common::fresh_randomness(),
@@ -2155,8 +2155,8 @@ fn native_installed_send_differential(
     assert!(
         session
             .wrapper(
-                &current,
                 &key,
+                &current,
                 common::public_fixture_tape(130),
                 &fold,
                 common::fresh_randomness(),

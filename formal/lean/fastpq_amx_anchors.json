@@ -199,7 +199,7 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(": "0eb48a685ca1badf66e2eebb5d2710078cb5555c5b9dc6c46ccbc0cd25fe0a34",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(": "e66d851ae4876e63e48eb44a0a24fbf9b369b0d282e213432b07a016c81b13c4",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(": "329019cb0ccb0b7f5c14f8e0695bf3c42045b5501eafe54f8d337513d9962637",
-    "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer(": "34a0e7be6d560c520fdea1b554a27c383109d62677870dee372dc225fd14c5bc",
+    "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer(": "96e2f137f5eb4fb848dcd64be44efb927bb1acd528432d4d649838ddd0a712eb",
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_settle_original(": "8e846ba483e8b02c723327691fbfea5018ef6f8c1995022b17a8c44a168d4581",
     "crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn copy(": "1837e3ce9b07e4a8cb0819ace7234e649018d26fa101870fcec34dcb69cb05d2",
     "crates/iroha_core/src/sumeragi/amx/native/retained.rs::fn release_removed<T>(": "9de4464fb362e899255364b5e9633e76c3d06ac9020e9efa066fbbc2a9c403a4",

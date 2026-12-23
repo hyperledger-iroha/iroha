@@ -3,12 +3,15 @@
 use std::{error::Error, process::Command};
 
 /// Qualify real guests on this host with the caller's exact arguments.
+///
+/// The harness takes the place of this process. A signal then reaches its teardown, and its exit
+/// status is the status of this command. This returns only if the harness did not start.
 pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
-    let status = qualification_command(arguments).status()?;
-    if !status.success() {
-        return Err(format!("Inrou guest qualification failed with {status}").into());
-    }
-    Ok(())
+    #[cfg(unix)]
+    let error = std::os::unix::process::CommandExt::exec(&mut qualification_command(arguments));
+    #[cfg(not(unix))]
+    let error = format!("{:?} needs a Linux host", qualification_command(arguments));
+    Err(error.into())
 }
 
 fn qualification_command(arguments: &[String]) -> Command {

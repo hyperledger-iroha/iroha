@@ -1500,8 +1500,8 @@ impl NativeRecord {
                 let foreign = prover.bind_w(1, &foreign_seal, None).unwrap();
                 assert!(matches!(
                     session.wrapper(
-                        &checkpoint,
                         &foreign,
+                        &checkpoint,
                         common::public_fixture_tape(410 + salt),
                         &fold,
                         common::fresh_randomness(),
@@ -1516,8 +1516,8 @@ impl NativeRecord {
             let key = prover.bind_w(stage - 1, &key_seal, None).unwrap();
             let wrapper = session
                 .wrapper(
-                    &checkpoint,
                     &key,
+                    &checkpoint,
                     common::public_fixture_tape(410 + salt),
                     &fold,
                     common::fresh_randomness(),
@@ -1551,8 +1551,8 @@ impl NativeRecord {
                 let foreign = prover.bind_a(0, &foreign_seal, None).unwrap();
                 assert!(matches!(
                     session.advance(
-                        &wrapper,
                         &foreign,
+                        &wrapper,
                         common::public_fixture_tape(420 + salt),
                         &fold,
                         common::fresh_randomness(),
@@ -1565,8 +1565,8 @@ impl NativeRecord {
             let key = prover.bind_a(stage, &key_seal, None).unwrap();
             let next = session
                 .advance(
-                    &wrapper,
                     &key,
+                    &wrapper,
                     common::public_fixture_tape(420 + salt),
                     &fold,
                     common::fresh_randomness(),
@@ -1611,8 +1611,8 @@ impl NativeRecord {
         assert!(
             session
                 .wrapper(
-                    &checkpoint,
                     &key,
+                    &checkpoint,
                     common::public_fixture_tape(1),
                     &fold,
                     common::fresh_randomness(),

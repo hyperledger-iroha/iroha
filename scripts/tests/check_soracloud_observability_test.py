@@ -45,6 +45,12 @@ def node_series(node: str) -> dict[str, list[tuple[dict[str, str], float]]]:
         "soracloud_local_replicas": [({**base, "health": "healthy"}, 1), ({**base, "health": "degraded"}, 0)],
         "soracloud_local_replicas_without_egress": [(base, 0)],
         "soracloud_local_lease_remaining_blocks": [(base, 80_000)],
+        "soracloud_service_leases": [
+            ({**base, "status": "active"}, 1),
+            ({**base, "status": "exhausted"}, 0),
+            ({**base, "status": "expired"}, 3),
+        ],
+        "soracloud_service_egress_remaining_percent": [(base, 64)],
         "soracloud_last_clean_pass_timestamp_seconds": [(base, time.time())],
         "soracloud_runtime_passes_total": [({**base, "result": "success"}, 9)],
         "soracloud_guest_starts_total": [({**base, "result": "success"}, 1)],
@@ -121,12 +127,43 @@ def test_a_watched_deployment_passes_and_records_what_was_seen(tmp_path: Path) -
     out = tmp_path / "observed.json"
     with prometheus(deployment()) as url:
         assert run(url, "--out", str(out)) == 0
-        with pytest.raises(FileExistsError):
-            run(url, "--out", str(out))
     observed = json.loads(out.read_text(encoding="utf-8"))
     assert set(observed["nodes"]) == set(NODES)
     assert observed["alerts"] == dict.fromkeys(RULES, "inactive")
     assert observed["problems"] == []
+
+
+def test_an_unusable_output_path_is_reported_in_one_line_before_any_query(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    taken = tmp_path / "observed.json"
+    taken.write_text("earlier")
+    for out, reason in ((taken, "already exists"), (tmp_path / "none" / "o.json", "is not a directory")):
+        # Nothing listens there, so a query would give another error.
+        assert run("http://127.0.0.1:1", "--out", str(out)) == 1
+        [line] = capsys.readouterr().err.splitlines()
+        assert line.startswith("ERROR: ") and line.endswith(reason)
+    assert taken.read_text() == "earlier"
+
+
+def test_a_file_that_appears_during_the_check_does_not_hide_its_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "observed.json"
+    check = MODULE.check_rules
+
+    def check_rules(*arguments: object) -> tuple[list[str], dict[str, str]]:
+        out.write_text("another run")
+        return check(*arguments)
+
+    monkeypatch.setattr(MODULE, "check_rules", check_rules)
+    state = deployment()
+    replace("soracloud_failed_workloads", NODES[0], 2, kind="service")(state)
+    with prometheus(state) as url:
+        assert run(url, "--out", str(out)) == 1
+    errors = capsys.readouterr().err
+    assert "2 failed service workloads" in errors and "cannot write" in errors
+    assert out.read_text() == "another run"
 
 
 def replace(name: str, node: str, value: float, **labels: str):

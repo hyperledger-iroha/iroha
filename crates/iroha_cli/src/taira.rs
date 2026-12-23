@@ -45,6 +45,9 @@ use url::Url;
 use zeroize::Zeroizing;
 #[path = "taira_doctor_accounts.rs"]
 mod doctor_accounts;
+#[cfg(unix)]
+#[path = "taira_guest_qualification.rs"]
+mod guest_qualification;
 #[path = "taira_onboarding.rs"]
 mod onboarding;
 #[path = "taira_parliament_seating.rs"]
@@ -212,7 +215,7 @@ pub enum Command {
     /// Preflight or execute the strictly authorized compiled public reset.
     #[cfg(unix)]
     PublicReset(crate::taira_public_reset::PublicReset),
-    /// Reconcile empty stopped Inrou owners under the active routine updater lock.
+    /// Release what stopped or dead Inrou owners left on this host.
     #[cfg(unix)]
     StoppedOwnerMaintenance(crate::taira_public_reset::StoppedOwnerMaintenance),
     /// Remove only retired validator configuration under the routine updater owner.
@@ -230,6 +233,9 @@ pub enum Command {
     WriteCanary(WriteCanary),
     /// Generate the canonical deploy-mode Inrou canary workspace from `x86_64` guest assets.
     InrouWorkspace(InrouWorkspace),
+    /// Qualify real Inrou guests on this Linux/KVM host with the harness of a source checkout.
+    #[cfg(unix)]
+    InrouGuestQualification(guest_qualification::InrouGuestQualification),
     /// Build and bind the canonical offline artifact stage through the Unix host coordinator.
     InrouStage(InrouStage),
     /// Prepare, submit, or recover one Inrou canary operation through the Unix host coordinator.
@@ -271,6 +277,10 @@ impl Run for Command {
             Self::WriteCanary(cmd) => cmd.run(context),
             Self::InrouWorkspace(_) => eyre::bail!(
                 "`taira inrou-workspace` must run before client configuration is loaded"
+            ),
+            #[cfg(unix)]
+            Self::InrouGuestQualification(_) => eyre::bail!(
+                "`taira inrou-guest-qualification` must run before client configuration is loaded"
             ),
             Self::InrouStage(cmd) => cmd.run(context),
             Self::InrouCanary(cmd) => cmd.run(context),

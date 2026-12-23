@@ -901,6 +901,8 @@ mod compaction_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
     use iroha_data_model::governance::types::{
         BallotAttemptId, BeaconPulseId, BeaconSessionId, BodyElectionAttemptId, BodyInstanceId,
         GovernanceAttemptId, GovernanceCertificateId, GovernanceExpectedHeadPresentV1,
@@ -1168,27 +1170,32 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn proposal_draft_json_is_exact_and_reads_back() {
+    fn draft_payloads() -> [ValidationFeeProposalDraftPayloadV1; 2] {
         let registry = compaction_tests::registry(NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed([7; 32])),
         ));
-        let policy = registry.registered_policies[0].policy.clone();
-        let payout_binding = registry.payout_policies.entries[0].payout_binding.clone();
-        let policy_json = norito::json::to_json(&policy).expect("policy JSON");
-        let binding_json = norito::json::to_json(&payout_binding).expect("binding JSON");
-        for (proposal, expected) in [
-            (
-                ValidationFeeProposalDraftPayloadV1::Policy { policy },
-                format!(r#"{{"kind":"POLICY","payload":{{"policy":{policy_json}}}}}"#),
-            ),
-            (
-                ValidationFeeProposalDraftPayloadV1::PayoutLifecycle { payout_binding },
-                format!(
-                    r#"{{"kind":"PAYOUT_LIFECYCLE","payload":{{"payout_binding":{binding_json}}}}}"#
+        [
+            ValidationFeeProposalDraftPayloadV1::Policy {
+                policy: registry.registered_policies[0].policy.clone(),
+            },
+            ValidationFeeProposalDraftPayloadV1::PayoutLifecycle {
+                payout_binding: registry.payout_policies.entries[0].payout_binding.clone(),
+            },
+        ]
+    }
+    #[test]
+    fn proposal_draft_json_is_exact_and_reads_back() {
+        for proposal in draft_payloads() {
+            let expected = match &proposal {
+                ValidationFeeProposalDraftPayloadV1::Policy { policy } => format!(
+                    r#"{{"kind":"POLICY","payload":{{"policy":{}}}}}"#,
+                    norito::json::to_json(policy).expect("policy JSON")
                 ),
-            ),
-        ] {
+                ValidationFeeProposalDraftPayloadV1::PayoutLifecycle { payout_binding } => format!(
+                    r#"{{"kind":"PAYOUT_LIFECYCLE","payload":{{"payout_binding":{}}}}}"#,
+                    norito::json::to_json(payout_binding).expect("binding JSON")
+                ),
+            };
             let request = ValidationFeeProposalDraftRequestV1 {
                 version: VALIDATION_FEE_PROPOSAL_API_VERSION_V1,
                 proposal_operator: fixture_account(3),
@@ -1210,6 +1217,39 @@ mod tests {
                 norito::json::from_json::<ValidationFeeProposalDraftPayloadV1>(&extended).is_err(),
                 "an unknown draft field must not be dropped"
             );
+        }
+    }
+    #[test]
+    fn openapi_documents_exactly_the_draft_payload_fields() {
+        let document: norito::json::Value =
+            norito::json::from_str(include_str!("../../iroha_torii/assets/openapi/torii.json"))
+                .expect("Torii OpenAPI document");
+        let variants =
+            document["components"]["schemas"]["ValidationFeeProposalDraftPayloadV1"]["oneOf"]
+                .as_array()
+                .expect("draft payload variants");
+        let proposals = draft_payloads();
+        assert_eq!(variants.len(), proposals.len());
+        for (variant, proposal) in variants.iter().zip(&proposals) {
+            let written = norito::json::to_value(proposal).expect("draft payload value");
+            let variant = &variant["properties"];
+            assert_eq!(variant["kind"]["const"], written["kind"]);
+            let fields = |object: &norito::json::Value| {
+                let object = object.as_object().expect("JSON object");
+                object.keys().cloned().collect::<BTreeSet<_>>()
+            };
+            let payload = &variant["payload"];
+            assert_eq!(fields(&payload["properties"]), fields(&written["payload"]));
+            assert_eq!(
+                payload["required"]
+                    .as_array()
+                    .expect("required fields")
+                    .iter()
+                    .map(|field| field.as_str().expect("field name").to_owned())
+                    .collect::<BTreeSet<_>>(),
+                fields(&written["payload"])
+            );
+            assert_eq!(payload["additionalProperties"].as_bool(), Some(false));
         }
     }
     #[test]

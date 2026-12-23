@@ -3016,7 +3016,7 @@ fn durable_inrou_egress_restart_finalizes_a_replaced_revision_with_its_last_prec
     let view = state.view();
     manager.reconcile_inrou_egress_checkpoint_files(&view)?;
     assert!(manager.inrou_replica_egress_accounting.lock().is_empty());
-    manager.fence_failed_inrou_startup(eyre::eyre!("preseed unavailable"), |_| Ok(()))?;
+    manager.fence_failed_inrou_startup(eyre::eyre!("preseed unavailable"), |_| Ok(()));
     manager.reconcile_inrou_egress_checkpoint_files(&view)?;
     manager.reconcile_hosted_http_workers(&view, &SoracloudRuntimeSnapshot::default())?;
     let reports = sink.submitted_service_lease_usage();
@@ -3347,7 +3347,7 @@ fn fenced_inrou_restart_finalizes_same_revision_only_after_withdrawal() -> Resul
         state,
     )
     .with_mutation_sink(sink.clone());
-    manager.fence_failed_inrou_startup(eyre::eyre!("missing receipts"), |_| Ok(()))?;
+    manager.fence_failed_inrou_startup(eyre::eyre!("missing receipts"), |_| Ok(()));
     manager.reconcile_once()?;
     assert_eq!(sink.submitted_inrou_host_withdrawals(), 1);
     assert!(manager.inrou_replica_egress_accounting.lock().is_empty());

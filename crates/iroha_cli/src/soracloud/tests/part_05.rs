@@ -35,7 +35,8 @@ fn upgrade_returns_manifest_backed_service_projection() {
     let bundle_file = prepare_http_service_bundle(&dir, "upgrade");
     let key_pair = soracloud_fixture_key_pair(0x3F);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let upgrade_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let upgrade_response =
+        mock_soracloud_draft_response("/v1/soracloud/upgrade", &authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -1399,7 +1400,8 @@ fn exercise_split_app_readiness(ready: bool) {
     }
     let key_pair = soracloud_fixture_key_pair(0x41);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         Some(&key_pair),
@@ -1564,7 +1566,8 @@ fn app_release_rejects_prepublished_inrou_guest_image_artifacts() {
         mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]);
     let key_pair = soracloud_fixture_key_pair(0x42);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         None,
@@ -2640,7 +2643,8 @@ fn app_deploy_single_api_root_binding_injects_reserved_static_site_config() {
     let key_pair = soracloud_fixture_key_pair(0x43);
     let authority = AccountId::new(key_pair.public_key().clone());
     let status_payload = mock_control_plane_status_payload(&["travel-ops_api"]);
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         None,

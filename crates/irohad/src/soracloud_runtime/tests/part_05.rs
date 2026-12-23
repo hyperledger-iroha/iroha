@@ -1902,7 +1902,7 @@ fn reclaimed_inrou_disk_skips_only_its_exact_custody_descriptor() -> Result<()> 
     assert!(
         error
             .to_string()
-            .contains("still has the reclaimed QEMU disk open")
+            .contains("still has the reclaimed Inrou QEMU disk open")
     );
     drop(transferred);
 

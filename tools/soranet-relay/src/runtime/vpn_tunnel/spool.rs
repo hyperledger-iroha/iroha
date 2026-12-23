@@ -119,7 +119,7 @@ fn open_private_vpn_spool_lock(path: &Path) -> io::Result<fs::File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(config::O_NOFOLLOW_FLAG)
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags())
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file()

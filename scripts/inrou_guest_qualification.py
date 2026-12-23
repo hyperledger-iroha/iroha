@@ -8,27 +8,31 @@ are the ones an operator uses, and every guest is launched by an unmodified `iro
 
 `taira_devnet.py up` proves the signed deployment, four distinct routed replicas and one graceful
 validator restart. This file then examines the running workers from the host and from inside each
-guest, kills one validator without warning, and proves that nothing is left after teardown. The
-evidence file is written only after every step has passed.
+guest, kills one validator without warning, alters a guest image that this validator had unpacked,
+and proves that nothing is left after teardown. The evidence file is written only after every step
+has passed.
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import http.client
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, NoReturn, Sequence
+from typing import Any, Callable, Iterable, NoReturn, Sequence
 
 if sys.version_info < (3, 11):
     sys.exit("Inrou guest qualification failed: it requires Python 3.11 or newer")
@@ -40,7 +44,7 @@ EVIDENCE_SCHEMA_VERSION = 1
 GUEST_ASSETS_FILE = "guest-assets.json"
 WORKER_PROCESSES = 4
 WORKER_NAME = re.compile(r"worker-([0-3])-[0-9a-f]{64}")
-FIREWALL_CHAIN = re.compile(r"\bIROHA_INROU_S[0-9]+_V[0-9]+\b")
+FIREWALL_CHAIN = re.compile(r"\bIROHA_INROU_S([0-9]+)_V[0-9]+\b")
 # Host limits of one worker: the admitted guest resources plus the fixed cost of its VMM.
 # `SORA_INROU_VMM_*_OVERHEAD_*_V1` and `inrou_cgroup.rs` own these numbers.
 VMM_CPU_OVERHEAD_MILLIS = 250
@@ -60,6 +64,10 @@ GUEST_HARDENING_MARKER = (
 UNPRIVILEGED_ID = 65_534
 CRASH_EXIT_SECONDS = 10.0
 ORPHAN_KILL_SECONDS = 30.0
+RECLAIM_SECONDS = 60.0
+# The daemon unpacks the authenticated guest images here for each launch of a replica.
+GUEST_KERNEL = Path(devnet.INROU_CANARY_GUEST_ISA) / "vmlinux"
+UNPACKED_GUEST_KERNEL = Path("inrou_bundle") / "inrou" / GUEST_KERNEL
 RESPONSE_MAX_BYTES = 64 * 1024
 ISOLATED_NAMESPACES = ("cgroup", "ipc", "mnt", "net", "pid", "uts")
 CONNECT_PROBE = (
@@ -91,13 +99,14 @@ class Host:
 
     proc: Path = Path("/proc")
     workers: Path = Path("/sys/fs/cgroup/iroha-inrou-v1")
+    block_devices: Path = Path("/sys/dev/block")
 
     def text(self, path: Path) -> str:
-        """Read one small kernel text file."""
+        """Read one small kernel text file, whatever bytes a process put into its name."""
 
         try:
-            return path.read_text(encoding="ascii")
-        except (OSError, UnicodeDecodeError) as error:
+            return path.read_text(encoding="ascii", errors="surrogateescape")
+        except OSError as error:
             fail(f"cannot read {path}: {error}")
 
     def status(self, pid: int) -> dict[str, str]:
@@ -136,10 +145,10 @@ class Host:
             if not entry.name.isdigit():
                 continue
             try:
-                status = (entry / "status").read_text(encoding="ascii")
+                status = (entry / "status").read_text(encoding="ascii", errors="surrogateescape")
             except (FileNotFoundError, ProcessLookupError):
                 continue
-            except (OSError, UnicodeDecodeError) as error:
+            except OSError as error:
                 fail(f"cannot inspect process {entry.name}: {error}")
             for line in status.splitlines():
                 name, _, value = line.partition(":")
@@ -165,6 +174,38 @@ class Host:
             if int(name[1]) == slot:
                 found.append(entry)
         return found
+
+    def file_devices(self, pid: int) -> set[tuple[int, int]]:
+        """Find the file system device of every regular file that one process has open or mapped."""
+
+        found = set()
+        try:
+            for descriptor in (self.proc / str(pid) / "fd").iterdir():
+                try:
+                    metadata = os.stat(descriptor)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(metadata.st_mode):
+                    found.add((os.major(metadata.st_dev), os.minor(metadata.st_dev)))
+        except OSError as error:
+            fail(f"cannot list the open files of process {pid}: {error}")
+        for line in self.text(self.proc / str(pid) / "maps").splitlines():
+            major, _, minor = line.split()[3].partition(":")
+            found.add((int(major, 16), int(minor, 16)))
+        # Major 0 holds memory and kernel files. The daemon refuses a disk image on such a device.
+        return {device for device in found if device[0] != 0}
+
+    def whole_device(self, device: tuple[int, int]) -> str:
+        """Name the disk of one file system device, because the kernel limits no partition."""
+
+        entry = self.block_devices / f"{device[0]}:{device[1]}"
+        try:
+            path = entry.resolve(strict=True)
+        except OSError as error:
+            fail(f"cannot identify block device {device[0]}:{device[1]}: {error}")
+        if (path / "partition").exists():
+            path = path.parent
+        return self.text(path / "dev").strip()
 
     def members(self, worker: Path) -> list[int]:
         """List the processes of one worker cgroup."""
@@ -216,8 +257,8 @@ class Resources:
         }
 
 
-def require_io_limits(text: str) -> int:
-    """Require the same bandwidth ceiling on every backing device and count the devices."""
+def require_io_limits(text: str) -> list[str]:
+    """Require the same bandwidth ceiling on every limited device and name the devices."""
 
     expected = {
         "rbps": str(WORKER_IO_BYTES_PER_SECOND),
@@ -225,14 +266,15 @@ def require_io_limits(text: str) -> int:
         "riops": str(WORKER_IO_OPERATIONS_PER_SECOND),
         "wiops": str(WORKER_IO_OPERATIONS_PER_SECOND),
     }
-    rows = text.splitlines()
-    for row in rows:
+    devices = []
+    for row in text.splitlines():
         device, *limits = row.split()
         observed = dict(limit.partition("=")[::2] for limit in limits)
         require(observed, expected, f"worker io.max of device {device}")
-    if not rows:
+        devices.append(device)
+    if not devices:
         fail("worker io.max limits no backing device")
-    return len(rows)
+    return sorted(devices)
 
 
 def require_no_routes(host: Host, pid: int) -> None:
@@ -278,6 +320,20 @@ def connects(
     return code == 0
 
 
+def require_firewall(rules: Sequence[str], slot: int, port: int) -> None:
+    """Require the installed chain that closes one worker listener to every user but root."""
+
+    chain = f"IROHA_INROU_S{slot}_V1"
+    for rule in (
+        f"-N {chain}",
+        f"-A OUTPUT -j {chain}",
+        f"-A {chain} -d 127.0.0.1/32 -o lo -p tcp -m tcp --dport {port} "
+        "-m owner ! --uid-owner 0 -j REJECT --reject-with tcp-reset",
+    ):
+        if rule not in rules:
+            fail(f"the running guest of slot {slot} has no filter rule `{rule}`")
+
+
 def observe_worker(
     host: Host, slot: int, daemon: dict[str, object], resources: Resources
 ) -> dict[str, Any]:
@@ -315,8 +371,9 @@ def observe_worker(
         require(set(status.get(name, "missing")), {"0"}, f"VMM {name}")
     require(status.get("NoNewPrivs"), "1", "VMM NoNewPrivs")
     require(status.get("Seccomp"), "2", "VMM seccomp mode")
-    for name in ISOLATED_NAMESPACES:
-        if host.namespace(guest, name) == host.namespace(supervisor, name):
+    namespaces = {name: host.namespace(guest, name) for name in ISOLATED_NAMESPACES}
+    for name, namespace in namespaces.items():
+        if namespace == host.namespace(supervisor, name):
             fail(f"slot {slot} shares the validator's {name} namespace")
     require_no_routes(host, guest)
 
@@ -324,14 +381,32 @@ def observe_worker(
         name: host.text(worker / name).strip() for name in resources.host_limits()
     }
     require(limits, resources.host_limits(), f"host limits of slot {slot}")
+    limited = require_io_limits(host.text(worker / "io.max"))
+    used = sorted({host.whole_device(device) for device in host.file_devices(guest)})
+    if not used:
+        fail(f"the VMM of slot {slot} has no file on a block device, so its I/O limit is unproven")
+    unlimited = [device for device in used if device not in limited]
+    if unlimited:
+        fail(f"slot {slot} has no I/O limit on {unlimited}, which hold files of its VMM")
     return {
         "slot": slot,
         "worker": worker.name,
         "guest_pid": guest,
         "members": members,
+        "namespaces": namespaces,
         "limits": limits,
-        "limited_devices": require_io_limits(host.text(worker / "io.max")),
+        "limited_devices": limited,
+        "used_devices": used,
     }
+
+
+def require_separate_workers(observations: Sequence[dict[str, Any]]) -> None:
+    """Require that no two guests share a namespace, which would connect two tenants."""
+
+    for name in ISOLATED_NAMESPACES:
+        namespaces = [row["namespaces"][name] for row in observations]
+        if len(set(namespaces)) != len(namespaces):
+            fail(f"two guests share one {name} namespace: {namespaces}")
 
 
 def require_isolated_paths(
@@ -361,15 +436,19 @@ def http_address(url: object) -> tuple[str, int]:
     return "127.0.0.1", int(match[1])
 
 
+def runtime_state(target: Path, peer: int) -> Path:
+    """Find the SoraCloud runtime directory of one validator."""
+
+    config = target / f"peer{peer}.toml"
+    # A relative directory starts at the network; an absolute one replaces it.
+    return target / devnet.section_assignment(config, "soracloud_runtime", "state_dir")
+
+
 def worker_listener(target: Path, peer: int) -> tuple[str, int]:
     """Find the listener that one validator published for its only healthy replica."""
 
-    config = target / f"peer{peer}.toml"
-    state = Path(devnet.section_assignment(config, "soracloud_runtime", "state_dir"))
-    if not state.is_absolute():
-        state = target / state
     listeners = []
-    for path in sorted(state.glob("services/*/*/hosted_http_runtime.json")):
+    for path in sorted(runtime_state(target, peer).glob("services/*/*/hosted_http_runtime.json")):
         try:
             document = devnet.json_loads_no_duplicates(
                 devnet.read_stable_bytes(
@@ -482,6 +561,7 @@ def observe_network(
     target: Path,
     roots: Sequence[str],
     processes: Sequence[dict[str, object]],
+    probe: Callable[..., subprocess.CompletedProcess[Any]],
     run: Callable[..., subprocess.CompletedProcess[Any]],
 ) -> list[dict[str, Any]]:
     """Examine all four workers from the host and from inside their guests."""
@@ -489,17 +569,22 @@ def observe_network(
     stage = target / devnet.INROU_STAGE_DIRECTORY
     resources = Resources.from_stage(stage)
     port = guest_port(stage)
+    # The final vacancy check reads the same listing. Its result means something only because the
+    # chain of every running guest is found in it here.
+    rules = firewall_rules(run)
 
     def observe(peer: int) -> dict[str, Any]:
         worker = observe_worker(host, peer, processes[peer], resources)
         listener = worker_listener(target, peer)
-        require_isolated_paths(run, worker["guest_pid"], http_address(roots[peer]), listener)
+        require_firewall(rules, peer, listener[1])
+        require_isolated_paths(probe, worker["guest_pid"], http_address(roots[peer]), listener)
         health = guest_json(listener, "/health")
         attestation = guest_json(listener, "/attestation-v1")
         require_guest_attestation(attestation, health, resources, port)
         return {**worker, "peer": peer, "health": health, "attestation": attestation}
 
     observations = [observe(peer) for peer in range(devnet.PEER_COUNT)]
+    require_separate_workers(observations)
     replicas = sorted(row["health"]["replica_slot"] for row in observations)
     require(replicas, list(range(1, devnet.PEER_COUNT + 1)), "replica slots of the four hosts")
     return observations
@@ -566,6 +651,61 @@ def crash_validator(
     return elapsed
 
 
+def sha256_file(path: Path) -> str:
+    """Hash one file."""
+
+    try:
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError as error:
+        fail(f"cannot hash {path}: {error}")
+
+
+def unpacked_guest_kernel(target: Path, peer: int) -> Path:
+    """Find the guest kernel that one validator has unpacked for its only replica."""
+
+    found = list(runtime_state(target, peer).glob(f"services/**/{UNPACKED_GUEST_KERNEL}"))
+    if len(found) != 1:
+        fail(f"peer{peer} has {len(found)} unpacked guest kernels, expected one")
+    return found[0]
+
+
+def alter_unpacked_kernel(target: Path, peer: int) -> dict[str, Any]:
+    """Change one byte of the guest kernel that a killed validator has already unpacked."""
+
+    kernel = unpacked_guest_kernel(target, peer)
+    signed = sha256_file(
+        target / devnet.INROU_STAGE_DIRECTORY / devnet.INROU_STAGE_GUEST_PAYLOAD / GUEST_KERNEL
+    )
+    require(sha256_file(kernel), signed, "guest kernel that the killed validator had booted")
+    try:
+        with kernel.open("r+b") as stream:
+            offset = os.fstat(stream.fileno()).st_size // 2
+            stream.seek(offset)
+            [byte] = stream.read(1)
+            stream.seek(offset)
+            stream.write(bytes([byte ^ 1]))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except (OSError, ValueError) as error:
+        fail(f"cannot alter {kernel}: {error}")
+    altered = sha256_file(kernel)
+    if altered == signed:
+        fail(f"{kernel} still has its signed contents after the change")
+    return {"offset": offset, "signed_sha256": signed, "altered_sha256": altered}
+
+
+def require_signed_kernel(target: Path, peer: int, change: dict[str, Any]) -> None:
+    """Require that a restarted validator discarded the altered image.
+
+    The daemon trusts no unpacked image. Each launch removes them and writes them again from its
+    authenticated store before the VMM starts, so the running guest booted from the signed bytes.
+    """
+
+    observed = sha256_file(unpacked_guest_kernel(target, peer))
+    require(observed, change["signed_sha256"], "guest kernel after the restart")
+
+
 def firewall_rules(run: Callable[..., subprocess.CompletedProcess[Any]]) -> list[str]:
     """List the filter rules that mention an Inrou chain."""
 
@@ -573,29 +713,110 @@ def firewall_rules(run: Callable[..., subprocess.CompletedProcess[Any]]) -> list
     return [line for line in listing.splitlines() if FIREWALL_CHAIN.search(line)]
 
 
-def require_unused_host(
-    host: Host, root: Path, run: Callable[..., subprocess.CompletedProcess[Any]]
-) -> None:
-    """Refuse to start beside anything that already hosts guests here."""
+def slot_remains(
+    host: Host, run: Callable[..., subprocess.CompletedProcess[Any]]
+) -> dict[int, str]:
+    """Describe every Inrou process, cgroup and filter rule on this host by its owner slot."""
 
-    try:
-        require_vacant(host, run)
-    except devnet.DevnetError as error:
-        fail(
-            f"{error}. Another validator may host guests here. If they belong to a network of "
-            f"this tool, run: python3 scripts/taira_devnet.py --dir {root} down"
-        )
+    rules: dict[int, list[str]] = {}
+    for rule in firewall_rules(run):
+        rules.setdefault(int(FIREWALL_CHAIN.search(rule)[1]), []).append(rule)
+    found = {}
+    for slot in sorted({*rules, *range(devnet.TAIRA_INROU_IDENTITY_SLOTS)}):
+        parts = {
+            "processes with the identity": host.slot_processes(slot),
+            "worker cgroups": [worker.name for worker in host.slot_workers(slot)],
+            "filter rules": rules.get(slot, []),
+        }
+        if any(parts.values()):
+            found[slot] = "; ".join(
+                f"{name} of slot {slot}: {value}" for name, value in parts.items() if value
+            )
+    return found
 
 
 def require_vacant(host: Host, run: Callable[..., subprocess.CompletedProcess[Any]]) -> None:
     """Require that no Inrou process, cgroup or filter rule exists on this host."""
 
-    for slot in range(devnet.TAIRA_INROU_IDENTITY_SLOTS):
-        require(host.slot_processes(slot), [], f"processes with the identity of slot {slot}")
-        require(
-            [worker.name for worker in host.slot_workers(slot)], [], f"worker cgroups of slot {slot}"
+    if remains := slot_remains(host, run):
+        fail(f"this host still has {'; '.join(remains.values())}")
+
+
+def reclaim_command(iroha: Path | str, slot: int) -> list[str]:
+    """Build the command that releases what a dead validator left in one owner slot.
+
+    It takes the slot's lock first, so it refuses the slot of a validator that is still alive.
+    """
+
+    return [str(iroha), "taira", "stopped-owner-maintenance", "--dead-owner-slot", str(slot)]
+
+
+def reclaim_advice(iroha: Path | str, slots: Iterable[int]) -> str:
+    """Name the exact commands that release dead owner slots."""
+
+    commands = " && ".join(shlex.join(reclaim_command(iroha, slot)) for slot in slots)
+    return f"If their validators are dead, run as root: {commands}"
+
+
+def compiled_cli(target_dir: Path) -> Path | None:
+    """Find the CLI that the qualification build of this checkout produced, if there is one."""
+
+    found = list(target_dir.glob(f"*/{devnet.TAIRA_BUILD_PROFILE}/iroha"))
+    return found[0] if len(found) == 1 else None
+
+
+def reclaim_dead_owners(
+    host: Host, target_dir: Path, run: Callable[..., subprocess.CompletedProcess[Any]]
+) -> None:
+    """After a failure release what dead validators left behind, and say what is still there.
+
+    The host was vacant before this run, so everything found here belongs to it. A problem is
+    reported and never raised, because the caller is about to raise the first failure.
+    """
+
+    try:
+        remains = slot_remains(host, run)
+        if not remains:
+            return
+        iroha = compiled_cli(target_dir)
+        for slot in remains if iroha is not None else ():
+            try:
+                run(reclaim_command(iroha, slot), timeout=RECLAIM_SECONDS)
+                print(f"Released owner slot {slot} of a dead validator.", file=sys.stderr)
+            except devnet.DevnetError as error:
+                print(f"warning: could not release owner slot {slot}: {error}", file=sys.stderr)
+        remains = slot_remains(host, run)
+        if remains:
+            print(
+                f"This host still has {'; '.join(remains.values())}. "
+                f"{reclaim_advice(iroha or 'iroha', remains)}",
+                file=sys.stderr,
+            )
+        else:
+            print("No Inrou process, cgroup or filter rule is left on this host.", file=sys.stderr)
+    except devnet.DevnetError as error:
+        print(f"warning: cannot tell what is left on this host: {error}", file=sys.stderr)
+
+
+def require_unused_host(
+    host: Host,
+    root: Path,
+    target_dir: Path,
+    run: Callable[..., subprocess.CompletedProcess[Any]],
+) -> None:
+    """Refuse to start beside anything that hosts guests here, or to replace a running network."""
+
+    down = f"python3 scripts/taira_devnet.py --dir {shlex.quote(str(root))} down"
+    if remains := slot_remains(host, run):
+        fail(
+            f"this host already has {'; '.join(remains.values())}. Another validator may host "
+            f"guests here. If it is a running network of this tool, run: {down}. "
+            f"{reclaim_advice(compiled_cli(target_dir) or 'iroha', remains)}"
         )
-    require(firewall_rules(run), [], "Inrou filter rules")
+    target = devnet.network_dir(root)
+    processes = devnet._matching_taira_processes(target)
+    if running := sorted(pid for pids in processes.values() for pid in pids):
+        fail(f"the network in {target} still runs as processes {running}. Stop it first: {down}")
 
 
 def write_evidence(path: Path, evidence: dict[str, Any]) -> None:
@@ -608,11 +829,19 @@ def write_evidence(path: Path, evidence: dict[str, Any]) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+    except OSError as error:
+        os.unlink(staged)
+        # The pass is complete and took many minutes, so keep what it proved.
+        print(payload)
+        fail(f"cannot write the evidence printed above to {path.parent}: {error}")
+    try:
         os.link(staged, path)
     except FileExistsError:
-        fail(f"evidence appeared at {path} during the qualification")
-    finally:
         os.unlink(staged)
+        fail(f"evidence appeared at {path} during the qualification")
+    except OSError as error:
+        fail(f"cannot publish the evidence at {path}: {error}. It is kept in {staged}")
+    os.unlink(staged)
 
 
 def guest_images(directory: Path) -> tuple[Path, Path, Path]:
@@ -699,7 +928,8 @@ def qualify(
     started = time.time_ns() // 1_000_000
     devnet.require_inrou_qualification_host()
     root = args.dir
-    require_unused_host(host, root, run)
+    target_dir = (args.target_dir or root / "cargo-target").expanduser().absolute()
+    require_unused_host(host, root, target_dir, run)
     target = devnet.network_dir(root)
     up = devnet.parser().parse_args(
         [
@@ -709,7 +939,7 @@ def qualify(
             "--keep-failed-network",
         ]
     )
-    up.target_dir = args.target_dir or root / "cargo-target"
+    up.target_dir = target_dir
 
     report: dict[str, Any] | None = None
     scratch: Path | None = None
@@ -726,13 +956,14 @@ def qualify(
 
         print("Examining the four running guests...", flush=True)
         processes = devnet.require_running_cohort(target, run)
-        before = observe_network(host, target, roots, processes, probe)
+        before = observe_network(host, target, roots, processes, probe, run)
 
         # A different host than the graceful restart, so both paths leave their own evidence.
         victim = (restarted + 1) % devnet.PEER_COUNT
         print(f"Killing peer{victim} to test guest teardown and recovery...", flush=True)
         crashed = victim
         orphan_seconds = crash_validator(host, target, victim, processes)
+        altered = alter_unpacked_kernel(target, victim)
         current = restart_crashed_validator(
             target,
             roots,
@@ -755,8 +986,9 @@ def qualify(
             run,
         )
         devnet.require_inrou_live_continuity(report["inrou_restart"]["inrou_check"], routed)
-        after = observe_network(host, target, roots, processes, probe)
+        after = observe_network(host, target, roots, processes, probe, run)
         require_crash_recovery(before, after, victim)
+        require_signed_kernel(target, victim, altered)
 
         print("Stopping the network and checking what remains...", flush=True)
         stopping = time.monotonic()
@@ -779,6 +1011,8 @@ def qualify(
                 f"Its files are kept in {target}",
                 file=sys.stderr,
             )
+        # A validator that was killed cannot release its owner slot itself.
+        reclaim_dead_owners(host, target_dir, run)
         raise
     finally:
         if scratch is not None:
@@ -798,6 +1032,7 @@ def qualify(
         "workers_before_crash": before,
         "crashed_peer": victim,
         "guest_exit_seconds_after_crash": round(orphan_seconds, 3),
+        "guest_kernel_altered_after_crash": altered,
         "routed_check_after_crash": routed,
         "workers_after_crash": after,
         "cohort_stop_seconds": round(stop_seconds, 3),

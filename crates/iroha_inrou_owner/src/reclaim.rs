@@ -33,18 +33,21 @@ impl Reclaimed {
 /// removed before the listener firewall is examined, so a missing `iptables` or a chain that
 /// somebody else changed never keeps an orphaned guest running.
 ///
+/// A killed process leaves its cgroup before its parent reaps it, and until then it still counts
+/// as a process of the slot. The census of the slot therefore repeats until `deadline`.
+///
 /// # Errors
 ///
-/// Fails without touching the firewall when a worker cannot be proved dead, and leaves any
-/// resource with foreign or ambiguous contents unchanged.
+/// Fails without touching the firewall when a worker or a process of the slot cannot be proved
+/// dead, and leaves any resource with foreign or ambiguous contents unchanged.
 pub fn reclaim_dead_owner(lock: &OwnerSlotLock, deadline: Instant) -> Result<Reclaimed> {
     let slot = lock.slot();
     let orphans = workers::census(&KernelWorkerTree, slot, deadline)?;
     workers::terminate(&orphans, deadline)?;
     let removed_chain = std::cell::Cell::new(false);
-    run_boundary(
-        &|| slot.require_no_process(deadline),
+    run_reclaim(
         &|| workers::release(&KernelWorkerTree, &orphans, deadline),
+        &|| slot.wait_for_no_process(deadline),
         &|| {
             let firewall = OwnerFirewall::resolve(slot)?;
             removed_chain.set(!firewall.census(deadline)?.is_absent());
@@ -129,6 +132,19 @@ pub fn apply_stopped_owner(
     )
 }
 
+/// Release the killed workers of a dead owner first. The kernel has reported them empty, so a
+/// process that still waits to be reaped does not keep them. The firewall stays closed until the
+/// owner is vacant.
+fn run_reclaim(
+    release_workers: &impl Fn() -> Result<()>,
+    await_vacant: &impl Fn() -> Result<()>,
+    clear_firewall: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    release_workers()?;
+    await_vacant().wrap_err("prove the dead Inrou owner vacant before opening its firewall")?;
+    clear_firewall()
+}
+
 /// Keep the firewall closed until every process and worker of the owner is gone.
 fn run_boundary(
     require_vacant: &impl Fn() -> Result<()>,
@@ -198,6 +214,37 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_owner_loses_its_empty_workers_before_its_last_process_is_judged() -> Result<()> {
+        let events = RefCell::new(Vec::new());
+        let record = |event: &'static str| {
+            events.borrow_mut().push(event);
+            Ok(())
+        };
+        run_reclaim(&|| record("workers"), &|| record("vacant"), &|| {
+            record("firewall")
+        })?;
+        assert_eq!(*events.borrow(), ["workers", "vacant", "firewall"]);
+
+        events.borrow_mut().clear();
+        assert!(
+            run_reclaim(
+                &|| record("workers"),
+                &|| Err(eyre!("a process of the slot never ends")),
+                &|| record("firewall"),
+            )
+            .is_err()
+        );
+        assert_eq!(*events.borrow(), ["workers"]);
+        assert!(
+            run_reclaim(&|| Err(eyre!("worker retained")), &|| Ok(()), &|| panic!(
+                "the firewall must stay closed"
+            ))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn orphaned_worker_is_terminated_released_and_never_confused_with_a_sibling() -> Result<()> {
         let tree = FixtureTree::new();
         let own = tree.worker(1, 'a');
@@ -206,9 +253,9 @@ mod tests {
         let slot = OwnerSlot::new(1)?;
         let orphans = workers::census(&tree, slot, soon())?;
         workers::terminate(&orphans, soon())?;
-        run_boundary(
-            &|| Ok(()),
+        run_reclaim(
             &|| workers::release(&tree, &orphans, soon()),
+            &|| Ok(()),
             &|| {
                 assert!(!own.exists());
                 Ok(())

@@ -37,7 +37,8 @@ pub(crate) use global_foundation::{
     GlobalFoundation, has_foundation_form, names_global_foundation,
 };
 pub use global_foundation::{
-    private_swap_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
+    private_swap_genesis_parameter_v1, sccp_genesis_parameter_v1,
+    sorafs_reliability_genesis_parameter_v1,
 };
 pub(crate) mod ivm_c10;
 mod kagemusha_spartan;
@@ -1525,6 +1526,16 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module.starts_with(sccp::PREFIX) {
+            return self.sccp_activation(
+                module,
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         if module == additions::STOCK_REPLAY.module {
             return self.migration_step(
                 super::stock_replay::MIGRATION,

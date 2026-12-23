@@ -28,7 +28,7 @@ use super::{
     rewrite_taira_mon_public_runtime_headers, sanitize_soracloud_public_runtime_headers, soracloud,
     soracloud_local_read_error_response, soracloud_local_read_request_commitment,
     soracloud_local_read_response, spawn_soracloud_hosted_connection_driver,
-    tenant_gateway::CommittedTenantResponse,
+    tenant_gateway::{CommittedTenantResponse, PreflightWithoutTenant},
     tenant_lane::{ResponseBodyBounds, hold_in_response_body},
     torii_proxy_error_response,
 };
@@ -613,22 +613,31 @@ pub(crate) async fn execute_soracloud_public_runtime_request(
     let route_match = match soracloud::resolve_public_route(&app, host, method.as_str(), uri.path())
     {
         Some(soracloud::PublicRouteMatch::Inactive(service)) => {
-            return HostedHttpFailure::NotDispatched(format!(
+            Err(HostedHttpFailure::NotDispatched(format!(
                 "Soracloud service `{service}` owns this path but cannot serve it now"
             ))
-            .into_response();
+            .into_response())
         }
         Some(soracloud::PublicRouteMatch::OrderedMailbox(_)) => {
             // Preserve the route reservation even when a less specific HTTP route exists.
             // TODO: submit a ledger transaction once Core can verify its effect certificate.
-            return torii_proxy_error_response(
+            Err(torii_proxy_error_response(
                 StatusCode::NOT_IMPLEMENTED,
                 "ordered_mailbox_disabled",
                 "Ordered service updates cannot be committed. No message was enqueued.",
-            );
+            ))
         }
-        Some(route_match) => route_match,
-        None => return StatusCode::NOT_FOUND.into_response(),
+        Some(route_match) => Ok(route_match),
+        None => Err(StatusCode::NOT_FOUND.into_response()),
+    };
+    let route_match = match route_match {
+        Ok(route_match) => route_match,
+        Err(mut refusal) => {
+            if method == Method::OPTIONS {
+                refusal.extensions_mut().insert(PreflightWithoutTenant);
+            }
+            return refusal;
+        }
     };
     let service_name = match &route_match {
         soracloud::PublicRouteMatch::HostedHttp(route) => &route.service_name,

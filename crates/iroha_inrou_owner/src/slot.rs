@@ -4,7 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use eyre::{Result, WrapErr as _, bail, eyre};
@@ -13,6 +13,9 @@ use iroha_config::parameters::defaults::soracloud_runtime::{
 };
 
 use crate::{custody, require_time};
+
+/// Pause between two censuses while a killed process still ends.
+const PROCESS_POLL: Duration = Duration::from_millis(50);
 
 /// One of the four canonical Inrou identities that may own workers on a host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -93,6 +96,18 @@ impl OwnerSlot {
     pub fn require_no_process(self, deadline: Instant) -> Result<()> {
         require_identity_absent_in(Path::new("/proc"), self.identity(), deadline)
     }
+
+    /// Wait until no process on this host uses the slot's uid or gid.
+    ///
+    /// Use this after a kill. A killed process keeps its entry until its parent has reaped it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the last finding when such a process, or one that cannot be classified, is
+    /// still there at `deadline`.
+    pub fn wait_for_no_process(self, deadline: Instant) -> Result<()> {
+        await_identity_absent_in(Path::new("/proc"), self.identity(), deadline)
+    }
 }
 
 /// Exclusive proof that no other live supervisor owns one slot.
@@ -168,6 +183,19 @@ impl OwnerSlotLock {
     }
 }
 
+fn await_identity_absent_in(root: &Path, identity: u32, deadline: Instant) -> Result<()> {
+    let mut found = None;
+    loop {
+        match require_identity_absent_in(root, identity, deadline) {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() < deadline => found = Some(error),
+            // The deadline may have ended this census. What the one before it found says more.
+            Err(error) => return Err(found.unwrap_or(error)),
+        }
+        std::thread::sleep(PROCESS_POLL);
+    }
+}
+
 pub(crate) fn require_identity_absent_in(
     root: &Path,
     identity: u32,
@@ -236,7 +264,7 @@ fn status_uses_identity(status: &str, identity: u32) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::fs::symlink, time::Duration};
+    use std::os::unix::fs::symlink;
 
     use super::*;
 
@@ -353,6 +381,34 @@ mod tests {
         require_identity_absent_in(directory.path(), 70_002, soon())?;
         assert!(require_identity_absent_in(directory.path(), 70_002, Instant::now()).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_killed_process_is_awaited_until_it_is_reaped_but_not_beyond_the_deadline() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let process = directory.path().join("123");
+        fs::create_dir(&process)?;
+        fs::write(
+            process.join("status"),
+            "Uid:\t70002 70002 70002 70002\nGid:\t70002 70002 70002 70002\nGroups:\t\n",
+        )?;
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(200);
+        let error = await_identity_absent_in(directory.path(), 70_002, deadline).unwrap_err();
+        assert!(Instant::now() >= deadline);
+        assert!(
+            error.to_string().contains("active in process 123"),
+            "the refusal names the process and not the deadline: {error}"
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                // Its parent reaps it: the entry disappears as a whole.
+                fs::rename(&process, directory.path().join("reaped")).unwrap();
+            });
+            assert!(require_identity_absent_in(directory.path(), 70_002, soon()).is_err());
+            await_identity_absent_in(directory.path(), 70_002, soon())
+        })
     }
 
     #[test]

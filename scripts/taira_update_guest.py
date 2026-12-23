@@ -46,6 +46,10 @@ FAILED_START_RECORDS = ('intent.json', 'before.json', 'checkpoint-stopped.json',
 OVH_TARGET = 'x86_64-unknown-linux-gnu'
 # The guest has no checkout. Offline tests bind this to taira_constants.NETWORK_ID.
 ORIGINAL_TAIRA = 'hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774'
+# The owner's one exception to full-State replacement, decided on 2026-12-23 for the
+# public network founded the day before (specs/account_id_commitment.md section 9.2).
+# It names that single network, so it expires once the network is replaced.
+REPLACEABLE_TAIRA = 'hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5'
 HISTORY_CONFLICT = 'history_boundary_requires_genesis_replay'
 RESULT_CONFLICT = 'certified_result_diverged'
 DEFINITION_CONFLICT = 'missing_runtime_definition'
