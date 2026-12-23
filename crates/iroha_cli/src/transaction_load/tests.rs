@@ -756,6 +756,62 @@ fn strict_trace_encoding_and_publication_require_complete_rows_and_absent_paths(
 }
 
 #[test]
+fn offer_keeps_typed_identity_and_refuses_full_or_closed_journals() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let sender = JournalSender(tx);
+    let offer = || Offer {
+        index: 17,
+        hash: exact_hash(7),
+        offset_ns: -25,
+    };
+    sender.record_offer(offer()).expect("one slot");
+    assert!(sender.record_offer(offer()).is_err());
+    let JournalCommand::Offer(recorded) = rx.try_recv().expect("first offer retained") else {
+        panic!("only the writer may format an offer");
+    };
+    assert_eq!(recorded.index, 17);
+    assert_eq!(recorded.hash, exact_hash(7));
+    assert_eq!(recorded.offset_ns, -25);
+    drop(rx);
+    assert!(sender.record_offer(offer()).is_err());
+}
+
+#[test]
+fn journal_formats_the_original_offer_in_fifo_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("journal.jsonl");
+    let journal = Journal::start(
+        &path,
+        3,
+        allocation::tests::writers(MAX_FILE_BYTES, MAX_FILE_BYTES).journal,
+    )
+    .unwrap();
+    let hash = exact_hash(3);
+    let prepared = norito::json!({"event": "prepared", "index": 4});
+    let accepted = norito::json!({"event": "accepted", "index": 4});
+    journal.sender.record(prepared.clone()).unwrap();
+    journal
+        .sender
+        .record_offer(Offer {
+            index: 4,
+            hash,
+            offset_ns: -123,
+        })
+        .unwrap();
+    journal.sender.record(accepted.clone()).unwrap();
+    journal.finish().expect("durable journal");
+    let offer = norito::json!({
+        "event": "offer", "index": 4, "hash": (hash.to_string()), "offset_ns": (-123)
+    });
+    let mut expected = Vec::new();
+    for row in [prepared, offer, accepted] {
+        expected.extend(json::to_vec(&row).unwrap());
+        expected.push(b'\n');
+    }
+    assert_eq!(std::fs::read(path).unwrap(), expected);
+}
+
+#[test]
 fn diagnostic_journal_retains_scheduled_records_and_never_replaces_an_owned_path() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let path = dir

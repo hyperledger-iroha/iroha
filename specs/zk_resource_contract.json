@@ -23167,6 +23167,16 @@
         ]
       },
       {
+        "path": "crates/iroha_data_model/src/soranet/vpn_session.rs",
+        "reason": "The first handshake frame of a paid VPN circuit, which the client helper sends to the relay. The relay refuses a longer frame before it decodes it. The frame passes only between these two: no transaction, block or proof carries it.",
+        "symbols": [
+          "VPN_SESSION_OPEN_MAX_BYTES"
+        ],
+        "exprs": {
+          "VPN_SESSION_OPEN_MAX_BYTES": "1_200"
+        }
+      },
+      {
         "reason": "Snapshots and streaming of the node: digest, signature, manifest and Merkle overhead sizes and the generation count of a State snapshot on disk, and the entry, plaintext, ciphertext, key and decode bounds of a streaming session snapshot. Local files a node writes and reads back. Runtime-checkpoint transfer reads a peer's response in bounded chunks with a bounded transfer marker, independent of the length the response claims, and at most two checkpoint images (one visible awaiting promotion, one new original) are staged at once; they bound local reads and staging, not a transaction, block or proof.",
         "files": [
           {
@@ -24717,6 +24727,24 @@
             ],
             "exprs": {
               "max_payload_len": "VPN_CELL_LEN - VPN_HEADER_LEN"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/soranet/vpn_packet.rs",
+            "symbols": [
+              "IPV4_HEADER_BYTES",
+              "IPV6_HEADER_BYTES",
+              "MIN_PACKET_LEN"
+            ],
+            "exprs": {
+              "IPV4_HEADER_BYTES": "20",
+              "IPV6_HEADER_BYTES": "40",
+              "MIN_PACKET_LEN": "IPV4_HEADER_BYTES"
+            },
+            "term_of": {
+              "IPV4_HEADER_BYTES": [
+                "crates/iroha_data_model/src/soranet/vpn_packet.rs: MIN_PACKET_LEN"
+              ]
             }
           },
           {
@@ -31078,6 +31106,12 @@
               }
             },
             {
+              "path": "crates/iroha_data_model/src/soranet/vpn_packet.rs",
+              "sites": {
+                "packet.len().saturating_sub(offset) < 2": 2
+              }
+            },
+            {
               "path": "crates/iroha_torii/src/kagemusha_enrollment/worker/process.rs",
               "sites": {
                 "packet.len() < 5": 1
@@ -31697,14 +31731,6 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/sorafs/gateway/feed_transport.rs",
-              "sites": {
-                "(18..=19).contains(&b)": 1,
-                "(64..=127).contains(&b)": 1,
-                "a >= 240": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/sorafs/site.rs",
               "sites": {
                 "bits >= 5": 1,
@@ -31718,21 +31744,10 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/telemetry/peers/monitor.rs",
-              "sites": {
-                "(18..=19).contains(&octets[1])": 1,
-                "(64..=127).contains(&octets[1])": 1,
-                "octets[0] >= 240": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/utils.rs",
               "sites": {
                 "(0x23..=0x7e).contains(byte)": 1,
-                "(18..=19).contains(&b)": 1,
-                "(64..=127).contains(&b)": 1,
                 "*byte >= 0x80": 1,
-                "a >= 240": 1,
                 "value.len() <= max_characters.saturating_mul(4)": 1
               }
             },
@@ -31741,9 +31756,7 @@
               "sites": {
                 "(100..200).contains(&status)": 1,
                 "(100..600).contains(&code)": 1,
-                "(200..300).contains(&code)": 1,
-                "(64..=127).contains(&b)": 1,
-                "a >= 240": 1
+                "(200..300).contains(&code)": 1
               }
             },
             {

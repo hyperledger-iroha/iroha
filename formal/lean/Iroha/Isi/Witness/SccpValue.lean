@@ -17,12 +17,14 @@ open Iroha Iroha.Isi.Governance Iroha.Isi.Governance.Sccp
 def alice : AccountId := ⟨5⟩
 def escrow : AccountId := ⟨100⟩
 def xor : AssetDefId := ⟨1⟩
+/-- The asset of every route but route 1. -/
+def kusd : AssetDefId := ⟨2⟩
 
 def rev0 : Rev := ⟨.bidirectional, 20, 1000, 0, false, false, false, false, 9⟩
 
 def e : Env Unit where
   kernel := ⟨fun p _ _ _ _ src dst _ => some ⟨src, dst, [], p⟩⟩
-  xor := xor
+  asset := fun n => if n = 1 then xor else kusd
   maxLeaves := 100
   messageId := fun _ nonce _ _ _ _ _ => 9000 + nonce
   classify := fun _ _ r => some (.creditable ⟨r⟩ true)

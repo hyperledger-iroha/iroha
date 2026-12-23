@@ -8,6 +8,9 @@ mod intake;
 #[path = "receive_retry_tests.rs"]
 mod receive_retry;
 
+#[path = "reviewed_preparing_tests.rs"]
+mod reviewed_preparing;
+
 use crate::kagemusha_wallet_advance_v1::kagemusha_wallet_archive_object_digest_v1 as object_digest;
 
 /// Which mock derivation a proof consumed.
