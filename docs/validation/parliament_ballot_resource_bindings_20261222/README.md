@@ -163,9 +163,10 @@ claim about call frequency, native storage or unmapped indirect calls.
 
 The [source delta](model-update.json) binds the later accounting to the
 timed source list and analysis scripts. It changes six implementation
-inputs and four accounting tools, and adds four codec sources to the
-inventory. The resulting 185 unique paths include the tools. The
-original timing receipt and its 176-file manifest remain unchanged.
+inputs and six accounting tools, and adds four codec sources to the
+inventory. The resulting 185 unique paths include the tools and
+`Cargo.lock`, which is compared [by its resolved packages](#lockfile-identity).
+The original timing receipt and its 176-file manifest remain unchanged.
 
 The revised sequence decoder moves owned bytes through a single source
 enum. Both roster vectors still plan spans before reserving their
@@ -203,6 +204,67 @@ once each for 960 bytes. The table counts the two calls and excludes
 their stub and native bodies. The key schedule is additional to the
 provider encryption and drop counts. Instruction visits assume ordinary
 execution and the named provider. The audit does not measure elapsed time.
+
+## Lockfile identity
+
+The model used to pin all of `Cargo.lock`. A merge on 22 December 2026 added
+two dependencies to `iroha_adoption_import`, which the ballot crates do not
+use, and every check that shares the pin refused. The
+[checker](../../../scripts/check_parliament_ballot_resource_accounting.py) now
+pins the 91 source and manifest files by content, together with the locked
+packages that `iroha_zkp_vole` and `iroha_parliament_ballot_proof` can reach.
+
+At that merge they were 200 of the 1,072 locked packages. Most arrive through
+Norito, a development dependency of the proof crate. The lockfile does not
+mark such dependencies, so they are included. A changed version, source,
+checksum or dependency in any of them fails the check, as does a missing or
+ambiguous dependency. Edits elsewhere in the lockfile do not. Cargo features
+are set by the manifests and are not part of the lockfile.
+
+The [measured lockfile](Cargo.lock.template) has the digest listed in the
+timed source list and resolves the same 200 packages as the current one. The
+[accounting test](../../../scripts/tests/check_parliament_ballot_resource_accounting_test.py)
+checks this, and checks that the other 91 files are byte for byte those of the
+timed build. It also rebuilds the whole-file identity
+`ed6e4ba1cef4ff51f98f95a7fb3c5c7928f22e964118758b64c0436ec68b718d`
+recorded by the compiled receipts.
+
+The accounting report, the sampler report and the oracle report were
+regenerated with their own tools after this change. Only source identities
+and one sentence about the pin differ. All counts and bounds are the same.
+The two receipts name the receipts they replace, which commit `951c0f04f3`
+holds.
+
+The [request](../../../scripts/check_parliament_ballot_request_accounting.py) and
+[prover](../../../scripts/parliament_ballot_prover_accounting.py) checks also pin the
+checker's bytes. With the earlier checker digest their inventories still gave
+the earlier pins, so no other input had changed. Their pins were then updated,
+and their results are the same.
+
+## Not measured again
+
+No worker was built or run for the lockfile change. The following records
+are unchanged and describe the images built with the measured lockfile, not
+a binary built from the current checkout.
+
+- The timings in [cold.json](cold.json), [cpu-diagnostic.json](cpu-diagnostic.json)
+  and [load-study.json](load-study.json). The failed 250 ms check stands.
+- The heap peaks in [charged-peaks.json](charged-peaks.json).
+- The image analyses in [worker-provider.json](worker-provider.json) and
+  [worker-expansion.json](worker-expansion.json). They need the four retained
+  images, which were not available on the machine that made this change.
+  Both name the earlier versions of the accounting checker and the verifier
+  schedule. The source delta lists those versions as superseded. The tests
+  recompose both sets of totals from the retained observations with the
+  current schedule and get the same numbers.
+- The image analyses in [worker-tls.json](worker-tls.json),
+  [worker-exceptions.json](worker-exceptions.json) and
+  [worker-routing.json](worker-routing.json). Their tools did not change.
+
+The provider audit compares the whole lockfile with the build receipt. To
+repeat it on the retained images, use a separate clone of this checkout with
+`Cargo.lock.template` copied over `Cargo.lock`. New images need a new
+measurement campaign.
 
 ## Evidence boundary
 

@@ -6099,7 +6099,7 @@
     "Unbounded optional public preimages, application witness generation and live deployment"
   ],
   "independent_cryptographic_review": false,
-  "loaded_model_sha256": "6f44f1e383ffb38e28aa1d07d87b4864f652c3548c569715e63b3b3c914d869f",
+  "loaded_model_sha256": "f91bad80a6dbd8e6fecc16c30a0de497597b0ee29edaefef52689289d318b1af",
   "primitive_accounting_scope": {
     "AES256_blocks": "input blocks at the unchanged PRG interface; provider-internal batching and key schedule are not priced",
     "keccak_f1600": "one permutation per source dispatch call; runtime backend selection and its physical cost are not priced",
@@ -6114,7 +6114,7 @@
     "comparator": "unit tests or the non-default diagnostics feature only"
   },
   "schema": "parliament-ideal-frontier-simulator-accounting-v1",
-  "source_manifest_sha256": "f593003f2638927947f09784b28f6694c6222cc1c7d612e8847fe453f18e40ad",
+  "source_manifest_sha256": "bbbdcdb68b7257fb1c25d64d3d53ca6ca684b97f1f60fba5568f237419310849",
   "source_sha256_after": {
     "crates/iroha_parliament_ballot_proof/src/credential.rs": "13c92a26711915fa1d23424ba881cbaf26e055a050f7e444341ada916aedee5b",
     "crates/iroha_parliament_ballot_proof/src/framing.rs": "784c28ba9a115cb2775d78f7147fdcbd1fac5835affd1ef9938a7f1a2c2fc0a0",
@@ -6174,7 +6174,7 @@
     "crates/iroha_zkp_vole/src/vole/bits.rs": "4e41952eb31574505fcf97d02a4f9074035818660958ff3dbf9cf2650749d079",
     "crates/iroha_zkp_vole/src/vole/convert.rs": "a4bf90265a0bd38d77dd7cf8448a4b8e915cc5cae8d83484aeb3235b0a53a65b",
     "docs/validation/parliament_ballot_ideal_public_sampler/receipt.json": "b00078bf7c1ece87889c203e2070c578ce5408b970c996a70230bd8a6594c88f",
-    "scripts/check_parliament_ballot_resource_accounting.py": "6f44f1e383ffb38e28aa1d07d87b4864f652c3548c569715e63b3b3c914d869f",
+    "scripts/check_parliament_ballot_resource_accounting.py": "f91bad80a6dbd8e6fecc16c30a0de497597b0ee29edaefef52689289d318b1af",
     "specs/parliament_ballot_b6_hidden_assignment_deletion.md": "1a522853ba2aff3d3d7c77e11e5674ec41144ab93cad8e54f0e3b4c937ecb58b",
     "specs/parliament_ballot_b6_hybrid_driver.md": "a95739b192f2a431cbf2a95c6964817137a6c5e0856121b20d4465a036f5835a",
     "specs/parliament_ballot_b6_ideal_public_sampler.md": "eeea377a3686fcd31c1c77b8ea576d6f72895789389ed4c2d99d9107a5f0ab74"
@@ -6238,7 +6238,7 @@
     "crates/iroha_zkp_vole/src/vole/bits.rs": "4e41952eb31574505fcf97d02a4f9074035818660958ff3dbf9cf2650749d079",
     "crates/iroha_zkp_vole/src/vole/convert.rs": "a4bf90265a0bd38d77dd7cf8448a4b8e915cc5cae8d83484aeb3235b0a53a65b",
     "docs/validation/parliament_ballot_ideal_public_sampler/receipt.json": "b00078bf7c1ece87889c203e2070c578ce5408b970c996a70230bd8a6594c88f",
-    "scripts/check_parliament_ballot_resource_accounting.py": "6f44f1e383ffb38e28aa1d07d87b4864f652c3548c569715e63b3b3c914d869f",
+    "scripts/check_parliament_ballot_resource_accounting.py": "f91bad80a6dbd8e6fecc16c30a0de497597b0ee29edaefef52689289d318b1af",
     "specs/parliament_ballot_b6_hidden_assignment_deletion.md": "1a522853ba2aff3d3d7c77e11e5674ec41144ab93cad8e54f0e3b4c937ecb58b",
     "specs/parliament_ballot_b6_hybrid_driver.md": "a95739b192f2a431cbf2a95c6964817137a6c5e0856121b20d4465a036f5835a",
     "specs/parliament_ballot_b6_ideal_public_sampler.md": "eeea377a3686fcd31c1c77b8ea576d6f72895789389ed4c2d99d9107a5f0ab74"

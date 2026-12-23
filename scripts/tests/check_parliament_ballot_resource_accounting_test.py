@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import sys
@@ -15,6 +16,80 @@ sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location("ballot_resource_accounting", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+EVIDENCE = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222"
+LOCK = """version = 4
+
+[[package]]
+name = "iroha_parliament_ballot_proof"
+version = "2.0.0"
+dependencies = [
+ "iroha_zkp_vole",
+ "leaf",
+]
+
+[[package]]
+name = "iroha_zkp_vole"
+version = "2.0.0"
+dependencies = [
+ "middle",
+]
+
+[[package]]
+name = "leaf"
+version = "1.0.0"
+source = "registry+https://example.test/index"
+checksum = "aa"
+
+[[package]]
+name = "middle"
+version = "1.0.0"
+source = "registry+https://example.test/index"
+checksum = "bb"
+dependencies = [
+ "leaf",
+]
+
+[[package]]
+name = "unrelated"
+version = "1.0.0"
+"""
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def measured_source_identity():
+    """Rebuild the exact-byte identity of the timed sources and relate it to this tree.
+
+    The compiled receipts recorded one digest over 92 whole files. Every one
+    of those files except Cargo.lock must be unchanged. The retained lockfile
+    must be the measured one and resolve the same packages as the current one.
+    """
+    manifest = dict(reversed(line.split("  ", 1)) for line in (EVIDENCE / "runtime.sha256").read_text().splitlines())
+    current = MODULE.reviewed_source_inventory(MODULE.ROOT)
+    measured = {path: manifest[path] for path in current["files"]}
+    assert len(measured) == 92
+    lock = (EVIDENCE / "Cargo.lock.template").read_bytes()
+    assert sha256(lock) == measured["Cargo.lock"]
+    assert MODULE.locked_dependency_closure(lock.decode()) == current["locked_packages"]
+    for path, digest in current["files"].items():
+        assert path == "Cargo.lock" or digest == measured[path]
+    return sha256(json.dumps(measured, sort_keys=True, separators=(",", ":")).encode())
+
+
+def require_reviewed_tools(receipt):
+    """Match each analysis tool to this tree or to the one version its delta replaces."""
+    update = json.loads((EVIDENCE / "model-update.json").read_bytes())
+    superseded = update["superseded_tool_sha256"]
+    assert set(superseded) == {"check_parliament_ballot_resource_accounting.py",
+                               "parliament_ballot_verifier_schedule.py"}
+    for tool, recorded in receipt["tool_sha256"].items():
+        current = sha256((SCRIPT.parent / tool).read_bytes())
+        if tool in superseded:
+            assert recorded == superseded[tool] != current == update["updated_sha256"]["scripts/" + tool]
+        else:
+            assert recorded == current
 
 
 def test_frame_lengths_match_independent_serialized_bytes():
@@ -217,7 +292,6 @@ def test_all_eight_shapes_lifetimes_and_fail_closed_source_binding(tmp_path):
 
 
 @pytest.mark.parametrize("name", [
-    "Cargo.lock",
     "Cargo.toml",
     "crates/iroha_zkp_vole/src/field.rs",
     "crates/iroha_zkp_vole/src/field/accel.rs",
@@ -237,6 +311,82 @@ def test_resource_model_refuses_drift_in_each_reviewed_input(tmp_path, name):
     changed.write_bytes(changed.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="source changed"):
         MODULE.reviewed_source_inventory(tmp_path)
+
+
+def test_lock_closure_ignores_packages_the_covered_crates_cannot_reach():
+    reviewed = MODULE.locked_dependency_closure(LOCK)
+    assert reviewed["packages"] == 4
+    # A second version elsewhere makes Cargo spell out the version on every edge.
+    # The selected packages stay the same.
+    respelled = LOCK.replace(' "leaf",\n', ' "leaf 1.0.0",\n') + """dependencies = [
+ "leaf 2.0.0",
+]
+
+[[package]]
+name = "leaf"
+version = "2.0.0"
+source = "registry+https://example.test/index"
+checksum = "cc"
+"""
+    assert MODULE.locked_dependency_closure(respelled) == reviewed
+
+
+@pytest.mark.parametrize("before, after", [
+    ('checksum = "aa"', 'checksum = "ab"'),
+    ('checksum = "bb"\n', ""),
+    ('name = "leaf"\nversion = "1.0.0"', 'name = "leaf"\nversion = "1.0.1"'),
+    ('name = "leaf"\nversion = "1.0.0"\nsource = "registry+https://example.test/index"',
+     'name = "leaf"\nversion = "1.0.0"\nsource = "git+https://example.test/leaf"'),
+    ('name = "middle"\nversion = "1.0.0"\nsource = "registry+https://example.test/index"\n',
+     'name = "middle"\nversion = "1.0.0"\n'),
+    (' "iroha_zkp_vole",\n "leaf",\n', ' "iroha_zkp_vole",\n'),
+    (' "middle",\n]', ' "middle",\n "unrelated",\n]'),
+])
+def test_lock_closure_binds_versions_sources_checksums_and_edges(before, after):
+    assert LOCK.count(before) == 1
+    assert MODULE.locked_dependency_closure(LOCK.replace(before, after)) != MODULE.locked_dependency_closure(LOCK)
+
+
+@pytest.mark.parametrize("lock", [
+    LOCK.replace("version = 4", "version = 3", 1),
+    LOCK.replace("version = 4\n", "", 1),
+    LOCK.replace('name = "iroha_zkp_vole"', 'name = "renamed"'),
+    LOCK.replace(' "middle",\n]', ' "absent",\n]'),
+    LOCK.replace(' "middle",\n]', ' "middle 9.9.9",\n]'),
+    LOCK.replace(' "middle",\n]', ' "middle 1.0.0 (registry+https://other.test/index)",\n]'),
+    LOCK + '\n[[package]]\nname = "leaf"\nversion = "2.0.0"\n',
+    LOCK + '\n[[package]]\nname = "iroha_zkp_vole"\nversion = "3.0.0"\n',
+    LOCK.replace(' "middle",\n]', " 7,\n]"),
+    "not a lockfile", "",
+])
+def test_lock_closure_refuses_unknown_or_ambiguous_lockfiles(lock):
+    with pytest.raises(ValueError):
+        MODULE.locked_dependency_closure(lock)
+
+
+def test_only_a_covered_lock_change_invalidates_the_model(tmp_path):
+    """Replay the merge that invalidated the whole-file pin, then change covered packages."""
+    for entry in MODULE.ROOT.iterdir():
+        if entry.name not in ("Cargo.lock", ".git"):
+            (tmp_path / entry.name).symlink_to(entry)
+    lock = (MODULE.ROOT / "Cargo.lock").read_text()
+    reviewed = MODULE.reviewed_source_inventory(MODULE.ROOT)
+    changed = tmp_path / "Cargo.lock"
+    changed.write_text(lock + '\n[[package]]\nname = "unrelated-to-the-ballot"\nversion = "1.0.0"\n')
+    unrelated = MODULE.reviewed_source_inventory(tmp_path)
+    assert unrelated["aggregate_sha256"] == reviewed["aggregate_sha256"]
+    assert unrelated["files"]["Cargo.lock"] != reviewed["files"]["Cargo.lock"]
+    assert MODULE.report(tmp_path) == MODULE.report()
+    # Move a direct dependency, the vendored provider, and a transitive
+    # dependency of a dev-dependency to another source. Some names have
+    # several locked versions, so move every entry.
+    for name in ("keccak", "aes", "zstd-sys"):
+        moved, count = re.subn(rf'(name = "{name}"\nversion = "[^"]+"\n)(source = "[^"]+"\n)?',
+                               r'\1source = "git+https://example.test/moved"\n', lock)
+        assert count
+        changed.write_text(moved)
+        with pytest.raises(ValueError, match="source changed"):
+            MODULE.reviewed_source_inventory(tmp_path)
 
 
 def test_provider_layout_receipt_checks_source_identity_and_target_uniqueness(tmp_path, monkeypatch):
@@ -332,8 +482,8 @@ def test_charged_peaks_and_timing_statement_ownership(mode):
     assert receipt["campaign_observations"] == 2 * receipt["campaign_pairs"] == 120
     for relative, expected in receipt["worker_source_sha256"].items():
         assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
+    assert receipt["source_sha256"] == measured_source_identity()
     model = MODULE.standalone_inventory(MODULE.ROOT)
-    assert model["sources"]["aggregate_sha256"] == receipt["source_sha256"]
     schedules = {(c["row"], c["role"], c["seats"]): c["allocation"] for c in model["cases"]}
     worker = receipt["workers"][mode]
     if mode == "accel":
@@ -410,7 +560,7 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         # Preserve the binary run and its exact failed timings. The later
         # codec refactor and logical inventory have a separate source delta.
         raw = (folder / "model-update.json").read_bytes()
-        assert hashlib.sha256(raw).hexdigest() == "b3ad049f0cdb6f4e29395cc2123dc3e5f1a64b8182f61c0b9d51f143038a299e"
+        assert hashlib.sha256(raw).hexdigest() == "fd8144deff35048aedda0fc22934a3c531e035d2283fa38ba39c9d0146cb4362"
         update = json.loads(raw)
         assert update["frozen_timing_receipt_sha256"] == hashlib.sha256((folder / "cold.json").read_bytes()).hexdigest()
         assert not update["production_qualified"] and not update["independent_review"]
@@ -425,6 +575,12 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         assert sources.keys().isdisjoint(update["additional_sha256"])
         sources.update(update["additional_sha256"])
         assert len(sources) == 185
+        # Cargo.lock is compared by the packages it resolves, not by its bytes.
+        lock = update["lockfile"]
+        retained = (folder / lock["retained_copy"]).read_bytes()
+        assert sources.pop("Cargo.lock") == lock["measured_sha256"] == hashlib.sha256(retained).hexdigest()
+        assert MODULE.locked_dependency_closure(retained.decode()) == lock["locked_packages"]
+        assert MODULE.reviewed_source_inventory(MODULE.ROOT)["locked_packages"] == lock["locked_packages"]
         for relative, expected in sources.items():
             assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
         encoded = (json.dumps(MODULE.report(), indent=2, sort_keys=True) + "\n").encode()
@@ -511,6 +667,8 @@ def test_optimized_deploy_repeats_the_same_proofs_including_every_previous_miss(
 
 def test_compiled_worker_measurements_use_the_timed_builds():
     """Tie each native observation to the mode, worker, audit and source calculations."""
+    import parliament_ballot_worker_provider as audit
+
     folder = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222"
     timing = json.loads((folder / "cold.json").read_bytes())
     charged = json.loads((folder / "charged-peaks.json").read_bytes())
@@ -526,9 +684,9 @@ def test_compiled_worker_measurements_use_the_timed_builds():
     for mode in ("accel", "portable"):
         assert timing["builds"][mode]["build"]["overlay_sha256"] == timing["build_overlay_sha256"]
     assert not exceptions["complete_exception_semantics"] and not exceptions["complete_stack_certificate"]
-    source = MODULE.reviewed_source_inventory(MODULE.ROOT)
-    assert provider["proof_and_provider_sha256"] == source["aggregate_sha256"] == charged["source_sha256"]
-    assert provider["matched_source_files_per_build"] == len(source["files"])
+    assert provider["proof_and_provider_sha256"] == measured_source_identity() == charged["source_sha256"]
+    assert provider["matched_source_files_per_build"] == 92
+    schedule = {case["row"] + "/" + case["role"]: case for case in audit.schedule.report()["cases"]}
     assert not provider["actual_dispatch_verified"]
     assert not tls["external_allocations_covered"] and not tls["complete_stack_certificate"]
     modes = ("accel", "portable")
@@ -541,8 +699,7 @@ def test_compiled_worker_measurements_use_the_timed_builds():
         assert not receipt["independent_review"] and not receipt["complete_workspace_certificate"]
         assert not receipt["complete_native_cost_certificate"]
         assert set(receipt["workers"]) == set(images)
-        for tool, expected in receipt["tool_sha256"].items():
-            assert hashlib.sha256((SCRIPT.parent / tool).read_bytes()).hexdigest() == expected
+        require_reviewed_tools(receipt)
     for name, expected in images.items():
         memory, path = tls["workers"][name], provider["workers"][name]
         exceptional = exceptions["workers"][name]
@@ -567,6 +724,10 @@ def test_compiled_worker_measurements_use_the_timed_builds():
         canonical = name.startswith("canonical/")
         assert memory["template_bytes"] == (6488 if canonical else 96)
         assert memory["descriptor_bytes_separate"] == (336 if canonical else 168)
+        # Recompose the retained slice observations under the current schedule.
+        assert path["ordinary_case_ceilings"] == {
+            label: audit.compose(schedule[label], name.split("/")[1], path["slice_lengths_1_to_8"])
+            for label in path["ordinary_case_ceilings"]}
         vote = path["ordinary_case_ceilings"]["candidate/vote"]
         assert vote["indirect_encrypt_calls"] == 356584
         assert vote["drop_byte_stores"] == 19133 * 960

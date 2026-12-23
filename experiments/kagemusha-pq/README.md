@@ -211,11 +211,27 @@ It has no role in the wallet verifier or payment format.
 The [batched opening experiment](mobile/README.md#batched-opening-on-the-monetary-circuit)
 combines 79 local and two shifted private claims with the pinned
 public columns using a single low quotient and a short high correction.
-The terminal opening uses no FRI. A separate test wraps a batched payment
-in a proof of the complete single-parent verifier, including PLONK and
-the public oracle. Its outer proof and both wallet input proofs still use
-FRI. The batched frames stay in memory and cannot authorize a wallet
-operation.
+The terminal opening uses no FRI. A recipient test reconstructs a parent
+from signed records, including the PLONK prefix and public oracle. A
+second test proves an authorized Receive over two private batched parents.
+Both tests use independent outer FRI proofs. The original wallet circuit
+still verifies FRI ancestry. The Receive proof has a different key and
+cannot become another wallet parent. A separate multilinear evaluation
+check has no authenticated terminal opening. None of these tests can
+authorize a wallet operation.
+
+A separately pinned [tensor study](mobile/tensor/README.md) authenticates
+ten multilinear projections at the two PLONK row points. It runs the full
+two-parent relation on 32,768 rows. It changes the FRI opening basis,
+keeps the full query rows and paths, and still exceeds both byte limits.
+The fixed table changes with the new gate. Its setup and records belong
+only to this study. Adaptive hiding and recursive quantum soundness remain open.
+
+The [hiding WHIR measurement](mobile/hiding/README.md) opens the same
+ten targets on four fresh commitments to a real Send's coefficient tables.
+The extra records are independently verifiable. Their roots lie outside the
+signed recursive transcript. The masked terminal vectors alone exceed the
+entire monetary proof budget for this representation.
 
 ## Authorization inside recursion
 
@@ -310,10 +326,14 @@ holes, stale openings, duplicate heads and alternate encodings fail.
 Both peers must implement this layout. The signature domain and circuit
 pin alone do not distinguish transport layouts.
 
-The [production envelope limit](../../specs/kagemusha_wallet_wire_v1.md)
-is 10,034 bytes. The independent transport proof limit is 5,120 bytes.
-The experimental proof exceeds both. The 2 MiB input ceiling is only an
-allocation bound. Provisioning costs and signed grant bytes must be included
+The [operating wallet wire specification](../../specs/kagemusha_wallet_wire_v1.md)
+caps the envelope at 10,034 bytes, Ω at 5,120 bytes and σ at 3,520 bytes.
+This experiment targets at most **10,033 bytes per signed Payment** and
+**5,120 bytes for the complete monetary proof**. Count the canonical
+`CompactProofV1` with its reconstructed statement and history separately
+from the projected fields inside the signed transfer. Both exceed the
+proof target. The 2 MiB input ceiling is only an allocation bound.
+Include provisioning costs and signed grant bytes
 when evaluating a first-contact exchange that requires them.
 
 ## Run locally

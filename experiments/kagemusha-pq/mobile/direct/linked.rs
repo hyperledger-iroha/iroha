@@ -1,6 +1,6 @@
-//! Opening and complete single-parent circuit tests. The payment test
-//! constrains the monetary PLONK prefix and opens public columns against
-//! the pinned root. Both tests use an independent FRI outer proof.
+//! Opening, single-parent and two-parent Receive circuit tests. The latter
+//! two constrain the PLONK prefix and authenticate the pinned public oracle.
+//! Each circuit uses an independent terminal FRI proof.
 
 use super::*;
 use crate::{B, suite::config};
@@ -284,24 +284,122 @@ fn prove_and_verify_batched_opening_in_circuit() -> Result<()> {
     Ok(())
 }
 
-/// Prover-side inputs retained for one test only. All five rows at a draw
-/// are witnessed from the original commitments. No row, mask or component
-/// commitment is a public input of the outer proof.
-pub(super) struct Parent<'a> {
-    pub inputs: &'a [F],
-    pub claims: &'a [E],
-    pub fixed: &'a [E],
-    pub correction: &'a [E],
-    pub disclosure: &'a [E],
-    pub draws: &'a [usize],
-    pub batches: &'a [Batch; 3],
-    pub components: &'a Batch,
+/// Only the wire verifier constructs this witness. No private polynomial,
+/// tree, salt seed or prover challenger is available to the recipient.
+pub(super) struct Parent {
+    pub inputs: Vec<F>,
+    pub roots: [Digest; 4],
+    pub claims: Vec<E>,
+    pub fixed: Vec<E>,
+    pub correction: Vec<E>,
+    pub disclosure: Vec<E>,
+    pub draws: Vec<usize>,
+    pub trees: [rows::Tree; 4],
 }
 
-impl Parent<'_> {
-    pub(super) fn prove(self, v: &Verifier) -> Result<()> {
+impl Row {
+    fn assign(&self, pw: &mut PartialWitness<F>, words: &[F], path: &[Digest]) -> Result<()> {
+        ensure!(
+            words.len() == self.words.len() && path.len() == self.path.siblings.len(),
+            "wrong reconstructed path or leaf width"
+        );
+        pw.set_target_arr(&self.words, words)?;
+        for (&digest, &sibling) in self.path.siblings.iter().zip(path) {
+            pw.set_hash_target(digest, sibling)?;
+        }
+        Ok(())
+    }
+}
+
+// Circuit construction must not require possession of either payment.
+struct ParentTargets {
+    inputs: [Target; WIDTH],
+    roots: [HashOutTarget; 4],
+    claims: Vec<Ext>,
+    fixed: Vec<Ext>,
+    opening: Opening,
+}
+
+impl ParentTargets {
+    fn new(v: &Verifier, b: &mut B, inputs: [Target; WIDTH]) -> Self {
+        let start = b.num_gates();
+        let roots = std::array::from_fn(|_| b.add_virtual_hash());
+        let claims = b.add_virtual_extension_targets(COLUMNS + NEXT);
+        let fixed = b.add_virtual_extension_targets(v.data.common.sigmas_range().end);
+        let (mut sponge, z) =
+            prefix::constrain(b, v, &inputs, roots.first_chunk().unwrap(), &claims, &fixed);
+        let prefix = b.num_gates() - start;
+        let cap = b.constant_hash(v.data.verifier_only.constants_sigmas_cap.0[0]);
+        let opening = verify_opening(b, &mut sponge, z, &claims, roots, Some((cap, &fixed)));
+        let count = b.num_gates() - start;
+        println!(
+            "parent_circuit prefix={prefix} opening={} one_parent={count} twice={} budget={N} fixed={} queries={QUERIES}",
+            count - prefix,
+            count * 2,
+            fixed.len()
+        );
+        Self {
+            inputs,
+            roots,
+            claims,
+            fixed,
+            opening,
+        }
+    }
+}
+
+impl Parent {
+    fn assign(
+        &self,
+        v: &Verifier,
+        pw: &mut PartialWitness<F>,
+        targets: ParentTargets,
+    ) -> Result<()> {
+        let ParentTargets {
+            inputs,
+            roots,
+            claims,
+            fixed,
+            opening,
+        } = targets;
         let public = v.public_oracle()?;
-        ensure!(self.draws.len() == QUERIES && self.fixed.len() == public.polynomials.len());
+        ensure!(
+            self.inputs.len() == WIDTH
+                && self.draws.len() == QUERIES
+                && self.fixed.len() == public.polynomials.len()
+                && self.fixed.len() == fixed.len()
+                && self.claims.len() == COLUMNS + NEXT
+                && self.correction.len() == CORRECTION
+                && self.disclosure.len() == K,
+            "invalid parent shape"
+        );
+        pw.set_target_arr(&inputs, &self.inputs)?;
+        pw.set_extension_targets(&claims, &self.claims)?;
+        pw.set_extension_targets(&fixed, &self.fixed)?;
+        pw.set_extension_targets(&opening.correction, &self.correction)?;
+        pw.set_extension_targets(&opening.disclosure, &self.disclosure)?;
+        for (root, &value) in roots.into_iter().zip(&self.roots) {
+            pw.set_hash_target(root, value)?;
+        }
+        // Visit all challenges in order, including repeats. The wire
+        // authenticates each distinct leaf once across all occurrences.
+        for (&index, row) in self.draws.iter().zip(&opening.rows) {
+            ensure!(row.len() == 5);
+            for (j, (tree, target)) in self.trees.iter().zip(row).enumerate() {
+                let i = if j == 3 { index / R } else { index };
+                let words = tree.words.get(&i).context("missing reconstructed leaf")?;
+                let path = tree.paths.get(&i).context("missing reconstructed path")?;
+                target.assign(pw, words, path)?;
+            }
+            // This also works with independently installed public columns,
+            // which keep neither a complete tree nor any salted rows.
+            let (words, path) = crate::recursive::fixed::opening(public, index, 1 << DEPTH)?;
+            row[4].assign(pw, &words, &path.siblings)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prove(self, v: &Verifier) -> Result<()> {
         let mut b = B::new(config());
         b.set_domain_separator(
             b"KP/BATCH/PARENT/1"
@@ -311,51 +409,8 @@ impl Parent<'_> {
                 .collect(),
         );
         let inputs = b.add_virtual_public_input_arr::<WIDTH>();
-        let roots = std::array::from_fn(|_| b.add_virtual_hash());
-        let claims = b.add_virtual_extension_targets(COLUMNS + NEXT);
-        let fixed = b.add_virtual_extension_targets(self.fixed.len());
-        let (mut sponge, z) = prefix::constrain(&mut b, v, &inputs, &roots, &claims, &fixed);
-        let prefix = b.num_gates();
-        let cap = b.constant_hash(v.data.verifier_only.constants_sigmas_cap.0[0]);
-        let opening = verify_opening(&mut b, &mut sponge, z, &claims, roots, Some((cap, &fixed)));
-        let count = b.num_gates();
-        println!(
-            "parent_circuit prefix={prefix} opening={} one_parent={count} twice={} budget={N} fixed={} queries={QUERIES}",
-            count - prefix,
-            count * 2,
-            fixed.len()
-        );
         let mut pw = PartialWitness::new();
-        pw.set_target_arr(&inputs, self.inputs)?;
-        pw.set_extension_targets(&claims, self.claims)?;
-        pw.set_extension_targets(&fixed, self.fixed)?;
-        pw.set_extension_targets(&opening.correction, self.correction)?;
-        pw.set_extension_targets(&opening.disclosure, self.disclosure)?;
-        for (tree, root) in self.batches.iter().chain([self.components]).zip(roots) {
-            pw.set_hash_target(root, tree.merkle_tree.cap.0[0])?;
-        }
-        for (&index, row) in self.draws.iter().zip(&opening.rows) {
-            ensure!(row.len() == 5);
-            for (j, (tree, target)) in self
-                .batches
-                .iter()
-                .chain([self.components, public])
-                .zip(row)
-                .enumerate()
-            {
-                let address = if j == 3 { index / R } else { index };
-                let (values, proof) = tree.open_row(address);
-                ensure!(
-                    values.len() == target.words.len()
-                        && proof.siblings.len() == target.path.siblings.len()
-                );
-                pw.set_target_arr(&target.words, &values)?;
-                for (&digest, sibling) in target.path.siblings.iter().zip(proof.siblings) {
-                    pw.set_hash_target(digest, sibling)?;
-                }
-            }
-        }
-        drop(opening);
+        self.assign(v, &mut pw, ParentTargets::new(v, &mut b, inputs))?;
         let data = b.build::<Config>();
         println!("parent_padded rows={}", data.common.degree());
         let mut proof = data.prove(pw)?;
@@ -379,3 +434,6 @@ impl Parent<'_> {
         Ok(())
     }
 }
+
+#[path = "linked/receive.rs"]
+mod receive;

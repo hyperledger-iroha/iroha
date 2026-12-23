@@ -1,0 +1,23 @@
+[package]
+name = "whir-adapter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+p3-sumcheck = "=0.8.0"
+norito = { path = @NORITO@, default-features = false, features = ["base-codec"] }
+anyhow = "1"
+p3-challenger = "=0.8.0"
+p3-commit = "=0.8.0"
+p3-dft = "=0.8.0"
+p3-field = "=0.8.0"
+p3-goldilocks = "=0.8.0"
+p3-merkle-tree = "=0.8.0"
+p3-multilinear-util = "=0.8.0"
+p3-symmetric = "=0.8.0"
+p3-whir = { version = "=0.8.0", features = ["parallel"] }
+rand = "0.10.1"
+
+[dev-dependencies]
+qp-plonky2-field = { version = "=1.6.0", default-features = false }

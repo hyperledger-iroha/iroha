@@ -14,6 +14,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 ROWS = {"candidate": (33, 8, 229, 704), "comparator": (22, 6, 225, 696)}
@@ -29,7 +30,14 @@ RUST_REVISION = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 # See docs/validation/parliament_ballot_resource_bindings_20261221. The field
 # multiplier still takes one carry-less product per ordered pair of limbs.
 # clmul64_calls_upper_bound counts those logical products on both paths.
-REVIEWED_RUST_SOURCE_SHA256 = "ed6e4ba1cef4ff51f98f95a7fb3c5c7928f22e964118758b64c0436ec68b718d"
+REVIEWED_RUST_SOURCE_SHA256 = "3ad210059dec9f429b40d7f3929aac62b0bb3e21638c8c61656e7f3887a6f935"
+SOURCE_DIRECTORIES = ("crates/iroha_zkp_vole/src", "crates/iroha_parliament_ballot_proof/src", "vendor/aes/src")
+SOURCE_MANIFESTS = ("Cargo.toml", "rust-toolchain.toml", "vendor/aes/Cargo.toml",
+                    "crates/iroha_zkp_vole/Cargo.toml", "crates/iroha_parliament_ballot_proof/Cargo.toml")
+# The workspace crates built from those directories. Their locked dependencies,
+# including the vendored aes package, are pinned as resolved. Other workspace
+# members can change Cargo.lock freely.
+LOCKED_ROOTS = ("iroha_parliament_ballot_proof", "iroha_zkp_vole")
 PROVIDER_LAYOUT_RECEIPT = Path(
     "docs/validation/parliament_ballot_resource_accounting_20261104/provider-layout.json"
 )
@@ -418,25 +426,80 @@ def standalone_case(repo: Path, row: str, role: str, seats: int, tables: dict) -
             "allocation": allocation_schedule(row, role, seats, tables)}
 
 
-def reviewed_source_inventory(repo: Path) -> dict:
-    """Fail closed if a source underlying the schedules changed since review."""
-    paths = sorted(path.relative_to(repo).as_posix()
-                   for directory in ("crates/iroha_zkp_vole/src", "crates/iroha_parliament_ballot_proof/src", "vendor/aes/src")
-                   for path in (repo / directory).rglob("*.rs"))
-    paths += ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "vendor/aes/Cargo.toml",
-              "crates/iroha_zkp_vole/Cargo.toml", "crates/iroha_parliament_ballot_proof/Cargo.toml"]
+def locked_dependency_closure(lock: str) -> dict:
+    """Identify every locked package the covered crates can reach.
+
+    Each package contributes its name, version, source, checksum and resolved
+    edges. Cargo.lock does not mark development dependencies, so they are
+    included. Refuse an unknown lock format and any edge that does not select
+    exactly one package. Features are outside the lockfile and this identity.
+    """
+    try:
+        data = tomllib.loads(lock)
+        if data["version"] != 4:
+            raise ValueError("unreviewed lockfile format")
+        named = {}
+        for package in data["package"]:
+            named.setdefault(package["name"], []).append(package)
+
+        def select(edge: str) -> tuple:
+            name, _, rest = edge.partition(" ")
+            version, _, source = rest.partition(" ")
+            matches = [p for p in named.get(name, ()) if version in ("", p["version"])
+                       and source in ("", f"({p.get('source')})")]
+            if len(matches) != 1:
+                raise ValueError(f"locked dependency is missing or ambiguous: {edge}")
+            package, = matches
+            return (name, package["version"], package.get("source") or ""), package
+
+        pending = [select(name) for name in LOCKED_ROOTS]
+        packages = {}
+        while pending:
+            key, package = pending.pop()
+            if key not in packages:
+                edges = [select(edge) for edge in package.get("dependencies", ())]
+                packages[key] = [package.get("checksum") or "", sorted(edge for edge, _ in edges)]
+                pending += edges
+    except (AttributeError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
+        raise ValueError("malformed lockfile") from error
+    encoded = json.dumps([[*key, *packages[key]] for key in sorted(packages)], separators=(",", ":"))
+    return {"roots": list(LOCKED_ROOTS), "packages": len(packages),
+            "sha256": hashlib.sha256(encoded.encode()).hexdigest()}
+
+
+def source_inventory(repo: Path) -> dict:
+    """Identify the covered sources and manifests by content and the lockfile by closure.
+
+    The aggregate leaves out the lockfile's own digest. That digest stays in
+    "files" so a build receipt can still be matched to the exact file.
+    """
+    paths = [path.relative_to(repo).as_posix()
+             for directory in SOURCE_DIRECTORIES for path in (repo / directory).rglob("*.rs")]
+    paths += [*SOURCE_MANIFESTS, "Cargo.lock"]
     if any(not (repo / path).is_file() for path in paths):
         raise ValueError("standalone resource model source changed or missing")
-    hashes = {path: hashlib.sha256((repo / path).read_bytes()).hexdigest() for path in sorted(paths)}
-    digest = hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    if digest != REVIEWED_RUST_SOURCE_SHA256:
+    blobs = {path: (repo / path).read_bytes() for path in sorted(paths)}
+    hashes = {path: hashlib.sha256(data).hexdigest() for path, data in blobs.items()}
+    locked = locked_dependency_closure(blobs["Cargo.lock"].decode())
+    identity = {"files": {path: digest for path, digest in hashes.items() if path != "Cargo.lock"},
+                "locked_packages": locked}
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"aggregate_sha256": digest, "files": hashes, "locked_packages": locked}
+
+
+def reviewed_source_inventory(repo: Path) -> dict:
+    """Fail closed if a source underlying the schedules changed since review."""
+    inventory = source_inventory(repo)
+    if inventory["aggregate_sha256"] != REVIEWED_RUST_SOURCE_SHA256:
         raise ValueError("standalone resource model source changed; review formulas before updating the pin")
-    return {"aggregate_sha256": digest, "files": hashes}
+    return inventory
 
 
 def standalone_inventory(repo: Path) -> dict:
     """Publish bounds only for the explicit standalone model and source set."""
     sources = reviewed_source_inventory(repo)
+    # Publish only what the aggregate binds. Unrelated lock edits keep the report identical.
+    del sources["files"]["Cargo.lock"]
     provider = provider_layout_inventory(repo)
     tables = {row: table_inventory(repo, row) for row in ROWS}
     cases = [standalone_case(repo, row, role, seats, tables[row])
@@ -453,7 +516,7 @@ def standalone_inventory(repo: Path) -> dict:
         "instruction_cycle_or_deadline_bound": False,
         "assumptions": [
             "Frozen reviewed Rust sources and Rust 1.99.1 Global/Vec allocation policy",
-            "Source/manifests/lock pin identifies the reviewed checkout, not a compiled binary; dependency source integrity follows Cargo package checksums",
+            "Source and manifest bytes and the resolved locked packages identify the reviewed inputs, not a compiled binary; dependency source integrity follows Cargo package checksums",
             "Both fixed extended rows in test/diagnostics builds; production exposes only the candidate. Registration fields at caps, vote S in 3..=1000",
             "64-bit usize; Key<Gf256> size 40 and Tree size at most 24 are explicit layout assumptions",
             "Input slices already exist; arbitrary caller spare capacity is excluded",

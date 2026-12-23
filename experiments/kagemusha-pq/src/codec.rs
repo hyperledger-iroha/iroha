@@ -1,7 +1,8 @@
 //! Strict decoding of the reconstructed qp-plonky2 1.6 proof before cyclic verification.
 //!
-//! Both the circuit and shape template come from local setup. No proof-supplied
-//! count drives iteration, allocation or a field conversion during preflight.
+//! All dimensions come from trusted local circuit data. The cyclic decoder
+//! additionally checks its locally pinned inactive proof against that shape.
+//! No proof-supplied count drives iteration, allocation or a field conversion.
 
 use anyhow::{Context, Result, ensure};
 use plonky2::{
@@ -34,21 +35,18 @@ impl Cursor<'_> {
         Ok(())
     }
 
-    fn path(&mut self, count: usize, expected: usize) -> Result<()> {
+    fn path(&mut self, expected: usize) -> Result<()> {
         let (&depth, rest) = self.0.split_first().context("missing path length")?;
-        ensure!(
-            count == expected && usize::from(depth) == expected,
-            "wrong Merkle path length"
-        );
+        ensure!(usize::from(depth) == expected, "wrong Merkle path length");
         self.0 = rest;
         self.fields(NUM_HASH_OUT_ELTS * expected)
     }
 }
 
-/// Mirror the pinned uncompressed serializer. Cross-check the locally produced
-/// template against the same dimensions used by the backend's reader so a
-/// mismatched template cannot move a length byte into a field word.
-fn preflight(bytes: &[u8], common: &CommonCircuitData<F, 2>, template: &P) -> Result<()> {
+/// Mirror the pinned uncompressed serializer. A terminal circuit needs only
+/// its local key. For the cyclic wallet also check every template dimension
+/// against the same lengths used to parse the bytes.
+fn preflight(bytes: &[u8], common: &CommonCircuitData<F, 2>, template: Option<&P>) -> Result<()> {
     common.check_valid().map_err(anyhow::Error::msg)?;
     let mut cursor = Cursor(bytes);
     let c = &common.config;
@@ -56,45 +54,79 @@ fn preflight(bytes: &[u8], common: &CommonCircuitData<F, 2>, template: &P) -> Re
     let arities = &params.reduction_arity_bits;
     let cap_height = c.fri_config.cap_height;
     let cap_len = 1usize << cap_height;
-    let proof = &template.proof;
-    let fri = &proof.opening_proof;
-    ensure!(
-        fri.commit_phase_merkle_caps.len() == arities.len(),
-        "wrong FRI cap count"
-    );
-
-    // PLONK caps, quadratic-extension openings, then the FRI caps.
-    for cap in [
-        &proof.wires_cap,
-        &proof.plonk_zs_partial_products_cap,
-        &proof.quotient_polys_cap,
-    ] {
-        ensure!(cap.0.len() == cap_len, "wrong PLONK cap size");
-        cursor.fields(NUM_HASH_OUT_ELTS * cap_len)?;
-    }
     let partials = c.num_challenges * common.num_partial_products;
     let lookups = c.num_challenges * common.num_lookup_polys;
     let quotients = c.num_challenges * common.quotient_degree_factor;
-    let openings = &proof.openings;
-    for (values, expected) in [
-        (&openings.constants, common.num_constants),
-        (&openings.plonk_sigmas, c.num_routed_wires),
-        (&openings.wires, c.num_wires),
-        (&openings.plonk_zs, c.num_challenges),
-        (&openings.plonk_zs_next, c.num_challenges),
-        (&openings.lookup_zs, lookups),
-        (&openings.lookup_zs_next, lookups),
-        (&openings.partial_products, partials),
-        (&openings.quotient_polys, quotients),
-    ] {
-        ensure!(values.len() == expected, "wrong PLONK opening count");
-        cursor.fields(2 * expected)?;
-    }
-    for cap in &fri.commit_phase_merkle_caps {
-        ensure!(cap.0.len() == cap_len, "wrong FRI cap size");
-        cursor.fields(NUM_HASH_OUT_ELTS * cap_len)?;
+    let counts = [
+        common.num_constants,
+        c.num_routed_wires,
+        c.num_wires,
+        c.num_challenges,
+        c.num_challenges,
+        lookups,
+        lookups,
+        partials,
+        quotients,
+    ];
+    let fri = template.map(|p| &p.proof.opening_proof);
+    if let Some(p) = template {
+        let proof = &p.proof;
+        let fri = &proof.opening_proof;
+        ensure!(
+            fri.commit_phase_merkle_caps.len() == arities.len(),
+            "wrong FRI cap count"
+        );
+        for cap in [
+            &proof.wires_cap,
+            &proof.plonk_zs_partial_products_cap,
+            &proof.quotient_polys_cap,
+        ] {
+            ensure!(cap.0.len() == cap_len, "wrong PLONK cap size");
+        }
+        let openings = &proof.openings;
+        for (values, expected) in [
+            &openings.constants,
+            &openings.plonk_sigmas,
+            &openings.wires,
+            &openings.plonk_zs,
+            &openings.plonk_zs_next,
+            &openings.lookup_zs,
+            &openings.lookup_zs_next,
+            &openings.partial_products,
+            &openings.quotient_polys,
+        ]
+        .into_iter()
+        .zip(counts)
+        {
+            ensure!(values.len() == expected, "wrong PLONK opening count");
+        }
+        for cap in &fri.commit_phase_merkle_caps {
+            ensure!(cap.0.len() == cap_len, "wrong FRI cap size");
+        }
+        ensure!(
+            fri.query_round_proofs.len() == c.fri_config.num_query_rounds,
+            "wrong FRI query count"
+        );
+        ensure!(
+            fri.final_poly.coeffs.len() == params.final_poly_len(),
+            "wrong final polynomial size"
+        );
+        ensure!(
+            p.public_inputs.len() == common.num_public_inputs,
+            "wrong template input count"
+        );
     }
 
+    // PLONK caps, quadratic-extension openings, then the FRI caps.
+    for _ in 0..3 {
+        cursor.fields(NUM_HASH_OUT_ELTS * cap_len)?;
+    }
+    for count in counts {
+        cursor.fields(2 * count)?;
+    }
+    for _ in arities {
+        cursor.fields(NUM_HASH_OUT_ELTS * cap_len)?;
+    }
     // Only the first oracle (constants and sigmas) is unsalted in ZK mode.
     let salt = if params.leaf_hiding { SALT_SIZE } else { 0 };
     let widths = [
@@ -103,42 +135,44 @@ fn preflight(bytes: &[u8], common: &CommonCircuitData<F, 2>, template: &P) -> Re
         c.num_challenges + partials + lookups + salt,
         quotients + salt,
     ];
-    ensure!(
-        fri.query_round_proofs.len() == c.fri_config.num_query_rounds,
-        "wrong FRI query count"
-    );
-    for round in &fri.query_round_proofs {
+    for i in 0..c.fri_config.num_query_rounds {
         let mut depth = params
             .lde_bits()
             .checked_sub(cap_height)
             .context("invalid FRI cap height")?;
-        let initial = &round.initial_trees_proof.evals_proofs;
-        ensure!(initial.len() == widths.len(), "wrong FRI oracle count");
-        for ((evals, path), width) in initial.iter().zip(widths) {
-            ensure!(evals.len() == width, "wrong FRI leaf size");
-            cursor.fields(width)?;
-            cursor.path(path.siblings.len(), depth)?;
+        let round = fri.map(|proof| &proof.query_round_proofs[i]);
+        if let Some(round) = round {
+            let initial = &round.initial_trees_proof.evals_proofs;
+            ensure!(initial.len() == widths.len(), "wrong FRI oracle count");
+            for ((evals, path), width) in initial.iter().zip(widths) {
+                ensure!(evals.len() == width, "wrong FRI leaf size");
+                ensure!(path.siblings.len() == depth, "wrong Merkle path length");
+            }
+            ensure!(round.steps.len() == arities.len(), "wrong FRI step count");
         }
-        ensure!(round.steps.len() == arities.len(), "wrong FRI step count");
-        for (step, &bits) in round.steps.iter().zip(arities) {
+        for width in widths {
+            cursor.fields(width)?;
+            cursor.path(depth)?;
+        }
+        for (j, &bits) in arities.iter().enumerate() {
             depth = depth.checked_sub(bits).context("invalid FRI depth")?;
-            ensure!(step.evals.len() == 1usize << bits, "wrong FRI arity");
-            cursor.fields(2 * step.evals.len())?;
-            cursor.path(step.merkle_proof.siblings.len(), depth)?;
+            let count = 1usize << bits;
+            if let Some(round) = round {
+                let step = &round.steps[j];
+                ensure!(step.evals.len() == count, "wrong FRI arity");
+                ensure!(
+                    step.merkle_proof.siblings.len() == depth,
+                    "wrong Merkle path length"
+                );
+            }
+            cursor.fields(2 * count)?;
+            cursor.path(depth)?;
         }
     }
-    ensure!(
-        fri.final_poly.coeffs.len() == params.final_poly_len(),
-        "wrong final polynomial size"
-    );
-    cursor.fields(2 * fri.final_poly.coeffs.len())?;
+    cursor.fields(2 * params.final_poly_len())?;
     cursor.fields(1)?; // Grinding witness.
 
     let n = common.num_public_inputs;
-    ensure!(
-        template.public_inputs.len() == n,
-        "wrong template input count"
-    );
     cursor.0 = cursor
         .0
         .strip_prefix(&(n as u64).to_le_bytes())
@@ -151,6 +185,21 @@ fn preflight(bytes: &[u8], common: &CommonCircuitData<F, 2>, template: &P) -> Re
 /// Decode a canonical proof. The caller still has to verify the cyclic proof
 /// and bind its public inputs to the expected wallet statement.
 pub(crate) fn decode(bytes: &[u8], common: &CommonCircuitData<F, 2>, template: &P) -> Result<P> {
+    decode_checked(bytes, common, Some(template))
+}
+
+/// Decode a terminal proof under independently constructed circuit data.
+/// The caller must verify it and check its expected public statement.
+#[cfg(test)]
+pub(crate) fn decode_from_common(bytes: &[u8], common: &CommonCircuitData<F, 2>) -> Result<P> {
+    decode_checked(bytes, common, None)
+}
+
+fn decode_checked(
+    bytes: &[u8],
+    common: &CommonCircuitData<F, 2>,
+    template: Option<&P>,
+) -> Result<P> {
     preflight(bytes, common, template)?;
     // The backend's field and hash readers assume canonical input.
     let mut buffer = Buffer::new(bytes);
@@ -188,7 +237,12 @@ mod tests {
         let template = prove(F::ONE)?;
         let proof = prove(F::NEG_ONE)?;
         let bytes = proof.to_bytes();
-        let parse = |input: &[u8]| decode(input, &circuit.common, &template);
+        let parse = |input: &[u8]| {
+            let cyclic = decode(input, &circuit.common, &template);
+            let terminal = decode_from_common(input, &circuit.common);
+            assert_eq!(cyclic.as_ref().ok(), terminal.as_ref().ok());
+            cyclic
+        };
         let decoded = parse(&bytes)?;
         assert_eq!(decoded, proof);
         circuit.verify(decoded)?;

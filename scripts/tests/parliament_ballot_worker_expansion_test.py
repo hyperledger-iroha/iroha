@@ -100,8 +100,16 @@ def test_measured_cases_and_analysis_sources_match():
     assert not any(result[field] for field in ("worker_executed", "actual_dispatch_verified", "independent_review",
                                                "production_qualified", "complete_workspace_certificate",
                                                "complete_native_cost_certificate"))
+    # The images were measured before two shared tools changed. The delta
+    # names both versions. Every other tool still matches this tree.
+    update = json.loads((DATA / "model-update.json").read_bytes())
     for name in (*audit.provider.TOOLS, Path(audit.__file__).name):
-        assert result["tool_sha256"][name] == hashlib.sha256((ROOT / "scripts" / name).read_bytes()).hexdigest()
+        current = hashlib.sha256((ROOT / "scripts" / name).read_bytes()).hexdigest()
+        if name in update["superseded_tool_sha256"]:
+            assert update["updated_sha256"]["scripts/" + name] == current
+            assert result["tool_sha256"][name] == update["superseded_tool_sha256"][name] != current
+        else:
+            assert result["tool_sha256"][name] == current
     cases = {c["row"] + "/" + c["role"]: c["backend"]["prg_detail"]
              for c in audit.provider.schedule.report()["cases"]}
     assert len(result["workers"]) == 4

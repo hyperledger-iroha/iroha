@@ -17,7 +17,7 @@ pub(super) fn constrain(
     b: &mut crate::B,
     v: &Verifier,
     inputs: &[Target],
-    roots: &[HashOutTarget; 4],
+    roots: &[HashOutTarget; 3],
     claims: &[ExtensionTarget<2>],
     fixed: &[ExtensionTarget<2>],
 ) -> (RecursiveChallenger<F, H, 2>, ExtensionTarget<2>) {

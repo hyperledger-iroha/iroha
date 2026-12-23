@@ -60,6 +60,17 @@
 
  use super::{Config, F, Proof, Verifier, WIDTH, codec};
  use crate::{
+--- a/src/recursive/fixed.rs
++++ b/src/recursive/fixed.rs
+@@ -143,7 +143,7 @@
+ // Each cap subtree is stored in order. At depth d above the leaves, a pair
+ // lies between its child subtrees, each containing 2 * (2^d - 1) digests.
+ // Use the backend's bit-reversed leaf index for the path, natural index for x.
+-fn opening(oracle: &Oracle, index: usize, size: usize) -> Result<Opening> {
++pub(super) fn opening(oracle: &Oracle, index: usize, size: usize) -> Result<Opening> {
+     ensure!(index < size, "public query outside domain");
+     // check_shape has validated this local buffer against the pinned circuit.
+     let tree = &oracle.merkle_tree;
 --- a/src/wallet.rs
 +++ b/src/wallet.rs
 @@ -432,8 +432,10 @@
