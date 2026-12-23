@@ -11,6 +11,7 @@ export IROHA_GIT_COMMIT_HASH="$CONNECT_NORITO_SOURCE_REVISION" VERGEN_GIT_SHA="$
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 NORITO_SKIP_BINDINGS_SYNC=1
 export IPHONEOS_DEPLOYMENT_TARGET=15.0 IPHONESIMULATOR_DEPLOYMENT_TARGET=15.0
 export SDKROOT="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+build_started=$(python3 -c 'import time; print(time.time_ns())')
 cargo rustc --locked --offline --jobs "${CARGO_BUILD_JOBS:-4}" -p connect_norito_bridge \
     --lib --crate-type staticlib --target aarch64-apple-ios-sim \
     --no-default-features --features privacy-production-enabled
@@ -21,37 +22,16 @@ trap 'rm -rf "$stage"' EXIT
 headers=crates/connect_norito_bridge/include
 mkdir "$stage/Headers"
 cp "$headers/"{NoritoBridge.h,connect_norito_bridge.h} "$stage/Headers/"
-cp IrohaSwift/Support/NoritoBridge.modulemap "$stage/Headers/module.modulemap"
+cp crates/connect_norito_bridge/module.modulemap.template "$stage/Headers/module.modulemap"
 archive="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/debug/libconnect_norito_bridge.a"
 xcrun lipo "$archive" -verify_arch arm64
 cp -c "$archive" "$stage/libNoritoBridge.a" || cp "$archive" "$stage/libNoritoBridge.a"
 out="$stage/NoritoBridge.xcframework"
 xcodebuild -create-xcframework -library "$stage/libNoritoBridge.a" \
     -headers "$stage/Headers" -output "$out"
-python3 - "$out" "$CONNECT_NORITO_SOURCE_REVISION" <<'PY'
-import hashlib
-import json
-from pathlib import Path
-import re
-import sys
-
-root = Path(sys.argv[1])
-lib = root / 'ios-arm64-simulator'
-header = (lib / 'Headers/connect_norito_bridge.h').read_text()
-abi = re.search(r'^#define CONNECT_NORITO_BRIDGE_ABI_VERSION (\d+)$', header, re.M)
-if not abi:
-    raise SystemExit("Missing bridge ABI declaration")
-with (lib / 'libNoritoBridge.a').open('rb') as stream:
-    digest = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-        digest.update(chunk)
-(root / 'NoritoBridge.artifacts.json').write_text(json.dumps({
-    'artifact_scope': 'local-ios-simulator-debug',
-    'native_bridge_abi_version': int(abi[1]),
-    'source_commit': sys.argv[2],
-    'archive_sha256': digest.hexdigest(),
-}, indent=2) + '\n')
-PY
+python3 -I -B scripts/norito_simulator_provenance.py record --framework "$out" \
+    --dep-info "${archive%.a}.d" --source-commit "$CONNECT_NORITO_SOURCE_REVISION" \
+    --started-ns "$build_started"
 destination="$base/NoritoBridge.xcframework"
 if [[ -e "$destination" ]]; then
     mv "$destination" "$stage/previous"

@@ -631,10 +631,13 @@ The wrapper sets `MOBILE_SDK_IOS_SIMULATOR_DEBUG=1` and evaluates the ordinary
 manifest with `--manifest-cache none` before starting the command. Setting the
 variable alone can reuse a cached manifest after the checkout or files change.
 The manifest checks the source commit, ABI, simulator slice, module map, headers
-and archive checksum under `target/norito-simulator`. Rebuild after changing
-native sources, the lockfile or wallet configuration. Keep the selector unset
-for device, macOS, Release and external artifact builds. This path does not
-qualify release artifacts.
+and archive checksum under `target/norito-simulator`. The wrapper then compares
+every native source, the lockfile and the wallet selection with those recorded
+when the bridge was built, including uncommitted edits, and names what changed.
+Run `scripts/build_norito_simulator.sh` again when it refuses the bridge; Swift
+source edits need no rebuild. If a wallet variable is unset, the wrapper prints
+the value compiled into the bridge. Keep the selector unset for device, macOS,
+Release and external artifact builds. This path does not qualify release artifacts.
 
 For integration inside this checkout, set the application's independently selected
 `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
