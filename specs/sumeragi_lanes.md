@@ -1104,7 +1104,11 @@ and fee on all sixteen replacements without an idempotency submission.
 
 For scaling, the four-validator fixture reads each genesis transaction's
 `topology` and keeps each BLS-normal peer paired with its proof when sorting
-the fixed committee. Reanalysis follows the receipted collector journal from
+the fixed committee. Before starting transport, the collector puts the offer
+index, transaction hash and monotonic offset on the bounded journal queue.
+The sole writer formats the Norito JSON row in order. A full or closed queue
+or a missed deadline on either side of enqueue prevents submission.
+Reanalysis follows the receipted collector journal from
 preflight through the last scheduled drain sample and finish. Each sample must
 meet the collector's timing bounds and retain the same four distinct process
 identities and pinned executable across both sides of the observation.

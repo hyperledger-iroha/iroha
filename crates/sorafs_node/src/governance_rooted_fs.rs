@@ -762,12 +762,13 @@ mod platform {
     const O_CLOSE_ON_EXEC: c_int = 0x8_0000;
     #[cfg(target_os = "macos")]
     const O_CLOSE_ON_EXEC: c_int = 0x100_0000;
+    // The Linux `O_NOFOLLOW` and `O_DIRECTORY` bits depend on the processor architecture.
     #[cfg(target_os = "linux")]
-    const O_NO_FOLLOW: c_int = 0x2_0000;
+    const O_NO_FOLLOW: c_int = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
     #[cfg(target_os = "macos")]
     const O_NO_FOLLOW: c_int = 0x100;
     #[cfg(target_os = "linux")]
-    const O_DIRECTORY: c_int = 0x1_0000;
+    const O_DIRECTORY: c_int = rustix::fs::OFlags::DIRECTORY.bits().cast_signed();
     #[cfg(target_os = "macos")]
     const O_DIRECTORY: c_int = 0x10_0000;
     const O_READ_ONLY: c_int = 0;

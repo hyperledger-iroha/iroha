@@ -382,6 +382,63 @@ repeat it on the retained images, use a separate clone of this checkout with
 `Cargo.lock.template` copied over `Cargo.lock`. New images need a new
 measurement campaign.
 
+## Integrated worker replay
+
+The [measured calls](integrated/timing.json) use
+`537c5673430e77cdbccb7ef0d034a08c53e85a61` on the shared Apple M1 Ultra
+with normal OS caches. The same 124 proof identities and retries were
+checked for each standalone series. The six canonical cases retain their
+public stamps. Both modes passed 55 canonical controls each and the
+[charged campaign](integrated/charged-peaks.json) matched 60 pairs.
+
+| Accelerated measurement | Calls | Maximum (ms) | At least 250 ms |
+|---|---:|---:|---:|
+| Canonical cold verification in fresh processes | 186 | 105.058 | 0 |
+| Standalone charged process including launch | 248 | 230.363 | 0 |
+| Standalone release, fresh inputs | 248 | 312.411 | 3 |
+| Deploy series 1 | 248 | 134.289 | 0 |
+| Deploy series 2 | 248 | 125.536 | 0 |
+| Deploy series 3 | 248 | 250.863 | 1 |
+
+**The strict check failed on four of 1,426 calls.** The maximum at the
+14 original deploy positions was 106.973 ms. Release missed on two valid
+1,000-seat votes and one late-invalid 1,000-seat vote. The third deploy
+series missed on valid registration. Including launch for the same 186
+canonical observations gives one additional latency over the threshold
+at 267.410 ms. This is a second clock on the same observation. No retry,
+host-load correction or CPU-time substitution removes a miss.
+
+The [compiled comparison](integrated/worker-replay.json) covers four
+fresh images. To reproduce it with the original binary and stack captures,
+run `python3 scripts/parliament_ballot_worker_replay.py --root CAPTURE --output NEW_FILE`.
+It recomputes the five component reports, verifies their exact hashes,
+then checks the provider transfers, release guards and runtime paths.
+Exit 1 preserves the comparison with the missed deadline. Exit 2 indicates
+the comparison could not be made. The original captures are required.
+Rebuilding can move code and TLS again.
+
+Both canonical images moved the observer from offset `0x50` to `0x88`.
+The template still occupies 6,488 bytes. The two wait targets, destructor
+callback, native registration and both vector growth destinations were
+checked again. The four observer calls still share one guard and at most
+one 64-byte list request on the assumed fresh thread. Fourteen of sixteen
+native release sites test the arena range. The two remaining sites are
+slow drops for initialized and uninitialized thread objects. The checked
+constructor requests 16 header bytes and 40 payload bytes at alignment 8.
+The object free requires a prior weak count of one and a non-sentinel
+pointer. These per-entry facts do not bound entries, other native
+allocations or stack depth.
+
+The [diagnostic string model](../../../scripts/parliament_ballot_diagnostic_accounting.py)
+counts both strings during malformed envelope rejection and rounds old
+and replacement buffers separately. The longest of six header messages
+has 94 bytes and occupies at most 384 buddy bytes during growth. The
+separate layout configuration refusal has 105 bytes. Across nine fixed
+and nine numeric Norito alternatives the largest bound is 640 live and
+1,152 cumulative buddy bytes. The model distinguishes decoding a context,
+rejecting an envelope and retaining a typed local refusal. Dynamic
+messages, other owners and formatter internals are excluded.
+
 ## Evidence boundary
 
 The [provider](worker-provider.json) and [TLS](worker-tls.json) observations

@@ -2438,7 +2438,11 @@ impl SoraServiceLeaseStateV1 {
         let budget = self.egress_budget(accounted_storage_bytes)?;
         let used = self.accounted_egress_bytes;
         if used == 0 {
-            return Ok(if self.covers_egress_total(&budget, 1) { 100 } else { 0 });
+            return Ok(if self.covers_egress_total(&budget, 1) {
+                100
+            } else {
+                0
+            });
         }
         // At least p percent remains iff the lease covers ceil(used * 100 / (100 - p))
         // bytes. Divide first so the intermediate product need not fit u128. The

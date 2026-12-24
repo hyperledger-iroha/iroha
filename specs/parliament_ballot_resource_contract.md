@@ -320,6 +320,17 @@ from outside the backend during its trace.
   overlap during growth and errors. Byte totals still charge all scratch
   allocations in each stage together.
 
+The [diagnostic inventory](../scripts/parliament_ballot_diagnostic_accounting.py)
+also bounds the error text on six envelope header failures and eighteen
+Norito failures. A malformed envelope retains the inner codec string
+while formatting the block rejection. At most three buffers overlap
+during growth. At full numeric widths they cost at most 543 requested
+bytes or 640 buddy bytes. The canonical worker drops a context error
+without formatting a block rejection. A local refusal retains its
+typed owner before either formatting step. These are alternative
+paths. They cover only the named strings under the pinned append
+algorithm. Other errors, formatting internals and unwind remain open.
+
 The actual excluded allocations still require evidence. The
 [worker measurements](../docs/validation/parliament_ballot_resource_bindings_20261222/README.md)
 separate executable TLS from loader, destructor registration and runtime
@@ -343,8 +354,15 @@ checks 14 guarded native release sites, including both cleanup sites
 introduced by seeding landing pads. The unsigned difference test
 avoids forming a potentially overflowing end address. It excludes
 arena arguments under the recorded publication, layout and control-flow
-assumptions. The two System thread drops and ownership outside the
-arena remain open. The [codec inventory](../docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope.json)
+assumptions. The [integrated replay](../scripts/parliament_ballot_worker_replay.py)
+checks the offset of the relocated observer, the destructor callback
+and the runtime call destinations. On these two canonical images the
+[thread object checks](../scripts/parliament_ballot_worker_thread.py)
+give one 56-byte System request per constructor reaching the allocation.
+The two System drops each free the object at most once per slow
+drop entry. Actual call counts, pointer provenance, thread names,
+semaphore storage and allocator overhead still need evidence.
+The [codec inventory](../docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope.json)
 tracks subsequent source changes separately from the measured images.
 
 The worker records the greatest routed buddy-block end over the charged

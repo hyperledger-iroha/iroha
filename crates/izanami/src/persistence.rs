@@ -35,35 +35,6 @@ const STORED_ARGS_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
     CONFIG_FILE_MAX_BYTES_V1 * 2,
     16,
 );
-// `O_NOFOLLOW`: refuse a final-component symlink. Directory components may be links
-// (macOS reaches the temporary directory through `/var -> private/var`); the named file's
-// identity is checked again after opening. macOS's `O_NOFOLLOW_ANY` (`0x2000_0000`) would
-// instead refuse every path with a linked ancestor.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const CONFIG_FILE_O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const CONFIG_FILE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-compile_error!("Izanami persistence requires a defined no-follow open flag on this Unix target");
 #[derive(Clone, Debug, Encode, Decode)]
 #[norito(decode_from_slice)]
 struct StoredArgs {
@@ -332,6 +303,28 @@ fn metadata_is_link(metadata: &Metadata) -> bool {
 fn invalid_config_file(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
+/// Open one persisted configuration without following a final-component symlink.
+///
+/// Directory components may be links (macOS reaches the temporary directory through
+/// `/var -> private/var`); the caller checks the named file's identity again after opening.
+/// macOS's `O_NOFOLLOW_ANY` (`0x2000_0000`) would instead refuse every path with a linked
+/// ancestor.
+fn open_config_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
 fn read_config_file_bounded(path: &Path) -> io::Result<Vec<u8>> {
     let maximum_u64 = u64::try_from(CONFIG_FILE_MAX_BYTES_V1)
         .expect("fixed Izanami configuration limit fits u64");
@@ -346,20 +339,7 @@ fn read_config_file_bounded(path: &Path) -> io::Result<Vec<u8>> {
             "persisted Izanami configuration exceeds {CONFIG_FILE_MAX_BYTES_V1} bytes"
         )));
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(CONFIG_FILE_O_NOFOLLOW_FLAG);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = options.open(path)?;
+    let mut file = open_config_file(path)?;
     let opened_before = Metadata::of(&file)?;
     if metadata_is_link(&opened_before)
         || !opened_before.is_file()
@@ -538,6 +518,29 @@ pub fn store_config(config: &ChaosConfig) -> Result<()> {
 #[cfg(test)]
 mod portable_tests {
     use super::*;
+    // Without the metadata checks of the bounded reader, only the open flag refuses the link.
+    #[cfg(unix)]
+    #[test]
+    fn config_file_open_itself_refuses_final_component_symlink() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!(
+            "izanami-open-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&directory)?;
+        let target = directory.join("target.bin");
+        let link = directory.join(CONFIG_FILE);
+        fs::write(&target, b"config")?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        let direct = open_config_file(&target);
+        let linked = open_config_file(&link);
+        fs::remove_dir_all(&directory)?;
+        direct?;
+        linked.expect_err("open must not follow the symlink");
+        Ok(())
+    }
     #[test]
     fn stored_args_roundtrip_preserves_fault_window_fields() -> Result<()> {
         let mut args = IzanamiArgs::defaults();
