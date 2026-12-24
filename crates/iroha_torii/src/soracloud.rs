@@ -1318,6 +1318,8 @@ pub struct ControlPlaneServiceSnapshot {
     pub inrou_placement: Option<SoraInrouServicePlacementRecordV1>,
     pub service_name: String,
     pub current_version: String,
+    /// Every version that the service ever admitted, in canonical order. None can be used again.
+    pub admitted_versions: Vec<String>,
     pub revision_count: u32,
     pub config_generation: u64,
     pub secret_generation: u64,
@@ -6288,6 +6290,12 @@ fn control_plane_service_snapshot(
         inrou_readiness: inrou_readiness(app, state_view, deployment, &current_bundle, now_ms)?,
         service_name: service_label.clone(),
         current_version: deployment.current_service_version.clone(),
+        admitted_versions: world
+            .soracloud_service_revisions()
+            .range((service_label.clone(), String::new())..)
+            .take_while(|((service, _), _)| *service == service_label)
+            .map(|((_, version), _)| version.clone())
+            .collect(),
         revision_count: deployment.revision_count,
         config_generation: deployment.config_generation,
         secret_generation: deployment.secret_generation,
@@ -10104,6 +10112,7 @@ mod tests {
             inrou_placement: None,
             service_name: "web_portal".to_owned(),
             current_version: "1.0.0".to_owned(),
+            admitted_versions: vec!["1.0.0".to_owned()],
             revision_count: 1,
             config_generation: 0,
             secret_generation: 0,
@@ -10567,6 +10576,7 @@ mod tests {
             assert_eq!(snapshot.service_count, 1);
             assert_eq!(snapshot.audit_event_count, 1);
             assert_eq!(snapshot.services[0].current_version, "1.0.0");
+            assert_eq!(snapshot.services[0].admitted_versions, ["1.0.0"]);
             assert_eq!(
                 snapshot.services[0]
                     .latest_revision
@@ -13419,6 +13429,7 @@ mod tests {
             inrou_placement: None,
             service_name: "web_portal".to_owned(),
             current_version: "1.0.0".to_owned(),
+            admitted_versions: vec!["1.0.0".to_owned()],
             revision_count: 1,
             config_generation: 0,
             secret_generation: 0,

@@ -206,6 +206,7 @@ fn app_status_does_not_skip_a_committed_inrou_service_missing_from_the_workspace
         manifest: dir.join("app_manifest.json"),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run()

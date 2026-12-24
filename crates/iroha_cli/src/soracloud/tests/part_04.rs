@@ -24,7 +24,7 @@ macro_rules! manifest_pair_submission_service_name_case {
             .expect("http-service init should succeed");
             let key_pair = soracloud_fixture_key_pair($seed);
             let authority = AccountId::new(key_pair.public_key().clone());
-            let response = mock_soracloud_draft_response($endpoint, &authority, &key_pair);
+            let response = mock_soracloud_draft_response(&authority, &key_pair);
             let server = MockHttpServer::start(BTreeMap::from([(
                 $endpoint.to_owned(),
                 MockHttpResponse {
@@ -2737,8 +2737,7 @@ fn deploy_returns_manifest_backed_service_projection() {
     let bundle_file = prepare_http_service_bundle(&dir, "deploy");
     let key_pair = soracloud_fixture_key_pair(0x20);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let deploy_response =
-        mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &key_pair);
+    let deploy_response = mock_soracloud_draft_response(&authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -2844,8 +2843,7 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
     fs::remove_file(dir.join("http-service/inrou/aarch64/rootfs.ext4"))
         .expect("remove one required guest-image member");
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response =
-        mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &key_pair);
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -2884,6 +2882,92 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
     );
 }
 #[test]
+fn a_bundle_that_no_host_can_unpack_is_refused() {
+    let packed = |path, mode| pack_test_inrou_bundle(path, mode, b"service");
+    let check = |payload: &[u8]| validate_inrou_bundle_archive(payload, "/app/server.mjs");
+    check(&packed("app/server.mjs", 0o755)).expect("a packed bundle is accepted");
+
+    // `tar czf` records a time and an operating system that a canonical archive leaves out.
+    let mut foreign = packed("app/server.mjs", 0o755);
+    foreign[4] = 1;
+    let mut truncated = packed("app/server.mjs", 0o755);
+    truncated.truncate(truncated.len() - 1);
+    for (payload, reason) in [
+        (b"not an archive".to_vec(), "bundle-pack"),
+        (foreign, "bundle-pack"),
+        (truncated, "bundle-pack"),
+        (
+            packed("app/other.mjs", 0o755),
+            "does not contain the entrypoint `/app/server.mjs`",
+        ),
+        (packed("app/server.mjs", 0o644), "is not executable"),
+        (packed("inrou/x86_64/vmlinux", 0o644), "contains `inrou`"),
+    ] {
+        let error = format!("{:#}", check(&payload).expect_err(reason));
+        assert!(error.contains(reason), "{error}");
+    }
+}
+#[test]
+fn deploy_of_a_bundle_without_its_entrypoint_pins_nothing() {
+    let (dir, _) = service_fixture("deploy_broken_bundle", InitTemplate::HttpService);
+    let bundle_file = prepare_http_service_bundle(&dir, "deploy-broken-bundle");
+    let key_pair = soracloud_fixture_key_pair(0x7C);
+    let inrou_preseed_receipt =
+        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy-broken-bundle", None);
+    fs::write(
+        &bundle_file,
+        pack_test_inrou_bundle("app/other.mjs", 0o755, b"service"),
+    )
+    .expect("replace the bundle");
+    SyncManifestsArgs {
+        app_manifest: None,
+        container: Some(dir.join("container_manifest.json")),
+        service: Some(dir.join("service_manifest.json")),
+        bundle_file: Some(bundle_file.clone()),
+    }
+    .run()
+    .expect("sync the manifests with the replaced bundle");
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let status_payload = mock_control_plane_status_payload(&["echo_console"]);
+    let server = mock_bundle_mutation_server(
+        &dir,
+        None,
+        "/v1/soracloud/deploy",
+        &draft_response,
+        &status_payload,
+        "encode pin register response",
+        "encode deploy response",
+    );
+    install_mock_submission_config(&authority, &key_pair);
+    let error = ServiceReleaseArgs {
+        container: dir.join("container_manifest.json"),
+        service: dir.join("service_manifest.json"),
+        bundle_file,
+        sorafs_retention_epoch: test_sorafs_retention_epoch(),
+        initial_configs: None,
+        initial_secrets: None,
+        inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
+        torii_url: Some(server.base_url.clone()),
+        api_token: None,
+        api_token_file: None,
+        timeout_secs: 5,
+    }
+    .run(MutationMode::Deploy, &authority, &key_pair)
+    .expect_err("no host could start this bundle");
+    let error = format!("{error:#}");
+    assert!(error.contains("would start on no host"), "{error}");
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET"),
+        "nothing may be pinned, signed or submitted"
+    );
+}
+#[test]
 fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
     let (dir, _) = service_fixture("deploy_nonportable_entrypoint", InitTemplate::HttpService);
     let bundle_file = prepare_http_service_bundle(&dir, "deploy-nonportable-entrypoint");
@@ -2902,8 +2986,7 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
 
     let key_pair = soracloud_fixture_key_pair(0x7B);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response =
-        mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &key_pair);
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -2956,8 +3039,7 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
     fs::write(dir.join("http-service/inrou/aarch64/rootfs.ext4"), b"")
         .expect("truncate one required guest-image member");
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response =
-        mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &key_pair);
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,

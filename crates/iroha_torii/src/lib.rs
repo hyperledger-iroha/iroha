@@ -13327,7 +13327,7 @@ async fn handler_get_vpn_profile(
     check_access(&app, &headers, Some(remote.ip()), "v1/vpn/profile").await?;
     vpn::handle_get_vpn_profile(app).await
 }
-/// POST /v1/vpn/sessions — create a signed Sora VPN session for the active wallet account.
+/// POST /v1/vpn/quotes — sign a quote for one VPN lease of the active wallet account.
 async fn handler_create_vpn_quote(
     State(app): State<SharedAppState>,
     method: axum::http::Method,

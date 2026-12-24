@@ -1020,6 +1020,118 @@ fn inrou_startup_probe_stderr_stops_with_an_open_descendant_writer() -> Result<(
 }
 #[cfg(unix)]
 #[test]
+fn only_the_last_command_of_a_launch_starts_the_guest_service() -> Result<()> {
+    let bundle = sample_inrou_test_bundle()?;
+    let (_temp_dir, _plan, mut cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;
+    let user_data = |cache_key: &HostedHttpWorkerCacheKey, launch_id: &str| {
+        build_inrou_user_data(
+            cache_key,
+            8080,
+            &bundle.container.resources,
+            &[],
+            Duration::from_secs(10),
+            launch_id,
+            None,
+        )
+    };
+    let [first, second] = [new_inrou_launch_id()?, new_inrou_launch_id()?];
+    assert_ne!(
+        first, second,
+        "cloud-init skips an instance that it has seen"
+    );
+    // A tenant value cannot stand in for the identity of the launch.
+    cache_key
+        .effective_env
+        .insert("SORACLOUD_LAUNCH_ID".to_owned(), "tenant".to_owned());
+    let script = user_data(&cache_key, &first)?;
+    let exported = script
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("export SORACLOUD_LAUNCH_ID="))
+        .collect::<Vec<_>>();
+    assert_eq!(exported, ["'tenant'", format!("'{first}'").as_str()]);
+    // An enabled unit would start at boot, with the files of the previous launch.
+    assert!(!script.contains("[Install]") && !script.contains("systemctl enable"));
+    assert!(script.ends_with("  - systemctl start inrou-app.service\n"));
+    let written = script.find("  - path: /etc/systemd/system/inrou-app.service");
+    let reloaded = script.find("  - systemctl daemon-reload");
+    assert!(written.is_some() && written < reloaded);
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn a_guest_forgets_the_cloud_init_state_of_earlier_launches() -> Result<()> {
+    let cloud = tempfile::tempdir()?;
+    let instances = cloud.path().join("instances");
+    for launch in ["inrou-old", "inrou-older", "inrou-running"] {
+        fs::create_dir_all(instances.join(launch).join("sem"))?;
+        fs::write(instances.join(launch).join("user-data.txt"), launch)?;
+    }
+    std::os::unix::fs::symlink(
+        instances.join("inrou-running"),
+        cloud.path().join("instance"),
+    )?;
+    let command = INROU_GUEST_FORGET_OLD_LAUNCHES_COMMAND
+        .replace("/var/lib/cloud", cloud.path().to_str().expect("UTF-8 path"));
+    for _ in 0..2 {
+        let status = Command::new("/bin/sh").args(["-euc", &command]).status()?;
+        assert!(status.success());
+        let kept = fs::read_dir(&instances)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        assert_eq!(kept, ["inrou-running"]);
+    }
+    assert!(instances.join("inrou-running/user-data.txt").is_file());
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn a_guest_installs_its_bundle_over_whatever_an_interrupted_start_left() -> Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let parent = temp_dir.path().join("materialization");
+    fs::create_dir(&parent)?;
+    let archive = temp_dir.path().join("bundle.tgz");
+    fs::write(
+        &archive,
+        canonical_inrou_test_archive(&[("app/service", 0o755, b"new-service")])?,
+    )?;
+    // The test does not run as root. Everything else runs as it does in the guest.
+    let script = format!("set -eu\nchown() {{ :; }}\n{INROU_GUEST_BUNDLE_INSTALL}");
+    let install = |entrypoint: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("bundle_parent", &parent)
+            .env("bundle_root", parent.join("bundle"))
+            .env("bundle_tmp", &archive)
+            .env("bundle_entrypoint_relative", entrypoint)
+            .output()
+    };
+    // Before the old root is removed, while it is being removed, and before the new one is named.
+    for old_root in [Some("app/service"), Some("half-removed"), None] {
+        if parent.join("bundle").exists() {
+            fs::remove_dir_all(parent.join("bundle"))?;
+        }
+        if let Some(member) = old_root {
+            let member = parent.join("bundle").join(member);
+            fs::create_dir_all(member.parent().expect("member of the root"))?;
+            fs::write(member, b"old-service")?;
+        }
+        for name in [".bundle-stage.aaaaaa", ".bundle-stage.bbbbbb"] {
+            fs::create_dir(parent.join(name))?;
+            fs::write(parent.join(name).join("unfinished"), b"unfinished")?;
+        }
+        let output = install("app/service")?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read(parent.join("bundle/app/service"))?, b"new-service");
+        assert_eq!(fs::read_dir(parent.join("bundle"))?.count(), 1);
+        assert_eq!(fs::read_dir(&parent)?.count(), 1, "nothing else is left");
+    }
+    let output = install("app/missing")?;
+    assert!(!output.status.success());
+    assert_eq!(fs::read(parent.join("bundle/app/service"))?, b"new-service");
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
 fn guest_ssh_units_are_masked_over_the_distribution_alias() {
     let units = tempfile::tempdir().expect("unit directory");
     let units = units.path();
@@ -1342,7 +1454,7 @@ fn build_inrou_user_data_projects_isolated_portable_block_mounts() -> Result<()>
         &bundle.container.resources,
         &data_mounts,
         Duration::from_millis(12_345),
-        Some("127.0.0.1 model.internal\n"),
+        "00112233445566778899aabbccddeeff",
         Some(PortableVmBundleBinding {
             expected_hash: bundle.container.bundle_hash,
             exact_bytes: 21,
@@ -1359,16 +1471,23 @@ fn build_inrou_user_data_projects_isolated_portable_block_mounts() -> Result<()>
     assert!(user_data.contains("source_handle.read(min(65536, remaining))"));
     assert!(user_data.contains("if total != exact_bytes:"));
     assert!(user_data.contains(".bundle-stage.XXXXXX"));
-    assert!(user_data.contains(".bundle-backup.XXXXXX"));
-    assert!(user_data.contains("multiple interrupted PortableVm bundle backups"));
-    assert!(user_data.contains("mv -- \"$bundle_backup\" \"$bundle_root\""));
+    assert!(!user_data.contains("bundle-backup"));
     assert!(user_data.contains("mv -- \"$bundle_stage\" \"$bundle_root\""));
     assert!(!user_data.contains(".bundle_hash"));
     assert!(!user_data.contains("urllib"));
     assert!(!user_data.contains("datasource_url"));
     assert!(!user_data.contains("http://"));
     assert!(!user_data.contains("https://"));
-    assert!(!user_data.contains("rm -rf \"$bundle_root\""));
+    let verified = user_data
+        .find("PortableVm bundle hash verification failed")
+        .expect("the bundle is verified");
+    let removed = user_data
+        .find("rm -rf -- \"$bundle_root\"")
+        .expect("the previous bundle is replaced");
+    assert!(
+        verified < removed,
+        "only a verified bundle may replace the previous one"
+    );
     assert!(user_data.contains("chown root:root -- /var/lib/soracloud/materialization"));
     assert!(user_data.contains("chmod 0755 -- /var/lib/soracloud/materialization"));
     assert!(user_data.contains("chown inrou:inrou -- /var/lib/soracloud/service"));
@@ -1376,16 +1495,14 @@ fn build_inrou_user_data_projects_isolated_portable_block_mounts() -> Result<()>
     assert!(user_data.contains("chown root:root -- /var/lib/soracloud/volumes"));
     assert!(user_data.contains("chmod 0755 -- /var/lib/soracloud/volumes"));
     assert!(user_data.contains("chown -R root:root -- \"$bundle_stage\""));
-    assert!(user_data.contains("chmod -R a+rX,go-w,u-s,g-s -- \"$bundle_stage\""));
+    assert!(user_data.contains("chmod -R -- a+rX,go-w,u-s,g-s \"$bundle_stage\""));
     assert!(!user_data.contains("chown -R inrou:inrou"));
     assert!(
         !user_data
             .contains("mkdir -p /var/lib/soracloud/service /var/lib/soracloud/materialization")
     );
-    assert!(user_data.contains("/etc/soracloud/allowlist-hosts"));
-    assert!(user_data.contains("127.0.0.1 model.internal"));
-    assert!(user_data.contains("mktemp /run/inrou-prepare/soracloud-hosts.XXXXXX"));
-    assert!(!user_data.contains("/tmp/soracloud-hosts"));
+    assert!(!user_data.contains("allowlist"));
+    assert!(!user_data.contains("/etc/hosts"));
     assert!(user_data.contains("mktemp /run/inrou-prepare/soracloud-bundle.XXXXXX.tgz"));
     assert!(!user_data.contains("/tmp/soracloud-bundle"));
     assert!(user_data.contains("/dev/disk/by-id/virtio-sora-index_state"));
@@ -1466,7 +1583,7 @@ fn build_inrou_user_data_projects_isolated_portable_block_mounts() -> Result<()>
     assert!(user_data.contains("RuntimeDirectory=inrou-prepare"));
     assert!(user_data.contains("RuntimeDirectoryMode=0700"));
     assert!(user_data.contains(
-        "ReadWritePaths=/etc/hosts /run/inrou-prepare /var/lib/soracloud/materialization /var/lib/soracloud/service /var/lib/soracloud/volumes"
+        "ReadWritePaths=/run/inrou-prepare /var/lib/soracloud/materialization /var/lib/soracloud/service /var/lib/soracloud/volumes"
     ));
     assert_eq!(
         user_data.matches("NoNewPrivileges=true").count(),
@@ -1605,7 +1722,7 @@ fn build_inrou_user_data_projects_exact_guest_resource_limits() -> Result<()> {
         &bundle.container.resources,
         &[],
         Duration::from_secs(10),
-        None,
+        "00112233445566778899aabbccddeeff",
         None,
     )?;
 
@@ -1679,7 +1796,7 @@ fn build_inrou_user_data_rejects_unrepresentable_resource_limits() -> Result<()>
             &resources,
             &[],
             Duration::from_secs(10),
-            None,
+            "00112233445566778899aabbccddeeff",
             None,
         )
         .expect_err("an unrepresentable CPU quota must fail before cloud-init generation"),
@@ -1738,7 +1855,7 @@ fn build_inrou_user_data_never_formats_existing_portable_block_mounts() -> Resul
         &bundle.container.resources,
         &data_mounts,
         Duration::from_secs(10),
-        None,
+        "00112233445566778899aabbccddeeff",
         None,
     )?;
 
@@ -1766,7 +1883,7 @@ fn build_inrou_user_data_rejects_invalid_portable_bundle_lengths() -> Result<()>
         &bundle.container.resources,
         &[],
         Duration::from_secs(10),
-        None,
+        "00112233445566778899aabbccddeeff",
         Some(PortableVmBundleBinding {
             expected_hash: bundle.container.bundle_hash,
             exact_bytes: 0,
@@ -1780,7 +1897,7 @@ fn build_inrou_user_data_rejects_invalid_portable_bundle_lengths() -> Result<()>
         &bundle.container.resources,
         &[],
         Duration::from_secs(10),
-        None,
+        "00112233445566778899aabbccddeeff",
         Some(PortableVmBundleBinding {
             expected_hash: bundle.container.bundle_hash,
             exact_bytes: 1025,
@@ -2670,7 +2787,7 @@ fn inrou_lease_disk_format_requires_this_boot_and_the_exact_disk_uuid() -> Resul
         &bundle.container.resources,
         &build_inrou_portable_data_volume_mounts(&disks),
         Duration::from_secs(10),
-        None,
+        "00112233445566778899aabbccddeeff",
         None,
     )?;
     let read_boot = user_data.find("read -r boot_args < /proc/cmdline").unwrap();
@@ -2773,7 +2890,7 @@ fn inrou_unmarked_lease_disks_only_format_provably_unwritten_images() -> Result<
         &bundle.container.resources,
         &build_inrou_portable_data_volume_mounts(&recovering),
         Duration::from_secs(10),
-        None,
+        "00112233445566778899aabbccddeeff",
         None,
     )?;
     assert!(!user_data.contains("mkfs.ext4"));
@@ -3005,31 +3122,4 @@ fn a_disk_of_another_slot_of_this_validator_can_be_reclaimed() {
             "{gid} {mode:o}"
         );
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn a_daemon_shutdown_ends_the_longer_grace_of_a_workload() -> Result<()> {
-    let grace = InrouStopGrace {
-        workload: Duration::from_secs(3_600),
-        operator: Duration::from_millis(50),
-        daemon_shutdown: ShutdownSignal::new(),
-    };
-    assert_eq!(grace.current(), Duration::from_secs(3_600));
-    let mut child = Command::new("/bin/sleep").arg("60").spawn()?;
-    let signal = grace.daemon_shutdown.clone();
-    let started = std::time::Instant::now();
-    // The guest is already shutting down when the operator stops the daemon.
-    let shutdown = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(200));
-        signal.send();
-    });
-    let exited = wait_for_inrou_child_exit_bounded(&mut child, || grace.current());
-    child.kill()?;
-    child.wait()?;
-    shutdown.join().expect("shutdown thread");
-    assert!(exited?.is_none());
-    assert!(started.elapsed() < Duration::from_secs(30));
-    assert_eq!(grace.current(), Duration::from_millis(50));
-    Ok(())
 }

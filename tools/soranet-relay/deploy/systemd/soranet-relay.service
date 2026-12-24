@@ -24,7 +24,31 @@ RestartSec=5s
 TimeoutStopSec=60s
 LimitNOFILE=131072
 NoNewPrivileges=true
+CapabilityBoundingSet=
+# Only the state and log directories above are writable. Name every other directory that the
+# configuration makes the relay write to, for example vpn.receipt_spool_dir:
+# ReadWritePaths=/var/spool/soranet
+ProtectSystem=strict
+ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+# Do not add PrivateUsers=: the relay compares the user and group of the VPN backend.
 
 [Install]
 WantedBy=multi-user.target

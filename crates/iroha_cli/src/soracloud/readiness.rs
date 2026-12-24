@@ -225,6 +225,11 @@ impl ExpectedInrouRevision {
             && report.desired_replicas == self.desired_replicas
     }
 
+    /// The process generation of a later release or rollback that took this one's place.
+    pub(super) fn replaced_by(&self, current: &ControlPlaneServiceRevision) -> Option<u64> {
+        (current.process_generation > self.process_generation).then_some(current.process_generation)
+    }
+
     pub(super) fn deployment_status(&self, response: &json::Value) -> Result<&'static str> {
         // Torii writes `null` for a service that has no Inrou report.
         let report = response

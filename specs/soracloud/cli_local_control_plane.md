@@ -77,11 +77,21 @@ generic embedded store; a storage-disabled validator returns not found.
   withdraws an advert that it still has on the ledger, so that no placement
   stays with it. A failed startup check holds until the node restarts. An
   unproven guest holds hosting back until a later attempt proves that it ended.
+- The ledger does not know the bundle limits of a host. The startup check
+  therefore fails if a `soracloud_runtime.inrou.bundle_archive_max_*` value or
+  `soracloud_runtime.cache_budgets.bundle_bytes` is below the default limit of
+  a bundle archive, which is what a release may use.
 - Hosted topology uses authoritative longest-prefix routing.
 - Readiness requires a successful HTTP response from the declared healthcheck
   path. The supervisor owns the listener while the guest boots. The launch
   environment reports `SORACLOUD_SERVICE_REMAINING_BALANCE` at startup.
   Balance changes alone leave the guest running while its lease remains active.
+- Each launch is a new cloud-init instance, although the root disk of the guest
+  outlives it. The guest writes its units, limits and environment again and
+  starts the application only after that, so a restarted guest never runs with
+  the environment of an earlier launch. `SORACLOUD_LAUNCH_ID` names the launch.
+  Host and guest install the signed bundle again at every launch and keep no
+  backup, so an interrupted start leaves nothing to repair.
 - Hosted services declare persistent lease-backed storage through
   `lease_volumes`.
 - `PersistentRootLeaseVolume` is required for `HttpService + Inrou`, must mount
@@ -163,6 +173,13 @@ generic embedded store; a storage-disabled validator returns not found.
   its start grace is stopped and started again later, like a failed one. A guest
   that is stopped while it boots gets no stop grace, because it has no work to
   finish.
+- A pass asks a guest to shut down and does not wait for it. A later pass ends it
+  when its stop grace is over. Until the end of the guest is proven, the replica
+  reports `Hydrating` with "the previous Inrou guest is shutting down", or
+  `Degraded` with the reason if that guest had failed. The host starts no other
+  guest, and the reporter of the old one sends no final report.
+  Every other service continues. A replacement starts in the first pass after
+  the end of the previous guest.
 - The daemon starts a guest through its own program file. If an update removes or
   replaces that file, running guests continue, but no guest can start until the
   daemon restarts. `last_error` and each waiting replica then say so. Restart the
@@ -255,6 +272,12 @@ fails verification.
     - `webapp`
     - `pii-app`
     - `hayahi-app`
+  - the `webapp` and `pii-app` templates contain a Node server for local
+    development, but not the IVM contract that their manifests deploy. Their
+    READMEs say so.
+  - `service init` and `app init` check every target before the first write. If
+    one exists they write nothing and name all of them. `--overwrite` replaces
+    them all.
 - `iroha soracloud app init`
   - scaffolds an app manifest plus one or more service pairs
   - templates now include:
@@ -264,6 +287,9 @@ fails verification.
     service under `/api`
   - `split-app` produces a SoraFS frontend plus one hosted live API and one
     deterministic vault API
+  - `--existing-repo` never replaces an existing `README.md` or `.gitignore`,
+    even with `--overwrite`. The `notes` in the output name the kept files and
+    the lines to add to `.gitignore`.
 - `iroha soracloud app plan`
   - validates every service referenced by an app manifest locally
   - prints the mixed-plane runtime split:
@@ -296,7 +322,8 @@ fails verification.
   - validates the split-app release contract locally without Torii
   - fail-closes on CID-only frontend publication, same-origin `/api`, mixed
     hosted-live plus deterministic-vault planes, lease-backed live storage,
-    vault-only auth/user bindings, and cross-service route collisions
+    vault-only auth/user bindings, cross-service route collisions, and Inrou
+    bundles that no host could start
   - runs directly as a non-mutating local check; the generated `doctor.sh`
     rebuilds the workspace before invoking it
 - `iroha soracloud app simulate`
@@ -377,12 +404,19 @@ status commands are Torii-backed and require `--torii-url`.
 
 Torii drafts the instructions of each mutation and the CLI signs them. The CLI
 knows the exact instruction types of every endpoint. It signs nothing if a draft
-holds any other type.
+holds any other type. Each drafted instruction must also carry the next signature
+of the request, so a draft that repeats, drops, reorders or replaces a change is
+refused. Core accepts each signature only with the contents that it covers.
 
 Before it packages or pins anything, a release applies Core's own rules to
 committed status. It stops if:
 
-- the version was already admitted
+- the version was already admitted. Status lists every admitted version of a
+  service in `admitted_versions`
+- a state binding or a secret of the release declares `FheCiphertext` on a network
+  other than Taira. The templates declare `ClientCiphertext`
+- the ledger does not admit the `app_version`, `public_url`, `mount_path` or
+  `api_base_path` of an app manifest. `app doctor` reports the same
 - an upgrade changes a field that every revision in a lease keeps: runtime,
   execution plane, route, replica count, placement targets, lease volumes,
   state bindings or guest images. Under the hosting rules an upgrade may move off
@@ -400,10 +434,13 @@ committed status. It stops if:
   count, resources, capabilities or economics of the service
 - the ledger state of the service is inconsistent
 
+The release is signed in full before its first pin is registered.
+
 Status does not hold everything that Core checks. Core can still reject a
 release, after its pins are paid for, if:
 
-- its version was admitted before the oldest audit event that status lists
+- its public route belongs to a service whose ledger state is inconsistent.
+  Status names such a service in `service_errors` without its route
 - a delegate changes the economics of an IVM service, or lowers those of a hosted
   service
 - the baseline of a canary has handler, artifact or bundle paths that the hosting
@@ -413,7 +450,10 @@ release, after its pins are paid for, if:
 
 If a SoraFS registration or a mutation gets no conclusive answer, the CLI prints
 the transaction hash and does not send it again. The transaction may still
-commit.
+commit. While it waits for a registered pin, the CLI repeats reads that the
+network could not answer until `--timeout-secs` ends. It stops at once if the
+registration is finally rejected or expired. Otherwise it reports the last state
+of that transaction.
 
 Every `HttpService + Inrou` publication qualifies the exact artifacts before
 the online mutation. The roster contains three or four distinct validator
@@ -554,6 +594,11 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
 - `iroha soracloud service deploy`
   - validates a single `SoraDeploymentBundleV1` locally and submits it to
     `POST /v1/soracloud/deploy`
+  - reads an Inrou bundle archive as a host reads it before anything is pinned.
+    It refuses an archive that is not canonical or exceeds the default limits,
+    that lacks the executable entrypoint, or that contains `inrou`, because the
+    hosts put the published guest image there. `service upgrade`, both preseed
+    commands and the app commands do the same.
   - returns the same local route and workspace-script projection that
     `plan` reports, plus the live mutation response
 - `iroha soracloud service upgrade`
@@ -597,6 +642,9 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
     transaction and prints it as `transaction_state`. A committed `Rejected` or
     `Expired` state ends the command at once with an error: that transaction can
     never take effect, so submit the release again with a new receipt file.
+  - If the transaction is committed and the service already runs a higher process
+    generation, a later release or rollback replaced this one. The command ends at
+    once with an error, `replaced` and the new `replaced_by_generation`.
   - One deadline covers all polls (default 120 seconds, range 1–3600).
     On timeout the CLI prints the transaction, the last failed read and the
     last observation, returns nonzero and leaves the receipt available for
@@ -615,7 +663,9 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
     count. `ready` requires a healthy runtime report for every desired replica.
     Direct deploy and upgrade return `response.deployment_status`, and rollback
     returns `deployment_status`, as `revision_unconfirmed`,
-    `committed_pending_readiness`, or `ready`.
+    `committed_pending_readiness`, or `ready`. Other runtimes report it only as
+    `revision_unconfirmed`, while the answering node does not show the submitted
+    version yet
   - when driven by `--container` plus `--service`, also keeps the same local
     route and workspace-script projection that `plan` reports
 - `iroha soracloud service config-*` and `iroha soracloud service secret-*`
@@ -624,6 +674,9 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
   - keep service-scoped material operations aligned with manifest workspaces
   - a write names no generation, so a concurrent write of the same entry is not
     detected. The status reports `config_generation` and `secret_generation`
+  - like every command that reads or changes a service or an app, take the Torii
+    token from `--api-token-file`. The token never appears in an error, also not
+    one given with `--api-token`
   - with `--api-token-file` a failed `config-set` prints no detail, because the
     error could repeat the value. It still names a transaction that may commit
   - when driven by `--container` plus `--service`, attach the same local
@@ -903,7 +956,9 @@ traffic. It does not independently attest a host's traffic measurements.
 Guest-initiated external networking remains disabled.
 
 The dedicated cgroup-v2 subtree applies exact CPU, memory, swap, pids, and I/O
-limits including bounded QEMU overhead. Its launch barrier verifies a private
+limits including bounded QEMU overhead. The limit of 96 processes and threads
+leaves room for the 64 disk threads that QEMU can start, because QEMU aborts when
+it cannot start one. The launch barrier verifies a private
 token and exact procfs/cgroup membership before exec. Startup, QMP, bridge,
 shutdown, and cleanup all use bounded deadlines.
 
@@ -929,7 +984,8 @@ the harness drives stock daemons.
    step after a launch waits for four answering replicas first.
 2. For every validator the harness reads the worker's processes, cgroup limits,
    uid, capabilities, seccomp mode, namespaces, interfaces and routes from the
-   kernel. No guest shares a namespace with the validator or with another guest.
+   kernel. No guest shares a namespace with the validator or with another guest,
+   and the kernel must not have refused a thread to any of them.
    Every disk that holds an open or mapped file of the VMM has the I/O limit. The
    slot's filter chain must be installed, as shown by the listing that later
    proves its absence. A connection that works from the host must fail from the
@@ -938,7 +994,9 @@ the harness drives stock daemons.
 3. Through each validator's own bridge it reads `/attestation-v1` from the
    guest. The canary server reports the limits and hardening that the guest
    kernel applies, and the harness compares them with the signed manifest. The
-   report holds no secret and accepts no input.
+   report also names the launch, which must be the one that the host has seeded,
+   and the restarted guest must name another one. It holds no secret and accepts
+   no input.
 4. It kills a different validator with `SIGKILL`. The watchdog must empty that
    worker within 30 seconds. While that validator is down, the harness changes one
    byte of the guest kernel that it had unpacked. The restarted validator must

@@ -31,6 +31,8 @@ use thiserror::Error;
 /// Route protocol number that marks routes of this helper. It has no entry in the list `rt_protos`
 /// of iproute2, which names the numbers of the known routing programs.
 const PROTOCOL: &str = "222";
+/// Route type `RTN_UNREACHABLE` of `linux/rtnetlink.h`, as `ip -N` writes it.
+const RTN_UNREACHABLE: &str = "7";
 /// Tunnel and exempt routes. An explicit value, because IPv4 and IPv6 have different defaults.
 const TUNNEL_METRIC: u32 = 1;
 /// Worse than the tunnel, and better than the exact routes that network managers install.
@@ -403,10 +405,10 @@ impl RouteLine {
 
     fn parse(line: &str) -> Option<Self> {
         let mut words = line.split_ascii_whitespace().peekable();
+        // Only a type other than unicast is written. With `-N` it is the number of the kernel.
         let kind = match *words.peek()? {
-            "unreachable" => RouteKind::Unreachable,
-            "blackhole" | "prohibit" | "throw" | "local" | "broadcast" | "multicast"
-            | "anycast" => RouteKind::Other,
+            RTN_UNREACHABLE => RouteKind::Unreachable,
+            word if word.bytes().all(|byte| byte.is_ascii_digit()) => RouteKind::Other,
             _ => RouteKind::Unicast,
         };
         if kind != RouteKind::Unicast {
@@ -976,11 +978,7 @@ mod tests {
             let route = relay_route(relay, path, None).expect("route");
             assert_eq!(added(&[route]), [args]);
         }
-        for none in [
-            "",
-            "local 1.1.1.1 dev lo src 1.1.1.1 uid 0",
-            "unreachable 1.1.1.1",
-        ] {
+        for none in ["", "2 1.1.1.1 dev lo src 1.1.1.1 uid 0", "7 1.1.1.1"] {
             let route = relay_route(relay, none, None);
             assert_eq!(route, Err(RouteError::NoPath(relay)));
         }
@@ -1061,7 +1059,7 @@ mod tests {
             ("0.0.0.0/1 dev srvpn1 proto 3 metric 1", false),
             ("0.0.0.0/1 dev srvpn0 proto 3 metric 9", false),
             ("0.0.0.0/1 via 10.0.0.1 dev srvpn0 metric 1", false),
-            ("unreachable 0.0.0.0/1 proto 222 metric 2", false),
+            ("7 0.0.0.0/1 proto 222 metric 2", false),
             ("128.0.0.0/1 dev srvpn0 proto 3 metric 1", false),
         ] {
             assert_eq!(
@@ -1081,9 +1079,9 @@ mod tests {
         );
         // Everything that the helper installs, in the order in which `ip` may print it.
         let own = "0.0.0.0/1 dev srvpn0 proto 3 scope 253 metric 1\n\
-                   unreachable 0.0.0.0/1 proto 222 metric 2\n\
+                   7 0.0.0.0/1 proto 222 metric 2\n\
                    1.1.1.1 via 192.168.1.1 dev eth0 proto 222 metric 1\n\
-                   unreachable 1.1.1.1 proto 222 metric 4278198272\n";
+                   7 1.1.1.1 proto 222 metric 4278198272\n";
         for (host, expected) in [
             ("", None),
             (
@@ -1104,7 +1102,7 @@ mod tests {
                 "default metric 100 \\ nexthop via 10.0.0.1 dev eth0 weight 1 \\ nexthop via 10.1.0.1 dev eth1 weight 1",
                 Some("-4 route add 1.1.1.1/32 via 10.0.0.1 dev eth0 proto 222 metric 1"),
             ),
-            ("unreachable default metric 9", None),
+            ("7 default metric 9", None),
         ] {
             let route = relay
                 .route(&format!("{own}{host}\n"), "srvpn0")
@@ -1166,7 +1164,7 @@ mod tests {
                 .expect("the host's route wins");
         }
         for left_behind in [
-            "unreachable 10.0.0.0/8 proto 222 metric 7",
+            "7 10.0.0.0/8 proto 222 metric 7",
             "10.0.0.0/8 via 192.168.1.1 dev eth0 proto 222 metric 5000",
         ] {
             for route in [&block, &fallback] {
@@ -1193,7 +1191,7 @@ mod tests {
             "-4 route del 1.1.1.1/32 via 192.168.1.1 dev eth0 proto 222 metric 1"
         );
         let exempt_line = "1.1.1.1 via 192.168.1.1 dev eth0 proto 222 metric 1";
-        let fallback_line = "unreachable 1.1.1.1 proto 222 metric 4278198272";
+        let fallback_line = "7 1.1.1.1 proto 222 metric 4278198272";
         for (listing, installed) in [
             (String::new(), vec![]),
             (exempt_line.to_owned(), vec![exempt.clone()]),
@@ -1221,7 +1219,7 @@ mod tests {
             "1.1.1.1 via 192.168.1.1 dev eth1 proto 222 metric 1",
             "1.1.1.1 via 192.168.1.1 dev eth0 proto 222 metric 9",
             "1.1.1.1 via 192.168.1.1 dev eth0 proto 222 metric 1 onlink",
-            "unreachable 1.1.1.1 proto 222 metric 1",
+            "7 1.1.1.1 proto 222 metric 1",
         ] {
             assert_eq!(
                 installed_routes(&known, drifted),
@@ -1235,12 +1233,12 @@ mod tests {
         for (network, listing, removal) in [
             (
                 "0.0.0.0/1",
-                "unreachable 0.0.0.0/1 proto 222 metric 2",
+                "7 0.0.0.0/1 proto 222 metric 2",
                 "-4 route del unreachable 0.0.0.0/1 proto 222 metric 2",
             ),
             (
                 "8000::/1",
-                "unreachable 8000::/1 dev lo proto 222 metric 2 error -101 pref medium",
+                "7 8000::/1 dev lo proto 222 metric 2 error -101 pref medium",
                 "-6 route del unreachable 8000::/1 proto 222 metric 2",
             ),
         ] {

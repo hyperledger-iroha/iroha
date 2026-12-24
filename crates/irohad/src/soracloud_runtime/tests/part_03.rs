@@ -842,6 +842,57 @@ fn inrou_archive_limits_use_the_tighter_bundle_cache_bound() {
     );
 }
 #[test]
+fn a_host_that_cannot_unpack_every_released_bundle_does_not_qualify() {
+    use std::num::{NonZeroU32, NonZeroU64};
+    let mut config =
+        test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime-archive-limits"));
+    config.inrou = iroha_config::parameters::actual::SoracloudRuntimeInrou {
+        enabled: true,
+        ..Default::default()
+    };
+    config.cache_budgets =
+        iroha_config::parameters::actual::SoracloudRuntimeCacheBudgets::default();
+    ensure_inrou_host_unpacks_every_bundle(&config).expect("the default limits serve every bundle");
+
+    let below = |limit: NonZeroU64| NonZeroU64::new(limit.get() - 1).expect("nonzero limit");
+    let lowered: [(&str, &dyn Fn(&mut SoracloudRuntimeManagerConfig)); 6] = [
+        ("cache_budgets.bundle_bytes", &|config| {
+            config.cache_budgets.bundle_bytes = below(config.cache_budgets.bundle_bytes);
+        }),
+        ("bundle_archive_max_compressed_bytes", &|config| {
+            let limit = &mut config.inrou.bundle_archive_max_compressed_bytes;
+            *limit = below(*limit);
+        }),
+        ("bundle_archive_max_decoded_bytes", &|config| {
+            let limit = &mut config.inrou.bundle_archive_max_decoded_bytes;
+            *limit = below(*limit);
+        }),
+        ("bundle_archive_max_entries", &|config| {
+            let limit = &mut config.inrou.bundle_archive_max_entries;
+            *limit = NonZeroU32::new(limit.get() - 1).expect("nonzero limit");
+        }),
+        ("bundle_archive_max_file_bytes", &|config| {
+            let limit = &mut config.inrou.bundle_archive_max_file_bytes;
+            *limit = below(*limit);
+        }),
+        ("bundle_archive_max_total_file_bytes", &|config| {
+            let limit = &mut config.inrou.bundle_archive_max_total_file_bytes;
+            *limit = below(*limit);
+        }),
+    ];
+    for (name, lower) in lowered {
+        let mut config = config.clone();
+        lower(&mut config);
+        let error = ensure_inrou_host_unpacks_every_bundle(&config)
+            .expect_err(name)
+            .to_string();
+        assert!(error.contains(name), "{error}");
+        config.inrou.enabled = false;
+        ensure_inrou_host_unpacks_every_bundle(&config)
+            .expect("the limits of a node that hosts nothing do not matter");
+    }
+}
+#[test]
 fn hosted_http_concurrency_limit_uses_single_portable_vm_budget() {
     let config = test_runtime_manager_config(PathBuf::from("/tmp/test-soracloud-runtime-limit"));
     let manager = inrou_capability_unit_test_manager(config, test_state());
@@ -3709,7 +3760,7 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
         NonZeroU64::new(next_height).expect("non-zero height"),
         None,
         None,
-        0,
+        200, // The report was observed at ledger time 100.
         0,
     );
     let mut block = state.block(header);
@@ -3721,6 +3772,13 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
     tx.apply();
     block.commit_world_overlay_for_testing()?;
 
+    for attempted_at_ms in manager
+        .last_runtime_state_clear_attempts
+        .lock()
+        .values_mut()
+    {
+        *attempted_at_ms = 0;
+    }
     {
         let view = state.view();
         let bundle_registry = collect_service_revision_registry(&view);
@@ -3744,7 +3802,7 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
         mutation_sink
             .submitted_inrou_replica_runtime_state_clears()
             .len(),
-        4,
+        3,
         "a stale clear must remain retryable independently of current-state catch-up"
     );
     assert!(
@@ -3885,7 +3943,7 @@ fn submit_http_service_runtime_state_retries_stale_row_after_cooldown() -> Resul
         NonZeroU64::new(next_height).expect("non-zero height"),
         None,
         None,
-        0,
+        200, // The report was observed at ledger time 100.
         0,
     );
     let mut block = state.block(header);

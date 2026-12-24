@@ -429,6 +429,259 @@ fn a_booting_guest_ends_with_its_process_its_plan_or_the_daemon() -> Result<()> 
     Ok(())
 }
 
+/// The control channel of a VMM that accepts every shutdown request, and the number of requests.
+#[cfg(unix)]
+fn qmp_fixture() -> Result<(
+    Arc<parking_lot::Mutex<PortableVmQmpControl>>,
+    Arc<AtomicUsize>,
+)> {
+    use std::io::BufRead as _;
+    let (supervisor, vmm) = std::os::unix::net::UnixStream::pair()?;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let received = Arc::clone(&requests);
+    thread::spawn(move || {
+        for line in io::BufReader::new(&vmm).lines() {
+            if !line.is_ok_and(|line| line.contains("system_powerdown")) {
+                return;
+            }
+            let id = received.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+            if writeln!(&vmm, "{{\"return\":{{}},\"id\":\"inrou-{id}\"}}").is_err() {
+                return;
+            }
+        }
+    });
+    let control = PortableVmQmpControl::new(supervisor);
+    Ok((Arc::new(parking_lot::Mutex::new(control)), requests))
+}
+
+/// Registers a serving guest that accepts a shutdown request and then ignores it. Returns its
+/// worker, its process ID and the number of requests.
+#[cfg(unix)]
+fn insert_slow_worker(
+    manager: &SoracloudRuntimeManager,
+    order: &InrouLaunchOrder,
+    endpoint: &HealthEndpoint,
+    grace: Duration,
+) -> Result<(
+    Arc<parking_lot::Mutex<HostedHttpWorker>>,
+    u32,
+    Arc<AtomicUsize>,
+)> {
+    let child_pid = insert_worker(manager, order, endpoint, None)?;
+    let worker = manager.hosted_http_workers.lock()[&order.reporter].clone();
+    let (control, requests) = qmp_fixture()?;
+    {
+        let mut worker = worker.lock();
+        worker.qmp_control = Some(control);
+        worker.stop_grace.workload = grace;
+    }
+    Ok((worker, child_pid, requests))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pass_does_not_wait_for_a_guest_that_shuts_down() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let (worker, child_pid, requests) =
+        insert_slow_worker(&manager, &order, &endpoint, Duration::from_secs(600))?;
+    // The ledger now asks for another guest.
+    worker.lock().cache_key.entrypoint = "/another/revision".to_owned();
+
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        assert!(
+            manager.continue_inrou_stops(),
+            "a guest may use its whole grace"
+        );
+        let state = reconcile_replica(&manager, &bundle)?;
+        assert_eq!(state.health_status, SoraServiceHealthStatusV1::Hydrating);
+        let replica = &state.replicas[0];
+        assert_eq!((replica.pid, &replica.listen_base_url), (None, &None));
+        assert_eq!(
+            replica.last_error.as_deref(),
+            Some(INROU_PREVIOUS_GUEST_STOPPING)
+        );
+        assert!(process_runs(child_pid)?);
+        assert_eq!(manager.hosted_http_workers.lock().len(), 1);
+        assert!(
+            manager.launch_orders.lock().is_empty(),
+            "the previous guest still uses the disks"
+        );
+    }
+    assert!(started.elapsed() < Duration::from_secs(300));
+    assert_eq!(requests.load(AtomicOrdering::Acquire), 1);
+
+    // Its grace ends.
+    worker.lock().stop_grace.workload = Duration::ZERO;
+    assert!(manager.continue_inrou_stops());
+    assert!(!process_runs(child_pid)?);
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    let state = reconcile_replica(&manager, &bundle)?;
+    assert_eq!(state.last_error.as_deref(), Some(INROU_GUEST_STARTING));
+    assert_eq!(manager.launch_orders.lock().len(), 1);
+    assert_eq!(requests.load(AtomicOrdering::Acquire), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_guest_keeps_its_reason_while_it_shuts_down() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    endpoint.healthy.store(false, AtomicOrdering::Release);
+    let (_, child_pid, requests) =
+        insert_slow_worker(&manager, &order, &endpoint, Duration::from_secs(600))?;
+    for _ in 1..SORACLOUD_INROU_MAX_FAILED_PROBES {
+        assert_eq!(
+            reconcile_replica(&manager, &bundle)?.replicas[0].pid,
+            Some(child_pid)
+        );
+    }
+    for _ in 0..3 {
+        assert!(manager.continue_inrou_stops());
+        let state = reconcile_replica(&manager, &bundle)?;
+        assert_eq!(state.health_status, SoraServiceHealthStatusV1::Degraded);
+        assert_eq!(state.replicas[0].pid, None);
+        assert_eq!(
+            state.last_error,
+            Some(InrouWorkerFailure::ProbesFailed(SORACLOUD_INROU_MAX_FAILED_PROBES).to_string())
+        );
+        assert!(process_runs(child_pid)?);
+        assert_eq!(manager.launch_backoff.lock()[&order.reporter].failures, 1);
+    }
+    assert_eq!(requests.load(AtomicOrdering::Acquire), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_guest_that_shuts_down_sends_its_last_report_after_its_end() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (manager, bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let (_, child_pid, requests) =
+        insert_slow_worker(&manager, &order, &endpoint, Duration::from_secs(600))?;
+    let last_reports = || {
+        sink.submitted_service_lease_usage()
+            .iter()
+            .filter(|report| report.finalize_reporter)
+            .count()
+    };
+    let view = manager.state.view();
+    let nothing = SoracloudRuntimeSnapshot::default();
+    for _ in 0..3 {
+        assert!(manager.continue_inrou_stops());
+        manager.reconcile_hosted_http_workers(&view, &nothing)?;
+        assert_eq!(manager.hosted_http_workers.lock().len(), 1);
+        assert!(process_runs(child_pid)?);
+        assert_eq!(last_reports(), 0, "it can still use its reporter");
+    }
+
+    // The guest ends by itself, long before its grace does.
+    let process = rustix::process::Pid::from_raw(i32::try_from(child_pid)?)
+        .expect("a process ID is not zero");
+    rustix::process::kill_process(process, rustix::process::Signal::TERM)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !manager.hosted_http_workers.lock().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        assert!(manager.continue_inrou_stops());
+        thread::sleep(Duration::from_millis(10));
+    }
+    manager.reconcile_hosted_http_workers(&view, &nothing)?;
+    assert_eq!(last_reports(), 1);
+    assert_eq!(requests.load(AtomicOrdering::Acquire), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_daemon_shutdown_ends_the_longer_grace_of_a_workload() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let (worker, child_pid, requests) =
+        insert_slow_worker(&manager, &order, &endpoint, Duration::from_secs(3_600))?;
+    let signal = manager.shutdown_signal.clone();
+    let grace = {
+        let mut worker = worker.lock();
+        worker.stop_grace.operator = Duration::from_millis(50);
+        worker.stop_grace.daemon_shutdown = signal.clone();
+        worker.stop_grace.clone()
+    };
+    assert_eq!(grace.current(), Duration::from_secs(3_600));
+    // The guest already shuts down when the operator stops the daemon, and the stop that waits for
+    // it began before that too.
+    assert!(!worker.lock().advance_stop()?);
+    let started = std::time::Instant::now();
+    let shutdown = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        signal.send();
+    });
+    manager.stop_local_workers_for_shutdown();
+    shutdown.join().expect("shutdown thread");
+
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(!process_runs(child_pid)?);
+    assert_eq!(grace.current(), Duration::from_millis(50));
+    assert_eq!(requests.load(AtomicOrdering::Acquire), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_quarantine_after_a_panic_leaves_the_async_runtime_free() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let (manager, bundle) =
+        serving_host_fixture(&temp, Arc::new(RecordingRuntimeMutationSink::default()))?;
+    reconcile_replica(&manager, &bundle)?;
+    let order = manager.launch_orders.lock().pop().expect("launch order");
+    let endpoint = HealthEndpoint::start()?;
+    let child_pid = insert_worker(&manager, &order, &endpoint, None)?;
+    // This VMM never answers, so the shutdown request takes all of its time.
+    let (supervisor, _vmm) = std::os::unix::net::UnixStream::pair()?;
+    {
+        let worker = manager.hosted_http_workers.lock()[&order.reporter].clone();
+        let mut worker = worker.lock();
+        worker.qmp_control = Some(Arc::new(parking_lot::Mutex::new(
+            PortableVmQmpControl::new(supervisor),
+        )));
+        worker.stop_grace.workload = Duration::from_secs(3);
+    }
+    let manager = Arc::new(manager);
+    // The runtime of this test has one thread.
+    let timer = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        std::time::Instant::now()
+    });
+    assert!(Arc::clone(&manager).quarantine_after_panic().await);
+    let quarantined_at = std::time::Instant::now();
+
+    assert!(timer.await? < quarantined_at);
+    assert!(!process_runs(child_pid)?);
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    assert_eq!(
+        manager.snapshot.read().last_error.as_deref(),
+        Some("Soracloud runtime-manager reconciliation panicked")
+    );
+    Ok(())
+}
+
 /// Takes away what proves the end of a worker, or gives it back.
 #[cfg(unix)]
 fn set_end_is_provable(worker: &mut HostedHttpWorker, provable: bool) {

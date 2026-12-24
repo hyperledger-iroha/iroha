@@ -4743,7 +4743,7 @@
    "gates": "SoraCloud FHE: lifecycle actions and hooks of hosted services, containers and model hosts.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`SoraServiceLifecycleActionV1` (Deploy, Upgrade, Rollout, the FHE policy register, rotate and revoke actions and the others), `SoraLifecycleHooksV1`, `container_lifecycle`, `SORA_INROU_LIFECYCLE_GRACE_MAX_SECS_V1`, and the model-host names `Activate`, `ActivationFailed`, `activation_audit_sequence`, `deactivated_by_transaction_hash` and `HF_QUEUED_WINDOW_EXPIRED_BEFORE_ACTIVATION_REASON`: audit kinds and state of ordinary authorized SoraCloud deployment transactions and of shared model leases. In isi/soracloud.rs the field `lifecycle` is also the in-force state of an FHE policy version compared with `Active` (its type is entry soracloud.revocation_state). They are committed State transitions of the hosting product and gate no proof operation. The rollout field max_unavailable_replicas bounds replica replacement. Service permission activation uses a governed change set.",
+   "note": "`SoraServiceLifecycleActionV1` (Deploy, Upgrade, Rollout, the FHE policy register, rotate and revoke actions and the others), `SoraLifecycleHooksV1`, `container_lifecycle`, `SORA_INROU_LIFECYCLE_GRACE_MAX_SECS_V1`, and the model-host names `Activate`, `ActivationFailed`, `activation_audit_sequence`, `deactivated_by_transaction_hash` and `HF_QUEUED_WINDOW_EXPIRED_BEFORE_ACTIVATION_REASON`: audit kinds and state of ordinary authorized SoraCloud deployment transactions and of shared model leases. In isi/soracloud.rs the field `lifecycle` is also the in-force state of an FHE policy version compared with `Active` (its type is entry soracloud.revocation_state). They are committed State transitions of the hosting product and gate no proof operation. The rollout field max_unavailable_replicas bounds replica replacement. PinRegistryUnavailable is the error of a CLI wait that cannot read the SoraFS pin registry; the wait reports it and tries again until its deadline. Service permission activation uses a governed change set.",
    "sites": [
     ["crates/iroha_cli/src/soracloud.rs", "activation", "lifecycle", 42],
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "activation", "activation", 13],
@@ -4753,7 +4753,7 @@
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "activation", "lifecycle", 8],
     ["crates/iroha_data_model/src/soracloud/schema.rs", "activation", "lifecycle", 10],
     ["crates/iroha_torii/src/soracloud.rs", "activation", "lifecycle", 42],
-    ["crates/iroha_cli/src/soracloud.rs", "unavailable", "unavailable", 6],
+    ["crates/iroha_cli/src/soracloud.rs", "unavailable", "unavailable", 13],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/soracloud_runtime.rs", "activation", "activation", 2],
@@ -4825,7 +4825,7 @@
    "note": "Publishing an HttpService on Inrou requires the local durable preseed receipt or signed rolling receipts from the target hosts. The optional devnet rehearsal is separate. Operators can inspect pin approval, revision readiness and rollback progress. Inrou slot status reports host eligibility, lease egress, process and configuration generation, guest health and reachability. HostUnavailable means the host lost eligibility. Unavailable reports guest health. These observations can differ across nodes and do not determine FHE proof validity.",
    "sites": [
     ["crates/iroha_cli/src/soracloud.rs", "qualification", "qualification", 53],
-    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 47],
+    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 46],
     ["crates/iroha_cli/src/soracloud/availability.rs", "qualification", "qualification", 1],
     ["crates/iroha_cli/src/soracloud/readiness.rs", "qualification", "readiness", 8],
     ["crates/iroha_cli/src/soracloud/revision.rs", "qualification", "readiness", 2],
@@ -4896,7 +4896,7 @@
     ["crates/iroha_data_model/src/sorafs/proof_ledger.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sorafs/reserve/proof.rs", "activation", "activation", 2],
     ["crates/iroha_torii/src/sorafs/api.rs", "activation", "activation", 1],
-    ["crates/irohad/src/soracloud_runtime.rs", "activation", "lifecycle", 40]
+    ["crates/irohad/src/soracloud_runtime.rs", "activation", "lifecycle", 45]
    ]
   },
   {

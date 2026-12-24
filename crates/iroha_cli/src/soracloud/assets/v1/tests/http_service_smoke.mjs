@@ -149,6 +149,35 @@ async function assertInvalidServiceVersionFails(serviceVersion) {
   }
 }
 
+// Send one request line as it stands. `fetch` would correct it. Returns the status line.
+async function rawRequest(port, target) {
+  return await new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1", () => {
+      socket.write(`GET ${target} HTTP/1.1\r\nHost: [\r\nConnection: close\r\n\r\n`);
+    });
+    let answer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      answer += chunk;
+    });
+    socket.once("error", reject);
+    socket.once("close", () => resolve(answer.split("\r\n")[0]));
+  });
+}
+
+// No request may end the server, whatever its target and Host header are.
+async function assertMalformedRequestsAreAnswered(port, healthPath) {
+  for (const [target, status] of [
+    ["//", "404"],
+    ["http://[/", "400"],
+    ["*", "400"],
+    [healthPath, "200"]
+  ]) {
+    const answer = await rawRequest(port, target);
+    assert(answer.includes(` ${status} `), `${target} was answered with "${answer}"`);
+  }
+}
+
 async function main() {
   let server = null;
   try {
@@ -172,6 +201,11 @@ async function main() {
       health.body.lease_volumes.app_data === APP_DATA_DIR,
       "health must expose app_data lease path"
     );
+
+    await assertMalformedRequestsAreAnswered(port, "/health");
+    const oversized = await jsonRequest(port, "POST", "/echo", { text: "x".repeat(3 * 1024 * 1024) });
+    assert(oversized.status === 400, `an oversized body got ${oversized.status}`);
+    assert(oversized.body.error === "request body exceeds 1 MiB", oversized.body.error);
 
     const echo = await jsonRequest(port, "POST", "/echo", { message: "hello" });
     assert(echo.status === 200, `echo failed: ${JSON.stringify(echo)}`);

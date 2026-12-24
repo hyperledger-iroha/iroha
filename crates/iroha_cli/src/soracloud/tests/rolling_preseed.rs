@@ -362,7 +362,7 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
         &dir,
         Some(&publisher),
         "/v1/soracloud/deploy",
-        &mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &publisher),
+        &mock_soracloud_draft_response(&authority, &publisher),
         &mock_control_plane_status_payload(&[]),
         "encode pin response",
         "encode deploy response",

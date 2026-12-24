@@ -29,7 +29,8 @@ Every relay operator receives a deterministic package with the following files:
 |----------|-------------|
 | `01-readme.md` | Overview, contact points, and timeline. |
 | `02-checklist.md` | Pre-flight checklist (hardware, network reachability, guard policy verification). |
-| `03-config-example.toml` | Minimal SoraNet relay + orchestrator configuration aligned with SNNet-9 compliance blocks, including a `guard_directory` block that pins the latest guard snapshot hash. |
+| `03-relay.entry.json` | Sample configuration of an entry relay, including the `guard_directory` block that pins the guard snapshot. |
+| `03-orchestrator.json` | Sample configuration of the orchestrator with the SNNet-9 compliance block. |
 | `04-telemetry.md` | Instructions for wiring the SoraNet privacy metrics dashboards and alert thresholds. |
 | `05-incident-playbook.md` | Brownout/downgrade response procedure with escalation matrix. |
 | `06-verification-report.md` | Template operators complete and return once smoke tests pass. |
@@ -60,8 +61,9 @@ minimum of two weeks:
   sessions per day trigger brownout outside scheduled drills.
 - `soranet_privacy_gar_reports_total`: variance within ±10% of expected GAR
   category mix; spikes must be explained by approved policy updates.
-- PoW ticket success rate: ≥99% within 3s target window; reported via
-  `soranet_privacy_throttles_total{scope="congestion"}`.
+- PoW ticket success rate: ≥99% within 3s target window; measured by the operator's
+  own client, because a relay does not see how long a client solves a puzzle. The
+  relay counts refused tickets in `soranet_privacy_pow_rejects_total`.
 - Latency (95th percentile) per region: <200 ms once circuits are fully built,
   captured via `soranet_privacy_rtt_millis{percentile="p95"}`.
 

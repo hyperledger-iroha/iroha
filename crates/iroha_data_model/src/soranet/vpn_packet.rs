@@ -32,22 +32,18 @@ pub const VPN_PROTECTED_IPV4_DESTINATIONS_V1: &[&str] = &[
     "240.0.0.0/4",
 ];
 /// IPv6 ranges that no client may reach through an exit.
+///
+/// Only `2000::/3` is allocated for global unicast. Everything outside it is refused, which covers
+/// the local, multicast and NAT64 ranges and each range that embeds an IPv4 destination.
 pub const VPN_PROTECTED_IPV6_DESTINATIONS_V1: &[&str] = &[
-    "::/96",
-    "::ffff:0:0/96",
-    "64:ff9b::/96",
-    "64:ff9b:1::/48",
-    "100::/64",
+    "::/3",
     // IETF protocol assignments. Teredo (2001::/32) embeds an IPv4 destination.
     "2001::/23",
     "2001:db8::/32",
     "2002::/16",
     "3fff::/20",
-    "5f00::/16",
-    "fc00::/7",
-    "fec0::/10",
-    "fe80::/10",
-    "ff00::/8",
+    "4000::/2",
+    "8000::/1",
 ];
 /// Why one packet may not cross the tunnel boundary.
 ///
@@ -615,6 +611,7 @@ mod tests {
             Ipv6Addr::UNSPECIFIED,
             Ipv6Addr::LOCALHOST,
             "::ffff:10.1.2.3".parse().expect("mapped private IPv4"),
+            "::ffff:0:a01:203".parse().expect("translated IPv4"),
             "64:ff9b::a01:203".parse().expect("well-known NAT64"),
             "64:ff9b:1::1".parse().expect("local-use NAT64"),
             "100::1".parse().expect("discard-only IPv6"),
@@ -625,6 +622,8 @@ mod tests {
             "2001:2f::1".parse().expect("ORCHIDv2"),
             "2001:db8::1".parse().expect("documentation IPv6"),
             "3fff::1".parse().expect("documentation IPv6"),
+            "5f00::1".parse().expect("segment routing"),
+            "4000::1".parse().expect("unallocated IPv6"),
             "fc00::1".parse().expect("unique-local IPv6"),
             "fec0::1".parse().expect("deprecated site-local IPv6"),
             "fe80::1".parse().expect("link-local IPv6"),
@@ -697,6 +696,8 @@ mod tests {
                         expected,
                         "{address}"
                     );
+                    // The exit serves exactly what the shared check calls public.
+                    assert_eq!(expected, !iroha_crypto::is_public_ip(address), "{address}");
                 }
             }
         }

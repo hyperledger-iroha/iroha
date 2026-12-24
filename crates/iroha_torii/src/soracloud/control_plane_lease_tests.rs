@@ -171,6 +171,33 @@ fn control_plane_snapshot_projects_full_hosted_service_lease() -> Result<(), eyr
     Ok(())
 }
 
+/// A release checks its version against this list, because recent audit events forget old ones.
+#[test]
+fn control_plane_snapshot_lists_every_admitted_version_of_a_service() -> Result<(), eyre::Report> {
+    let mut world = iroha_core::state::World::default();
+    let bundle = fixture_bundle("1.0.0");
+    let service_name = bundle.service.service_name.clone();
+    install_fixture_service(&mut world, &bundle, &service_name);
+    let revisions = world.soracloud_service_revisions_mut_for_testing();
+    for (service, version) in [
+        (service_name.to_string(), "0.9.0"),
+        (service_name.to_string(), "2.0.0"),
+        // Neither neighbour in the table belongs to the service.
+        (format!("{service_name}_next"), "3.0.0"),
+        ("a_service_before".to_owned(), "4.0.0"),
+    ] {
+        revisions.insert((service, version.to_owned()), bundle.clone());
+    }
+    let app = mk_app_state_for_tests_with_world(world);
+    let snapshot = control_plane_snapshot(&app, None, 0)?;
+    let [service] = snapshot.services.as_slice() else {
+        panic!("one service expected: {:?}", snapshot.service_errors);
+    };
+    assert_eq!(service.current_version, "1.0.0");
+    assert_eq!(service.admitted_versions, ["0.9.0", "1.0.0", "2.0.0"]);
+    Ok(())
+}
+
 #[test]
 fn control_plane_snapshot_binds_audit_corruption_to_its_service() -> Result<(), eyre::Report> {
     let mut world = iroha_core::state::World::default();
@@ -357,6 +384,7 @@ fn control_plane_snapshot_serializes_authoritative_lease_accounting() {
         inrou_placement: None,
         service_name: "web_portal".to_owned(),
         current_version: "1.0.0".to_owned(),
+        admitted_versions: vec!["1.0.0".to_owned()],
         revision_count: 1,
         config_generation: 0,
         secret_generation: 0,

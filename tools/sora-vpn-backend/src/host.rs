@@ -39,9 +39,15 @@ const CONNTRACK: &str = "conntrack";
 /// Connections of one client address that may be open at the same time.
 ///
 /// The kernel cannot evict an established connection from its table, so without a limit one client
-/// could lock out everybody else. All sessions together, each with an address of both families,
-/// stay within half of a table of 262,144 entries. The deployment guide requires that size.
+/// could lock out everybody else.
 const MAX_CLIENT_CONNECTIONS: usize = 512;
+/// Connections that one client address may open at once after a pause, and per second after that.
+///
+/// The limit of open connections does not count closed ones, but the kernel keeps each for two
+/// minutes and does not free it early when the table is full. The deployment guide requires a
+/// table that has room for the open and closed connections of all sessions.
+const NEW_CONNECTION_BURST: usize = 512;
+const NEW_CONNECTIONS_PER_SECOND: usize = 16;
 /// Follows the number of deleted flows in the last message of `conntrack -D`.
 const FLOWS_DELETED: &str = " flow entries have been deleted";
 /// `conntrack -D` gives up when a listed flow ends before it is deleted.
@@ -428,18 +434,26 @@ impl<C: HostCommands> HostNetwork<C> {
             let Some(egress) = self.exits.get(family) else {
                 continue;
             };
-            let state = ["-m", "conntrack", "--ctstate"];
             let sessions = self.chain("sess");
+            let sent = ["-i", interface, "-o", egress, "-s", &client];
+            // The kernel confirms a connection when it forwards the first packet. The rate below
+            // must not slow down later packets, which stay `NEW` until the first answer.
+            let known = ["-m", "conntrack", "--ctstatus", "CONFIRMED"];
             rule(
                 "filter",
                 sessions.clone(),
                 &[],
-                &[
-                    &["-i", interface, "-o", egress, "-s", &client][..],
-                    &state,
-                    &["NEW,ESTABLISHED,RELATED", "-j", "ACCEPT"],
-                ]
-                .concat(),
+                &[&sent[..], &known, &["-j", "ACCEPT"]].concat(),
+            );
+            let new = ["-m", "conntrack", "--ctstate", "NEW"];
+            let rate = format!("{NEW_CONNECTIONS_PER_SECOND}/second");
+            let burst = NEW_CONNECTION_BURST.to_string();
+            let limit = ["-m", "limit", "--limit", &rate, "--limit-burst", &burst];
+            rule(
+                "filter",
+                sessions.clone(),
+                &[],
+                &[&sent[..], &new, &limit, &["-j", "ACCEPT"]].concat(),
             );
             rule(
                 "filter",
@@ -447,8 +461,8 @@ impl<C: HostCommands> HostNetwork<C> {
                 &[],
                 &[
                     &["-i", egress, "-o", interface, "-d", &client][..],
-                    &state,
-                    &["ESTABLISHED,RELATED", "-j", "ACCEPT"],
+                    &["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"],
+                    &["-j", "ACCEPT"],
                 ]
                 .concat(),
             );
@@ -760,8 +774,11 @@ mod tests {
         /// Rules by program, table and chain, in evaluation order.
         chains: BTreeMap<(String, String, String), Vec<String>>,
         links_up: BTreeSet<String>,
-        /// Tracked connections as client and remote address.
+        /// Open connections as client and remote address.
         flows: BTreeSet<(String, String)>,
+        /// Connections that each client has opened since its rate limit was set. No time passes
+        /// here, so the limit allows its burst and nothing more.
+        opened: BTreeMap<String, usize>,
     }
     /// Addresses and routes, which the kernel removes together with their interface.
     #[derive(Default)]
@@ -858,10 +875,15 @@ mod tests {
                 .links_up
                 .iter()
                 .any(|tunnel| forwards(&state, tunnel, "wan0", client, remote));
-            if forwarded {
-                state.flows.insert((client.to_owned(), remote.to_owned()));
+            if forwarded && state.flows.insert((client.to_owned(), remote.to_owned())) {
+                *state.opened.entry(client.to_owned()).or_default() += 1;
             }
             forwarded
+        }
+        /// The limit of open connections does not count a closed one any more.
+        fn close(&self, client: &str, remote: &str) {
+            let flow = (client.to_owned(), remote.to_owned());
+            assert!(self.state.lock().expect("state").flows.remove(&flow));
         }
         /// Whether a packet from the Internet reaches the interface of the session.
         fn delivers(&self, remote: &str, client: &str) -> bool {
@@ -1030,6 +1052,15 @@ mod tests {
                         }
                         other => panic!("unexpected firewall action {other}"),
                     }
+                    // The kernel keeps the count of a rate limit in its rule.
+                    let HostState { chains, opened, .. } = &mut *state;
+                    opened.retain(|client, _| {
+                        let source = format!("-s {client}/");
+                        chains
+                            .values()
+                            .flatten()
+                            .any(|rule| rule.contains(&source) && rule.contains("--limit-burst"))
+                    });
                 }
                 other => panic!("unexpected command {other:?}"),
             }
@@ -1080,6 +1111,14 @@ mod tests {
                     "-s" => cidr_matches(pair[1], packet[2]),
                     "-d" => cidr_matches(pair[1], packet[3]),
                     "--ctstate" => pair[1].contains(connection),
+                    "--ctstatus" => {
+                        assert_eq!(pair[1], "CONFIRMED");
+                        open
+                    }
+                    "--limit-burst" => {
+                        let opened = state.opened.get(source).copied().unwrap_or(0);
+                        opened < pair[1].parse().expect("burst")
+                    }
                     "--connlimit-above" => {
                         let open = state.flows.iter().filter(|(client, _)| client == source);
                         open.count() + 1 > pair[1].parse().expect("connection limit")
@@ -1243,8 +1282,43 @@ mod tests {
         for (client, remote) in FLOWS {
             assert!(host.send(client, remote), "the next session starts empty");
         }
-        let all = crate::daemon::MAX_CONCURRENT_SESSIONS_V1 * FLOWS.len() * MAX_CLIENT_CONNECTIONS;
-        assert!(all <= 262_144 / 2, "{all}");
+    }
+    #[test]
+    fn closed_connections_of_one_client_leave_room_for_the_others() {
+        /// Seconds for which Linux keeps a closed TCP connection by default.
+        const KEPT_SECONDS: usize = 120;
+        /// Size of the connection table that the deployment guide requires.
+        const TABLE: usize = 1_048_576;
+        let host = FakeHost::new();
+        let directory = TestDirectory::new("host-connection-rate");
+        let network = install(&host, &directory, "boot").expect("install");
+        let attach = || {
+            network
+                .attach_interface(&session(), &|| true)
+                .expect("attach")
+        };
+        let attachment = attach();
+        for (client, remote) in FLOWS {
+            for index in 0..NEW_CONNECTION_BURST {
+                assert!(host.send(client, remote), "{index}");
+                assert!(host.send(client, remote), "later packets are not counted");
+                host.close(client, remote);
+            }
+            assert!(!host.send(client, remote), "{client}");
+        }
+        network.detach_interface(attachment).expect("detach");
+        drop(attach());
+        for (client, remote) in FLOWS {
+            assert!(host.send(client, remote), "the next session starts empty");
+        }
+
+        let guide = include_str!("../../soranet-relay/deploy/README.md");
+        assert!(guide.contains("`net.netfilter.nf_conntrack_max` to at least 1,048,576"));
+        assert!(guide.contains("`net.netfilter.nf_conntrack_buckets` to at least 262,144"));
+        let closed = NEW_CONNECTION_BURST + NEW_CONNECTIONS_PER_SECOND * KEPT_SECONDS;
+        let addresses = crate::daemon::MAX_CONCURRENT_SESSIONS_V1 * FLOWS.len();
+        let all = addresses * (MAX_CLIENT_CONNECTIONS + closed);
+        assert!(all <= TABLE / 4 * 3, "{all}");
     }
     #[test]
     fn an_address_stays_unusable_until_its_old_connections_are_deleted() {
@@ -1543,6 +1617,9 @@ mod tests {
             "{error}"
         );
     }
+    /// The tests on the real host use the same chains and the same client address.
+    #[cfg(target_os = "linux")]
+    static REAL_HOST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     // TODO: Linux with CAP_NET_ADMIN and conntrack-tools; run
     // `sudo -E unshare --net cargo test -p sora-vpn-backend --lib a_late_answer -- --ignored`.
     #[cfg(target_os = "linux")]
@@ -1581,6 +1658,7 @@ mod tests {
             .ok()
         }
 
+        let _alone = REAL_HOST.lock().await;
         // The test plays the Internet on a second interface.
         let internet = TunDevice::create("wan0").expect("egress interface");
         for arguments in [
@@ -1651,6 +1729,7 @@ mod tests {
     #[ignore = "changes firewall and sysctl state; needs CAP_NET_ADMIN in a private network namespace"]
     fn host_restores_firewall_and_forwarding_after_a_crash() {
         use crate::command::SystemCommands;
+        let _alone = REAL_HOST.blocking_lock();
         let snapshot = || {
             [
                 ("iptables", vec!["-w", "-S"]),

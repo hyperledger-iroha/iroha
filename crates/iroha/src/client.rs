@@ -15600,7 +15600,9 @@ impl AccountClient {
     /// Register one `SoraFS` pin manifest through the bound account authority.
     ///
     /// The transaction is sent once. If nothing proves whether Torii admitted it, the error is a
-    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities.
+    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities. That
+    /// includes a success answer whose `tx_hash_hex` is not the hash of the signed transaction, so
+    /// a caller can follow the returned hash.
     ///
     /// # Errors
     /// Returns an error for invalid Norito, fee quoting, local signing,
@@ -15644,13 +15646,20 @@ impl AccountClient {
             Some(_) => true,
             None => response.status().is_client_error(),
         };
-        Client::decode_json_response(
+        let answer: norito::json::Value = Client::decode_json_response(
             response,
             StatusCode::ACCEPTED,
             "Failed to register pin manifest",
             " ",
         )
-        .map_err(|error| if refused { error } else { unconfirmed(error) })
+        .map_err(|error| if refused { error } else { unconfirmed(error) })?;
+        let signed = hex::encode(transaction.hash().as_ref());
+        if answer.get("tx_hash_hex").and_then(JsonValue::as_str) != Some(signed.as_str()) {
+            return Err(unconfirmed(eyre!(
+                "Torii accepted the pin registration but did not name the signed transaction"
+            )));
+        }
+        Ok(answer)
     }
 
     /// Submit a prebuilt transaction with the asynchronous HTTP transport.

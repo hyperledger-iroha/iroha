@@ -70,6 +70,7 @@ def guest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(module, "SYSTEMD_UNIT_ROOT", units)
     monkeypatch.setattr(module, "SERVICE_ROOT_V1", str(service))
     monkeypatch.setattr(module, "HARDENING_MARKER_V1", marker)
+    monkeypatch.setenv("SORACLOUD_LAUNCH_ID", "ab" * 16)
     monkeypatch.setattr(
         module.pwd, "getpwnam", lambda name: types.SimpleNamespace(pw_shell=f"/shell/{name}")
     )
@@ -79,6 +80,7 @@ def guest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_attestation_reports_what_the_kernel_applies(guest) -> None:
     observed = guest.guest_attestation(3)
     assert observed["replica_slot"] == 3
+    assert observed["launch_id"] == "ab" * 16
     assert observed["process"]["uid"] == os.geteuid()
     assert observed["process"]["no_new_privileges"] is True
     assert observed["process"]["bounding_capabilities"] == "0" * 16
@@ -95,6 +97,14 @@ def test_attestation_reports_what_the_kernel_applies(guest) -> None:
     assert observed["hardening"]["masked_units"] == ["ssh.service"]
     # Only listening sockets count: 0x2253 listens, port 22 is an ordinary connection.
     assert observed["listening_tcp_ports"] == [0x2253]
+
+
+def test_a_guest_without_the_identity_of_its_launch_attests_nothing(
+    guest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SORACLOUD_LAUNCH_ID")
+    with pytest.raises(ValueError, match="SORACLOUD_LAUNCH_ID"):
+        guest.guest_attestation(3)
 
 
 def test_only_the_two_read_only_routes_answer(guest) -> None:

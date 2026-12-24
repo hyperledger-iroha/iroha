@@ -26,7 +26,9 @@ tests:
               description: |
                 This node is configured to host Inrou guests but cannot prove that
                 hosting is safe, so it runs none. Read `last_error` in the runtime
-                snapshot on the host, repair the cause and restart the node.
+                snapshot on the host. If the startup check of the host failed,
+                repair the cause and restart the node. The node checks again by itself
+                whether an earlier guest has ended.
   - name: a hosting node is not fenced
     interval: 1m
     input_series:

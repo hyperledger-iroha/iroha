@@ -51,7 +51,7 @@ it.
   manifest only as a runtime secret. Static ML-KEM fields are not part of this
   schema because the handshake encapsulates only to client-provided ephemeral
   KEM shares.
-- `systemd/` – unit file and environment example for Linux hosts.
+- `systemd/` – unit files and environment examples for Linux hosts.
 - `kubernetes/soranet-relay.yaml` – namespace-scoped resources that mount the
   configuration and manifest into the container filesystem.
 
@@ -235,13 +235,26 @@ it.
    compliance or proof paths outside these managed directories without
    pre-creating their complete canonical parent chain with the relay user as
    owner and mode `0700` on each writable leaf.
-6. Reload the systemd daemon, enable the unit, and start the service:
+   The unit confines the relay: it has no capabilities, sees no home directories and
+   can write only to these two directories. A path elsewhere, for example
+   `/var/spool/soranet` for `vpn.receipt_spool_dir`, needs a line `ReadWritePaths=` in a
+   drop-in (`systemctl edit soranet-relay`). A listener on a port below 1024 needs the
+   matching capability there, or a lower `net.ipv4.ip_unprivileged_port_start`.
+6. Give the relay's receive buffer room. The kernel drops packets of all circuits while the
+   receive buffer is full, and the default of Linux holds about 5 ms of 100 strict
+   circuits. The relay requests 8 MiB and logs a warning if the kernel grants less:
+   ```
+   echo net.core.rmem_max=8388608 | sudo tee /etc/sysctl.d/60-soranet-relay.conf
+   sudo sysctl --system
+   ```
+   `UdpRcvbufErrors` of `nstat -az` counts the dropped packets of the host.
+7. Reload the systemd daemon, enable the unit, and start the service:
    ```
    sudo systemctl daemon-reload
    sudo systemctl enable soranet-relay
    sudo systemctl start soranet-relay
    ```
-7. Confirm the QUIC listener is reachable, query the loopback admin endpoint
+8. Confirm the QUIC listener is reachable, query the loopback admin endpoint
    with its bearer token, and monitor logs via
    `journalctl -u soranet-relay`.
 
@@ -420,7 +433,8 @@ if another owner is active. Before applying it:
    co-located scraper/proxy that reads the bearer token, talks to
    `127.0.0.1:9090`, and exposes metrics over an authenticated encrypted
    transport.
-7. Apply the manifest:
+7. Set `net.core.rmem_max` to 8,388,608 on the nodes that run the relay, as described
+   for the systemd unit. A pod cannot set it. Then apply the manifest:
    ```
    kubectl apply -f kubernetes/soranet-relay.yaml
    ```
@@ -478,10 +492,40 @@ to it.
 
 The backend creates the socket with its own user and group and mode `0660`. The
 relay account must therefore be a member of the backend's group, or the backend
-must run with a group of which the relay account is a member (for example systemd
-`Group=soranet`). Otherwise the relay cannot open the socket, and every session
-ends with an unavailable backend. The two `allowed` and `expected` settings compare
+must run with a group of which the relay account is a member, as the unit below does.
+Otherwise the relay cannot open the socket, and every session ends with an
+unavailable backend. The two `allowed` and `expected` settings compare
 the primary group of the other process; they give no access to the socket.
+
+### Install the backend
+
+`systemd/sora-vpn-backend.service` runs the backend as root, but only with the rights
+that the network needs. Prepare the host as described below, then install:
+
+```bash
+sudo install -m 0755 sora-vpn-backend /usr/local/bin/
+sudo install -m 0644 systemd/sora-vpn-backend.service /etc/systemd/system/
+sudo install -d -m 0755 /etc/soranet/vpn-backend
+sudo install -m 0600 systemd/vpn-backend.env.example /etc/soranet/vpn-backend/backend.env
+openssl rand -hex 32 | tr -d '\n' | sudo install -m 0600 /dev/stdin /etc/soranet/vpn-backend/bootstrap.secret
+sudo install -o soranet -g soranet -m 0400 /etc/soranet/vpn-backend/bootstrap.secret /etc/soranet/relay/secrets/vpn-bootstrap.secret
+```
+
+Write the numbers of the relay account into `backend.env`. In the relay configuration,
+set `vpn.backend_endpoint` to `unix:/run/sora-vpn-backend.sock`,
+`vpn.backend_bootstrap_secret_path` to the second secret file,
+`vpn.backend_expected_uid` to 0 and `vpn.backend_expected_gid` to the result of
+`id -g soranet`. Also set `vpn.receipt_spool_dir` and
+`vpn.helper_ticket_replay_store_path` as described under
+[Keep the settlement records](#keep-the-settlement-records). The default of the second
+one is a relative path, which the relay cannot create under systemd. Then start the
+backend and restart the relay:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now sora-vpn-backend
+sudo systemctl restart soranet-relay
+```
 
 ### Prepare the backend host
 
@@ -490,12 +534,18 @@ the primary group of the other process; they give no access to the socket.
 - IPv4 and IPv6 are both served by default. A host without an IPv6 default route
   must start the backend with `--ipv6-forward=false`. The kernel needs IPv6 in any
   case, because every tunnel has an IPv6 address; `ipv6.disable=1` does not work.
-- The kernel needs the iptables matches `conntrack` and `connlimit` (module
-  `xt_connlimit`). Without them the backend refuses to start.
-- Set `net.netfilter.nf_conntrack_max` to at least 262,144. Each client address may
-  have 512 connections at a time, so 128 sessions with IPv4 and IPv6 fill at most
-  half of that table. With a smaller table, a few clients can keep everybody else,
-  also other services of the host, from opening connections.
+- The kernel needs the iptables matches `conntrack`, `limit` and `connlimit` (module
+  `xt_connlimit`). Without them the backend refuses to start or to serve a session.
+- Set `net.netfilter.nf_conntrack_max` to at least 1,048,576 and
+  `net.netfilter.nf_conntrack_buckets` to at least 262,144. Each client address may
+  have 512 connections open at a time and open 512 at once and 16 per second after
+  that. The kernel keeps a closed connection for two minutes, so 128 sessions with IPv4
+  and IPv6 fill at most three quarters of that table. With a smaller table, a few
+  clients can keep everybody else, also other services of the host, from opening
+  connections. The same follows if you raise
+  `net.netfilter.nf_conntrack_tcp_timeout_time_wait` above 120. The backend searches
+  the table at the start and end of each session. With too few buckets a full table
+  makes that take longer than the 10 seconds that a command has.
 - If the host learns its IPv6 default route from router advertisements, set
   `accept_ra=2` for that interface. Otherwise the kernel drops the route as soon
   as forwarding is on, so the backend refuses to start.
@@ -557,7 +607,8 @@ A restart with the same trust needs none of this.
 
 Create a private directory with mode `0700` for `vpn.receipt_spool_dir`, for
 example `/var/spool/soranet/vpn-receipts`. A relay with VPN service does not start
-without it. Keep it and `vpn.helper_ticket_replay_store_path` on storage that
+without it. With the systemd unit, also allow the relay to write there
+(`ReadWritePaths=/var/spool/soranet`). Keep it and `vpn.helper_ticket_replay_store_path` on storage that
 survives restarts, and never restore either of them from a backup.
 
 - **During a session** the directory holds one `.vpn-settlement-live-*.wal` file

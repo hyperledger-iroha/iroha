@@ -568,7 +568,7 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         assert len(sources) == 185
         assert update["logical_accounting_sha256"] != current["accounting_sha256"]
         revised = (folder / "codec-scope.json").read_bytes()
-        assert hashlib.sha256(revised).hexdigest() == "af562fddd70913dc4832c1f2b92485bf3fca3f5190bc0f5be39ff008c5e1f0b9"
+        assert hashlib.sha256(revised).hexdigest() == "d9ed87cf1ea6cf2972b3f22bb9785d209714cd14f7d6009f2a5ec9a3d6b1d807"
         scope = json.loads(revised)
         assert scope["previous_update_sha256"] == hashlib.sha256(raw).hexdigest()
         assert not scope["production_qualified"] and not scope["independent_review"]

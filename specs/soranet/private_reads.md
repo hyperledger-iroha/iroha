@@ -220,8 +220,8 @@ directory withdraws the relay, its keys or its issuer, or if a publication was s
 
 `ReadConnector` needs the feature `private-read-quic`. A connection uses TLS 1.3 with the
 signed name, a trusted chain, the ALPN `soranet-read/1` and the signed key of the leaf
-certificate. Resumption, early data, reusable tokens, spin bits and datagrams are off, and
-the listener refuses a change of the peer address. A resolver answer with a disallowed
+certificate. Resumption, early data, reusable tokens, spin bits and datagrams are off at both
+ends, and the listener refuses a change of the peer address. A resolver answer with a disallowed
 address is refused as a whole. The first address is used once.
 
 Connections share one local UDP port, which links the circuits of one process at the guard.

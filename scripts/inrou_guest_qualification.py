@@ -53,7 +53,7 @@ FIREWALL_CHAIN = re.compile(r"\bIROHA_INROU_S([0-9]+)_V[0-9]+\b")
 # `SORA_INROU_VMM_*_OVERHEAD_*_V1` and `inrou_cgroup.rs` own these numbers.
 VMM_CPU_OVERHEAD_MILLIS = 250
 VMM_MEMORY_OVERHEAD_BYTES = 256 * 1024 * 1024
-WORKER_PIDS_MAX = 64
+WORKER_PIDS_MAX = 96
 WORKER_IO_BYTES_PER_SECOND = 64 * 1024 * 1024
 WORKER_IO_OPERATIONS_PER_SECOND = 1_024
 CPU_PERIOD_MICROS = 100_000
@@ -73,6 +73,9 @@ LISTING_SECONDS = 30.0
 # The daemon unpacks the authenticated guest images here for each launch of a replica.
 GUEST_KERNEL = Path(devnet.INROU_CANARY_GUEST_ISA) / "vmlinux"
 UNPACKED_GUEST_KERNEL = Path("inrou_bundle") / "inrou" / GUEST_KERNEL
+# The daemon writes the identity of each launch here for cloud-init in the guest.
+LAUNCH_METADATA = Path("inrou_cloud_init") / "meta-data"
+LAUNCH_ID = re.compile(r"^instance-id: inrou-([0-9a-f]{32})$", re.MULTILINE)
 RESPONSE_MAX_BYTES = 64 * 1024
 ISOLATED_NAMESPACES = ("cgroup", "ipc", "mnt", "net", "pid", "uts")
 CONNECT_PROBE = (
@@ -386,6 +389,9 @@ def observe_worker(
         name: host.text(worker / name).strip() for name in resources.host_limits()
     }
     require(limits, resources.host_limits(), f"host limits of slot {slot}")
+    # A VMM that is refused a thread aborts, and its guest with it.
+    refused = dict(line.split() for line in host.text(worker / "pids.events").splitlines())
+    require(refused.get("max"), "0", f"threads that the kernel refused to slot {slot}")
     limited = require_io_limits(host.text(worker / "io.max"))
     used = sorted({host.whole_device(device) for device in host.file_devices(guest)})
     if not used:
@@ -472,6 +478,22 @@ def worker_listener(target: Path, peer: int) -> tuple[str, int]:
     return http_address(listeners[0])
 
 
+def launch_id(target: Path, peer: int) -> str:
+    """Read the identity that one validator gave to the last launch of its only replica."""
+
+    found = list(runtime_state(target, peer).glob(f"services/**/{LAUNCH_METADATA}"))
+    if len(found) != 1:
+        fail(f"peer{peer} has {len(found)} guest launch records, expected one")
+    match = LAUNCH_ID.search(
+        devnet.read_stable_bytes(
+            found[0], limit=devnet.MAX_BUNDLE_TEXT_BYTES, label="guest launch record"
+        ).decode("utf-8", "replace")
+    )
+    if match is None:
+        fail(f"{found[0]} names no launch identity")
+    return match[1]
+
+
 def guest_json(address: tuple[str, int], route: str) -> dict[str, Any]:
     """Read one JSON object from a guest through its validator's own bridge."""
 
@@ -493,13 +515,20 @@ def guest_json(address: tuple[str, int], route: str) -> dict[str, Any]:
 
 
 def require_guest_attestation(
-    attestation: dict[str, Any], health: dict[str, Any], resources: Resources, port: int
+    attestation: dict[str, Any],
+    health: dict[str, Any],
+    resources: Resources,
+    port: int,
+    launch: str,
 ) -> None:
-    """Compare what the guest kernel applies with the admitted manifest."""
+    """Compare what the guest kernel applies with the admitted manifest and this launch."""
 
     expected = {
         "schema_version": 1,
         "replica_slot": health["replica_slot"],
+        # The guest root outlives a launch. A guest that kept the files of an earlier launch would
+        # run its service with the environment and limits of that launch.
+        "launch_id": launch,
         "process": {
             "uid": GUEST_SERVICE_ID,
             "gid": GUEST_SERVICE_ID,
@@ -585,7 +614,7 @@ def observe_network(
         require_isolated_paths(probe, worker["guest_pid"], http_address(roots[peer]), listener)
         health = guest_json(listener, "/health")
         attestation = guest_json(listener, "/attestation-v1")
-        require_guest_attestation(attestation, health, resources, port)
+        require_guest_attestation(attestation, health, resources, port, launch_id(target, peer))
         return {**worker, "peer": peer, "health": health, "attestation": attestation}
 
     observations = [observe(peer) for peer in range(devnet.PEER_COUNT)]
@@ -593,6 +622,18 @@ def observe_network(
     replicas = sorted(row["health"]["replica_slot"] for row in observations)
     require(replicas, list(range(1, devnet.PEER_COUNT + 1)), "replica slots of the four hosts")
     return observations
+
+
+def require_planned_boots(observations: Sequence[dict[str, Any]], restarted: int) -> None:
+    """Require that every guest booted only when this run made it boot.
+
+    A guest that died is started again in a new cgroup, so the counters of its cgroup do not show
+    why the first one died. The network is new, so the number of boots is known.
+    """
+
+    for row in observations:
+        planned = 2 if row["peer"] == restarted else 1
+        require(row["health"]["boot_sequence"], planned, f"guest boots on peer{row['peer']}")
 
 
 def require_crash_recovery(
@@ -616,6 +657,8 @@ def require_crash_recovery(
         )
         if new["health"]["guest_boot_id_sha256"] == old["health"]["guest_boot_id_sha256"]:
             fail("the crashed host serves the guest that ran before the crash")
+        if new["attestation"]["launch_id"] == old["attestation"]["launch_id"]:
+            fail("the crashed host repeated the identity of an earlier launch")
 
 
 def wait_until(condition: Callable[[], bool], seconds: float) -> float | None:
@@ -963,6 +1006,7 @@ def qualify(
         print("Examining the four running guests...", flush=True)
         processes = devnet.require_running_cohort(target, run)
         before = observe_network(host, target, roots, processes, probe, run)
+        require_planned_boots(before, restarted)
 
         # A different host than the graceful restart, so both paths leave their own evidence.
         victim = (restarted + 1) % devnet.PEER_COUNT

@@ -2093,8 +2093,13 @@ impl RelayRuntime {
         let tls = Self::tls_server_config(certs, key)?;
         let crypto = QuinnRustlsServerConfig::try_from(Arc::new(tls))
             .map_err(|error| RelayError::Tls(error.to_string()))?;
+        // A token that a client can reuse would replace the retry for two weeks,
+        // and whoever forges the address of its holder could spend it.
+        let mut tokens = quinn::ValidationTokenConfig::default();
+        tokens.sent(0).log(Arc::new(quinn::NoneTokenLog));
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         config
+            .validation_token_config(tokens)
             .transport_config(Self::quic_transport_config(strict))
             .max_incoming(QUIC_MAX_INCOMING_V1)
             .incoming_buffer_size(QUIC_INCOMING_BUFFER_BYTES_V1)

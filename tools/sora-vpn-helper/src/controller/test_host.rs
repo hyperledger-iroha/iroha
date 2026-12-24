@@ -187,8 +187,9 @@ impl FakeRoute {
 impl fmt::Display for FakeRoute {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let address = self.network.address();
+        // The type `RTN_UNREACHABLE`: `-N` turns the names of types into numbers as well.
         if self.device.is_none() {
-            formatter.write_str("unreachable ")?;
+            formatter.write_str("7 ")?;
         }
         if self.network.prefix() == 0 {
             formatter.write_str("default ")?;
