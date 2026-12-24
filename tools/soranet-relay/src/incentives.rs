@@ -53,6 +53,7 @@ pub(crate) enum SnapshotKind {
 }
 impl SnapshotKind {
     const ALL: [Self; 2] = [Self::Uptime, Self::Measurement];
+    #[cfg(feature = "runtime")]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Uptime => "uptime",
@@ -303,6 +304,10 @@ impl RelayPerformanceAccumulator {
             snapshot_failures: accumulator.snapshot_failures,
         })
     }
+}
+/// Bookkeeping of snapshot files, which only the relay runtime writes.
+#[cfg(any(test, feature = "runtime"))]
+impl RelayPerformanceAccumulator {
     fn held_epoch(&mut self, epoch: u32) -> Option<&mut RelayEpochAccumulator> {
         let index = self
             .epochs
@@ -349,6 +354,8 @@ impl RelayPerformanceAccumulator {
             })
             .collect()
     }
+}
+impl RelayPerformanceAccumulator {
     /// Returns one epoch snapshot without cloning unrelated epochs.
     pub fn summary(&self, epoch: u32) -> Result<Option<EpochSummary>, IncentiveCapacityError> {
         let Ok(index) = self

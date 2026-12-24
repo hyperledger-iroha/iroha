@@ -2,10 +2,11 @@
 use super::ConfigError;
 use iroha_data_model::NetworkId;
 use norito::derive::{JsonDeserialize, JsonSerialize};
+#[cfg(feature = "runtime")]
+use std::time::Duration;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 /// Longest useful drain. No circuit lives longer.
@@ -153,10 +154,12 @@ impl PrivateReadConfig {
         self.max_pin_mib.checked_mul(1024 * 1024)
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) const fn poll(&self) -> Duration {
         Duration::from_secs(self.poll_secs)
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) const fn drain(&self) -> Duration {
         Duration::from_secs(self.drain_secs)
     }
