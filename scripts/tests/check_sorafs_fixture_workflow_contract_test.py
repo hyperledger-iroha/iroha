@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -366,8 +369,9 @@ def test_javascript_event_controls_execute_immediately_after_node24_setup():
     source = read(relative)
     assert not automation._javascript_child_controls_workflow_errors(relative, source)
     command = automation.SORAFS_JAVASCRIPT_CHILD_COMMAND
-    changed = source.replace("        run: " + command, "        run: true", 1)
-    changed += "\n# " + command + "\n"
+    assert source.count("        run: |\n" + command) == 1
+    changed = source.replace("        run: |\n" + command, "        run: true", 1)
+    changed += "\n# " + command.replace("\n", "\n# ") + "\n"
     assert automation._javascript_child_controls_workflow_errors(relative, changed)
 
 
@@ -377,6 +381,18 @@ def test_pure_orderbook_submit_suite_requires_its_orchestrator_trigger() -> None
     trigger = "python/iroha_torii_client/**"
     assert trigger in filters and workflow_filter_covers(path, filters)
     assert not workflow_filter_covers(path, filters - {trigger})
+
+
+@pytest.mark.parametrize("workflow_name", ("mobile_sdk_artifacts.yml", "sorafs-orchestrator-sdk.yml"))
+def test_wallet_vectors_require_their_kotlin_workflow_triggers(workflow_name: str) -> None:
+    """Both jobs run the Kotlin wallet tests, so a changed shared vector must rerun them."""
+    trigger = "fixtures/kagemusha/**"
+    filters = pull_request_paths(workflow_name)
+    for name in ("spartan_pq_ml_dsa_65.properties", "spartan_unload_review_v3.bin"):
+        path = f"fixtures/kagemusha/{name}"
+        assert (REPO_ROOT / path).is_file()
+        assert trigger in filters and workflow_filter_covers(path, filters)
+        assert not workflow_filter_covers(path, filters - {trigger})
 
 
 def test_orchestrator_runner_executes_shared_orderbook_submission_boundary() -> None:
@@ -814,6 +830,7 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
     assert "./gradlew --no-daemon --no-build-cache --rerun-tasks" in parity
     assert ":core-jvm:test :tools:test" in parity
     assert ":client-android:testDebugHostNative" in parity
+    assert ":kagemusha-wallet-android:testDebugHostNative" in parity
     assert "Reauthenticate the consumed Kotlin bridge" in parity
     assert 'sdkmanager_status="${PIPESTATUS[1]}"' in parity
     assert 'exit "$sdkmanager_status"' in parity
@@ -847,6 +864,90 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
         '"vendor/**"',
     ):
         assert trigger in parity
+
+
+PARITY_SUITE_COMMANDS = (
+    ("run_swift_parity", "swift test --filter SorafsOrchestratorParityTests"),
+    ("run_swift_parity", "swift test --filter CancelAssetLockV1Tests"),
+    ("run_swift_parity", "swift test --filter SorafsReferenceValidatorsTests"),
+    ("run_javascript_parity", "npm ci"),
+    ("run_javascript_parity", "sorafs_javascript_child_contract_test.mjs"),
+    ("run_javascript_parity", "sorafsNativeSuiteStructure.test.js"),
+    ("run_javascript_parity", "npm run build:native"),
+    ("run_javascript_parity", "check_native_sdk_artifact.py record"),
+    ("run_javascript_parity", "check_native_sdk_artifact.py verify"),
+    ("run_javascript_parity", "node scripts/run-test-profile.mjs sorafs-native"),
+)
+
+
+@pytest.mark.parametrize(
+    ("suite", "failing"),
+    (
+        ("run_swift_parity", None),
+        ("run_javascript_parity", None),
+        *PARITY_SUITE_COMMANDS,
+    ),
+)
+def test_sdk_parity_suite_reports_any_failing_command(
+    tmp_path: Path, suite: str, failing: str | None
+) -> None:
+    """Run the actual suites with recording tools: one failure must fail the suite."""
+
+    commands = [command for owner, command in PARITY_SUITE_COMMANDS if owner == suite]
+    runner = read("ci/sdk_sorafs_orchestrator.sh")
+    start = runner.index("run_sdk_test() {\n")
+    functions = runner[start : runner.index("\nrun_sdk_test rust ", start)]
+
+    root = tmp_path.resolve()
+    log = root / "commands.log"
+    tools = root / "tools"
+    for directory in (tools, root / "scripts", root / "IrohaSwift", root / "javascript/iroha_js"):
+        directory.mkdir(parents=True)
+    record = (
+        'line="${0##*/} $*"\n'
+        'printf "%s\\n" "$line" >>"$COMMAND_LOG"\n'
+        'if [[ -n "$FAILING_COMMAND" && "$line" == *"$FAILING_COMMAND"* ]]; then exit 9; fi\n'
+        'if [[ "$1" == which ]]; then echo "/toolchain/$2"; fi\n'
+    )
+    for tool in ("swift", "npm", "node", "rustup"):
+        (tools / tool).write_text("#!/bin/bash\n" + record)
+        (tools / tool).chmod(0o700)
+    (root / "scripts/check_native_sdk_artifact.py").write_text(
+        "import os, pathlib, sys\n"
+        "line = 'check_native_sdk_artifact.py ' + ' '.join(sys.argv[1:])\n"
+        "with open(os.environ['COMMAND_LOG'], 'a') as log: log.write(line + '\\n')\n"
+        "failing = os.environ['FAILING_COMMAND']\n"
+        "raise SystemExit(9 if failing and failing in line else 0)\n"
+    )
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            "set -euo pipefail\n" + functions + f"\nrun_sdk_test sdk label {suite}\necho finished\n",
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "REPO_ROOT": str(root),
+            "RUN_DIR": str(root),
+            "RESULTS_TSV": str(root / "results.tsv"),
+            "COMMAND_LOG": str(log),
+            "FAILING_COMMAND": failing or "",
+        },
+        capture_output=True,
+        text=True,
+    )
+    status = (root / "results.tsv").read_text().split("\t")[2]
+    observed = log.read_text()
+    ran = [command for command in commands if command in observed]
+    if failing is None:
+        assert (result.returncode, status, ran) == (0, "passed", commands), result.stderr
+        assert "finished" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert status == "failed"
+        assert ran == commands[: commands.index(failing) + 1]
+        assert "finished" not in result.stdout
 
 
 def test_swift_native_bridge_contract_requires_universal_macos_slice() -> None:
@@ -1096,7 +1197,7 @@ def test_javascript_eager_native_helper_binds_the_single_pure_failure_owner():
     assert not re.search(r"\bskip\s*:|\.skip\s*(?:\(|=)", pure)
 
 
-@pytest.mark.parametrize("mutation", ("original", "remove", "comment", "before_install", "conditional", "skip_structure", "filter", "duplicate"))
+@pytest.mark.parametrize("mutation", ("original", "remove", "comment", "before_install", "conditional", "skip_structure", "one_call", "filter", "duplicate"))
 def test_child_source_controls_follow_locked_npm_before_native_build(mutation):
     """AST controls need the actual locked TypeScript dependency installation."""
     from scripts import check_sorafs_release_automation as automation
@@ -1105,12 +1206,14 @@ def test_child_source_controls_follow_locked_npm_before_native_build(mutation):
     assert source.count(command) == 1
     changed = source
     if mutation == "remove": changed = source.replace(command, "")
-    elif mutation == "comment": changed = source.replace(command, "    # " + command.lstrip())
+    elif mutation == "comment": changed = source.replace(command, command.replace("    ", "    # "))
     elif mutation == "before_install": changed = source.replace("    npm ci\n" + command, command + "    npm ci\n")
     elif mutation == "conditional": changed = source.replace(command, "    if false; then\n" + command + "    fi\n")
-    elif mutation == "skip_structure": changed = source.replace(' "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"', "")
+    elif mutation == "skip_structure": changed = source.replace('    "${node_binary}" --test "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"\n', "")
+    elif mutation == "one_call": changed = source.replace('\n    "${node_binary}" --test "${sdk_root}/test/', ' "${sdk_root}/test/')
     elif mutation == "filter": changed = source.replace(command, command.rstrip() + " --test-name-pattern absent\n")
     elif mutation == "duplicate": changed = source.replace(command, command * 2)
+    assert (changed != source) == (mutation != "original")
     errors = automation._javascript_child_source_controls_errors(changed)
     assert bool(errors) == (mutation != "original")
 
@@ -1170,7 +1273,8 @@ def test_mobile_full_jvm_suite_builds_and_binds_its_fixture_generator(mobile_hos
     for task in (
         ":core-jvm:test", ":tools:test", ":client-android:testDebugUnitTest",
         ":client-android:testDebugHostNative", ":client-android:lintRelease",
-        ":kagemusha-wallet-android:testDebugUnitTest", ":kagemusha-wallet-android:lintRelease",
+        ":kagemusha-wallet-android:testDebugUnitTest",
+        ":kagemusha-wallet-android:testDebugHostNative", ":kagemusha-wallet-android:lintRelease",
         ":core-jvm:cyclonedxDirectBom", ":client-android:cyclonedxDirectBom",
         ":kagemusha-wallet-android:cyclonedxDirectBom",
         ":core-jvm:publishReleasePublicationToMavenLocal",
@@ -1215,3 +1319,216 @@ def test_mobile_full_jvm_suite_rejects_late_generator_build(mobile_host_jvm_prer
     position = changed.index('      - name: Collect canonical Kotlin runtime SBOMs\n')
     changed = changed[:position] + block + changed[position:]
     assert mobile_host_jvm_prerequisite_checker._mobile_host_jvm_prerequisite_errors(changed)
+
+
+def logical_commands(path: Path) -> list[str]:
+    """Return the shell command lines of a workflow, a script or a package manifest."""
+    text = path.read_text(encoding="utf-8")
+    if path.name == "package.json":
+        return list(json.loads(text).get("scripts", {}).values())
+    lines = iter(text.replace("\\\n", " ").splitlines())
+    commands: list[str] = []
+    folded: int | None = None
+    for line in lines:
+        indent = len(line) - len(line.lstrip())
+        if folded is not None and (not line.strip() or indent > folded):
+            commands[-1] += " " + line.strip()
+            continue
+        folded = indent if re.fullmatch(r"\s*(?:- )?run: >[-+]?\s*", line) else None
+        commands.append("" if folded is not None else re.sub(r"^\s*(?:- )?run: (?![|>])", "", line))
+    return commands
+
+
+# Node options that take their value from the next word.
+NODE_VALUE_OPTIONS = frozenset((
+    "-C", "-r", "--conditions", "--env-file", "--experimental-loader", "--import", "--loader",
+    "--require", "--test-concurrency", "--test-global-setup", "--test-name-pattern",
+    "--test-reporter", "--test-reporter-destination", "--test-shard", "--test-skip-pattern",
+    "--test-timeout",
+))
+
+
+def node_test_file_lists(command: str) -> list[list[str]]:
+    """Return the literal test files of each `node --test` call in one command line."""
+    if "--test" not in command:
+        return []
+    # Markdown code and command substitution both delimit a command with backticks.
+    lexer = shlex.shlex(command.replace("`", " ; "), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:  # Not shell, for example an apostrophe in prose.
+        words = [word.strip("\"'") for word in command.replace("`", " ; ").split()]
+    calls: list[list[str]] = []
+    call: list[str] | None = None  # The files of the current node call, or None outside one.
+    runs_tests = takes_value = False
+    previous = ""
+    for word in words:
+        if re.fullmatch(r"[();&|<>]+", word):
+            call = None
+        elif call is None:
+            if re.search(r"(?i)node\w*\}?$", word):
+                call, runs_tests, takes_value = [], False, False
+        elif takes_value:
+            takes_value = False
+        elif word.startswith("-"):
+            takes_value = word in NODE_VALUE_OPTIONS
+            if word == "--test" and not runs_tests:
+                runs_tests = True
+                calls.append(call)
+        elif runs_tests:
+            if file := re.match(r"(.*\.[cm]?js)[,;.)\"']*$", word):
+                call.append(file.group(1))
+        elif not previous.startswith("-"):  # Node runs this script; later words are its own.
+            call = None
+        previous = word
+        if re.search(r"\s", word) and word != command:  # A quoted command, as in `sh -c`.
+            calls.extend(node_test_file_lists(word))
+    return calls
+
+
+def node_test_argument_lists(source: str) -> list[tuple[bool, list[str]]]:
+    """Return, for each quoted "--test" argument, whether Node is named before it, and its files."""
+    calls = []
+    for match in re.finditer(r"""(["'])--test\1""", source):
+        start = max(source.rfind(opening, 0, match.start()) for opening in "[(")
+        depth, end = 0, len(source)
+        for index in range(match.end(), len(source)):
+            depth += (source[index] in "[(") - (source[index] in "])")
+            if depth < 0:
+                end = index
+                break
+        before = source[start:match.start()]
+        names_node = re.search(r"(?i)(?<![\w-])node(?!-)|execPath", before) is not None
+        files = re.findall(r"""["'`]([^"'`\n]*\.[cm]?js)["'`]""", source[match.end():end])
+        calls.append((names_node, files))
+    return calls
+
+
+def node_test_callers(*patterns: str) -> tuple[Path, ...]:
+    return tuple(sorted({
+        path
+        for pattern in patterns
+        for path in REPO_ROOT.glob(pattern)
+        # This file holds examples of the refused form.
+        if "node_modules" not in path.parts and path != Path(__file__).resolve() and path.is_file()
+    }))
+
+
+NODE_TEST_CALLERS = node_test_callers(
+    ".github/workflows/*.yml", ".github/workflows/*.yaml",
+    ".github/actions/**/action.yml", ".github/actions/**/action.yaml",
+    "Makefile", "generated-files.toml", "ci/**/*.sh", "scripts/**/*.sh",
+    "javascript/*/scripts/**/*.sh", "javascript/*/package.json", "tools/**/package.json",
+    "*.md", "docs/*.md", "specs/**/*.md", "contracts/**/*.md", "integration_tests/*.md",
+    "javascript/*/*.md", "scripts/**/*.md", "tools/**/*.md",
+)
+NODE_TEST_PROGRAMS = node_test_callers(
+    "ci/**/*.py", "scripts/**/*.py", "pytests/**/*.py", "tools/**/*.py",
+    *(f"{root}/**/*.{suffix}" for root in ("ci", "scripts", "javascript/*/scripts", "tools")
+      for suffix in ("mjs", "cjs", "js")),
+)
+# Programs that pass a computed file list, reviewed by hand: none drops a missing file from a fixed list.
+NODE_TEST_COMPUTED_LISTS = {
+    # Lists the test directory, or requires every file that a profile names.
+    "javascript/iroha_js/scripts/run-test-profile.mjs",
+    # Lists the test directory.
+    "javascript/iroha_js/scripts/run-tests.mjs",
+    # One default file, or the arguments that the caller typed, which it does not check.
+    "javascript/iroha_js/scripts/run_integration.mjs",
+}
+
+
+def test_every_node_test_call_names_one_file() -> None:
+    """Node exits 0 when only some of several listed files exist, so a renamed file would vanish."""
+    calls = {
+        path.relative_to(REPO_ROOT).as_posix(): [
+            files for command in logical_commands(path) for files in node_test_file_lists(command)
+        ]
+        for path in NODE_TEST_CALLERS + NODE_TEST_PROGRAMS
+    }
+    for known in (
+        ".github/workflows/openapi.yml", ".github/workflows/sorafs-orchestrator-sdk.yml",
+        ".github/workflows/kotodama_perf.yml", "ci/check_sorafs_pin_register_js_sdk.sh",
+        "ci/sdk_sorafs_orchestrator.sh", "javascript/iroha_js/scripts/mock_harness_smoke.sh",
+        "tools/openapi/package.json", "tools/kotodama_linguist/grammar-repo/package.json",
+        "generated-files.toml", "javascript/iroha_js/README.md", "contracts/evm/sccp/README.md",
+    ):
+        assert calls[known], f"{known} no longer contains a recognised node --test call"
+    assert {name: files for name, lists in calls.items() for files in lists if len(files) > 1} == {}
+    for name, lists in calls.items():
+        if name.startswith((".github/", "ci/", "scripts/")) and not name.endswith(".md"):
+            continue
+        for path in (path for files in lists for path in files if not re.search(r"[*$]", path)):
+            owner = REPO_ROOT / name
+            if owner.name == "package.json":
+                bases = [owner.parent]
+            elif owner.suffix in (".md", ".toml"):  # Commands start at the root or in a package.
+                bases = [REPO_ROOT, owner.parent, REPO_ROOT / "javascript/iroha_js"]
+            else:
+                bases = [owner.parents[1]]
+            assert any((base / path).is_file() for base in bases), (
+                f"{name} names a missing test file: {path}"
+            )
+
+
+def test_every_program_that_starts_node_test_names_one_file_or_is_reviewed() -> None:
+    """A program passes the files as an argument list, which the command reader cannot see."""
+    computed = set()
+    for path in NODE_TEST_PROGRAMS:
+        name = path.relative_to(REPO_ROOT).as_posix()
+        for names_node, files in node_test_argument_lists(path.read_text(encoding="utf-8")):
+            assert len(files) < 2, f"{name} passes several files to one node --test call: {files}"
+            if not files and (names_node or path.suffix != ".py"):
+                computed.add(name)
+    assert computed == NODE_TEST_COMPUTED_LISTS
+
+
+@pytest.mark.parametrize("text, expected", (
+    ("run: >-\n    node --test\n    a.test.mjs\n    b.test.mjs\n", [["a.test.mjs", "b.test.mjs"]]),
+    ("run: |\n    node --test a.test.mjs\n    node --test b.test.mjs\n", [["a.test.mjs"], ["b.test.mjs"]]),
+    ('"${NODE_BIN}" --test --test-name-pattern "x|y" \\\n  a.test.js \\\n  b.test.js\n', [["a.test.js", "b.test.js"]]),
+    ('"${node_binary}" --test "${ROOT}/a_test.mjs" "${sdk}/b.test.js"\n', [["${ROOT}/a_test.mjs", "${sdk}/b.test.js"]]),
+    ("node --test a.test.js && node --test b.test.js\n", [["a.test.js"], ["b.test.js"]]),
+    ("node --test --test-reporter=spec --test-timeout 9 a.test.js b.test.js\n", [["a.test.js", "b.test.js"]]),
+    ("node --import ./setup.mjs --no-warnings --test a.test.js b.test.js\n", [["a.test.js", "b.test.js"]]),
+    ("node --unknown value --test a.test.js b.test.js\n", [["a.test.js", "b.test.js"]]),
+    ("      run: 'node --test a.test.js b.test.js'\n", [["a.test.js", "b.test.js"]]),
+    ("js-test:\n\t@cd sdk && node --test a.test.js \\\n\t  b.test.js\n", [["a.test.js", "b.test.js"]]),
+    ('check = "node --test a.test.mjs && node --test b.test.mjs"\n', [["a.test.mjs"], ["b.test.mjs"]]),
+    ("Don't list files: `node --test a.test.js b.test.js`.\n", [["a.test.js", "b.test.js"]]),
+    ("subprocess.run('node --test a.test.js b.test.js', shell=True)\n", [["a.test.js", "b.test.js"]]),
+    ("node scripts/profile.mjs --test a.test.js b.test.js\n", []),
+    ("cargo test -- --test-threads=1\nnode scripts/run-named-tests.mjs a.test.js b.test.js -- x\n", []),
+))
+def test_node_test_call_reader(tmp_path: Path, text: str, expected: list[list[str]]) -> None:
+    source = tmp_path / "source.yml"
+    source.write_text(text)
+    calls = [files for command in logical_commands(source) for files in node_test_file_lists(command)]
+    assert calls == expected
+
+
+@pytest.mark.parametrize("source, expected", (
+    ('run([node, "--test", "a.test.js", "b.test.js"], cwd=root)', [(True, ["a.test.js", "b.test.js"])]),
+    ('spawn(process.execPath, ["--test", ...files]);', [(False, [])]),
+    ('const list = ["--test", path.join("test", "a.test.js")];', [(False, ["a.test.js"])]),
+    ('run(["--bin", "sorafs-node", "--test", "group"]); run(["b.js", "c.js"])', [(False, [])]),
+))
+def test_node_test_argument_reader(source: str, expected: list[tuple[bool, list[str]]]) -> None:
+    assert node_test_argument_lists(source) == expected
+
+
+def test_node_test_command_fails_when_its_one_file_is_missing(tmp_path: Path) -> None:
+    """The one-file form is what makes a missing file an error; the list form is not."""
+    node = shutil.which("node")
+    assert node is not None, "a real Node executable is required for this check"
+    (tmp_path / "present.test.js").write_text('require("node:test")("present", () => {});\n')
+
+    def status(*files: str) -> int:
+        return subprocess.run(
+            [node, "--test", *files], cwd=tmp_path, capture_output=True, timeout=60,
+            env={**os.environ, "NODE_OPTIONS": ""},
+        ).returncode
+
+    assert status("present.test.js") == 0
+    assert status("missing.test.js") != 0

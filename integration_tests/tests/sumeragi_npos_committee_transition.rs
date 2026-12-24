@@ -119,6 +119,9 @@ mod committee_equivocation;
 #[cfg(unix)]
 #[path = "support/committee_fee_replay.rs"]
 mod committee_fee_replay;
+#[cfg(unix)]
+#[path = "support/committee_ledger.rs"]
+mod committee_ledger;
 #[path = "support/committee_parliament.rs"]
 mod committee_parliament;
 #[path = "support/committee_slashing.rs"]
@@ -132,6 +135,13 @@ mod committee_staking_gas;
 mod committee_staking_history;
 #[path = "support/committee_status.rs"]
 mod committee_status;
+#[cfg(unix)]
+#[expect(
+    dead_code,
+    reason = "this harness always names the registration and the initialization grant"
+)]
+#[path = "support/contract_deployment.rs"]
+mod contract_deployment;
 #[path = "support/parliament_contract.rs"]
 mod parliament_contract;
 #[path = "support/parliament_submission.rs"]
@@ -1827,70 +1837,130 @@ fn extend_finality_chain_from_proofs(
     Ok((journal, blocks))
 }
 
+/// One genesis seat's signing credential and the exact catalog that names it.
 #[cfg(unix)]
-async fn stage_genesis_brokers(
+#[derive(norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+struct SeatCustody {
+    validator: PeerId,
+    handle: String,
+    revision: u64,
+    policy_digest: [u8; 32],
+    catalog: Vec<u8>,
+    credential: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl Drop for SeatCustody {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.credential);
+    }
+}
+
+/// Read every seat's own ceremony output and check it against the public session.
+#[cfg(unix)]
+fn genesis_custody(
     network: &Network,
     dkg: &DisposableGenesisDkgOutput,
-) -> Result<BTreeMap<PeerId, Vec<u8>>> {
+) -> Result<Vec<SeatCustody>> {
     let network_id = network.network_id();
     let chain_id = network.chain_id().to_string();
     ensure!(
         dkg.seats.len() == 4,
         "genesis DKG must yield four private seats"
     );
-    let mut catalogs = BTreeMap::new();
-    for output in &dkg.seats {
-        let peer = network
-            .validators()
-            .iter()
-            .find(|peer| peer.id() == output.validator)
-            .ok_or_else(|| eyre!("DKG output has no real genesis voter"))?;
-        let provider: NativeProviderManifest =
-            norito::json::from_slice(&fs::read(&output.provider_path)?)?;
-        let expected_digest = global_beacon_partial_signer_public_inventory_digest_v1(
-            network_id,
-            &[(dkg.public_session.record(), output.signer_index)],
-        )?;
-        ensure!(
-            (
-                provider.signer_index,
-                &provider.validator,
+    dkg.seats
+        .iter()
+        .map(|output| {
+            let provider: NativeProviderManifest =
+                norito::json::from_slice(&fs::read(&output.provider_path)?)?;
+            let expected_digest = global_beacon_partial_signer_public_inventory_digest_v1(
+                network_id,
+                &[(dkg.public_session.record(), output.signer_index)],
+            )?;
+            ensure!(
+                (
+                    provider.signer_index,
+                    &provider.validator,
+                    &provider.handle,
+                    provider.revision,
+                    provider.policy_digest
+                ) == (
+                    output.signer_index,
+                    &output.validator,
+                    &output.provider_handle,
+                    output.provider_revision,
+                    expected_digest
+                ),
+                "genesis provider manifest is not this exact real seat's public inventory"
+            );
+            let catalog = IrohaRuntimeProviderBindingsV1::with_prepared_beacon_inventory_v1(
+                None,
+                &chain_id,
+                network_id,
                 &provider.handle,
                 provider.revision,
-                provider.policy_digest
-            ) == (
-                output.signer_index,
-                &output.validator,
-                &output.provider_handle,
-                output.provider_revision,
-                expected_digest
-            ),
-            "genesis provider manifest is not this exact real seat's public inventory"
-        );
-        let catalog = IrohaRuntimeProviderBindingsV1::with_prepared_beacon_inventory_v1(
-            None,
-            &chain_id,
-            network_id,
-            &provider.handle,
-            provider.revision,
-            provider.policy_digest, iroha_config::parameters::defaults::runtime_provider_broker::CREDENTIAL_MAX_MEMORY_BYTES.get(),
-        )?
-        .export_canonical_v1()?;
-        let credential = Zeroizing::new(fs::read(&output.credential_path)?);
-        let bundle = encode_consensus_threshold_credential_bundle_v1(Some(&credential))?;
-        peer.provision_disposable_runtime_provider_broker(
-            &catalog,
-            bundle,
-            DisposableBeaconProviderBinding {
+                provider.policy_digest,
+                iroha_config::parameters::defaults::runtime_provider_broker::CREDENTIAL_MAX_MEMORY_BYTES
+                    .get(),
+            )?
+            .export_canonical_v1()?;
+            Ok(SeatCustody {
+                validator: provider.validator,
                 handle: provider.handle,
                 revision: provider.revision,
                 policy_digest: provider.policy_digest,
+                catalog,
+                credential: fs::read(&output.credential_path)?,
+            })
+        })
+        .collect()
+}
+
+/// Give every stopped validator a broker that holds only its own seat's credential.
+#[cfg(unix)]
+async fn provision_custody(network: &Network, custody: &[SeatCustody]) -> Result<()> {
+    ensure!(
+        custody.len() == 4
+            && custody
+                .iter()
+                .map(|seat| &seat.validator)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == 4,
+        "genesis custody must hold four distinct seats"
+    );
+    for seat in custody {
+        let peer = network
+            .validators()
+            .iter()
+            .find(|peer| peer.id() == seat.validator)
+            .ok_or_else(|| eyre!("DKG output has no real genesis voter"))?;
+        peer.provision_disposable_runtime_provider_broker(
+            &seat.catalog,
+            encode_consensus_threshold_credential_bundle_v1(Some(&seat.credential))?,
+            DisposableBeaconProviderBinding {
+                handle: seat.handle.clone(),
+                revision: seat.revision,
+                policy_digest: seat.policy_digest,
             },
         )
         .await?;
-        catalogs.insert(output.validator.clone(), catalog);
     }
-    Ok(catalogs)
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn stage_genesis_brokers(
+    network: &Network,
+    dkg: &DisposableGenesisDkgOutput,
+) -> Result<BTreeMap<PeerId, Vec<u8>>> {
+    let custody = genesis_custody(network, dkg)?;
+    provision_custody(network, &custody).await?;
+    Ok(custody
+        .iter()
+        .map(|seat| (seat.validator.clone(), seat.catalog.clone()))
+        .collect())
 }
 
 #[derive(Clone)]
@@ -3250,6 +3320,84 @@ impl QualificationScenario {
     }
 }
 
+/// Install the genesis voters' beacon through its public ceremony, then restart every voter on
+/// broker custody of its own share. Leaves the ledger running at height five.
+#[cfg(unix)]
+async fn boot_genesis_beacon(
+    network: &Network,
+) -> Result<(DisposableGenesisDkgOutput, BTreeMap<PeerId, Vec<u8>>)> {
+    network.start_all().await?;
+    network.ensure_blocks(1).await?;
+    let admin = rebind_blocking_client(&network.client(), |builder| {
+        builder.transaction_status_timeout = WAIT;
+    });
+    let network_id = network.network_id();
+    let block_hash = network.genesis().0.hash();
+    let root_scope = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
+        .sumeragi_context
+        .root_scope;
+    let genesis_dkg = Box::pin(run_disposable_genesis_dkg(
+        network,
+        finality_limits(),
+        5,
+        |height, _public_snapshot, deadline| {
+            let admin = admin.clone();
+            async move {
+                advance_exact_genesis_phase(network, height, deadline).await?;
+                let observed = read_on_dedicated_thread({
+                    let admin = admin.clone();
+                    move || -> Result<u64> {
+                        committee_status::height_until_blocking(&admin, deadline)
+                    }
+                })
+                .await
+                .wrap_err("genesis phase status worker failed")?;
+                ensure!(
+                    observed == height,
+                    "genesis DKG public phase missed exact h{height} observation"
+                );
+                read_on_dedicated_thread(move || {
+                    read_genesis_dkg_finality_chain(
+                        &admin, network_id, block_hash, height, deadline, root_scope,
+                    )
+                })
+                .await
+                .wrap_err("genesis phase finality worker failed")
+            }
+        },
+    ))
+    .await?;
+    let install: Vec<InstructionBox> =
+        norito::json::from_slice(&fs::read(&genesis_dkg.install_instruction_path)?)?;
+    ensure!(
+        install.len() == 1,
+        "native genesis install must emit one instruction"
+    );
+    let next_height = read_on_dedicated_thread({
+        let admin = admin.clone();
+        move || -> Result<u64> {
+            Ok(committee_status::height_until_blocking(&admin, Instant::now() + WAIT)? + 1)
+        }
+    })
+    .await
+    .wrap_err("genesis install height worker failed")?;
+    ensure!(
+        next_height == 5,
+        "genesis installation must execute immediately after the exact h4 DKG cutoff"
+    );
+    read_on_dedicated_thread({
+        let admin = admin.clone();
+        move || admin.submit_all(install, FeePaymentIntent::authority(Vec::new(), None))
+    })
+    .await
+    .wrap_err("genesis beacon install worker failed")?;
+    shutdown_all_cleanly(network).await?;
+    let genesis_catalogs = stage_genesis_brokers(network, &genesis_dkg).await?;
+    network.start_all().await?;
+    network.ensure_blocks(5).await?;
+    Ok((genesis_dkg, genesis_catalogs))
+}
+
 #[cfg(unix)]
 async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<()> {
     init_instruction_registry();
@@ -3308,82 +3456,16 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
     let network = sandbox::build_network_or_skip(builder, scenario.seed()).ok_or_else(|| {
         eyre!("committee qualification requires an actual {pool_size}-process disposable network")
     })?;
-    let root_scope = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
-        .sumeragi_context
-        .root_scope;
     let result = Box::pin(async {
         let genesis_bundle = network.native_genesis_provisioning_bundle()?;
         ensure!(
             genesis_bundle.block_hash == network.genesis().0.hash(),
             "genesis provisioners must consume the retained signed manifest and block"
         );
-        network.start_all().await?;
-        network.ensure_blocks(1).await?;
+        let (genesis_dkg, genesis_catalogs) = boot_genesis_beacon(&network).await?;
         let admin = rebind_blocking_client(&network.client(), |builder| {
             builder.transaction_status_timeout = WAIT;
         });
-        let network_id = network.network_id();
-        let block_hash = genesis_bundle.block_hash;
-        let network_ref = &network;
-        let genesis_dkg = Box::pin(run_disposable_genesis_dkg(
-            &network,
-            finality_limits(),
-            5,
-            |height, _public_snapshot, deadline| {
-                let admin = admin.clone();
-                async move {
-                    advance_exact_genesis_phase(network_ref, height, deadline).await?;
-                    let observed = read_on_dedicated_thread({
-                        let admin = admin.clone();
-                        move || -> Result<u64> {
-                            committee_status::height_until_blocking(&admin, deadline)
-                        }
-                    })
-                    .await
-                    .wrap_err("genesis phase status worker failed")?;
-                    ensure!(
-                        observed == height,
-                        "genesis DKG public phase missed exact h{height} observation"
-                    );
-                    read_on_dedicated_thread(move || {
-                        read_genesis_dkg_finality_chain(
-                            &admin, network_id, block_hash, height, deadline, root_scope,
-                        )
-                    })
-                    .await
-                    .wrap_err("genesis phase finality worker failed")
-                }
-            },
-        ))
-        .await?;
-        let install: Vec<InstructionBox> =
-            norito::json::from_slice(&fs::read(&genesis_dkg.install_instruction_path)?)?;
-        ensure!(
-            install.len() == 1,
-            "native genesis install must emit one instruction"
-        );
-        let next_height = read_on_dedicated_thread({
-            let admin = admin.clone();
-            move || -> Result<u64> {
-                Ok(committee_status::height_until_blocking(&admin, Instant::now() + WAIT)? + 1)
-            }
-        })
-        .await
-        .wrap_err("genesis install height worker failed")?;
-        ensure!(
-            next_height == 5,
-            "genesis installation must execute immediately after the exact h4 DKG cutoff"
-        );
-        read_on_dedicated_thread({
-            let admin = admin.clone();
-            move || admin.submit_all(install, FeePaymentIntent::authority(Vec::new(), None))
-        })
-        .await
-        .wrap_err("genesis beacon install worker failed")?;
-        shutdown_all_cleanly(&network).await?;
-        let genesis_catalogs = stage_genesis_brokers(&network, &genesis_dkg).await?;
-        network.start_all().await?;
-        network.ensure_blocks(5).await?;
         ensure!(
             network.validators().len() == 4
                 && network.committee_validators().len() == supplementary,
@@ -3625,6 +3707,23 @@ fn committee_runtime_owns_the_scenario_slot_before_network_startup() -> Result<(
 fn staking_self_bond_charges_separate_gas_asset_and_preserves_custody_after_restart() -> Result<()>
 {
     run_on_qualification_runtime("npos-staking-gas", committee_staking_gas::run)
+}
+
+#[test]
+#[cfg(unix)]
+fn parliament_enacts_the_payout_lifecycle_then_a_noticed_retail_price_on_four_peers() -> Result<()>
+{
+    let _descriptor_slots = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
+    run_on_qualification_runtime("validation-fee-enactment", committee_ledger::run)
+}
+
+/// One session of the ledger that `scripts/validator_staking_ledger.py` keeps across months.
+#[test]
+#[ignore = "continues a durable ledger; run scripts/validator_staking_ledger.py"]
+#[cfg(unix)]
+fn aged_ledger_advances_one_session() -> Result<()> {
+    let _descriptor_slots = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
+    run_on_qualification_runtime("staking-ledger", committee_ledger::workflow::run)
 }
 
 #[test]

@@ -2059,7 +2059,11 @@ def test_moderation_local_snapshot_reads_have_no_empty_projection_fallback() -> 
 
 
 def test_sorafs_incentives_service_has_no_missing_budget_override() -> None:
-    cli = read_iroha_cli_sorafs_with_tests()
+    reward_files = sorted((IROHA_CLI_SORAFS_RS.parent / "sorafs").glob("reward_*.rs"))
+    reward_sources = {path.name: read(path) for path in reward_files}
+    reward_state = reward_sources["reward_state.rs"]
+    reward_shadow = reward_sources["reward_shadow.rs"]
+    cli = "\n".join((read_iroha_cli_sorafs_with_tests(), *reward_sources.values()))
     reward_engine = read(SORAFS_ORCHESTRATOR_INCENTIVES_RS)
     init_args = cli.split("pub struct IncentivesServiceInitArgs", 1)[1].split(
         "impl Run for IncentivesServiceInitArgs", 1
@@ -2067,12 +2071,15 @@ def test_sorafs_incentives_service_has_no_missing_budget_override() -> None:
     init_run = cli.split("impl Run for IncentivesServiceInitArgs", 1)[1].split(
         "#[derive(clap::Args, Debug)]\npub struct IncentivesServiceProcessArgs", 1
     )[0]
-    shadow_args = cli.split("pub struct IncentivesServiceShadowRunArgs", 1)[1].split(
-        "impl Run for IncentivesServiceShadowRunArgs", 1
+    shadow_args = reward_shadow.split("pub struct IncentivesServiceShadowRunArgs", 1)[1].split(
+        "\n}", 1
     )[0]
-    shadow_run = cli.split("impl Run for IncentivesServiceShadowRunArgs", 1)[1].split(
-        "#[derive(clap::Args, Debug)]\npub struct IncentivesServiceReconcileArgs", 1
+    shadow_report = reward_shadow.split("\nfn build_report(", 1)[1].split("\n}", 1)[0]
+    shadow_run = reward_shadow.split("impl Run for IncentivesServiceShadowRunArgs", 1)[1].split(
+        "\n}", 1
     )[0]
+    load_state = reward_state.split("pub(super) fn load_state_service(", 1)[1].split("\n}", 1)[0]
+    engine_new = reward_engine.split("impl RelayRewardEngine", 1)[1].split("fn build(", 1)[0]
     daemon_args = cli.split("pub struct IncentivesServiceDaemonArgs", 1)[1].split(
         "impl Run for IncentivesServiceDaemonArgs", 1
     )[0]
@@ -2090,19 +2097,24 @@ def test_sorafs_incentives_service_has_no_missing_budget_override() -> None:
     assert "proceeding without budget_approval_id" not in cli
     assert "config.budget_approval_id.is_none()" in init_run
     assert "reward_config.budget_approval_id is required for incentives" in init_run
-    assert (
-        "require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?"
-        in shadow_run
-    )
-    assert "Some(&expected_budget)" in shadow_run
+    # The engine accepts only the budget that the operator names, and never a missing one.
+    assert "config.validate()?" in engine_new
+    assert "config.budget_approval_id != Some(approved_budget)" in engine_new
+    assert "Err(RewardConfigError::MissingBudgetApprovalId)" in reward_engine
+    assert "pub approved_budget: String" in shadow_args
+    assert "build_report(&self, unix_now())?" in shadow_run
+    assert "parse_approved_budget(&args.approved_budget)?" in shadow_report
+    assert "RelayRewardEngine::new(config, approved)" in shadow_report
     assert "allow-missing-budget-approval" not in init_args
     assert "allow-missing-budget-approval" not in shadow_args
     assert "allow-missing-budget-approval" not in daemon_args
     assert "load_state_service(&self.state, &self.approved_budget)" in daemon_run
-    assert "require_budget_approval_id" in daemon_run
+    assert "build_payout_service(&state, parse_approved_budget(approved_budget)?)?" in load_state
+    assert "let expected_budget = parse_approved_budget(&self.approved_budget)?" in daemon_run
+    assert "Some(&expected_budget)" in daemon_run
     assert "incentives_service_init_rejects_missing_budget_id" in cli
     assert "incentives_service_process_rejects_state_without_budget_id" in cli
-    assert "incentives_service_shadow_run_rejects_state_without_budget_id" in cli
+    assert "incentives_shadow_run_rejects_a_config_without_budget_id" in cli
     assert "incentives_daemon_rejects_state_without_budget_id" in cli
     assert "incentives_daemon_rejects_missing_budget_after_lab_init_override" not in cli
     assert "incentives_daemon_allows_missing_budget_with_override" not in cli

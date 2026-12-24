@@ -4,11 +4,20 @@ use super::*;
 
 #[test]
 fn original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry() {
+    check_paid_amx_retry(true);
+}
+
+#[test]
+fn original_paid_amx_delivery_precheck_refusal_retains_leg_without_a_no_vote() {
+    check_paid_amx_retry(false);
+}
+
+fn check_paid_amx_retry(before_candidate: bool) {
     // Keep constructor-retired State generations outside this operation's
     // original-pool refusal and synchronous refund observations.
     let _state_retirement = crossbeam_epoch::pin();
     crate::sumeragi::threads::sumeragi_thread_builder("amx-worker-retry-test")
-        .spawn(|| crate::sumeragi::amx::with_paid_prepare_retry_fixture(|chain, instruction, customer| {
+        .spawn(move || crate::sumeragi::amx::with_paid_prepare_retry_fixture(|chain, instruction, customer| {
             publication_tests::with_worker_chain(chain, ConsensusMode::Permissioned,
                 Arc::new(crate::sumeragi::lanes::merge::NoLanes),
                 |chain, worker, _blocks, events| {
@@ -23,7 +32,11 @@ fn original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry() {
                         let view = worker.state.view();
                         view.world().sumeragi_amx_participant().clone()
                     };
-                    let observer = crate::sumeragi::amx::NativeLegRetryObservation::occupy_after_first_completion();
+                    let observer = if before_candidate {
+                        crate::sumeragi::amx::NativeLegRetryObservation::occupy_before_candidate()
+                    } else {
+                        crate::sumeragi::amx::NativeLegRetryObservation::occupy_after_first_completion()
+                    };
                     assert!(worker.parent_applied(&block), "the actual execution parent is applied");
                     // Borrow the production Worker's typed result before the public
                     // Execute transport projects local failures into a diagnostic string.
@@ -34,14 +47,19 @@ fn original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry() {
                     assert_eq!(first.0, 1, "actual canonical leg completed before Candidate refusal");
                     assert_eq!(first.1, 1);
                     assert!(first.2.unwrap().retained_bytes > 0);
-                    assert!(matches!(&refusal, PublicationDeferral::StateStorage(
-                        crate::state::StateStorageAdmissionError::NativeAmx(_))));
                     assert!(matches!(refusal.allocation_refusal(),
                         Some(iroha_allocation::AllocationRefusal::Capacity { .. })));
-                    let original_candidate = observer.original_candidate_refusal()
-                        .expect("the real Candidate refused after actual canonical completion");
-                    assert_eq!(refusal.allocation_refusal(), Some(&original_candidate),
-                        "Worker returns the exact original Candidate pool/release generation");
+                    if before_candidate {
+                        assert!(matches!(&refusal, PublicationDeferral::StateStorage(
+                            crate::state::StateStorageAdmissionError::NativeAmx(_))));
+                        let original_candidate = observer.original_candidate_refusal()
+                            .expect("the real Candidate refused after actual canonical completion");
+                        assert_eq!(refusal.allocation_refusal(), Some(&original_candidate),
+                            "Worker returns the exact original Candidate pool/release generation");
+                    } else {
+                        assert!(observer.original_candidate_refusal().is_none(),
+                            "delivery precheck must defer before building the candidate or voting No");
+                    }
                     assert_eq!(worker.state.view().height(), height);
                     assert!(worker.results.is_empty());
                     assert!(worker.live.is_none()); assert!(worker.finishing.is_none());
@@ -405,7 +423,7 @@ fn original_paid_amx_worker_retry_reauthenticates_changed_native_parent() {
                     let changed = chain.author_payload_under_test_context(
                         header, block.payload().as_slice().to_vec(), block.source().config(),
                     ).unwrap_or_else(|(_, error)| panic!("genuinely signed changed native parent result: {error:?}"));
-                    let observer = crate::sumeragi::amx::NativeLegRetryObservation::occupy_after_first_completion();
+                    let observer = crate::sumeragi::amx::NativeLegRetryObservation::occupy_before_candidate();
                     assert!(worker.parent_applied(&block));
                     let Err(PublicationError::Deferred(refusal)) = worker.run_execution(&block, hash, false) else {
                         panic!("the original Candidate must defer after completing the paid leg");

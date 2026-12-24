@@ -92,6 +92,49 @@ can exceed the former half-grant allowance even when these retained owners fit.
 The finite pool still refuses excessive source, projection or response work;
 smaller configured grants do not promise maximum-payment admission.
 
+## What these reads disclose
+
+Every full proof carries the complete executed block: each transaction, including
+the entries merged from lanes, with its result and committed route. On a Global
+root the routes check no account and no data space permission, so they also return
+the entries of restricted data spaces that Explorer, event and query reads hide.
+`torii.require_api_token` is off by default there. An independent private root
+always requires its listener token.
+
+These are all Torii reads that return a complete block:
+
+| Route | Complete blocks in the response | Who can read it on a Global root |
+| --- | --- | --- |
+| `GET /v1/bridge/finality/{height}`, `GET /v1/bridge/finality/bundle/{height}` | the requested height | anyone |
+| `GET /v1/bridge/finality/interval/{from}/{to}` | every height of the interval | anyone |
+| `GET /v1/bridge/finality/attestation/{height}`, `GET /v1/bridge/finality/attestation/latest` | genesis and the attested height | anyone |
+| `GET /v1/ledger/state/{height}`, `GET /v1/ledger/state-proof/{height}` | the requested height | anyone |
+| `GET /v1/nexus/validator-committee` | the tip, and the selecting height of a prepared transition | anyone |
+| `POST /v1/validation-fee/policy/current/proof` | every height from the caller's checkpoint to the page tip | any account, with its signature |
+| `GET /v1/validation-fee/accounts/{account_id}/receipts` | every height that recorded a returned receipt | with its signature: the wallet, its direct multisig signatory or the issuer of its primary alias domain |
+| `GET /v1/validation-fee/accounts/{account_id}/statement/head` | the tip | as for the receipts |
+| `GET /v1/ledger/resource-names/{challenge}`, `POST /v1/ledger/authority-originals` | genesis and the tip, inside a `SumeragiFinalityAttestation` | with its signature: a holder of `CanReadCertifiedOriginals` or `CanReadAllLedgerData` |
+| `GET /v1/ledger/block/{height}`, `GET /v1/blocks/stream`, `FindBlocks` on `POST /v1/query` | the requested blocks | with its signature: a holder of `CanReadAllLedgerData` |
+| `POST /v1/runtime/checkpoint/range` | the block store of an exported checkpoint package, as raw file ranges | the node operator, with the operator signature |
+
+`CanReadCertifiedOriginals` is the narrower grant, but its holder can read every
+block while that block is the tip, including the entries of restricted data
+spaces.
+
+The other certificate reads return no block body: the `/v1/sccp` proofs, the
+KAGEMUSHA load and ledger finality reads, the signed
+`POST /v1/ledger/state-proof/{height}` row proofs, the SNS lease, the private data
+space record proofs and the exports of an independent private root.
+
+Refusing or redacting single heights would stop every caller of the contiguous
+verifier below at the first such height, because each step needs the parent header
+hash and the complete proposal.
+TODO(finality-disclosure): decide whether a Global root keeps these reads public,
+and whether `CanReadCertifiedOriginals` keeps carrying complete blocks.
+Hiding restricted entries needs a body-free certificate read, a reviewed verifier
+step across a withheld body, and inclusion proofs for the caller's own entries
+before any height is refused.
+
 ## Proof
 
 `SumeragiFinalityProof` has exactly three fields (unknown fields are rejected):

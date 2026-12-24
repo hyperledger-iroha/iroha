@@ -477,6 +477,8 @@ def authenticate_archive(
     expected_source_commit: str | None = None,
 ) -> dict[str, object]:
     """Authenticate original ZIP bytes and optionally install the exact generation."""
+    if os.environ.get("MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG"):
+        fail("release archive verification refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG")
     if consumer:
         if expected_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
             fail("consumer verification requires an independently trusted --expected-sha256")

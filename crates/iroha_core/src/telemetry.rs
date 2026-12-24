@@ -21,7 +21,7 @@ use crate::{
     state::{State, WorldReadOnly},
     status::{self, SettlementOutcomeKind},
 };
-use http::StatusCode;
+use http::{Method, StatusCode};
 use iroha_crypto::HashOf;
 #[cfg_attr(not(feature = "telemetry"), allow(unused_imports))]
 use iroha_data_model::da::types::DaRentQuote;
@@ -551,6 +551,21 @@ pub struct ConfidentialTreeStats {
     pub root_evictions: u64,
     /// How many times the frontier evicted entries.
     pub frontier_evictions: u64,
+}
+/// The metric label of an HTTP method. Methods outside the standard set share `other`.
+fn http_method_label(method: &Method) -> &str {
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS
+        | Method::CONNECT
+        | Method::TRACE => method.as_str(),
+        _ => "other",
+    }
 }
 fn proof_status_label(status: ProofStatus) -> &'static str {
     use ProofStatus as PS;
@@ -4930,13 +4945,16 @@ impl Telemetry {
     [record_sorafs_alias_cache(result: &str, reason: &str, age_secs: f64);]
     }
     /// Record cardinality-safe HTTP request metrics for Torii.
+    ///
+    /// Clients can invent methods, and unmatched and gateway routes see every method. All methods
+    /// outside the standard set therefore share the label `other`.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_torii_http_request(
         &self,
         route_id: &str,
         route_template: &str,
         surface: &str,
-        method: &str,
+        method: &Method,
         status: StatusCode,
         content_type: &str,
         representation: &str,
@@ -4946,6 +4964,7 @@ impl Telemetry {
         response_bytes: Option<u64>,
     ) {
         if self.enabled {
+            let method = http_method_label(method);
             let status_label = status.as_u16().to_string();
             let content_label = if content_type.is_empty() {
                 String::from("unknown")
@@ -6324,7 +6343,7 @@ mod tests {
             "ledger.executed_block_wire",
             "/v1/ledger/block/{height}",
             "public",
-            "GET",
+            &Method::GET,
             StatusCode::NOT_FOUND,
             "application/json",
             "json",
@@ -6384,6 +6403,51 @@ mod tests {
         assert!(exposition.contains("route_template=\"/v1/ledger/block/{height}\""));
         assert!(!exposition.contains("op_8f61d9a9"));
         assert!(!exposition.contains("cursor=eyJzbmFwc2hvdCI6"));
+    }
+    #[test]
+    fn invented_http_methods_share_one_torii_series() {
+        let metrics = Arc::new(Metrics::default());
+        let telemetry = Telemetry::new(Arc::clone(&metrics), true);
+        let invented = |name: &[u8]| Method::from_bytes(name).expect("a valid method token");
+        for method in [
+            Method::OPTIONS,
+            invented(b"BREW"),
+            invented(b"A-METHOD-NAME-TOO-LONG-TO-BE-STORED-INLINE"),
+        ] {
+            telemetry.observe_torii_http_request(
+                "http.route_not_found",
+                "unmatched",
+                "unmatched",
+                &method,
+                StatusCode::NOT_FOUND,
+                "application/json",
+                "json",
+                "route_not_found",
+                Duration::from_millis(3),
+                Some(1),
+                Some(1),
+            );
+        }
+        let requests = |method: &str| {
+            metrics
+                .torii_http_requests_total
+                .with_label_values(&[
+                    "http.route_not_found",
+                    "unmatched",
+                    "unmatched",
+                    "json",
+                    "route_not_found",
+                    "application/json",
+                    method,
+                    "404",
+                ])
+                .get()
+        };
+        assert_eq!(requests("OPTIONS"), 1);
+        assert_eq!(requests("other"), 2);
+        let exposition = metrics.try_to_string().expect("encode metrics");
+        assert!(!exposition.contains("BREW"));
+        assert!(!exposition.contains("A-METHOD-NAME"));
     }
     #[test]
     fn checked_keypair_helpers_preserve_requested_algorithm() {

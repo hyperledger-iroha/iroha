@@ -813,7 +813,7 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             .as_ref()
             .map(|layout| layout.local_origin(0))
             .transpose()?
-            .unwrap_or_else(|| "https://taira.sora.org/".into());
+            .unwrap_or_else(|| format!("{PUBLIC_ROOT}/"));
         let mut files: Vec<(&'static str, Zeroizing<Vec<u8>>)> = vec![(
             "runtime-client.toml",
             render_client(
@@ -1201,10 +1201,11 @@ password = "fixture-password"
         );
         crate::soracloud::zeroize_taira_toml_table(&mut private_client);
         crate::soracloud::zeroize_taira_toml_table(&mut staged_base);
+        let canary_origin = format!("{PUBLIC_ROOT}/");
         let output = render_client(
             &parsed,
             &network,
-            "https://taira.sora.org/",
+            &canary_origin,
             kp.public_key(),
             &runtime_private,
         )
@@ -1217,7 +1218,7 @@ password = "fixture-password"
         );
         assert_eq!(
             rendered.get("torii_url").and_then(toml::Value::as_str),
-            Some("https://taira.sora.org/")
+            Some(canary_origin.as_str())
         );
         assert_eq!(rendered["http_transport_policy"].as_str(), Some("ordinary"));
         let (loaded, _) = iroha::config::Config::load_bytes_with_musubi_publication(

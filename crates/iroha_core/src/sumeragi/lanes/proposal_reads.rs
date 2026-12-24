@@ -56,16 +56,17 @@ impl ProposalReadScope {
         // A full mandatory prefix skips direct selection entirely. Retire
         // expirations even when no ordinary selection will follow.
         let _ = queue.cull_expired_entries_if_due();
-        let mut ordinary = 0;
-        if !view.world().sumeragi_lanes().lanes.is_empty()
+        let ordinary = if !view.world().sumeragi_lanes().lanes.is_empty()
             && queue.active_len() != 0
             && let Some(budget) = super::merge::MergeBudget::at(view.world(), height)
             && let Some((pending, _)) =
                 queue.bounded_lane_inputs(view, budget.direct_scan_limit(), Default::default())
         {
             let routing = super::routing::RoutingSnapshot::of(view)?;
-            ordinary = budget.direct_share(&routing.inputs(view.world()), height, &pending, now)?;
-        }
+            budget.direct_share(&routing.inputs(view.world()), height, &pending, now)?
+        } else {
+            0
+        };
         let ballots = queue.reserved_ballot_slots(view.world().parameters());
         let reserved = if ballots == 0 {
             0

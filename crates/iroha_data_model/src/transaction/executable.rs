@@ -103,7 +103,16 @@ mod model {
     #[derive(norito::NoritoSchema)]
     #[norito_schema(name = "iroha_data_model::transaction::executable::model::IvmProved")]
     #[derive(
-        derive_more::Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
+        derive_more::Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Decode,
+        Encode,
+        IntoSchema,
+        crate::DeriveJsonSerialize,
     )]
     pub struct IvmProved {
         /// Raw Kotodama bytecode blob.
@@ -610,49 +619,6 @@ impl norito::json::JsonDeserialize for IvmBytecode {
             .decode(encoded.as_str())
             .map_err(|err| norito::json::Error::Message(err.to_string()))?;
         Ok(Self(bytes))
-    }
-}
-
-impl norito::json::FastJsonWrite for IvmProved {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        norito::json::write_json_string("bytecode", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.bytecode, out);
-        out.push(',');
-        norito::json::write_json_string("overlay", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.overlay, out);
-        out.push(',');
-        norito::json::write_json_string("events_commitment", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.events_commitment, out);
-        out.push(',');
-        norito::json::write_json_string("gas_policy_commitment", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.gas_policy_commitment, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"bytecode\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.bytecode, out)?;
-            out.push_str(",\"overlay\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.overlay, out)?;
-            out.push_str(",\"events_commitment\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.events_commitment, out)?;
-            out.push_str(",\"gas_policy_commitment\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.gas_policy_commitment, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
     }
 }
 
@@ -1297,7 +1263,7 @@ mod tests {
 mod checked_container_cleanup_tests {
     //! Original owning writer refusal and nested-depth controls.
     use super::*;
-    use crate::checked_container_refusal_controls::audit;
+    use crate::checked_container_refusal_controls::{audit, audit_object};
 
     #[test]
     fn original_batch_item_checked_container_retains_bytes_errors_and_depth() {
@@ -1324,7 +1290,13 @@ mod checked_container_cleanup_tests {
         };
         let bytecode = value.bytecode.0.as_ptr();
         let overlay = value.overlay.as_ptr();
-        audit(&value);
+        audit_object!(
+            value,
+            bytecode,
+            overlay,
+            events_commitment,
+            gas_policy_commitment
+        );
         assert_eq!(value.bytecode.0.as_ptr(), bytecode);
         assert_eq!(value.overlay.as_ptr(), overlay);
     }

@@ -30517,6 +30517,19 @@ fn storage_backend_error(err: StorageBackendError) -> Response {
                 "storage capacity exceeded (required {required} bytes, available {available} bytes)"
             ),
         ),
+        StorageBackendError::DiskSpaceExhausted {
+            required,
+            available,
+        } => {
+            error!(
+                required,
+                available, "SoraFS storage refused a payload because its filesystem is full"
+            );
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage filesystem has no room for the payload",
+            )
+        }
         StorageBackendError::PinLimitReached { limit } => json_error(
             StatusCode::BAD_REQUEST,
             format!("storage pin limit of {limit} manifests reached"),
@@ -30835,6 +30848,12 @@ mod storage_backend_error_tests {
             reason: "tampered".to_owned(),
         });
         assert_eq!(corrupt.status(), super::StatusCode::INTERNAL_SERVER_ERROR);
+        let full = storage_backend_error(StorageBackendError::DiskSpaceExhausted {
+            required: 2,
+            available: 1,
+        });
+        assert_eq!(full.status(), super::StatusCode::SERVICE_UNAVAILABLE);
+
         let in_use = storage_backend_error(StorageBackendError::StorageDirectoryInUse {
             path: "/secret/storage/.storage.lock".to_owned(),
         });

@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
@@ -18,7 +19,15 @@ class ConfidentialProverTests {
         var entered: CountDownLatch? = null
         var resume: CountDownLatch? = null
         var inputStatus = 0
-        override fun create(network: ByteArray, asset: ByteArray, key: ByteArray) = 1L
+        var walletResult = 1L
+        var available = true
+        var keyAtCreate: ByteArray? = null
+        var borrowedKey: ByteArray? = null
+        override fun requireAvailable() { if (!available) throw ConfidentialProverException(-101) }
+        override fun create(network: ByteArray, asset: ByteArray, key: ByteArray): Long {
+            keyAtCreate = key.copyOf(); borrowedKey = key
+            return walletResult
+        }
         override fun close(handle: Long): Int { closed = true; return 0 }
         override fun jobCreate(handle: Long, operation: Int, root: ByteArray, low: Long, high: Long): Long { created++; return 2L }
         override fun jobInput(job: Long, low: Long, high: Long, rho: ByteArray, diversifier: ByteArray, index: Long): Int { noteArrays.add(rho); noteArrays.add(diversifier); inputValues.add(Triple(low, high, index)); return inputStatus }
@@ -61,6 +70,40 @@ class ConfidentialProverTests {
         val error = assertThrows(ConfidentialProverException::class.java) { prover.proveUnshield(tree(), listOf(input()), BigInteger.ONE) }
         assertEquals(-2, error.code); assertEquals(1, backend.created)
         prover.close()
+    }
+    @Test fun spendKeyCopyIsClearedAfterNativeCreationSucceedsOrFails() {
+        val network = NetworkId.fromBytes(ByteArray(32) { 1 })
+        val asset = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
+        val key = ByteArray(32) { (it + 1).toByte() }
+        for (walletResult in listOf(1L, -4L)) {
+            val backend = Backend(); backend.walletResult = walletResult
+            if (walletResult > 0) ConfidentialProver.createWithBackend(network, asset, key, backend).close()
+            else assertThrows(ConfidentialProverException::class.java) {
+                ConfidentialProver.createWithBackend(network, asset, key, backend)
+            }
+            assertArrayEquals(ByteArray(32) { (it + 1).toByte() }, backend.keyAtCreate)
+            assertNotSame(key, backend.borrowedKey)
+            assertArrayEquals(ByteArray(32), backend.borrowedKey)
+        }
+        val missing = Backend(); missing.available = false
+        assertEquals(-101, assertThrows(ConfidentialProverException::class.java) {
+            ConfidentialProver.createWithBackend(network, asset, key, missing)
+        }.code)
+        assertNull(missing.borrowedKey)
+        assertArrayEquals(ByteArray(32) { (it + 1).toByte() }, key)
+    }
+    @Test fun lentSecretCopyIsClearedOnReturnAndOnFailure() {
+        val secret = ByteArray(32) { 7 }
+        var lent: ByteArray? = null
+        assertEquals(224, withClearedCopy(secret) { copy -> lent = copy; copy.sumOf { it.toInt() } })
+        assertNotSame(secret, lent)
+        assertArrayEquals(ByteArray(32), lent)
+        lent = null
+        assertThrows(IllegalStateException::class.java) {
+            withClearedCopy(secret) { copy -> lent = copy; error("native derivation failed") }
+        }
+        assertArrayEquals(ByteArray(32), lent)
+        assertArrayEquals(ByteArray(32) { 7 }, secret)
     }
     @Test fun malformedCountsRejectBeforeNativeJobAndConsumeNotes() {
         val backend = Backend(); val prover = ConfidentialProver(1, backend)

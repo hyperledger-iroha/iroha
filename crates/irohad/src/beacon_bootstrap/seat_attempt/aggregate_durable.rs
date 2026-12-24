@@ -432,6 +432,23 @@ impl PreparedAggregateDurable {
             budget: budget.clone(),
         })
     }
+    /// Continue an attempt that an earlier process admitted.
+    ///
+    /// Reload checks the extraction records against the expiry that the original generation
+    /// intent carries. Records under this process's own later expiry could never reload.
+    pub(super) fn retain_original_expiry(
+        &mut self,
+        expiry: DurableDeadline,
+    ) -> std::result::Result<(), AttemptError> {
+        if self
+            .intent_record
+            .is_some_and(|intent| intent.expiry != expiry)
+        {
+            return Err(AttemptError::Binding);
+        }
+        self.expiry = expiry;
+        Ok(())
+    }
     pub(super) fn tightened_deadline(
         &self,
         deadline: Instant,

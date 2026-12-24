@@ -1354,6 +1354,7 @@ pub enum RejectReason {
     RateLimited { retry_after: Duration },
     Banned { retry_after: Duration },
     SchemeCap,
+    StreamCap,
 }
 impl RejectReason {
     pub fn metric_label(self) -> &'static str {
@@ -1363,6 +1364,7 @@ impl RejectReason {
             Self::RateLimited { .. } => "rate",
             Self::Banned { .. } => "ban",
             Self::SchemeCap => "scheme_cap",
+            Self::StreamCap => "stream_cap",
         }
     }
     /// Retry delay rounded up to HTTP's whole-second precision.
@@ -1372,7 +1374,9 @@ impl RejectReason {
     pub fn retry_after_seconds(self) -> u64 {
         let delay = match self {
             Self::RateLimited { retry_after } | Self::Banned { retry_after } => retry_after,
-            Self::GlobalCap | Self::IpCap | Self::SchemeCap => Duration::from_secs(1),
+            Self::GlobalCap | Self::IpCap | Self::SchemeCap | Self::StreamCap => {
+                Duration::from_secs(1)
+            }
         };
         delay
             .as_secs()

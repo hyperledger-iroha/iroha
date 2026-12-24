@@ -625,6 +625,9 @@ mod addition_tests {
         for composition in catalog.sccp_risk_compositions.values() {
             expected.extend(composition.definitions());
         }
+        for composition in catalog.kaigi_session_compositions.values() {
+            expected.extend(composition.definitions());
+        }
         for composition in catalog.padding_compositions.values() {
             expected.extend(composition.definitions());
         }

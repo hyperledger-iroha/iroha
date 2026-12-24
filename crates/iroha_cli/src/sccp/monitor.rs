@@ -556,7 +556,7 @@ impl Run for Args {
                     SccpDeploymentV1::Ton(deployment) => {
                         let reader = super::ton::TonDestination::monitor_connect(
                             &config,
-                            deployment.master_account,
+                            &deployment,
                             destination,
                         )?;
                         (

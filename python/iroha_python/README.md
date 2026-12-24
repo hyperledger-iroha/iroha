@@ -2336,8 +2336,11 @@ and cursor iteration (see [Collection queries](#collection-queries) and
 
 ## Governance helpers
 
-Protected-namespace admission flows can be orchestrated directly from the SDK. Setter
-endpoints require the Torii API token if the node enforces one.
+`draft_protected_namespaces` returns an unsigned draft of the transaction that
+replaces the protected contract namespaces. It requires the client's immutable
+`OperatorSigningContext`, changes nothing on the chain and refuses a draft that
+carries another list. Sign and submit the returned `iroha.set_parameter`
+instruction with an account that holds `CanSetParameters`.
 
 ```python
 from iroha_python import (
@@ -2349,8 +2352,7 @@ from iroha_python import (
 
 client = create_torii_client(
     "http://127.0.0.1:8080",
-    auth_token="admin-token",
-    api_token="torii-token",
+    operator_signing_context=operator_signing_context,
 )
 canonical_auth = ToriiCanonicalRequestAuth(
     network_id=exact_network_id,
@@ -2359,9 +2361,12 @@ canonical_auth = ToriiCanonicalRequestAuth(
     public_key=wallet.public_key,
 )
 
-client.set_protected_namespaces(["apps", "system"])
+draft = client.draft_protected_namespaces(["universal"])
+assert draft.submitted is False
+print("Instruction to check, sign and submit:", draft.tx_instructions[0])
 # Namespace labels are exact printable-ASCII tokens; whitespace and non-ASCII
 # aliases are rejected before dispatch rather than trimmed.
+# This reads the committed policy, not the draft.
 protected = client.get_protected_namespaces(canonical_auth=canonical_auth)
 governed_contract = client.get_governance_contract_typed(
     "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
@@ -2583,6 +2588,74 @@ bytes, so different I105 display prefixes cannot disguise duplicate accounts.
 Use the SDK and extension from the same source revision; a missing canonical
 identity encoder is an error. The resulting instruction archive is decoded and
 checked again by the native transaction builder.
+
+## Private Kaigi calls
+
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native extension derives the public outputs, proves the action and verifies the
+proof before the builder returns.
+
+```python
+from iroha_python import KaigiBlindingV1, KaigiPrivateCallsV1
+
+with KaigiBlindingV1.generate() as blinding:
+    save_privately(blinding.export_copy())  # leaving needs the same opening
+    participation = client.get_kaigi_call_participation(call_id, canonical_auth=canonical_auth)
+    state = participation.call_state(host_id=host_id)
+    join = KaigiPrivateCallsV1.join(state, blinding).to_instruction()
+```
+
+`client` is a `ToriiClient`. Its read is signed by the account and returns only that
+account's standing. A missing call raises `ToriiNotFoundError`; a refused signature raises
+`ToriiUnauthorizedError` or `ToriiForbiddenError`. An account that was rekeyed also passes
+the identity it was created with. Without it the read is refused, and the error carries the
+account that the answer named as `named_account_id`: the call knows this member as that
+account; pass it as the original account if it is a former ID of yours.
+
+`create`, `leave`, `end` and `record_usage` work the same way; only a first join needs the
+`host_id` from the invitation. When a rejection maps to a value through
+`KaigiStaleStateV1.from_rejection`, the call changed after the proof was made:
+read the participation again and build a new instruction. Every other refusal is a
+`KaigiProofErrorV1` with a stable `KaigiProofErrorCodeV1`.
+
+## Typed Kaigi calls
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `set_media_key`,
+`withdraw_media_key`, `set_tariff`, `fund_usage`, `top_up_usage`, `claim_usage`,
+`refund_usage` and `prune`. A member pays by opening a deposit and signing vouchers
+for the service it received; the host claims with the newest voucher. A closed call stays
+readable for its members for seven days; the ledger refuses `prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person, open a
+deposit with exactly that tariff and instance, then read the serial number that the vouchers
+name.
+
+```python
+view = client.get_kaigi_call(call_id)
+confirm_price(view.tariff)  # the person agrees to exactly this tariff
+call = view.call_instance()
+with KaigiVoucherKeyV1.generate() as key:
+    save_privately(key.export_copy())  # every voucher of this deposit needs the same key
+    submit(KaigiSessionCallsV1.fund_usage(call, view.tariff, key, "12.5").to_instruction())
+
+    paying = client.get_kaigi_call_participation(call_id, canonical_auth=canonical_auth)
+    voucher = key.sign(
+        KaigiUsageVoucherBodyV1.for_call(
+            call,
+            payer=paying.original_account_id,
+            serial=paying.deposit.serial,
+            cumulative_ms=served_ms,
+        )
+    )
+    send_to_host(voucher.frame)
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or instance
+differs from the stored one. A voucher with a wrong serial or instance pays nothing.
+`tariff` is `None` until the host has set it, and `call_instance()` refuses a call that is
+not typed. `set_media_key(call_id, KaigiMediaKeyIdV1.of(media_public_key))` names a member's
+media key. This SDK does not carry encrypted media: it has no handshakes, rooms or certified
+roster reads.
 
 ## Kaigi relay inventory
 
@@ -3308,6 +3381,11 @@ The `validator_staking` module exposes immutable `StakingMonetaryPlanV1`,
 compact layout uses the existing Norito codec and mandatory native identity
 validation. Monetary preconditions are typed; `fee_claim` binds one mandatory
 automatic entitlement, its custody, beneficiary revision, and replay sequence.
+A generation holds one voting suite, all BLS-normal or all ML-DSA-65 keys. The
+`beacon` of an authorization is `None` before the initial ceremony is installed,
+a `StakingInstalledBeaconV1`, or a `StakingPqBeaconV1`; its version is 2 only for
+the activation that hands voting from BLS-normal to ML-DSA-65, at epoch 3 or
+later. Both values apply the checks of the Rust `validate` methods.
 Amounts use `KotodamaQuantity`. Monetary plans require a positive activation
 height and a slash amount no greater than the declared exposure. These
 codecs do not authenticate preparation observations, the network's pinned XOR,
@@ -3329,6 +3407,13 @@ echoed request, epoch cut, expiry, recipients, selected accruals, and complete
 ordered balance set before returning the plan for review. There is one dispatch
 with no retry or redirect. Execution must recompute all monetary effects and
 preconditions before any signed plan changes ledger balances.
+
+Pass a reviewed preparation to `build_register_public_lane_validator_instruction`,
+`build_bond_public_lane_stake_instruction`,
+`build_finalize_public_lane_unbond_instruction` or
+`build_claim_public_lane_rewards_instruction`. Each builder takes the caller's own
+terms again, refuses a preparation that answers another request, and returns the
+canonical instruction for signing.
 
 Python preparation uses one original absolute deadline, including request
 preparation, worker startup, headers, body and validation. On POSIX and Windows,

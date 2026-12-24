@@ -220,7 +220,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
         assertContentEquals(byteArrayOf(0, -1, 7), proof)
         val request = executor.requests.single()
         assertEquals(selection().path + "/finality", request.uri.path.removePrefix("/torii"))
-        assertEquals(256L * 1024, request.maximumResponseBytes)
+        assertEquals(1_064_960L, request.maximumResponseBytes)
         assertEquals(RequestReplayPolicy.ONE_SHOT, request.replayPolicy)
         assertEquals("GET", request.method)
         assertTrue(request.body.isEmpty())
@@ -402,7 +402,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
             val executor = RecordingExecutor()
             executor.response = { request -> CompletableFuture.completedFuture(TransportResponse(
                 if (failure == 0) 503 else if (failure == 6) 202 else 200,
-                if (failure == 1) ByteArray(if (epoch) 1_048_577 else 262_145) else byteArrayOf(1), "",
+                if (failure == 1) ByteArray(if (epoch) 1_048_577 else 1_064_961) else byteArrayOf(1), "",
                 mapOf("Content-Type" to listOf(if (failure == 2) "application/json" else "application/x-norito")) +
                     if (failure == 3) mapOf("Content-Encoding" to listOf("gzip")) else emptyMap(),
                 if (failure == 4) URI.create("https://other.test/") else request.uri, failure == 5)) }
@@ -421,8 +421,11 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
 
     @Test
     fun loadFinalityAndEpochOriginalsUseTheirDistinctExactLimits() {
-        for (epoch in listOf(false, true)) {
-            val original = ByteArray(if (epoch) 1_048_576 else 262_144) { 7 }
+        assertEquals(1_064_960, ToriiKagemushaWalletLoadSelectionV1.FINALITY_MAXIMUM_BYTES)
+        // Opaque transport bytes, not finality objects. 262,145 bytes stand for the Load finality of
+        // an epoch boundary with a large ML-DSA committee, which exceeds 256 KiB.
+        for ((epoch, size) in listOf(false to 262_145, false to 1_064_960, true to 1_048_576)) {
+            val original = ByteArray(size) { 7 }
             val executor = RecordingExecutor()
             executor.response = { request -> CompletableFuture.completedFuture(TransportResponse(
                 200, original, "", mapOf("Content-Type" to listOf("application/x-norito")), request.uri, false)) }
@@ -430,7 +433,7 @@ class ToriiKagemushaWalletLoadIssuanceV1Test {
                 selection(), BigInteger.TEN, auth(), Runnable {})
             else client(executor).getKagemushaWalletLoadFinalityOriginalV1(selection(), auth(), Runnable {})
             assertContentEquals(original, read.join())
-            assertEquals(original.size.toLong(), executor.requests.single().maximumResponseBytes)
+            assertEquals(if (epoch) 1_048_576L else 1_064_960L, executor.requests.single().maximumResponseBytes)
         }
     }
 

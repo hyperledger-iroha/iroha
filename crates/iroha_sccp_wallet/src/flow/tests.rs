@@ -35,6 +35,31 @@ fn evidence() -> Vec<SccpEvidenceItemV1> {
 }
 
 #[test]
+fn only_a_repeated_transfer_has_a_second_effect() {
+    use SccpFlowActionV1 as A;
+    for action in [A::Record, A::Burn] {
+        assert!(!action.repeats_safely(), "{action:?} moves value again");
+    }
+    for action in [
+        A::Checkpoint,
+        A::Control,
+        A::Finalize,
+        A::Advance,
+        A::ProveInbound,
+        A::SettleInbound,
+        A::Void,
+        A::ProveVoid,
+        A::SettleRefund,
+        A::ObserveComplete,
+        A::RecordEvidence,
+        A::Deploy,
+        A::RetryRecovery,
+    ] {
+        assert!(action.repeats_safely(), "{action:?} is refused or ignored");
+    }
+}
+
+#[test]
 fn deployment_retains_original_pin_and_cannot_repeat_after_confirmed_effect() {
     let root = root();
     let flow = open(root.path(), SccpFlowKindV1::Deployment);

@@ -72,7 +72,7 @@ async function waitForListeningPort(server) {
 async function waitForHealth(server, port) {
   for (let attempt = 0; attempt < 400; attempt += 1) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/pii/api/healthz`, {
+      const response = await fetch(`http://127.0.0.1:${port}/api/pii/healthz`, {
         headers: { connection: "close" }
       });
       if (response.status === 200) {
@@ -151,7 +151,7 @@ async function main() {
     const challenge = await jsonRequest(
       port,
       "POST",
-      "/pii/api/auth/challenge",
+      "/api/pii/auth/challenge",
       { public_key: publicKeyHex },
       {
         "x-forwarded-proto": FORWARDED_PROTO,
@@ -164,7 +164,7 @@ async function main() {
       .sign(null, Buffer.from(challenge.body.message, "utf8"), privateKey)
       .toString("hex");
 
-    const mismatch = await jsonRequest(port, "POST", "/pii/api/auth/login", {
+    const mismatch = await jsonRequest(port, "POST", "/api/pii/auth/login", {
       public_key: publicKeyHex,
       challenge_id: challenge.body.challenge_id,
       signature
@@ -178,7 +178,7 @@ async function main() {
     const aligned = await jsonRequest(
       port,
       "POST",
-      "/pii/api/auth/login",
+      "/api/pii/auth/login",
       {
         public_key: publicKeyHex,
         challenge_id: challenge.body.challenge_id,
@@ -201,7 +201,7 @@ async function main() {
     const matchingOriginState = await jsonRequest(
       port,
       "GET",
-      "/pii/api/consent/state",
+      "/api/pii/consent/state",
       undefined,
       {
         cookie: sessionCookie,
@@ -217,7 +217,7 @@ async function main() {
     const mismatchedOriginState = await jsonRequest(
       port,
       "GET",
-      "/pii/api/consent/state",
+      "/api/pii/consent/state",
       undefined,
       { cookie: sessionCookie }
     );

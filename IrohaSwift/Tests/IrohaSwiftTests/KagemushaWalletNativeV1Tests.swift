@@ -49,7 +49,7 @@ final class KagemushaWalletNativeV1Tests: XCTestCase {
     for selector in [UInt32(0), 2, 3, 4, 5, 6, 7, 9, 10] {
       // Only the local list install (selector 5) has no retry identity.
       let identity = Data(repeating: selector == 5 ? 0 : 1, count: 32)
-      let limits: [Int] = selector == 0 ? [512, 256 * 1024, 0]
+      let limits: [Int] = selector == 0 ? [512, 1_064_960, 0]
         : selector == 2 ? [10_034, 1_024, 10_034] : selector == 5 ? [65_536 * 34 + 512, 10_034, 0]
         : selector == 6 ? [512, 10_034, 0] : selector == 7 ? [8_192, 10_034, 0]
         : selector == 9 ? [0, 0, 0] : selector == 10 ? [10_034, 2_048, 0] : [1_024, 10_034, 0]

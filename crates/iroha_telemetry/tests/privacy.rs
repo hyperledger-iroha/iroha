@@ -869,6 +869,38 @@ fn prio_shares_active_average_saturates() {
         "maximum should honour saturated share inputs"
     );
 }
+/// Two shares can fill a histogram slot, so the number of all observations exceeds a `u64`.
+#[test]
+fn prio_shares_keep_exact_percentiles_at_the_largest_counts() {
+    let config = PrivacyBucketConfig {
+        bucket_secs: 60,
+        min_contributors: 1,
+        flush_delay_buckets: 1,
+        force_flush_buckets: 3,
+        max_completed_buckets: 8,
+        expected_shares: 2,
+        max_share_lag_buckets: 12,
+    };
+    let aggregator = SoranetSecureAggregator::new(config).expect("config valid");
+    for collector in [1, 2] {
+        let mut share = SoranetPrivacyPrioShareV1::new(collector_id(collector), 120, 60);
+        share.handshake_accept_share = 1;
+        // Half of the round trips took up to 10 ms and half up to 25 ms.
+        share.rtt_bucket_shares = vec![0; 16];
+        share.rtt_bucket_shares[..2].fill(i64::MAX);
+        aggregator
+            .ingest_historical_prio_share(share)
+            .expect("share ingested");
+    }
+    let buckets = aggregator.drain_ready(ts(240));
+    assert_eq!(buckets.len(), 1);
+    let percentiles: Vec<_> = buckets[0]
+        .rtt_percentiles_ms
+        .iter()
+        .map(|entry| (entry.label.as_str(), entry.value_ms))
+        .collect();
+    assert_eq!(percentiles, [("p50", 10), ("p90", 25), ("p99", 25)]);
+}
 #[test]
 fn prio_shares_respect_min_contributors() {
     let config = PrivacyBucketConfig {

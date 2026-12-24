@@ -80,6 +80,8 @@ theorem no_replay (e who i w t) (h : (exec e who i).run w = .ok ((),t)) (other :
 isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::CommitContractDeployment",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn decode_protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn protected_contract_namespaces_cover(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn fetch_contract_lifecycle_binding<",

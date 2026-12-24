@@ -1,12 +1,13 @@
 //! DoS and abuse mitigation utilities for the relay handshake path.
 use crate::{
-    canonical_remote_ip, capability,
+    capability, client_network,
     config::{
         ConfigError, EmergencyThrottleConfig, PowConfig, QuotaConfig,
         RELAY_CONFIG_JSON_MAX_SEQUENCE_ELEMENTS_V1, RelayMode, SlowlorisConfig, TokenPolicySource,
         read_bounded_direct_regular_file,
     },
     metrics::Metrics,
+    token_tool::{RevocationFile, TokenToolError},
 };
 use blake3::Hasher;
 use hex;
@@ -22,7 +23,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -166,7 +167,7 @@ impl DoSControls {
         descriptor_commit: Option<&[u8]>,
         now: Instant,
     ) -> Result<AttemptContext, Throttle> {
-        let ip = canonical_remote_ip(remote);
+        let ip = client_network(remote.ip());
         if let Some(cooldown) = self.slowloris.unavailable_cooldown() {
             return Err(Throttle {
                 cooldown,
@@ -182,7 +183,7 @@ impl DoSControls {
                 });
             }
             if let Some(commit_bytes) = descriptor_commit
-                && let Some(duration) = emergency.should_throttle(commit_bytes)
+                && let Some(duration) = emergency.should_throttle(commit_bytes, now)
             {
                 self.metrics.record_emergency_throttle();
                 return Err(Throttle {
@@ -200,6 +201,7 @@ impl DoSControls {
         Ok(AttemptContext {
             remote: ip,
             started_at: now,
+            relay_work_micros: AtomicU64::new(0),
         })
     }
     /// Records a successful handshake outcome.
@@ -208,7 +210,7 @@ impl DoSControls {
     }
     /// Same as [`Self::record_success`] but accepts an explicit timestamp.
     pub fn record_success_at(&self, attempt: &AttemptContext, elapsed: Duration, now: Instant) {
-        self.observe_slowloris_success_at(attempt.remote, elapsed, now);
+        self.observe_slowloris_success_at(attempt.remote, attempt.client_share(elapsed), now);
     }
     /// Records a PoW verification failure.
     pub fn record_pow_failure(&self, attempt: &AttemptContext, elapsed: Duration) {
@@ -219,17 +221,25 @@ impl DoSControls {
         self.record_failure_at(attempt, elapsed, now);
     }
     /// Records a timeout while reading the handshake.
-    pub fn record_timeout(&self, attempt: &AttemptContext, _elapsed: Duration) {
-        self.record_timeout_at(attempt, _elapsed, Instant::now());
+    pub fn record_timeout(&self, attempt: &AttemptContext, elapsed: Duration) {
+        self.record_timeout_at(attempt, elapsed, Instant::now());
     }
     /// Same as [`Self::record_timeout`] but accepts an explicit timestamp.
-    pub fn record_timeout_at(&self, attempt: &AttemptContext, _elapsed: Duration, now: Instant) {
+    pub fn record_timeout_at(&self, attempt: &AttemptContext, elapsed: Duration, now: Instant) {
+        let client = attempt.client_share(elapsed);
+        if !self.is_slow(client) && client < attempt.relay_work_time() {
+            // This relay used up the deadline, not the client.
+            return;
+        }
         if let Some(penalty) = self
             .slowloris
             .observe(attempt.remote, SlowlorisEvent::Timeout, now)
         {
             self.impose_remote_cooldown(attempt.remote, now, penalty);
         }
+    }
+    fn is_slow(&self, client: Duration) -> bool {
+        client >= Duration::from_millis(self.slowloris.cfg.max_handshake_millis)
     }
     /// Records a non-PoW failure outcome.
     pub fn record_failure(&self, attempt: &AttemptContext, elapsed: Duration) {
@@ -239,7 +249,7 @@ impl DoSControls {
     pub fn record_failure_at(&self, attempt: &AttemptContext, elapsed: Duration, now: Instant) {
         // Fast invalid credentials neither earn credit nor count as a slow
         // observation. Only an admitted fast handshake can reduce a score.
-        if elapsed >= Duration::from_millis(self.slowloris.cfg.max_handshake_millis) {
+        if self.is_slow(attempt.client_share(elapsed)) {
             self.record_timeout_at(attempt, elapsed, now);
         }
     }
@@ -275,21 +285,55 @@ impl DoSControls {
             self.remote_limits.cooldown()
         })?;
         let result = limiter.check(ip, now);
-        let count = limiter.cooldown_count();
-        self.metrics.set_active_remote_cooldowns(count);
+        self.metrics
+            .set_active_remote_cooldowns(limiter.cooldown_count());
+        self.metrics.set_untracked_remotes(limiter.untracked);
         result
     }
 }
 /// Context associated with an inbound handshake attempt.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AttemptContext {
     remote: IpAddr,
     started_at: Instant,
+    relay_work_micros: AtomicU64,
 }
 impl AttemptContext {
     /// Returns the elapsed handshake duration.
     pub fn elapsed(&self) -> Duration {
         self.started_at.elapsed()
+    }
+    /// Run a step whose duration only this relay controls, such as checking a
+    /// puzzle or writing a replay record.
+    ///
+    /// The slowloris detector does not charge the client for this time. That
+    /// also holds when the handshake deadline cancels the step.
+    pub async fn relay_work<F: Future>(&self, step: F) -> F::Output {
+        let _charge = RelayWork {
+            attempt: self,
+            started_at: Instant::now(),
+        };
+        step.await
+    }
+    fn add_relay_work(&self, time: Duration) {
+        let micros = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
+        self.relay_work_micros.fetch_add(micros, Ordering::Relaxed);
+    }
+    fn relay_work_time(&self) -> Duration {
+        Duration::from_micros(self.relay_work_micros.load(Ordering::Relaxed))
+    }
+    /// The part of `elapsed` that this relay spent waiting for the client.
+    fn client_share(&self, elapsed: Duration) -> Duration {
+        elapsed.saturating_sub(self.relay_work_time())
+    }
+}
+struct RelayWork<'a> {
+    attempt: &'a AttemptContext,
+    started_at: Instant,
+}
+impl Drop for RelayWork<'_> {
+    fn drop(&mut self) {
+        self.attempt.add_relay_work(self.started_at.elapsed());
     }
 }
 /// Throttling decision describing the applied cooldown.
@@ -335,10 +379,11 @@ impl PuzzlePolicy {
         self.base
     }
 }
-/// Admission-token verifier plus local revocation set.
+/// Admission-token verifier plus the local revocations.
 struct TokenPolicy {
     verifier: AdmissionTokenVerifier,
     revoked: HashSet<[u8; 32]>,
+    revocation_file: Option<RevocationFile>,
     issuer_hex: String,
 }
 impl TokenPolicy {
@@ -348,11 +393,34 @@ impl TokenPolicy {
         Self {
             verifier: source.verifier,
             revoked,
+            revocation_file: source.revocation_file,
             issuer_hex,
         }
     }
-    fn is_revoked(&self, token_id: &[u8; 32]) -> bool {
-        self.revoked.contains(token_id)
+    /// Refuses every token while the revocation file cannot be read. Clients can still
+    /// present a puzzle ticket.
+    fn check_revocation(&self, token_id: &[u8; 32]) -> Result<(), TokenPolicyError> {
+        if self.revoked.contains(token_id) {
+            return Err(TokenPolicyError::Revoked);
+        }
+        let Some(file) = &self.revocation_file else {
+            return Ok(());
+        };
+        if let Err(error) = file.refresh(Instant::now()) {
+            // Only a failed attempt is logged, and attempts are at least a second apart.
+            if !matches!(error, TokenToolError::RevocationUnavailable) {
+                warn!(
+                    path = %file.path().display(),
+                    %error,
+                    "cannot read the token revocation list; refusing admission tokens"
+                );
+            }
+            return Err(TokenPolicyError::Unavailable);
+        }
+        if file.contains(token_id) {
+            return Err(TokenPolicyError::Revoked);
+        }
+        Ok(())
     }
     fn issuer_hex(&self) -> &str {
         &self.issuer_hex
@@ -364,10 +432,7 @@ impl TokenPolicy {
         transcript_hash: &[u8; 32],
         now: SystemTime,
     ) -> Result<(), TokenPolicyError> {
-        let token_id = token.token_id();
-        if self.is_revoked(&token_id) {
-            return Err(TokenPolicyError::Revoked(hex::encode(token_id)));
-        }
+        self.check_revocation(&token.token_id())?;
         self.verifier
             .verify(token, relay_id, transcript_hash, now)
             .map_err(TokenPolicyError::Verify)
@@ -378,10 +443,22 @@ impl TokenPolicy {
 pub enum TokenPolicyError {
     #[error("token verification failed: {0}")]
     Verify(#[from] TokenVerifyError),
-    #[error("token revoked ({0})")]
-    Revoked(String),
+    /// This text reaches logs, so it does not name the token.
+    #[error("token revoked")]
+    Revoked,
     #[error("token policy not available")]
     Unavailable,
+}
+impl TokenPolicyError {
+    /// Whether the relay was unable to check a token that may well be valid.
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+    pub(crate) fn is_relay_fault(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable
+                | Self::Verify(TokenVerifyError::Store(_) | TokenVerifyError::Clock(_))
+        )
+    }
 }
 fn token_outcome_label(error: &TokenPolicyError) -> &'static str {
     match error {
@@ -399,51 +476,47 @@ fn token_outcome_label(error: &TokenPolicyError) -> &'static str {
             TokenVerifyError::Store(_) => "store_error",
             TokenVerifyError::Replay(_) => "replay",
         },
-        TokenPolicyError::Revoked(_) => "revoked",
+        TokenPolicyError::Revoked => "revoked",
         TokenPolicyError::Unavailable => "store_error",
     }
 }
 struct EmergencyThrottle {
-    cooldown_millis: AtomicU64,
+    configured_cooldown: Duration,
     refresh: Duration,
     file_path: Option<PathBuf>,
     static_descriptors: HashSet<[u8; 16]>,
-    state: RwLock<EmergencyThrottleState>,
+    policy: RwLock<EmergencyPolicy>,
+    /// When the document was last read. The caller that reads it holds this
+    /// lock. Others never wait for the disk and use the policy they have.
+    last_loaded: Mutex<Instant>,
     unavailable: AtomicBool,
 }
-struct EmergencyThrottleState {
-    last_loaded: Instant,
-    dynamic_descriptors: HashSet<[u8; 16]>,
+/// The part of the policy that the operator's document can change.
+struct EmergencyPolicy {
+    descriptors: HashSet<[u8; 16]>,
+    cooldown: Duration,
 }
 impl EmergencyThrottle {
     fn new(config: EmergencyThrottleConfig) -> Result<Self, ConfigError> {
         let static_descriptors = Self::decode_descriptor_list(config.descriptor_commit_hex.iter())
             .map_err(ConfigError::EmergencyThrottle)?;
-        let refresh = Duration::from_secs(config.refresh_secs);
-        let mut cooldown_secs = config.cooldown_secs.max(1);
-        let (dynamic_descriptors, override_secs) = match &config.file_path {
-            Some(path) => {
-                let document = Self::load_document(path).map_err(ConfigError::EmergencyThrottle)?;
-                (document.descriptors, document.cooldown_override_secs)
-            }
-            None => (HashSet::new(), None),
-        };
-        if let Some(secs) = override_secs
-            && secs > 0
-        {
-            cooldown_secs = secs;
-        }
-        let cooldown_millis = cooldown_secs.saturating_mul(1_000).max(1);
-        let state = EmergencyThrottleState {
-            last_loaded: Instant::now(),
-            dynamic_descriptors,
+        let configured_cooldown = Duration::from_secs(config.cooldown_secs.max(1));
+        let policy = match &config.file_path {
+            Some(path) => Self::load_document(path)
+                .map_err(ConfigError::EmergencyThrottle)?
+                .into_policy(configured_cooldown),
+            None => EmergencyPolicy {
+                descriptors: HashSet::new(),
+                cooldown: configured_cooldown,
+            },
         };
         Ok(Self {
-            cooldown_millis: AtomicU64::new(cooldown_millis),
-            refresh,
-            file_path: config.file_path.clone(),
+            configured_cooldown,
+            refresh: Duration::from_secs(config.refresh_secs),
+            file_path: config.file_path,
             static_descriptors,
-            state: RwLock::new(state),
+            policy: RwLock::new(policy),
+            last_loaded: Mutex::new(Instant::now()),
             unavailable: AtomicBool::new(false),
         })
     }
@@ -453,86 +526,62 @@ impl EmergencyThrottle {
         }
     }
     fn unavailable_cooldown(&self) -> Option<Duration> {
-        if self.state.is_poisoned() {
+        if self.policy.is_poisoned() || self.last_loaded.is_poisoned() {
             self.mark_unavailable();
         }
         self.unavailable
             .load(Ordering::Acquire)
-            .then(|| self.cooldown_duration())
+            .then(|| self.last_cooldown())
     }
-    fn should_throttle(&self, descriptor_commit: &[u8]) -> Option<Duration> {
+    fn should_throttle(&self, descriptor_commit: &[u8], now: Instant) -> Option<Duration> {
         let key = descriptor_key(descriptor_commit)?;
-        if self.static_descriptors.contains(&key) {
-            return Some(self.cooldown_duration());
-        }
-        if self.file_path.is_none() {
-            let state = match self.state.read() {
-                Ok(state) => state,
-                Err(_) => {
-                    self.mark_unavailable();
-                    return Some(self.cooldown_duration());
-                }
-            };
-            if state.dynamic_descriptors.contains(&key) {
-                return Some(self.cooldown_duration());
-            }
-            return None;
-        }
-        let needs_reload = {
-            let state = match self.state.read() {
-                Ok(state) => state,
-                Err(_) => {
-                    self.mark_unavailable();
-                    return Some(self.cooldown_duration());
-                }
-            };
-            if state.dynamic_descriptors.contains(&key) {
-                return Some(self.cooldown_duration());
-            }
-            state.last_loaded.elapsed() >= self.refresh
+        // A listed descriptor must not skip this step. A relay whose own
+        // descriptor is listed sees no other, so it would never learn that the
+        // operator removed the entry.
+        self.reload_if_due(now);
+        let Ok(policy) = self.policy.read() else {
+            self.mark_unavailable();
+            return Some(self.last_cooldown());
         };
-        if !needs_reload {
-            return None;
-        }
-        let mut guard = match self.state.write() {
-            Ok(guard) => guard,
-            Err(_) => {
-                self.mark_unavailable();
-                return Some(self.cooldown_duration());
-            }
-        };
-        if guard.last_loaded.elapsed() >= self.refresh
-            && let Err(err) = self.reload_locked(&mut guard)
-        {
-            warn!(%err, "failed to reload emergency throttle document");
-        }
-        if guard.dynamic_descriptors.contains(&key) || self.static_descriptors.contains(&key) {
-            return Some(self.cooldown_duration());
-        }
-        None
+        (self.static_descriptors.contains(&key) || policy.descriptors.contains(&key))
+            .then_some(policy.cooldown)
     }
-    fn cooldown_duration(&self) -> Duration {
-        let millis = self.cooldown_millis.load(Ordering::Relaxed).max(1);
-        Duration::from_millis(millis)
+    /// The latest cooldown, also when a panicking writer left the lock poisoned.
+    fn last_cooldown(&self) -> Duration {
+        self.policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cooldown
     }
-    fn reload_locked(&self, state: &mut EmergencyThrottleState) -> Result<(), String> {
-        state.last_loaded = Instant::now();
+    /// Read the document again once `refresh` has passed since the last read.
+    ///
+    /// A document that cannot be read keeps the last policy in force, so a
+    /// broken file cannot lift an emergency.
+    fn reload_if_due(&self, now: Instant) {
         let Some(path) = &self.file_path else {
-            state.dynamic_descriptors.clear();
-            return Ok(());
+            return;
         };
-        match Self::load_document(path) {
-            Ok(doc) => {
-                state.dynamic_descriptors = doc.descriptors;
-                if let Some(secs) = doc.cooldown_override_secs
-                    && secs > 0
-                {
-                    let millis = secs.saturating_mul(1_000).max(1);
-                    self.cooldown_millis.store(millis, Ordering::Relaxed);
-                }
-                Ok(())
+        let mut last_loaded = match self.last_loaded.try_lock() {
+            Ok(last_loaded) => last_loaded,
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(_)) => {
+                self.mark_unavailable();
+                return;
             }
-            Err(err) => Err(err),
+        };
+        if now
+            .checked_duration_since(*last_loaded)
+            .is_none_or(|age| age < self.refresh)
+        {
+            return;
+        }
+        *last_loaded = now;
+        match Self::load_document(path) {
+            Ok(document) => match self.policy.write() {
+                Ok(mut policy) => *policy = document.into_policy(self.configured_cooldown),
+                Err(_) => self.mark_unavailable(),
+            },
+            Err(error) => warn!(%error, "failed to reload emergency throttle document"),
         }
     }
     fn decode_descriptor_list<I, S>(hex_values: I) -> Result<HashSet<[u8; 16]>, String>
@@ -587,7 +636,9 @@ impl EmergencyThrottle {
             norito::with_decode_limits_scope(EMERGENCY_THROTTLE_DECODE_LIMITS_V1, || {
                 json::from_slice(&bytes)
             })
-            .map_err(|_| format!("failed to parse bounded emergency throttle file {path:?}"))?;
+            .map_err(|error| {
+                format!("failed to parse emergency throttle file {path:?}: {error}")
+            })?;
         let descriptors = Self::decode_descriptor_list(document.descriptor_commit_hex.into_iter())?;
         Ok(LoadedEmergencyThrottle {
             descriptors,
@@ -600,7 +651,20 @@ struct LoadedEmergencyThrottle {
     descriptors: HashSet<[u8; 16]>,
     cooldown_override_secs: Option<u64>,
 }
+impl LoadedEmergencyThrottle {
+    /// A document without a cooldown uses the configured one.
+    fn into_policy(self, configured_cooldown: Duration) -> EmergencyPolicy {
+        EmergencyPolicy {
+            descriptors: self.descriptors,
+            cooldown: self
+                .cooldown_override_secs
+                .filter(|secs| *secs > 0)
+                .map_or(configured_cooldown, Duration::from_secs),
+        }
+    }
+}
 #[derive(Debug, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 struct EmergencyThrottleDocument {
     #[norito(default)]
     descriptor_commit_hex: Vec<String>,
@@ -669,6 +733,8 @@ struct RateLimiter<K> {
     // interval ends. New sources must not each induce a full-map scan.
     full_until: Option<RateCooldown>,
     active_cooldowns: u64,
+    /// Attempts admitted without a quota because the table was full.
+    untracked: u64,
 }
 /// Snapshot of quota settings for metrics and compliance logging.
 #[derive(Debug, Clone, Copy)]
@@ -717,8 +783,14 @@ where
             last_cleanup: None,
             full_until: None,
             active_cooldowns: 0,
+            untracked: 0,
         }
     }
+    /// Charge one attempt to `key`.
+    ///
+    /// A key that finds the table full is admitted without a quota. Refusing it would let a client
+    /// with many addresses, which needs neither a ticket nor a TLS handshake to fill the table, lock
+    /// out everybody else. The pending slots still bound the work of such attempts.
     fn check(&mut self, key: K, now: Instant) -> Result<(), Duration> {
         self.maybe_cleanup(now);
         if let Some(entry) = self.entries.get_mut(&key)
@@ -736,22 +808,16 @@ where
             }
         }
         if self.params.burst == 0 {
-            // A zero burst disables ordinary quota accounting, but externally
-            // imposed cooldowns (for example slowloris penalties) still occupy
-            // the bounded table. Fail closed for unseen clients while every
-            // slot contains an active penalty.
-            self.reclaim_capacity(now);
-            return if self.entries.len() >= self.params.max_entries {
-                Err(self.params.cooldown)
-            } else {
-                Ok(())
-            };
+            // A zero burst disables ordinary quota accounting. Only cooldowns that are imposed
+            // from outside, for example slowloris penalties, still use the table.
+            return Ok(());
         }
         if !self.entries.contains_key(&key) {
             self.reclaim_capacity(now);
             if self.entries.len() >= self.params.max_entries || self.entries.try_reserve(1).is_err()
             {
-                return Err(self.params.cooldown);
+                self.untracked = self.untracked.saturating_add(1);
+                return Ok(());
             }
         }
         let entry = self.entries.entry(key).or_insert(RateEntry {
@@ -1061,13 +1127,15 @@ mod tests {
         let start = Instant::now();
         assert_eq!(limiter.check(1, start), Ok(()));
         let at = |millis| start + Duration::from_millis(millis);
-        assert!(limiter.check(2, at(1)).is_err());
+        assert_eq!(limiter.check(2, at(1)), Ok(()));
         let scan = limiter.last_cleanup;
         for key in 3..256 {
-            assert!(limiter.check(key, at(key)).is_err());
+            assert_eq!(limiter.check(key, at(key)), Ok(()));
             assert_eq!(limiter.last_cleanup, scan);
         }
+        assert!(limiter.entries.contains_key(&1));
         assert_eq!(limiter.check(2, at(800)), Ok(()));
+        assert!(limiter.entries.contains_key(&2));
         assert_eq!(limiter.entries.len(), 1);
     }
 
@@ -1107,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limiter_rejects_new_keys_at_capacity_without_overshoot() {
+    fn a_full_quota_table_locks_nobody_out() {
         let cooldown = Duration::from_secs(2);
         let params = RateLimitParams::new(Duration::from_secs(60), 2, cooldown, 2);
         let mut limiter = RateLimiter::new(params);
@@ -1117,8 +1185,14 @@ mod tests {
         let overflow = IpAddr::from([127, 0, 0, 3]);
         assert!(limiter.check(first, now).is_ok());
         assert!(limiter.check(second, now).is_ok());
-        assert_eq!(limiter.check(overflow, now), Err(cooldown));
+        for untracked in 1..=5 {
+            assert_eq!(limiter.check(overflow, now), Ok(()));
+            assert_eq!(limiter.untracked, untracked);
+        }
         assert_eq!(limiter.entries.len(), 2);
+        // The clients in the table keep their quota.
+        assert_eq!(limiter.check(first, now), Ok(()));
+        assert!(limiter.check(first, now).is_err());
         limiter.impose_cooldown(overflow, now, cooldown);
         assert_eq!(limiter.entries.len(), 2);
         assert!(!limiter.entries.contains_key(&overflow));
@@ -1143,7 +1217,7 @@ mod tests {
         assert_eq!(limiter.last_cleanup, first_cleanup);
     }
     #[test]
-    fn rate_limiter_forces_cleanup_before_capacity_rejection() {
+    fn a_full_quota_table_drops_expired_entries_first() {
         let params = RateLimitParams::new(Duration::from_secs(1), 1, Duration::from_secs(1), 1);
         let mut limiter = RateLimiter::new(params);
         let now = Instant::now();
@@ -1531,6 +1605,242 @@ mod tests {
         assert_eq!(snapshot.throttled_emergency, 1);
     }
     #[test]
+    fn hosts_of_one_ipv6_network_share_the_remote_quota() {
+        let mut pow_cfg = PowConfig {
+            quotas: QuotaConfig {
+                per_remote_burst: 2,
+                ..QuotaConfig::default()
+            },
+            ..PowConfig::default()
+        };
+        pow_cfg.apply_defaults().expect("pow defaults");
+        let controls = DoSControls::new(&pow_cfg, None, Arc::new(Metrics::new()), RelayMode::Entry)
+            .expect("dos controls");
+        let now = Instant::now();
+        let admit = |address: &str| {
+            let remote = SocketAddr::new(address.parse().expect("address"), 3_030);
+            controls.begin_at(remote, None, now).map(drop)
+        };
+        admit("2001:db8:1:2::1").expect("first attempt");
+        admit("2001:db8:1:2::2").expect("second attempt");
+        let refused = admit("2001:db8:1:2:ffff::3").expect_err("the network used its quota");
+        assert_eq!(refused.reason, ThrottleReason::RemoteQuota);
+        admit("2001:db8:1:3::1").expect("another network has its own quota");
+    }
+    /// Controls with a file-backed emergency list and room for many attempts.
+    fn emergency_file_controls(path: &Path, cooldown_secs: u64) -> DoSControls {
+        let mut pow_cfg = PowConfig {
+            quotas: QuotaConfig {
+                per_remote_burst: 64,
+                ..QuotaConfig::default()
+            },
+            emergency: Some(EmergencyThrottleConfig {
+                descriptor_commit_hex: Vec::new(),
+                file_path: Some(path.to_path_buf()),
+                cooldown_secs,
+                refresh_secs: EMERGENCY_TEST_REFRESH.as_secs(),
+            }),
+            ..PowConfig::default()
+        };
+        pow_cfg.apply_defaults().expect("pow defaults");
+        DoSControls::new(&pow_cfg, None, Arc::new(Metrics::new()), RelayMode::Entry)
+            .expect("dos controls")
+    }
+    const EMERGENCY_TEST_REFRESH: Duration = Duration::from_secs(3_600);
+    const EMERGENCY_TEST_DESCRIPTOR: [u8; 32] = [0x42; 32];
+    fn write_emergency_file(path: &Path, listed: bool, cooldown_secs: Option<u64>) {
+        let descriptors = if listed {
+            format!("\"{}\"", hex::encode(EMERGENCY_TEST_DESCRIPTOR))
+        } else {
+            String::new()
+        };
+        let cooldown = cooldown_secs
+            .map(|secs| format!(",\"cooldown_secs\":{secs}"))
+            .unwrap_or_default();
+        fs::write(
+            path,
+            format!("{{\"descriptor_commit_hex\":[{descriptors}]{cooldown}}}"),
+        )
+        .expect("write emergency document");
+    }
+    fn emergency_cooldown(controls: &DoSControls, now: Instant) -> Option<Duration> {
+        let remote: SocketAddr = "192.0.2.7:3030".parse().expect("remote addr");
+        match controls.begin_at(remote, Some(&EMERGENCY_TEST_DESCRIPTOR), now) {
+            Ok(_) => None,
+            Err(throttle) => {
+                assert_eq!(throttle.reason, ThrottleReason::Emergency);
+                Some(throttle.cooldown)
+            }
+        }
+    }
+    #[test]
+    fn emergency_throttle_ends_when_the_operator_clears_the_file() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("emergency.json");
+        write_emergency_file(&path, true, None);
+        let controls = emergency_file_controls(&path, 19);
+        let now = Instant::now();
+        let cooldown = Some(Duration::from_secs(19));
+        assert_eq!(emergency_cooldown(&controls, now), cooldown);
+        write_emergency_file(&path, false, None);
+        assert_eq!(
+            emergency_cooldown(&controls, now + EMERGENCY_TEST_REFRESH / 2),
+            cooldown,
+            "the document is not read before the refresh interval ends"
+        );
+        assert_eq!(
+            emergency_cooldown(&controls, now + EMERGENCY_TEST_REFRESH),
+            None,
+            "this relay only ever asks about its own, listed, descriptor"
+        );
+    }
+    #[test]
+    fn unreadable_emergency_file_keeps_the_last_policy() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("emergency.json");
+        write_emergency_file(&path, true, Some(7));
+        let controls = emergency_file_controls(&path, 19);
+        let now = Instant::now();
+        let listed = Some(Duration::from_secs(7));
+        assert_eq!(emergency_cooldown(&controls, now), listed);
+        fs::write(&path, b"{").expect("write broken document");
+        assert_eq!(
+            emergency_cooldown(&controls, now + EMERGENCY_TEST_REFRESH),
+            listed
+        );
+        fs::remove_file(&path).expect("remove document");
+        assert_eq!(
+            emergency_cooldown(&controls, now + 2 * EMERGENCY_TEST_REFRESH),
+            listed
+        );
+        write_emergency_file(&path, false, None);
+        assert_eq!(
+            emergency_cooldown(&controls, now + 3 * EMERGENCY_TEST_REFRESH),
+            None
+        );
+    }
+    #[test]
+    fn a_misspelled_emergency_document_is_not_an_empty_one() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("emergency.json");
+        fs::write(&path, br#"{"descriptor_commits_hex":[]}"#).expect("write document");
+        let error = EmergencyThrottle::load_document(&path).expect_err("unknown field");
+        assert!(error.contains("descriptor_commits_hex"), "{error}");
+    }
+    #[test]
+    fn emergency_cooldown_returns_to_the_configured_value() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("emergency.json");
+        write_emergency_file(&path, true, Some(7));
+        let controls = emergency_file_controls(&path, 19);
+        let now = Instant::now();
+        assert_eq!(
+            emergency_cooldown(&controls, now),
+            Some(Duration::from_secs(7))
+        );
+        write_emergency_file(&path, true, None);
+        assert_eq!(
+            emergency_cooldown(&controls, now + EMERGENCY_TEST_REFRESH),
+            Some(Duration::from_secs(19))
+        );
+    }
+    #[test]
+    fn admission_does_not_wait_for_another_emergency_reload() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("emergency.json");
+        write_emergency_file(&path, true, None);
+        let controls = emergency_file_controls(&path, 19);
+        let due = Instant::now() + EMERGENCY_TEST_REFRESH;
+        write_emergency_file(&path, false, None);
+        let emergency = controls.emergency.as_ref().expect("emergency throttle");
+        let reading = emergency.last_loaded.lock().expect("reload lock");
+        assert_eq!(
+            emergency_cooldown(&controls, due),
+            Some(Duration::from_secs(19)),
+            "the current policy applies while another caller reads the file"
+        );
+        drop(reading);
+        assert_eq!(emergency_cooldown(&controls, due), None);
+    }
+    fn slowloris_controls() -> (DoSControls, SlowlorisConfig) {
+        let mut pow_cfg = PowConfig {
+            quotas: QuotaConfig {
+                per_remote_burst: 64,
+                ..QuotaConfig::default()
+            },
+            ..PowConfig::default()
+        };
+        pow_cfg.apply_defaults().expect("pow defaults");
+        let slowloris = pow_cfg.slowloris.clone();
+        assert!(slowloris.enabled);
+        let controls = DoSControls::new(&pow_cfg, None, Arc::new(Metrics::new()), RelayMode::Entry)
+            .expect("dos controls");
+        (controls, slowloris)
+    }
+    /// Report `threshold` identical attempts and return whether the next is refused.
+    fn refused_after(
+        report: impl Fn(&DoSControls, &AttemptContext, Duration, Instant),
+        relay: impl Fn(Duration) -> Duration,
+        client: impl Fn(Duration) -> Duration,
+    ) -> bool {
+        let (controls, slowloris) = slowloris_controls();
+        let limit = Duration::from_millis(slowloris.max_handshake_millis);
+        let remote: SocketAddr = "192.0.2.9:3030".parse().expect("remote addr");
+        let now = Instant::now();
+        for _ in 0..slowloris.timeout_threshold {
+            let attempt = controls.begin_at(remote, None, now).expect("admitted");
+            attempt.add_relay_work(relay(limit));
+            report(&controls, &attempt, relay(limit) + client(limit), now);
+        }
+        controls.begin_at(remote, None, now).is_err()
+    }
+    #[test]
+    fn slowloris_does_not_charge_the_client_for_relay_work() {
+        type Report = fn(&DoSControls, &AttemptContext, Duration, Instant);
+        let reports: [(&str, Report); 4] = [
+            ("success", DoSControls::record_success_at),
+            ("failure", DoSControls::record_failure_at),
+            ("pow failure", DoSControls::record_pow_failure_at),
+            ("timeout", DoSControls::record_timeout_at),
+        ];
+        for (outcome, report) in reports {
+            assert!(
+                !refused_after(report, |limit| limit * 4, |limit| limit / 2),
+                "a fast client behind a slow relay: {outcome}"
+            );
+            assert!(
+                refused_after(report, |limit| limit * 4, |limit| limit),
+                "a slow client behind a slow relay: {outcome}"
+            );
+            assert!(
+                refused_after(report, |_| Duration::ZERO, |limit| limit),
+                "a slow client: {outcome}"
+            );
+        }
+        assert!(
+            refused_after(
+                DoSControls::record_timeout_at,
+                |_| Duration::ZERO,
+                |_| Duration::ZERO
+            ),
+            "a timeout without relay work is the client's"
+        );
+    }
+    #[tokio::test]
+    async fn cancelled_relay_work_is_still_recorded() {
+        let (controls, _) = slowloris_controls();
+        let remote: SocketAddr = "192.0.2.9:3030".parse().expect("remote addr");
+        let attempt = controls.begin(remote, None).expect("admitted");
+        assert_eq!(attempt.relay_work(async { 7 }).await, 7);
+        let before = attempt.relay_work_time();
+        let deadline = Duration::from_millis(20);
+        tokio::time::timeout(deadline, attempt.relay_work(std::future::pending::<()>()))
+            .await
+            .expect_err("the step never ends");
+        assert!(attempt.relay_work_time() - before >= deadline);
+        assert!(attempt.elapsed() >= attempt.relay_work_time());
+    }
+    #[test]
     fn poisoned_emergency_state_latches_fail_closed_admission() {
         let metrics = Arc::new(Metrics::new());
         let mut pow_cfg = PowConfig {
@@ -1557,7 +1867,7 @@ mod tests {
                 .emergency
                 .as_ref()
                 .expect("configured emergency throttle");
-            let _guard = emergency.state.write().expect("emergency state lock");
+            let _guard = emergency.policy.write().expect("emergency policy lock");
             panic!("poison emergency throttle state");
         })
         .join();
@@ -1723,6 +2033,73 @@ mod tests {
             )
             .expect("token should verify");
     }
+    #[cfg(unix)]
+    #[test]
+    fn a_revocation_reaches_the_running_relay_and_a_lost_list_blocks_tokens() {
+        use crate::token_tool::RevocationList;
+        use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
+        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("issuer keys");
+        let dir = tempdir().expect("tempdir");
+        let list = dir.path().join("revocations.json");
+        std::fs::write(&list, b"[]\n").expect("write empty list");
+        let mut pow_cfg = PowConfig {
+            token: Some(TokenConfig {
+                enabled: true,
+                issuer_public_key_hex: Some(hex::encode(keypair.public_key())),
+                max_ttl_secs: 600,
+                replay_store_path: dir.path().join("tokens.norito"),
+                ..TokenConfig::default()
+            }),
+            ..PowConfig::default()
+        };
+        pow_cfg.apply_defaults().expect("defaults");
+        let mut policy = pow_cfg
+            .token_policy()
+            .expect("token policy result")
+            .expect("token policy enabled");
+        // Read the file for every token, so that the test need not wait.
+        policy.revocation_file =
+            Some(RevocationFile::open(list.clone(), Duration::ZERO).expect("open empty list"));
+        let controls = DoSControls::new(
+            &pow_cfg,
+            Some(policy),
+            Arc::new(Metrics::new()),
+            RelayMode::Entry,
+        )
+        .expect("dos controls");
+        let relay_id = [0x44; 32];
+        let transcript_hash = [0x11; 32];
+        let issued = canonical_system_now();
+        let mut rng = StdRng::seed_from_u64(43);
+        let mut mint = || {
+            AdmissionToken::mint(
+                MlDsaSuite::MlDsa44,
+                keypair.secret_key(),
+                compute_issuer_fingerprint(keypair.public_key()),
+                relay_id,
+                transcript_hash,
+                issued,
+                issued + Duration::from_secs(300),
+                0,
+                &mut rng,
+            )
+            .expect("mint token")
+        };
+        let (accepted, revoked, later) = (mint(), mint(), mint());
+        let verify = |token: &AdmissionToken| {
+            controls.verify_token(
+                token,
+                &relay_id,
+                &transcript_hash,
+                issued + Duration::from_secs(10),
+            )
+        };
+        verify(&accepted).expect("nothing is revoked yet");
+        RevocationList::insert_durable(&list, revoked.token_id()).expect("revoke");
+        assert!(matches!(verify(&revoked), Err(TokenPolicyError::Revoked)));
+        std::fs::remove_file(&list).expect("lose the list");
+        assert!(matches!(verify(&later), Err(TokenPolicyError::Unavailable)));
+    }
     #[test]
     fn token_policy_rejects_revoked_token() {
         use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
@@ -1782,7 +2159,11 @@ mod tests {
                 issued + Duration::from_secs(15),
             )
             .expect_err("token should be revoked");
-        assert!(matches!(err, TokenPolicyError::Revoked(_)));
+        assert!(matches!(err, TokenPolicyError::Revoked));
+        assert!(
+            !err.to_string().contains(&hex::encode(token.token_id())),
+            "the relay logs this text"
+        );
     }
     #[test]
     fn token_outcome_labels_inert_signature_as_invalid_signature() {

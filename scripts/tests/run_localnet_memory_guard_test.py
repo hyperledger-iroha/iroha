@@ -3,6 +3,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "run_localnet_memory_guard.py"
 SPEC = importlib.util.spec_from_file_location("run_localnet_memory_guard", MODULE_PATH)
@@ -524,6 +526,50 @@ def test_allow_existing_irohad_allows_deploy_and_records_processes(tmp_path, mon
     assert payload["preflight_error"] is None
     assert payload["existing_irohad_total_rss_bytes"] == 16384
     assert payload["existing_irohad_processes"][0]["pid"] == 404
+
+
+@pytest.mark.parametrize("load_code, runs, exit_code", [(3, 2, 0), (1, 1, 1)])
+def test_full_queues_do_not_end_the_memory_measurement(
+    tmp_path, monkeypatch, load_code, runs, exit_code
+):
+    out_dir = tmp_path / "run"
+    out_dir.mkdir()
+    (out_dir / "client.toml").write_text('torii_url = "http://127.0.0.1:48080/"\n', encoding="utf-8")
+    monkeypatch.setattr(MODULE, "unrelated_irohad_processes", lambda _out_dir: [])
+    monkeypatch.setattr(MODULE, "profile_binary_exists", lambda *_args: True)
+    monkeypatch.setattr(MODULE, "run_checked", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(MODULE, "stop_localnet", lambda _out_dir: None)
+    monkeypatch.setattr(MODULE, "peer_processes", lambda _out_dir: [])
+
+    class FinishedLoad:
+        returncode = load_code
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(MODULE.subprocess, "Popen", FinishedLoad)
+    arguments = [
+        "--iroha-dir", str(tmp_path), "--out-dir", str(out_dir), "--load-runs", "2",
+        "--post-load-sample-seconds", "0.05", "--poll-interval", "0.01", "--no-status-snapshots",
+    ]
+    assert MODULE.main(arguments) == exit_code
+    payload = json.loads((out_dir / "memory_guard_report.json").read_text(encoding="utf-8"))
+    assert payload["tx_returncodes"] == [load_code] * runs
+    assert payload["tx_returncode"] == load_code
+    sampled_runs = {sample["run_index"] for sample in payload["samples"] if sample["phase"] == "post_load"}
+    assert sampled_runs == ({1, 2} if exit_code == 0 else set())
+
+
+def test_the_queue_exit_code_is_the_one_of_tx_load():
+    path = MODULE_PATH.with_name("tx_load.py")
+    spec = importlib.util.spec_from_file_location("tx_load_for_guard", path)
+    tx_load = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = tx_load
+    spec.loader.exec_module(tx_load)
+    assert MODULE.TX_LOAD_QUEUE_REFUSED_EXIT_CODE == tx_load.QUEUE_REFUSED_EXIT_CODE
 
 
 def test_guard_source_avoids_broad_process_kills():

@@ -196,7 +196,8 @@ impl TryFrom<ResolverConfigRaw> for ResolverConfig {
         let event_log_path = None;
         let dot_tls = match raw.dot_tls {
             Some(tls) => Some(tls.try_into_config()?),
-            None => None,
+            None if dot_listen.is_empty() => None,
+            None => bail!("dot_tls is required when dot_listen enables DNS over TLS"),
         };
         let sync_secs = raw.sync_interval_secs.unwrap_or(DEFAULT_SYNC_INTERVAL_SECS);
         if sync_secs == 0 {
@@ -879,6 +880,7 @@ mod tests {
   ],
   "doh_listen": ["127.0.0.1:8443"],
   "dot_listen": ["127.0.0.1:853"],
+  "dot_tls": {{"cert_path": "tls/dot.der", "key_path": "/run/secrets/soradns-dot.key"}},
   "event_listen": "127.0.0.1:9000",
   "operations_auth_token_path": "/run/secrets/soradns-operations-token",
   "static_zones": [
@@ -903,6 +905,14 @@ mod tests {
             temp_bundle.path().display(),
             temp_rad.path().display()
         );
+        let without_tls = config_json.replace(
+            r#""dot_tls": {"cert_path": "tls/dot.der", "key_path": "/run/secrets/soradns-dot.key"},"#,
+            "",
+        );
+        assert_ne!(without_tls, config_json);
+        let error = ResolverConfig::load_from_path(write_config(&without_tls).path())
+            .expect_err("DoT without TLS material must fail");
+        assert!(error.to_string().contains("dot_tls"), "{error}");
         let file = write_config(&config_json);
         let config = ResolverConfig::load_from_path(file.path()).expect("config loads");
         assert_eq!(config.resolver_id, "resolver.sora.test");

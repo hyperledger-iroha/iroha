@@ -32,6 +32,24 @@ impl_aos_decode_from_slice!(MixedRecord {
     nested: [[u8; 2]; 1]
 });
 
+#[derive(Debug, PartialEq, Eq, crate::Encode, crate::Decode)]
+enum RecordBox {
+    Raw(RawRecord),
+    Mixed(MixedRecord),
+}
+impl_box_decode_from_slice!(RecordBox {
+    0 => Raw(RawRecord),
+    1 => Mixed(MixedRecord),
+});
+
+/// Encodes a tag that [`RecordBox`] does not define.
+#[derive(crate::Encode)]
+enum WiderRecordBox {
+    Raw(RawRecord),
+    Mixed(MixedRecord),
+    Unknown(RawRecord),
+}
+
 fn bytes(value: &impl SerializePayload, flags: u8) -> Vec<u8> {
     let _flags = DecodeFlagsGuard::enter(flags);
     let mut wire = Vec::new();
@@ -163,5 +181,45 @@ fn optional_vector_and_nested_array_fields_keep_their_element_framed_contract() 
         let mut collision = vec![1];
         collision.extend_from_slice(&raw_frame(2, &[1, 5], flags));
         assert!(norito::core::decode_field_canonical::<Option<[u8; 2]>>(&collision).is_err());
+    }
+}
+
+#[test]
+fn instruction_box_decodes_each_variant_and_rejects_unknown_tags_and_trailing_bytes() {
+    let raw = || RawRecord {
+        bytes: [1, 5],
+        empty: [],
+    };
+    let mixed = || MixedRecord {
+        raw: [1, 5],
+        scalar: 7,
+        optional: Some([2, 3]),
+        vector: vec![[4, 6]],
+        nested: [[8, 9]],
+    };
+    for flags in [0, header_flags::COMPACT_LEN] {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        for (value, wider) in [
+            (RecordBox::Raw(raw()), WiderRecordBox::Raw(raw())),
+            (RecordBox::Mixed(mixed()), WiderRecordBox::Mixed(mixed())),
+        ] {
+            let mut wire = bytes(&value, flags);
+            assert_eq!(wire, bytes(&wider, flags));
+            assert_eq!(
+                RecordBox::decode_from_slice(&wire).unwrap(),
+                (value, wire.len())
+            );
+            assert!(RecordBox::decode_from_slice(&wire[..wire.len() - 1]).is_err());
+            wire.push(0);
+            assert!(matches!(
+                RecordBox::decode_from_slice(&wire),
+                Err(Error::LengthMismatch)
+            ));
+        }
+        let unknown = bytes(&WiderRecordBox::Unknown(raw()), flags);
+        assert!(matches!(
+            RecordBox::decode_from_slice(&unknown),
+            Err(Error::Message(message)) if message == "invalid RecordBox tag 2"
+        ));
     }
 }

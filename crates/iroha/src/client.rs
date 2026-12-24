@@ -3424,6 +3424,100 @@ fn validate_sccp_route_governance_draft_response(
     }
     Ok(())
 }
+/// Unsigned draft of the transaction that replaces the protected contract namespaces.
+///
+/// Drafting changes nothing on the chain. The policy changes only when an account holding
+/// `CanSetParameters` signs a transaction with this instruction and the transaction commits.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+pub struct ProtectedNamespacesDraftV1 {
+    /// Whether the node built the draft.
+    pub ok: bool,
+    /// Number of namespaces in the drafted policy.
+    pub namespace_count: u64,
+    /// Whether the node submitted a transaction. Always `false`.
+    pub submitted: bool,
+    /// The one `SetParameter` instruction to sign.
+    pub tx_instructions: Vec<GovernanceProposalInstructionDraftV1>,
+    /// Canonical unsigned transaction payload in padded base64, when the request named an authority.
+    #[norito(required)]
+    pub signable_transaction_b64: Option<String>,
+}
+
+/// Require a protected-namespace draft to carry exactly the requested change.
+///
+/// The instruction must be the one this client builds from the list. In the signable payload the
+/// network, authority, instructions, fee terms, metadata, and attachments must also be exactly the
+/// requested ones. Its creation time, time to live, and nonce are not checked.
+fn validate_protected_namespaces_draft(
+    draft: &ProtectedNamespacesDraftV1,
+    namespaces: &[String],
+    authority: Option<&AccountId>,
+    network_id: &NetworkId,
+) -> Result<()> {
+    use iroha_data_model::{
+        isi::SetParameter,
+        parameter::{CustomParameterId, Parameter, custom::CustomParameter},
+        transaction::{Executable, FeePaymentIntent, TransactionBuilder, TransactionDomain},
+    };
+
+    if !draft.ok || draft.submitted || usize::try_from(draft.namespace_count)? != namespaces.len() {
+        return Err(eyre!(
+            "protected-namespaces response is not an unsubmitted draft of the requested list"
+        ));
+    }
+    let [instruction] = draft.tx_instructions.as_slice() else {
+        return Err(eyre!(
+            "protected-namespaces draft must contain exactly one instruction, got {}",
+            draft.tx_instructions.len()
+        ));
+    };
+    let instruction =
+        decode_governance_proposal_instruction_draft(instruction, "protected-namespaces")?;
+    let expected: InstructionBox = SetParameter::new(Parameter::Custom(CustomParameter::new(
+        CustomParameterId::new("gov_protected_namespaces".parse()?),
+        iroha_primitives::json::Json::from(norito::json::to_value(namespaces)?),
+    )))
+    .into();
+    if instruction != expected {
+        return Err(eyre!(
+            "protected-namespaces draft instruction does not match the requested list"
+        ));
+    }
+    let (authority, payload) = match (authority, draft.signable_transaction_b64.as_deref()) {
+        (None, None) => return Ok(()),
+        (Some(authority), Some(payload)) => (authority, payload),
+        _ => {
+            return Err(eyre!(
+                "protected-namespaces draft must carry a signable transaction exactly when an authority is requested"
+            ));
+        }
+    };
+    let payload = decode_canonical_base64(
+        payload,
+        "protected-namespaces signable transaction",
+        GOVERNANCE_PROPOSAL_JSON_RESPONSE_MAX_BYTES,
+    )?;
+    let payload = TransactionBuilder::decode_payload(&payload)
+        .wrap_err("failed to decode the protected-namespaces signable transaction")?
+        .into_payload()?;
+    let instructions_match = matches!(
+        &payload.instructions,
+        Executable::Instructions(instructions) if instructions.as_ref() == std::slice::from_ref(&expected)
+    );
+    if payload.domain != TransactionDomain::Network(*network_id)
+        || &payload.authority != authority
+        || !instructions_match
+        || payload.fee_payment != FeePaymentIntent::authority(Vec::new(), None)
+        || payload.metadata != Metadata::default()
+        || payload.attachments.is_some()
+    {
+        return Err(eyre!(
+            "protected-namespaces signable transaction does not match the request in its network, authority, instructions, fee terms, metadata, or attachments"
+        ));
+    }
+    Ok(())
+}
 fn decode_canonical_base64(encoded: &str, field: &str, maximum: usize) -> Result<Vec<u8>> {
     if encoded.is_empty() || encoded.len() > maximum {
         return Err(eyre!(
@@ -6395,6 +6489,8 @@ pub struct SorafsPinAlias<'a> {
 pub struct SorafsPinRegisterArgs<'a> {
     /// Exact canonical Norito `ManifestV1` bytes to register.
     pub manifest_payload: &'a [u8],
+    /// Payer selected for the registration transaction. The quote supplies its limits.
+    pub fee_payment: &'a FeePaymentIntent,
     /// Optional alias binding to attach to the manifest entry.
     pub alias: Option<SorafsPinAlias<'a>>,
     /// Optional predecessor manifest hash when rotating registrations.
@@ -11320,6 +11416,7 @@ mod evidence_http_tests {
         let manifest_payload = manifest.encode().expect("canonical manifest encoding");
         let instruction = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: Some(alias),
             successor_of: Some(successor),
         })
@@ -11354,6 +11451,7 @@ mod evidence_http_tests {
         let explicit_manifest_payload = manifest.encode().expect("canonical manifest encoding");
         let instruction = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &explicit_manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11367,6 +11465,7 @@ mod evidence_http_tests {
         let mismatched_manifest_bytes = b"not this manifest";
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: mismatched_manifest_bytes,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11386,6 +11485,7 @@ mod evidence_http_tests {
         };
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &legacy_manifest_bytes,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11401,6 +11501,7 @@ mod evidence_http_tests {
         let oversized = vec![0_u8; sorafs_manifest::MAX_MANIFEST_ENCODED_BYTES + 1];
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &oversized,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         })
@@ -11441,6 +11542,7 @@ mod evidence_http_tests {
         for alias in cases {
             let _ = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
                 manifest_payload: &manifest_payload,
+                fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
                 alias: Some(alias),
                 successor_of: None,
             })
@@ -11453,6 +11555,7 @@ mod evidence_http_tests {
         let manifest_payload = manifest.encode().expect("canonical manifest encoding");
         let err = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
             manifest_payload: &manifest_payload,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: Some([0; 32]),
         })
@@ -15496,6 +15599,9 @@ impl AccountClient {
 
     /// Register one `SoraFS` pin manifest through the bound account authority.
     ///
+    /// The transaction is sent once. If nothing proves whether Torii admitted it, the error is a
+    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities.
+    ///
     /// # Errors
     /// Returns an error for invalid Norito, fee quoting, local signing,
     /// transport failure, or Torii rejection.
@@ -15508,7 +15614,7 @@ impl AccountClient {
         let instruction = Client::build_sorafs_pin_register_instruction(params)?;
         let mut payload = self.prepare_transaction(AccountTransactionDraft::new(
             [InstructionBox::from(instruction)],
-            FeePaymentIntent::authority(Vec::new(), None),
+            params.fee_payment.clone(),
             Metadata::default(),
         ))?;
         let quote = self
@@ -15523,13 +15629,28 @@ impl AccountClient {
             .header("Accept", APPLICATION_JSON)
             .body(transaction.encode_versioned())
             .build()?;
-        let response = client.dispatch_request(request).await?;
+        let sent = TransactionDispatchOutcomeUnknownIdentity::for_transaction(&transaction);
+        let unconfirmed = |error: eyre::Report| {
+            transaction_dispatch_outcome_unknown_ambiguity_report(&sent.into(), error)
+        };
+        let response = client
+            .dispatch_request(request)
+            .await
+            .map_err(unconfirmed)?;
+        // A success status that cannot be read admitted the transaction, and a server error proves
+        // nothing unless Torii names a definite result.
+        let refused = match transaction_dispatch_error::classify_definite(&response) {
+            Some(transaction_dispatch_error::DefiniteDispatchResult::AlreadyKnown) => false,
+            Some(_) => true,
+            None => response.status().is_client_error(),
+        };
         Client::decode_json_response(
             response,
             StatusCode::ACCEPTED,
             "Failed to register pin manifest",
             " ",
         )
+        .map_err(|error| if refused { error } else { unconfirmed(error) })
     }
 
     /// Submit a prebuilt transaction with the asynchronous HTTP transport.
@@ -15550,8 +15671,9 @@ impl AccountClient {
     }
     /// Submit one signed transaction and wait for state-resolved `Applied` finality.
     ///
-    /// Queue-plan ambiguity is retained while finality is reconciled and attached
-    /// to an unresolved confirmation error without replaying the transaction.
+    /// The transaction is never sent twice. If its result stays unknown, the error is a
+    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities, also
+    /// when the node had accepted the transaction: it may still commit.
     /// Automatic polling uses the shorter configured timeout or remaining context deadline;
     /// preparation and submission never renew that inherited deadline.
     ///
@@ -15582,11 +15704,15 @@ impl AccountClient {
                 error.wrap_err(format!("Failed to send transaction with hash {hash:?}")),
             ),
         }?;
+        // An accepted transaction can still commit after this wait gives up on it.
         let outcome_unknown = match disposition {
-            TransactionSubmissionDisposition::Accepted => None,
-            TransactionSubmissionDisposition::TransactionDispatchOutcomeUnknown(context) => {
-                Some(context)
+            TransactionSubmissionDisposition::Accepted => {
+                TransactionDispatchOutcomeUnknownContext::with_diagnostic(
+                    expected,
+                    "the node accepted the transaction, but its result was not confirmed",
+                )
             }
+            TransactionSubmissionDisposition::TransactionDispatchOutcomeUnknown(context) => context,
         };
         let timeout = if client.transaction_status_timeout == Duration::ZERO {
             DEFAULT_MAX_QUEUED_DURATION
@@ -15612,9 +15738,7 @@ impl AccountClient {
             )
             .await
             .map(|_| hash)
-            .map_err(|error| {
-                finalize_transaction_confirmation_error(error, outcome_unknown.as_ref())
-            })
+            .map_err(|error| finalize_transaction_confirmation_error(error, Some(&outcome_unknown)))
     }
     /// Submit an already encoded transaction payload with the asynchronous HTTP transport.
     ///
@@ -18532,6 +18656,7 @@ impl Client {
     ) -> Result<iroha_data_model::isi::sorafs::RegisterPinManifest> {
         let SorafsPinRegisterArgs {
             manifest_payload,
+            fee_payment: _,
             alias,
             successor_of,
         } = params;
@@ -20122,26 +20247,6 @@ impl Client {
         )?;
         Self::decode_json_ok(resp, "Failed to draft plain ballot")
     }
-    /// POST `/v1/gov/protected-namespaces` with a JSON body `{ namespaces: [..] }` to apply directly.
-    /// # Errors
-    /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
-    pub fn post_gov_protected_set_json(
-        &self,
-        namespaces: &[String],
-    ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/protected-namespaces");
-        let mut payload = norito::json::Map::new();
-        let ns = namespaces.to_owned();
-        payload.insert("namespaces".into(), norito::json::to_value(&ns)?);
-        let body = norito::json::to_vec(&norito::json::Value::from(payload))?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send_blocking()?;
-        Self::decode_json_ok(resp, "Failed to apply protected namespaces")
-    }
     /// GET `/v1/gov/proposals/{id}`
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
@@ -21597,6 +21702,50 @@ impl OperatorClient {
             StatusCode::OK,
             "Failed to fetch proof retention status with HTTP status",
         )
+    }
+
+    /// Draft the transaction that replaces the protected contract namespaces.
+    ///
+    /// `namespaces` is the complete new list. `POST /v1/gov/protected-namespaces` never changes
+    /// chain state: sign and submit the returned instruction, or the returned payload when
+    /// `authority` is given, with an account that holds `CanSetParameters`. The draft is checked
+    /// against the request before it is returned.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP request fails, the response is non-OK or not the exact draft
+    /// shape, or the draft differs from the request.
+    pub async fn draft_protected_namespaces(
+        &self,
+        namespaces: &[String],
+        authority: Option<&AccountId>,
+    ) -> Result<ProtectedNamespacesDraftV1> {
+        let client = &self.context;
+        let url = join_torii_url(
+            &client.torii_url,
+            torii_routes::runtime_governance::GOV_PROTECTED_POST.path(),
+        );
+        let mut request = norito::json::Map::new();
+        request.insert("namespaces".into(), norito::json::to_value(namespaces)?);
+        if let Some(authority) = authority {
+            request.insert(
+                "authority".into(),
+                authority
+                    .to_i105_for_discriminant(client.account_chain_discriminant)?
+                    .into(),
+            );
+        }
+        let body = norito::json::to_vec(&norito::json::Value::from(request))?;
+        let request = client
+            .identity_signed_request(&self.operator_key_pair, HttpMethod::POST, url, body)?
+            .header("Content-Type", APPLICATION_JSON)
+            .header("Accept", APPLICATION_JSON)
+            .max_response_bytes(GOVERNANCE_PROPOSAL_JSON_RESPONSE_MAX_BYTES)
+            .build()?;
+        let response = client.dispatch_request(request).await?;
+        let draft: ProtectedNamespacesDraftV1 =
+            Client::decode_json_ok(response, "Failed to draft protected namespaces")?;
+        validate_protected_namespaces_draft(&draft, namespaces, authority, &client.network_id)?;
+        Ok(draft)
     }
 }
 
@@ -33974,6 +34123,57 @@ mod tests {
                     .query()
                     .is_some_and(|query| query.contains("scope=global"))
         }));
+    }
+    #[test]
+    fn an_accepted_transaction_without_a_result_keeps_its_identity() {
+        for (kind, may_commit) in [("Queued", true), ("Expired", false)] {
+            let mut client = client_with_base_url(
+                Url::parse("http://127.0.0.1:1/").expect("unreachable loopback URL"),
+            );
+            client.transaction_status_timeout = Duration::from_millis(200);
+            let transaction = empty_native_transaction(&client);
+            let status = PipelineTransactionStatusResponse::new(
+                transaction.hash().to_string(),
+                iroha_torii_shared::PipelineTransactionStatus {
+                    kind: kind.to_owned(),
+                    block_height: None,
+                },
+                "global".to_owned(),
+                "queue".to_owned(),
+            );
+            let status_body = norito::json::to_string(&status).expect("encode status");
+            let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let responder = {
+                let submissions = Arc::clone(&submissions);
+                move |snapshot: RequestSnapshot| {
+                    if snapshot.url.path() == torii_routes::pipeline::TRANSACTION.path() {
+                        submissions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(empty_response(StatusCode::ACCEPTED))
+                    } else {
+                        Ok(json_response(StatusCode::OK, &status_body))
+                    }
+                }
+            };
+            let error = with_mock_http(responder, |mock_transport| {
+                let client = client
+                    .clone()
+                    .with_test_http_transport(mock_transport.clone());
+                mark_data_model_compatible(&client);
+                crate::blocking::Client::from_client(client)
+                    .expect("blocking client runtime should initialize")
+                    .submit_transaction_and_wait(&transaction)
+            })
+            .expect_err("the transaction was never applied");
+            let unknown = error
+                .downcast_ref::<TransactionDispatchOutcomeUnknownError>()
+                .map(|error| *error.signed_transaction_hash());
+            assert_eq!(
+                unknown,
+                may_commit.then(|| transaction.hash()),
+                "{kind}: {error:#}"
+            );
+            assert_eq!(submissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
     #[test]
     fn nonblocking_native_definite_http_rejection_stays_terminal() {

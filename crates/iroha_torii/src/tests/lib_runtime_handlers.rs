@@ -10,6 +10,9 @@ pub(crate) mod tests_runtime_handlers {
     include!("lib_runtime_handlers/part_7.rs");
     include!("lib_runtime_handlers/part_8.rs");
     include!("lib_runtime_handlers/part_9.rs");
+    mod hosted_http_gateway {
+        include!("lib_runtime_handlers/hosted_http.rs");
+    }
     include!("lib_runtime_handlers/da_query_auth.rs");
     include!("lib_runtime_handlers/da_ingest_http.rs");
     include!("lib_runtime_handlers/account_asset_visibility.rs");

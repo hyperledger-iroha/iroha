@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
+import json
 import lzma
 import os
 import subprocess
@@ -77,8 +78,8 @@ def test_default_image_base_url_uses_pinned_bookworm_build() -> None:
     assert "/latest" not in MODULE.default_image_base_url()
 
 
-@pytest.mark.parametrize("option", ["--image-base-url", "--debian-keyring"])
-def test_parse_args_rejects_retired_trust_overrides(monkeypatch, option) -> None:
+@pytest.mark.parametrize("option", ["--image-base-url", "--debian-keyring", "--print-env"])
+def test_parse_args_rejects_retired_options(monkeypatch, option) -> None:
     monkeypatch.setattr(sys, "argv", ["prepare", option, "unused"])
     with pytest.raises(SystemExit):
         MODULE.parse_args()
@@ -187,14 +188,14 @@ def _pin_archive(monkeypatch, archive: Path, content: bytes) -> None:
 
 
 @pytest.mark.parametrize("failure", [None, "manifest", "archive"])
-def test_main_checks_independent_pin_before_extraction(monkeypatch, tmp_path, failure) -> None:
+def test_main_checks_independent_pin_before_extraction(monkeypatch, tmp_path, capsys, failure) -> None:
     output = tmp_path / "assets"
     name = MODULE.debian_archive_name("arm64")
     compressed = lzma.compress(_tar_record("nested/disk.raw", b"disk") + bytes(1024))
     digest = hashlib.sha512(compressed).hexdigest()
     monkeypatch.setattr(MODULE, "PINNED_ARCHIVE_SHA512", {name: digest})
     monkeypatch.setattr(MODULE, "parse_args", lambda: MODULE.argparse.Namespace(
-        output_dir=output, force=True, print_env=False,
+        output_dir=output, force=True,
     ))
     monkeypatch.setattr(MODULE, "host_asset_arch", lambda: ("arm64", "aarch64", "rootfs-aarch64"))
     monkeypatch.setattr(MODULE, "find_tool", lambda name: name)
@@ -232,15 +233,30 @@ def test_main_checks_independent_pin_before_extraction(monkeypatch, tmp_path, fa
     monkeypatch.setattr(MODULE, "patch_rootfs", lambda *_args: calls.append("patch"))
     monkeypatch.setattr(MODULE, "normalize_rootfs", normalize)
     monkeypatch.setattr(MODULE, "newest_boot_file", lambda _tool, _root, prefix: prefix + "cloud")
-    monkeypatch.setattr(MODULE, "dump_boot_file", lambda *_args: calls.append("dump"))
-    monkeypatch.setattr(MODULE, "write_env", lambda *_args: calls.append("env"))
+
+    def dump(_tool, _root, source_name, destination):
+        # The marker names complete files only, so it must not exist yet.
+        assert not (output / MODULE.GUEST_ASSETS_MARKER).exists()
+        destination.write_bytes(source_name.encode())
+        calls.append("dump")
+
+    monkeypatch.setattr(MODULE, "dump_boot_file", dump)
     if failure:
         with pytest.raises(SystemExit, match="SHA512"):
             MODULE.main()
         assert calls == (["SHA512SUMS"] if failure == "manifest" else ["SHA512SUMS", name])
+        assert not (output / MODULE.GUEST_ASSETS_MARKER).exists()
+        assert capsys.readouterr().out == ""
     else:
         MODULE.main()
-        assert calls == ["SHA512SUMS", name, "decode", "copy", "patch", "normalize", "dump", "dump", "env"]
+        assert calls == ["SHA512SUMS", name, "decode", "copy", "patch", "normalize", "dump", "dump"]
+        assert (output / "guest-assets.json").read_bytes() == (
+            b'{"guest_isa": "aarch64", "initrd": "initrd-aarch64.img", '
+            b'"kernel": "vmlinux-aarch64", "rootfs": "rootfs-aarch64.ext4", "schema_version": 1}\n'
+        )
+        streams = capsys.readouterr()
+        assert streams.out == f"{output.resolve()}\n"
+        assert "guest-assets.json" in streams.err
 
 
 def _write_ext4_geometry(path: Path, size: int) -> None:
@@ -374,14 +390,14 @@ def test_normalize_rootfs_rejects_symlink_before_tools(monkeypatch, tmp_path: Pa
     assert target.read_bytes() == b"untouched"
 
 
-def test_main_normalization_failure_removes_stale_env_and_stops_publication(
-    monkeypatch, tmp_path: Path
+def test_main_normalization_failure_removes_stale_marker_and_stops_publication(
+    monkeypatch, tmp_path: Path, capsys
 ) -> None:
     output = tmp_path / "assets"
     output.mkdir(mode=0o700)
-    (output / "env.sh").write_text("stale success")
+    (output / "guest-assets.json").write_text("stale success")
     monkeypatch.setattr(MODULE, "parse_args", lambda: MODULE.argparse.Namespace(
-        output_dir=output, force=False, print_env=True,
+        output_dir=output, force=False,
     ))
     monkeypatch.setattr(MODULE, "host_asset_arch", lambda: ("arm64", "aarch64", "rootfs-aarch64"))
     monkeypatch.setattr(MODULE, "find_tool", lambda name: name)
@@ -397,11 +413,12 @@ def test_main_normalization_failure_removes_stale_env_and_stops_publication(
         raise SystemExit("normalization failed")
 
     monkeypatch.setattr(MODULE, "normalize_rootfs", fail_normalization)
-    for name in ("newest_boot_file", "dump_boot_file", "write_env"):
+    for name in ("newest_boot_file", "dump_boot_file", "write_marker"):
         monkeypatch.setattr(MODULE, name, lambda *_args: pytest.fail("published after failed resize"))
     with pytest.raises(SystemExit, match="normalization failed"):
         MODULE.main()
-    assert not (output / "env.sh").exists()
+    assert not (output / "guest-assets.json").exists()
+    assert capsys.readouterr().out == ""
     assert (output / MODULE.debian_archive_name("arm64")).read_bytes() == b"download"
     assert (output / "rootfs-aarch64.ext4").read_bytes() == b"extracted root"
 
@@ -425,7 +442,6 @@ def test_parse_args_uses_host_arch_and_tmpdir_for_default_output(
     owner_tag = str(os.geteuid()) if hasattr(os, "geteuid") else "user"
     assert args.output_dir == tmp_path / f"iroha-inrou-portable-assets-{owner_tag}" / "aarch64"
     assert args.force is False
-    assert args.print_env is False
 
 
 def test_parse_args_accepts_overrides(monkeypatch, tmp_path: Path) -> None:
@@ -439,7 +455,6 @@ def test_parse_args_accepts_overrides(monkeypatch, tmp_path: Path) -> None:
             "--output-dir",
             str(output_dir),
             "--force",
-            "--print-env",
         ],
     )
 
@@ -447,7 +462,6 @@ def test_parse_args_accepts_overrides(monkeypatch, tmp_path: Path) -> None:
 
     assert args.output_dir == output_dir
     assert args.force is True
-    assert args.print_env is True
 
 
 def test_host_asset_arch_maps_x86_64(monkeypatch) -> None:
@@ -975,43 +989,122 @@ def test_newest_boot_file_rejects_missing_prefix(monkeypatch, tmp_path: Path) ->
         raise AssertionError("missing boot file prefix was accepted")
 
 
-def test_write_env_quotes_paths_and_prints_exports(tmp_path: Path, capsys) -> None:
-    kernel = tmp_path / "kernel image"
-    rootfs = tmp_path / "rootfs image.ext4"
-    initrd = tmp_path / "initrd image.img"
+def _marker_assets(directory: Path) -> dict[str, Path]:
+    assets = {role: directory / name for role, name in (
+        ("kernel", "vmlinux-x86_64"), ("rootfs", "rootfs-x86_64.ext4"), ("initrd", "initrd-x86_64.img"),
+    )}
+    for path in assets.values():
+        path.write_bytes(b"asset")
+    return assets
 
-    MODULE.write_env(tmp_path, kernel, rootfs, initrd, print_env=True)
 
-    expected_lines = [
-        f"export IROHA_INROU_PORTABLE_KERNEL_IMAGE='{kernel}'",
-        f"export IROHA_INROU_PORTABLE_ROOTFS_IMAGE='{rootfs}'",
-        f"export IROHA_INROU_PORTABLE_INITRD_IMAGE='{initrd}'",
-    ]
-    assert (tmp_path / "env.sh").read_text(encoding="utf-8") == "\n".join(expected_lines) + "\n"
-    assert capsys.readouterr().out == "\n".join(expected_lines) + "\n"
+def test_write_marker_names_files_relative_to_the_directory(tmp_path: Path) -> None:
+    MODULE.write_marker(tmp_path, "x86_64", **_marker_assets(tmp_path))
+
+    marker = (tmp_path / "guest-assets.json").read_bytes()
+    assert marker.endswith(b"}\n") and marker.isascii()
+    fields = json.loads(marker)
+    assert fields == {
+        "schema_version": 1,
+        "guest_isa": "x86_64",
+        "kernel": "vmlinux-x86_64",
+        "rootfs": "rootfs-x86_64.ext4",
+        "initrd": "initrd-x86_64.img",
+    }
+    assert list(fields) == sorted(fields)
+
+
+@pytest.mark.parametrize("role", ["kernel", "rootfs", "initrd"])
+@pytest.mark.parametrize("case", ["missing", "empty", "symlink", "elsewhere"])
+def test_write_marker_refuses_incomplete_assets(tmp_path: Path, role, case) -> None:
+    directory = tmp_path / "assets"
+    directory.mkdir()
+    assets = _marker_assets(directory)
+    asset = assets[role]
+    outside = tmp_path / asset.name
+    outside.write_bytes(b"asset")
+    if case == "missing":
+        asset.unlink()
+    elif case == "empty":
+        asset.write_bytes(b"")
+    elif case == "symlink":
+        asset.unlink()
+        asset.symlink_to(outside)
+    else:
+        assets[role] = outside
+    with pytest.raises(SystemExit, match=f"guest {role}"):
+        MODULE.write_marker(directory, "x86_64", **assets)
+    assert not (directory / "guest-assets.json").exists()
+
+
+def test_debugfs_word_quotes_spaces_and_rejects_control_characters() -> None:
+    assert MODULE.debugfs_word("/tmp/guest assets/a") == '"/tmp/guest assets/a"'
+    assert MODULE.debugfs_word('a"b') == '"a""b"'
+    for value in ("a\nrm /etc/passwd", "a\0b", "a\x7f"):
+        with pytest.raises(SystemExit, match="control characters"):
+            MODULE.debugfs_word(value)
+
+
+class _FakeDebugfs:
+    """Model debugfs requests, which exit 0 whether or not they succeed."""
+
+    def __init__(self, fstab: str = "UUID=old / ext4 defaults 0 1\n", broken: str = "") -> None:
+        self.fstab, self.broken, self.boot = fstab, broken, {}
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        self.calls.append(args)
+        stdout = ""
+        if args[0] == "/sbin/debugfs":
+            words = MODULE.re.findall(r'"((?:[^"]|"")*)"|(\S+)', args[args.index("-R") + 1])
+            request = [quoted.replace('""', '"') or bare for quoted, bare in words]
+            if request[0] == "cat":
+                stdout = self.fstab
+            elif request[0] == "ls":
+                stdout = "".join(
+                    f"/{12 + index}/100644/0/0/{name}/{len(data)}/\n"
+                    for index, (name, data) in enumerate(self.boot.items())
+                )
+            elif request[0] == self.broken:
+                pass
+            elif request[0] == "rm":
+                self.fstab = ""
+            elif request[0] == "write" and not self.fstab:
+                self.fstab = Path(request[1]).read_text(encoding="utf-8")
+            elif request[0] == "dump":
+                data = self.boot[request[2].removeprefix("/boot/")]
+                Path(request[3]).write_bytes(data[:-1] if self.broken == "short dump" else data)
+        return subprocess.CompletedProcess(args, 0, stdout, "")
+
+
+FSTAB = "LABEL=rootfs-aarch64 / ext4 rw,discard,errors=remount-ro,x-systemd.growfs 0 1\n"
 
 
 def test_patch_rootfs_sets_label_and_replaces_fstab(monkeypatch, tmp_path: Path) -> None:
-    calls = []
-
-    def fake_run(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-        calls.append((args, check))
-        return subprocess.CompletedProcess(args, 0, "", "")
-
-    monkeypatch.setattr(MODULE, "run", fake_run)
-    rootfs = tmp_path / "rootfs.ext4"
+    directory = tmp_path / "guest assets"
+    directory.mkdir()
+    tool = _FakeDebugfs()
+    monkeypatch.setattr(MODULE, "run", tool)
+    rootfs = directory / "rootfs.ext4"
 
     MODULE.patch_rootfs(rootfs, "rootfs-aarch64", "/sbin/debugfs", "/sbin/tune2fs")
 
-    fstab = tmp_path / "fstab"
-    assert fstab.read_text(encoding="utf-8") == (
-        "LABEL=rootfs-aarch64 / ext4 rw,discard,errors=remount-ro,x-systemd.growfs 0 1\n"
-    )
-    assert calls == [
-        (["/sbin/tune2fs", "-L", "rootfs-aarch64", str(rootfs)], True),
-        (["/sbin/debugfs", "-w", "-R", "rm /etc/fstab", str(rootfs)], False),
-        (["/sbin/debugfs", "-w", "-R", f"write {fstab} /etc/fstab", str(rootfs)], True),
+    assert tool.fstab == FSTAB
+    assert tool.calls == [
+        ["/sbin/tune2fs", "-L", "rootfs-aarch64", str(rootfs)],
+        ["/sbin/debugfs", "-w", "-R", "rm /etc/fstab", str(rootfs)],
+        ["/sbin/debugfs", "-w", "-R", f'write "{directory / "fstab"}" /etc/fstab', str(rootfs)],
+        ["/sbin/debugfs", "-R", "cat /etc/fstab", str(rootfs)],
     ]
+
+
+@pytest.mark.parametrize("broken", ["rm", "write"])
+def test_patch_rootfs_rejects_an_edit_that_debugfs_reported_as_success(
+    monkeypatch, tmp_path: Path, broken
+) -> None:
+    monkeypatch.setattr(MODULE, "run", _FakeDebugfs(broken=broken))
+    with pytest.raises(SystemExit, match="did not install the guest /etc/fstab"):
+        MODULE.patch_rootfs(tmp_path / "rootfs.ext4", "rootfs-aarch64", "/sbin/debugfs", "/sbin/tune2fs")
 
 
 def test_debugfs_stdout_returns_captured_stdout(monkeypatch, tmp_path: Path) -> None:
@@ -1029,26 +1122,73 @@ def test_debugfs_stdout_returns_captured_stdout(monkeypatch, tmp_path: Path) -> 
 
 
 def test_dump_boot_file_replaces_existing_destination(monkeypatch, tmp_path: Path) -> None:
-    calls = []
-
-    def fake_run(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-        calls.append(args)
-        destination = Path(args[2].split()[-1])
-        assert not destination.exists()
-        destination.write_bytes(b"dumped")
-        return subprocess.CompletedProcess(args, 0, "", "")
-
-    monkeypatch.setattr(MODULE, "run", fake_run)
+    tool = _FakeDebugfs()
+    tool.boot = {"vmlinuz-cloud": b"kernel", "vmlinuz-cloud.sig": b"other"}
+    monkeypatch.setattr(MODULE, "run", tool)
     rootfs = tmp_path / "rootfs.ext4"
-    destination = tmp_path / "vmlinux"
+    destination = tmp_path / "guest vmlinux"
     destination.write_bytes(b"stale")
 
     MODULE.dump_boot_file("/sbin/debugfs", rootfs, "vmlinuz-cloud", destination)
 
-    assert destination.read_bytes() == b"dumped"
-    assert calls == [
-        ["/sbin/debugfs", "-R", f"dump -p /boot/vmlinuz-cloud {destination}", str(rootfs)]
+    assert destination.read_bytes() == b"kernel"
+    assert tool.calls[0] == [
+        "/sbin/debugfs", "-R", f'dump -p "/boot/vmlinuz-cloud" "{destination}"', str(rootfs),
     ]
+
+
+@pytest.mark.parametrize("broken,boot,message", [
+    ("dump", {"vmlinuz-cloud": b"kernel"}, "did not copy all"),
+    ("short dump", {"vmlinuz-cloud": b"kernel"}, "did not copy all"),
+    ("", {"vmlinuz-cloud": b""}, "not one nonempty regular file"),
+    ("dump", {}, "not one nonempty regular file"),
+])
+def test_dump_boot_file_rejects_missing_short_or_empty_files(
+    monkeypatch, tmp_path: Path, broken, boot, message
+) -> None:
+    tool = _FakeDebugfs(broken=broken)
+    tool.boot = boot
+    monkeypatch.setattr(MODULE, "run", tool)
+    destination = tmp_path / "vmlinux"
+    destination.write_bytes(b"stale")
+    with pytest.raises(SystemExit, match=message):
+        MODULE.dump_boot_file("/sbin/debugfs", tmp_path / "rootfs.ext4", "vmlinuz-cloud", destination)
+
+
+def test_debugfs_edits_and_dumps_survive_a_real_image(tmp_path: Path) -> None:
+    """Exercise the installed e2fsprogs, whose quoting and exit codes the fake models."""
+    try:
+        debugfs, tune2fs, mke2fs = (MODULE.find_tool(name) for name in ("debugfs", "tune2fs", "mke2fs"))
+    except SystemExit:
+        pytest.skip("e2fsprogs is not installed")
+    directory = tmp_path / 'guest "assets"'
+    directory.mkdir()
+    rootfs = directory / "rootfs.ext4"
+    with rootfs.open("wb") as image:
+        image.truncate(8 * 1024 * 1024)
+    MODULE.run([mke2fs, "-q", "-F", "-t", "ext4", str(rootfs)])
+    kernel = b"kernel" * 4096
+    (directory / "old").write_text("UUID=old / ext4 defaults 0 1\n")
+    (directory / "boot").write_bytes(kernel)
+    for request in (
+        "mkdir /etc", "mkdir /boot",
+        f"write {MODULE.debugfs_word(directory / 'old')} /etc/fstab",
+        f"write {MODULE.debugfs_word(directory / 'boot')} /boot/vmlinuz-cloud",
+    ):
+        MODULE.run([debugfs, "-w", "-R", request, str(rootfs)])
+
+    MODULE.patch_rootfs(rootfs, "rootfs-aarch64", debugfs, tune2fs)
+    assert MODULE.debugfs_stdout(debugfs, "cat /etc/fstab", rootfs) == FSTAB
+    name = MODULE.newest_boot_file(debugfs, rootfs, "vmlinuz-")
+    MODULE.dump_boot_file(debugfs, rootfs, name, directory / "vmlinux")
+    assert (directory / "vmlinux").read_bytes() == kernel
+
+    MODULE.run([debugfs, "-w", "-R", "rm /etc/fstab", str(rootfs)])
+    MODULE.run([debugfs, "-w", "-R", "rmdir /etc", str(rootfs)])
+    with pytest.raises(SystemExit, match="did not install"):
+        MODULE.patch_rootfs(rootfs, "rootfs-aarch64", debugfs, tune2fs)
+    with pytest.raises(SystemExit, match="not one nonempty regular file"):
+        MODULE.dump_boot_file(debugfs, rootfs, "vmlinuz-absent", directory / "vmlinux")
 
 
 def test_copy_range_preserves_sparse_partition_at_unaligned_offset(tmp_path: Path) -> None:

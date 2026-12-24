@@ -51,6 +51,95 @@ fn sweep_policy(lanes: usize) -> SumeragiLanePolicy {
 }
 
 #[test]
+fn recovered_lane_waits_for_its_own_merge_before_certifying_more_work() {
+    use crate::{
+        queue::Queue,
+        sumeragi::lanes::{
+            executor::AnchorSource, global::QueueLaneTransactions, lane_genesis_hash,
+            lane_height_config,
+        },
+    };
+
+    let mut fixture = Fixture::start_with_policy_and_configure(sweep_policy(3), |_| {});
+    fixture.chain.commit(Vec::new());
+    fixture.chain.commit(Vec::new());
+    let state = Arc::clone(fixture.chain.state());
+    let record = fixture.record();
+    // Five unmerged frames already consume five rotations of three lanes
+    // within the sixteen-height freshness window.
+    for height in 1..=5 {
+        let tx = fixture.log(&lane_user(), &format!("pending {height}"), GENESIS_MS - 1);
+        fixture.certify(height, 3, vec![tx]);
+    }
+    let (_, time) = TimeSource::new_mock(Duration::from_millis(GENESIS_MS + 30_000));
+    let queue = Arc::new(Queue::test(Default::default(), &time));
+    let pending = TransactionEntrypoint::External(fixture.log(
+        &lane_user(),
+        "original behind the frontier",
+        GENESIS_MS - 1,
+    ));
+    let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(pending.clone()));
+    queue.push_with_lane_with_state(accepted, &state).unwrap();
+    let charge = queue.retained_bytes();
+    assert!(charge > 0);
+    let source = Arc::new(QueueLaneTransactions::new(
+        &record,
+        Arc::clone(&queue),
+        Arc::clone(&state),
+        time.clone(),
+    ));
+    let anchors = Arc::new(GlobalAnchors::new(
+        Arc::clone(&state),
+        Arc::new(AppliedWatch::new(3, Some(fixture.anchor(3)))),
+    ));
+    let tip = Some((3, fixture.anchor(3)));
+    assert_eq!(anchors.proposal_tip(&record, 5).unwrap(), tip);
+    let sibling = fixture.record_of(sweep_lane(1));
+    assert_eq!(anchors.proposal_tip(&sibling, 1).unwrap(), tip);
+    let mut foreign = record.clone();
+    foreign.incarnation[0] ^= 1;
+    assert_eq!(anchors.proposal_tip(&foreign, 1).unwrap(), None);
+    let network = fixture.chain.network_id();
+    let mut lane = LaneExecutor::begin_recover(
+        (
+            record.clone(),
+            lane_height_config(&record).unwrap(),
+            fixture.stores.instance(LANE, &record.incarnation),
+        ),
+        (
+            Arc::clone(&anchors),
+            StatelessChecks::new(network),
+            Some(source),
+        ),
+        lane_genesis_hash(&network, &record),
+        fixture.stores.store(LANE, &record.incarnation).unwrap(),
+        Arc::clone(&fixture.crypto),
+        state.ivm_execution_budget(),
+        time,
+    )
+    .complete()
+    .unwrap_or_else(|(_, error)| panic!("recover original unmerged frames: {error}"));
+    for view in [0, 1] {
+        assert!(
+            lane.build(6, view, 1 << 20, 1_000).unwrap().is_none(),
+            "a fresh lane frame must wait for its original merge frontier"
+        );
+        assert_eq!(queue.queued_len(), 1);
+        assert_eq!(queue.retained_bytes(), charge);
+    }
+    fixture.chain.commit_entrypoints(Vec::new());
+    assert_eq!(fixture.record().merged.height, 5);
+    assert_eq!(anchors.proposal_tip(&sibling, 6).unwrap(), None);
+    let resumed = lane.build(6, 1, 1 << 20, 1_000).unwrap().unwrap();
+    let batch = LaneBatch::from_payload(resumed.payload.as_slice()).unwrap();
+    assert_eq!(batch.anchor_height, 4);
+    assert_eq!(batch.transactions, [pending]);
+    assert!(!resumed.admission.defer_reservation());
+    assert_eq!(queue.queued_len(), 1);
+    assert_eq!(queue.retained_bytes(), charge);
+}
+
+#[test]
 fn saturated_lane_prefix_keeps_ready_global_inputs_in_the_same_block() {
     use crate::{queue::Queue, sumeragi::lanes::global::QueueLaneTransactions};
 

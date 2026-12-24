@@ -448,7 +448,7 @@ mod tests {
                 let mut block = storage.block();
                 let mut tx = QuantityStorageTransaction::new(block.value_transaction());
                 let edits = [(0, 10, 9), (1, 10, 11), (2, 10, 8), (0, 9, 7), (3, 10, 12)];
-                let ordered = &edits[..count + 1];
+                let ordered = &edits[..=count];
                 let mut plan = QuantityWritePlan::new(
                     ordered
                         .iter()

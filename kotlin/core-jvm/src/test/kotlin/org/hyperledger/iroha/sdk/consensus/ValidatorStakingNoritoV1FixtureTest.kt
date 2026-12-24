@@ -11,6 +11,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -26,6 +27,8 @@ class ValidatorStakingNoritoV1FixtureTest {
         "validator_generation", "epoch_authorization", "dkg_session", "dkg_transcript",
         "committee_transition", "monetary_plan", "monetary_bond_plan", "monetary_unbond_plan",
         "monetary_slash_plan", "fee_reward_claim_plan", "rebind_peer",
+        "pq_validator_generation", "pq_epoch_authorization", "pq_retention_authorization",
+        "voting_upgrade_authorization",
     )
 
     @Test
@@ -109,6 +112,105 @@ class ValidatorStakingNoritoV1FixtureTest {
         val rebind = ValidatorStakingNoritoV1.RebindPeer.decode(rows.getValue("rebind_peer"))
         assertEquals(0L, rebind.laneId)
         assertContentEquals(rows.getValue("rebind_peer"), rebind.encode())
+    }
+
+    @Test
+    fun pqGenerationAndVotingUpgradeMatchRustBytes() {
+        val rows = fixtureRows()
+        val authority = ValidatorStakingNoritoV1.ValidatorGeneration.decode(rows.getValue("pq_validator_generation"))
+        assertEquals(4, authority.validators.size)
+        assertTrue(authority.validators.all { it.algorithm == SigningAlgorithm.ML_DSA })
+        assertContentEquals(rows.getValue("pq_validator_generation"), authority.encode())
+
+        val genesis = ValidatorStakingNoritoV1.EpochAuthorization.decode(rows.getValue("pq_epoch_authorization"))
+        assertEquals(1, genesis.version)
+        assertEquals(ValidatorStakingNoritoV1.EpochAuthorization.Decision.GENESIS, genesis.decision)
+        assertEquals(ValidatorStakingNoritoV1.BeaconBinding.PqV1, genesis.beacon)
+        assertContentEquals(rows.getValue("pq_epoch_authorization"), genesis.encode())
+
+        val retention = ValidatorStakingNoritoV1.EpochAuthorization.decode(rows.getValue("pq_retention_authorization"))
+        assertEquals(1, retention.version)
+        assertEquals(1L, retention.epoch)
+        assertEquals(ValidatorStakingNoritoV1.EpochAuthorization.Decision.RETAIN, retention.decision)
+        assertEquals(ValidatorStakingNoritoV1.BeaconBinding.PqV1, retention.beacon)
+        assertContentEquals(rows.getValue("pq_retention_authorization"), retention.encode())
+
+        val original = rows.getValue("voting_upgrade_authorization")
+        val upgrade = ValidatorStakingNoritoV1.EpochAuthorization.decode(original)
+        assertEquals(2, upgrade.version)
+        assertEquals(3L, upgrade.epoch)
+        assertEquals(ValidatorStakingNoritoV1.EpochAuthorization.Decision.ACTIVATE, upgrade.decision)
+        assertIs<ValidatorStakingNoritoV1.BeaconBinding.Installed>(upgrade.beacon)
+        assertContentEquals(original, upgrade.encode())
+        val authorization = fields(original)
+        for ((index, value) in listOf(0 to uint(3, 16), 2 to uint(2, 64), 7 to uint(2, 32), 10 to uint(3, 32))) {
+            assertFails { ValidatorStakingNoritoV1.EpochAuthorization.decode(replacing(authorization, index, value)) }
+        }
+    }
+
+    @Test
+    fun everyRowThatRustRefusesIsRefused() {
+        val refused = fixtureLines().filterKeys { it.startsWith("refused_") }
+        val decoders: Map<String, (ByteArray) -> Any> = mapOf(
+            "refused_validator_generation_" to ValidatorStakingNoritoV1.ValidatorGeneration::decode,
+            "refused_epoch_authorization_" to ValidatorStakingNoritoV1.EpochAuthorization::decode,
+        )
+        for (prefix in decoders.keys) assertTrue(refused.keys.any { it.startsWith(prefix) }, "missing $prefix rows")
+        for ((name, bytes) in refused) {
+            val decode = decoders.entries.single { name.startsWith(it.key) }.value
+            assertFails("$name was accepted") { decode(bytes) }
+        }
+    }
+
+    /** One change per clause of Rust `ValidatorEpochAuthorizationV1::validate`, refused for its reason. */
+    @Test
+    fun `epoch authorizations that Rust refuses do not decode`() {
+        val rows = fixtureRows()
+        val absent = ByteArray(32)
+        val named = ByteArray(32) { 7 }
+        val interval = "invalid epoch authorization interval"
+        val beacon = "incompatible beacon decision"
+        val authority = "epoch authorization names no authority"
+        val identity = "epoch authorization contradicts its decision"
+        fun installed(session: ByteArray, transcript: ByteArray): ByteArray =
+            uint(1, 32) + record(listOf(record(listOf(session, transcript))))
+        fun assertRefused(name: String, fields: List<ByteArray>, vararg changes: Triple<Int, ByteArray, String>) {
+            for ((index, value, reason) in changes) {
+                val refusal = assertFailsWith<IllegalArgumentException>("$name field $index was accepted") {
+                    ValidatorStakingNoritoV1.EpochAuthorization.decode(replacing(fields, index, value))
+                }
+                assertEquals(reason, refusal.message, "$name field $index")
+            }
+        }
+
+        for (name in listOf("epoch_authorization", "pq_epoch_authorization")) {
+            assertRefused(name, fields(rows.getValue(name)),
+                Triple(2, uint(1, 64), identity), Triple(3, uint(2, 64), identity), Triple(5, uint(1, 64), identity),
+                Triple(6, absent, authority), Triple(7, installed(named, named), beacon),
+                Triple(8, named, identity), Triple(9, named, identity),
+            )
+        }
+
+        val activation = fields(rows.getValue("voting_upgrade_authorization")).toMutableList()
+            .apply { this[0] = uint(1, 16) }
+        ValidatorStakingNoritoV1.EpochAuthorization.decode(record(activation))
+        ValidatorStakingNoritoV1.EpochAuthorization.decode(replacing(activation, 7, installed(named, named)))
+        assertRefused("activation", activation,
+            Triple(2, uint(0, 64), identity), Triple(3, uint(0, 64), interval), Triple(3, uint(1, 64), identity),
+            Triple(4, uint(300, 64), interval), Triple(6, absent, authority), Triple(7, uint(0, 32), beacon),
+            Triple(7, installed(absent, named), beacon), Triple(7, installed(named, absent), beacon),
+            Triple(8, absent, identity), Triple(9, absent, identity), Triple(10, uint(2, 32), identity),
+        )
+
+        val retention = activation.toMutableList().apply {
+            this[9] = absent
+            this[10] = uint(2, 32)
+        }
+        assertEquals(
+            ValidatorStakingNoritoV1.EpochAuthorization.Decision.RETAIN,
+            ValidatorStakingNoritoV1.EpochAuthorization.decode(record(retention)).decision,
+        )
+        assertRefused("retention", retention, Triple(9, named, identity), Triple(10, uint(3, 32), identity))
     }
 
     @Test
@@ -390,6 +492,10 @@ class ValidatorStakingNoritoV1FixtureTest {
             "monetary_slash_plan" to ValidatorStakingNoritoV1.MonetaryPlan::decode,
             "fee_reward_claim_plan" to ValidatorStakingNoritoV1.RewardClaimPlan::decode,
             "rebind_peer" to ValidatorStakingNoritoV1.RebindPeer::decode,
+            "pq_validator_generation" to ValidatorStakingNoritoV1.ValidatorGeneration::decode,
+            "pq_epoch_authorization" to ValidatorStakingNoritoV1.EpochAuthorization::decode,
+            "pq_retention_authorization" to ValidatorStakingNoritoV1.EpochAuthorization::decode,
+            "voting_upgrade_authorization" to ValidatorStakingNoritoV1.EpochAuthorization::decode,
         )
         for ((kind, bytes) in rows) {
             assertFails("$kind accepted a truncated record") {
@@ -535,7 +641,7 @@ class ValidatorStakingNoritoV1FixtureTest {
     @Test
     fun `authorization and DKG preserve full unsigned height order`() {
         val rows = fixtureRows()
-        val authorization = fields(rows.getValue("epoch_authorization")).toMutableList().apply {
+        val authorization = fields(rows.getValue("voting_upgrade_authorization")).toMutableList().apply {
             this[3] = uint(Long.MAX_VALUE, 64)
             this[4] = uint(Long.MIN_VALUE, 64)
         }
@@ -811,12 +917,16 @@ class ValidatorStakingNoritoV1FixtureTest {
         assertContentEquals(payload, decoded.encode())
     }
 
-    private fun fixtureRows(): Map<String, ByteArray> {
+    /** The rows that Rust accepts; rows named `refused_*` hold encodings that Rust refuses. */
+    private fun fixtureRows(): Map<String, ByteArray> = fixtureLines().filterKeys { !it.startsWith("refused_") }
+
+    private fun fixtureLines(): Map<String, ByteArray> {
         val rows = linkedMapOf<String, ByteArray>()
         for (line in Files.readAllLines(fixturePath())) {
             if (line.isBlank() || line.startsWith("#")) continue
             val fields = line.split('\t')
-            require(fields.size == 2 && fields[0] in expectedKinds && fields[0] !in rows) {
+            require(fields.size == 2 && fields[0] !in rows &&
+                (fields[0] in expectedKinds || fields[0].startsWith("refused_"))) {
                 "invalid validator-staking fixture row: $line"
             }
             rows[fields[0]] = fields[1].chunked(2).map { it.toInt(16).toByte() }.toByteArray()

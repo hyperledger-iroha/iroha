@@ -56,20 +56,26 @@ class RuntimeTrustTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         runner.validate_profile_environment(profile, env)
 
-    def test_apple_builder_rejects_retired_authority_before_building(self):
+    def test_apple_builder_rejects_retired_and_android_only_authorities_before_building(self):
         builder = Path(__file__).parents[1] / "build_norito_xcframework.sh"
-        result = subprocess.run(
-            ["/bin/bash", str(builder)],
-            env={
-                runner.WALLET_RUNTIME_AUTHORITY_INPUT: "bpng-taira-v7",
-                runner.WALLET_RUNTIME_TRUST_INPUT: "3" * 64,
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("must be boi-taira-v1, cbsi-release-v1, or application-release-v1", result.stderr)
+        for authority in ("bpng-taira-v7", "boi-taira-v2"):
+            with self.subTest(authority=authority):
+                result = subprocess.run(
+                    ["/bin/bash", str(builder)],
+                    env={
+                        runner.WALLET_RUNTIME_AUTHORITY_INPUT: authority,
+                        runner.WALLET_RUNTIME_TRUST_INPUT: "3" * 64,
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(
+                    result.stderr,
+                    "[-] MOBILE_SDK_WALLET_RUNTIME_AUTHORITY must be boi-taira-v1, cbsi-release-v1, or application-release-v1\n",
+                )
     def test_apple_builder_accepts_exact_authorities_before_rejecting_bad_public_root(self):
         builder = Path(__file__).parents[1] / "build_norito_xcframework.sh"
         for authority in runner.WALLET_RUNTIME_AUTHORITIES:

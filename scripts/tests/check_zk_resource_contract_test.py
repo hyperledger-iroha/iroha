@@ -618,7 +618,13 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
         encoding="utf-8")
     # The budget is the parent-committed value: one whole reservation and the copied
     # verifier-input bytes per ballot, and a ballot that does not fit charges nothing.
-    assert "let ballot = committed_ballot_parameters(parameters).map_err(|_| {" in budget
+    assert "let ballot = committed_ballot_parameters(parameters).map_err(|error| match &error {" in budget
+    # A read this node could not finish says nothing about the committed policy.
+    assert re.search(
+        r"PassError::Execution\(original\) if let Some\(refusal\) = original\.decode_refusal\(\) => \{\s*"
+        r"BallotBudgetErrorV1::Unavailable\(",
+        budget,
+    )
     assert ("            reservations: ballot.max_verification_reservations_per_block,\n"
             "            bytes: ballot.max_verifier_input_bytes_per_block,\n") in budget
     assert re.search(
@@ -654,7 +660,12 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
                    for record in CONTRACT["completeness"]["excluded"])
     queue_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in queue_source
-    assert "self.ballot_bounds.verifier_concurrency.get()" in queue_source
+    # The queue asks one shared pool for a proof slot, and the pool refuses at the configured bound.
+    assert "self.ballot_verifiers" in queue_source
+    verifier_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs").read_text(
+        encoding="utf-8")
+    assert "const ANONYMOUS_BALLOT" not in verifier_source
+    assert "if self.active.len() >= bounds.verifier_concurrency.get()\n" in verifier_source
     relation_ids = {item["id"] for item in CONTRACT["relations"]}
     for item in CONTRACT["declared"]:
         assert item["status"] == "not_implemented"
@@ -3274,8 +3285,15 @@ def test_lane_route_statements_state_that_there_is_no_rescue_above_the_global_bu
     assert "global_rescue_carries_a_stalled_lane_transaction_only_within_the_global_budget" in {
         test["name"] for test in proposer["tests"]
     }
-    assert "if next > max_bytes {" in {site["contains"] for site in proposer["enforcement"]}
-    assert "let next = bytes.saturating_add(transaction.encoded_len());\n        if next > max_bytes {" in payload
+    assert "wire_reserved.checked_add(cost).filter(|n| *n <= max_bytes)" in {
+        site["contains"] for site in proposer["enforcement"]
+    }
+    # Every input costs at least its encoded length, and one that does not fit is skipped.
+    assert (
+        "            transaction.encoded_len()\n        };\n"
+        "        let Some(next) = wire_reserved.checked_add(cost).filter(|n| *n <= max_bytes) else {\n"
+        "            selection.byte_skips += 1;\n            continue;\n"
+    ) in payload
 
 
 def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> None:
@@ -3812,7 +3830,7 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
         if "features" in test
     }
     assert gated[("crates/iroha_core/tests/zk_roots_get_cap.rs", "zk_roots_get_respects_cap_and_max")] == [
-        "zk-tests",
+        "iroha-core-tests",
     ]
     assert gated[("crates/iroha_core/tests/zk_proof_retention.rs", "manual_prune_instruction_applies_new_cap")] == [
         "zk-tests"
@@ -3893,8 +3911,9 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
     assert not any("zk-stark" in command or "proofs-stark" in command for command in commands)
     assert any(
         command.startswith(
-            "cargo test --locked -p iroha_core --features zk-tests --test iroha_core_group_05 -- "
+            "cargo test --locked -p iroha_core --features iroha-core-tests --test iroha_core_group_05 -- "
         )
+        and "zk_roots_get_respects_cap_and_max" in command
         for command in commands
     )
     assert any(

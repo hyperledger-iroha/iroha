@@ -41,6 +41,35 @@ def enrolledWorld : World Uid.State :=
 theorem uid_activate_succeeds : (Activate.exec alice def1).succeeds enrolledWorld = true := by
   decide +kernel
 
+/-! ### Staking custody -/
+
+/-- Bob holds an enabled system row at revision 1 and `custody` names the staking accounts. -/
+def custodyWorld (governed : Bool) (custody : StakingCustody) : World Uid.State :=
+  {uidWorld with fam := {uidBase with
+    systems := fun k => if k = (def1, bob) then .stored ⟨def1, bob, 1, true⟩ else .absent,
+    enrollments := fun d => if governed && d = def1 then .stored ⟨def1, 5⟩ else .absent,
+    staking := custody}}
+
+/-- Under enrollment, the slash sink of the pending policy and an escrow with bonded stake cannot be
+disabled. Each part of the condition matters: a later enabled row, an empty bucket, another
+currency and an asset without enrollment are all admitted. -/
+theorem uid_system_custody_stays :
+    let set := fun (on : Bool) (w : World Uid.State) => (SetSystem.exec alice ⟨def1, bob, 2, on⟩).succeeds w
+    let sink := fun (d : AssetDefId) => (⟨none, some ⟨d, alice, bob⟩, []⟩ : StakingCustody)
+    let bonded := fun (q : Nat) => (⟨none, none, [(⟨bob, def1, .global⟩, q)]⟩ : StakingCustody)
+    set false (custodyWorld true (sink def1)) = false ∧ set false (custodyWorld true (bonded 5)) = false ∧
+    set true (custodyWorld true (sink def1)) = true ∧ set false (custodyWorld true (bonded 0)) = true ∧
+    set false (custodyWorld true (sink ⟨11⟩)) = true ∧ set false (custodyWorld false (sink def1)) = true := by
+  decide +kernel
+
+/-- Activation needs an enabled enrollment for the escrow and the slash sink: alice is a policy
+member and bob has no row. -/
+theorem uid_activate_custody_enrolled :
+    let activate := fun (escrow sink : AccountId) => (Activate.exec alice def1).succeeds
+      {enrolledWorld with fam := {enrolledWorld.fam with staking := ⟨some ⟨def1, escrow, sink⟩, none, []⟩}}
+    activate alice alice = true ∧ activate alice bob = false ∧ activate bob alice = false := by
+  decide +kernel
+
 witness "iroha.asset.uid.policy.set.v1" := uid_policy_succeeds
 witness "iroha.asset.uid.system.set.v1" := uid_system_succeeds
 witness "iroha.asset.uid.policy.reader.set.v1" := uid_reader_succeeds

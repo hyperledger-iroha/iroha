@@ -7,7 +7,7 @@
 //! Flat receipt counters remain on the initiating thread; opted-in workers
 //! contribute only to the shared phase tree. The separate closed seven-operation
 //! aggregate commitment inventory also contributes only to that tree, through
-//! an explicit context from the initial `BaseSampleAndCommit` timer. Its
+//! an explicit context from the base, auxiliary or query timer. Its
 //! coordinator intervals include existing worker joins, not per-worker CPU.
 //!
 //! Every timer also opens a phase in the shared `iroha_measurement` tree of
@@ -15,7 +15,7 @@
 //! times and the unattributed share. The public geometry counters and the
 //! proof size are recorded in the same record as work and byte counters. The
 //! record carries only the static phase labels below and the aggregate
-//! commitment operation labels; it never returns a value to the prover. The
+//! commitment and DEEP operation labels. It returns no value to the prover. The
 //! 75 flat phase counters and their indices remain unchanged.
 //! During composition the cache and each replay and residue pass report
 //! one coordinator interval for their original public relation family.
@@ -495,6 +495,30 @@ impl CompletionPhaseV1 {
     }
 }
 
+/// Coordinator operations aggregated by public purpose across native groups.
+/// These contribute to the shared tree only, preserving the flat receipt.
+#[derive(Clone, Copy)]
+pub(super) enum OperationV1 {
+    DeepKeyOpenings,
+    DeepBaseOpenings,
+    DeepAuxOpenings,
+    DeepPointPowers,
+    DeepBaseReplay,
+    DeepAuxReplay,
+    DeepClaimCheckAndWeight,
+    DeepInterpolation,
+    DeepCompositionQuotients,
+    DeepKeyQuotients,
+    DeepCaQuotients,
+    FriBaseEvaluation,
+    FriMaskAddition,
+    FriFoldAndCommit,
+    FriGrinding,
+    QueryCompositionFrontier,
+    QueryMaskFrontier,
+    QueryFriOpenings,
+}
+
 /// RAII records errors and unwinds without needing an error payload.
 pub(super) struct PhaseTimerV1 {
     active: Option<(PhaseV1, Instant, std::rc::Rc<()>, Option<PhaseGuard>)>,
@@ -523,6 +547,38 @@ impl PhaseTimerV1 {
     }
     pub(super) fn complete_v1(mut self) {
         self.complete = true;
+    }
+
+    /// Attach a synchronous child to this exact timer, even across the
+    /// transfer of the DEEP timer between the two joint proving stages.
+    pub(super) fn operation_v1(&self, operation: OperationV1) -> WorkerPhaseV1 {
+        let label = match operation {
+            OperationV1::DeepKeyOpenings => "DeepKeyOpenings",
+            OperationV1::DeepBaseOpenings => "DeepBaseOpenings",
+            OperationV1::DeepAuxOpenings => "DeepAuxOpenings",
+            OperationV1::DeepPointPowers => "DeepPointPowers",
+            OperationV1::DeepBaseReplay => "DeepBaseReplay",
+            OperationV1::DeepAuxReplay => "DeepAuxReplay",
+            OperationV1::DeepClaimCheckAndWeight => "DeepClaimCheckAndWeight",
+            OperationV1::DeepInterpolation => "DeepInterpolation",
+            OperationV1::DeepCompositionQuotients => "DeepCompositionQuotients",
+            OperationV1::DeepKeyQuotients => "DeepKeyQuotients",
+            OperationV1::DeepCaQuotients => "DeepCaQuotients",
+            OperationV1::FriBaseEvaluation => "FriBaseEvaluation",
+            OperationV1::FriMaskAddition => "FriMaskAddition",
+            OperationV1::FriFoldAndCommit => "FriFoldAndCommit",
+            OperationV1::FriGrinding => "FriGrinding",
+            OperationV1::QueryCompositionFrontier => "QueryCompositionFrontier",
+            OperationV1::QueryMaskFrontier => "QueryMaskFrontier",
+            OperationV1::QueryFriOpenings => "QueryFriOpenings",
+        };
+        WorkerPhaseV1 {
+            guard: self
+                .active
+                .as_ref()
+                .and_then(|(_, _, _, guard)| guard.as_ref())
+                .map(|guard| guard.parent().enter(label)),
+        }
     }
 
     /// Attribute one original joined batch under this exact transform timer.
@@ -1569,6 +1625,54 @@ mod tests {
         ] {
             assert!(iroha_measurement::text::is_public_label(label));
         }
+    }
+
+    #[test]
+    fn coordinator_operations_keep_explicit_parents_outcomes_and_flat_counts() {
+        let inactive = PhaseTimerV1::start_v1(PhaseV1::DeepAndFri);
+        let observation = ObservationV1::begin_v1();
+        inactive
+            .operation_v1(OperationV1::DeepKeyOpenings)
+            .complete_v1();
+        let timer = PhaseTimerV1::start_v1(PhaseV1::DeepAndFri);
+        let operations = [
+            OperationV1::DeepKeyOpenings,
+            OperationV1::DeepBaseOpenings,
+            OperationV1::DeepAuxOpenings,
+            OperationV1::DeepPointPowers,
+            OperationV1::DeepBaseReplay,
+            OperationV1::DeepAuxReplay,
+            OperationV1::DeepClaimCheckAndWeight,
+            OperationV1::DeepInterpolation,
+            OperationV1::DeepCompositionQuotients,
+            OperationV1::DeepKeyQuotients,
+            OperationV1::DeepCaQuotients,
+            OperationV1::FriBaseEvaluation,
+            OperationV1::FriMaskAddition,
+            OperationV1::FriFoldAndCommit,
+            OperationV1::FriGrinding,
+            OperationV1::QueryCompositionFrontier,
+            OperationV1::QueryMaskFrontier,
+            OperationV1::QueryFriOpenings,
+        ];
+        for operation in operations {
+            timer.operation_v1(operation).complete_v1();
+            drop(timer.operation_v1(operation));
+        }
+        timer.complete_v1();
+        let receipt = observation.finish_v1();
+        assert_eq!(receipt.phases.iter().map(|c| c.calls).sum::<u64>(), 1);
+        let record = receipt.measurement_v1().unwrap();
+        let (parent, deep) = tree_node(record, "DeepAndFri");
+        let nodes = &record.phase_tree.nodes;
+        assert_eq!(nodes.len(), operations.len() + 2);
+        let mut total = deep.wall_exclusive_ns;
+        for node in &nodes[2..] {
+            assert_eq!(node.parent, Some(parent));
+            assert_eq!((node.calls, node.completed, node.interrupted), (2, 1, 1));
+            total += node.wall_inclusive_ns;
+        }
+        assert_eq!(total, deep.wall_inclusive_ns);
     }
 
     #[test]

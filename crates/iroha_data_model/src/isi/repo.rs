@@ -274,31 +274,7 @@ impl RepoInstructionBox {
     /// Stable Norito wire identifier for boxed repo instructions.
     pub const WIRE_ID: &'static str = "iroha.repo";
 }
-fn repo_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_repo_decode_from_slice {
-    ($ty:ty { $($field:ident : $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = repo_decode_flags();
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_repo_decode_from_slice!(RepoIsi {
+super::impl_aos_decode_from_slice!(RepoIsi {
     agreement_id: RepoAgreementId,
     initiator: AccountId,
     counterparty: AccountId,
@@ -309,15 +285,15 @@ impl_repo_decode_from_slice!(RepoIsi {
     maturity_timestamp_ms: u64,
     governance: RepoGovernance,
 });
-impl_repo_decode_from_slice!(ReverseRepoIsi {
+super::impl_aos_decode_from_slice!(ReverseRepoIsi {
     agreement_id: RepoAgreementId,
 });
-impl_repo_decode_from_slice!(RepoMarginCallIsi {
+super::impl_aos_decode_from_slice!(RepoMarginCallIsi {
     agreement_id: RepoAgreementId,
 });
 impl<'a> norito::core::DecodeFromSlice<'a> for RepoInstructionBox {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = repo_decode_flags();
+        let flags = super::instruction_tuple_flags();
         // A `u32` word in minor-0 layouts, a varint in the dense layout.
         let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
         let value = match tag {

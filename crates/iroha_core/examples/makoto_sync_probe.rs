@@ -12,6 +12,10 @@
 //! instance inside the message. The answer is the exact `SyncResponse` bytes from the remote,
 //! written to OUT; the probe prints `answer blocks=N bytes=M`, or `silent` when nothing came
 //! within 8 s.
+#[expect(
+    dead_code,
+    reason = "the probe uses only the shared transport's endpoint; its record framing, request check and bridge serve makoto_peer_transport and makoto_peer_loopback"
+)]
 #[path = "makoto_peer/transport.rs"]
 mod transport;
 
@@ -52,7 +56,7 @@ async fn main() -> Result<()> {
         .public_key()
         .clone();
     let (_, instance, mut caps) = prepare(&observer, &genesis, anchor)?;
-    let features = caps.confidential.as_ref().and_then(|c| c.features.clone());
+    let features = caps.confidential.as_ref().and_then(|c| c.features);
     caps.confidential = Some(ConfidentialHandshakeCaps {
         enabled: seat.confidential.enabled,
         assume_valid: seat.confidential.assume_valid,

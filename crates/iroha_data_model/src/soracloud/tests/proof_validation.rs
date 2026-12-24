@@ -889,6 +889,7 @@ fn rollout_provenance_payload_encodes_canonical_tuple() {
     let encoded = encode_rollout_provenance_payload(
         "web_portal",
         "rollout-42",
+        41_u64,
         true,
         Some(50),
         governance_tx_hash,
@@ -897,6 +898,7 @@ fn rollout_provenance_payload_encodes_canonical_tuple() {
     let expected = norito::to_bytes(&(
         "web_portal",
         "rollout-42",
+        41_u64,
         true,
         Some(50u8),
         governance_tx_hash,

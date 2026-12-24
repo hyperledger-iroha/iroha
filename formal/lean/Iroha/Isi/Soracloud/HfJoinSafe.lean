@@ -70,7 +70,7 @@ theorem boughtIn_safe {a x p old} {w w' : W} (hg : Good w.fam.hf)
     (hold : getMember w.fam.hf.members x.pool a = old)
     (hin : ∀ m, old = some m → m.active = false) (h : BoughtIn a x p old w w') :
     Good w'.fam.hf ∧ Frame w.fam w'.fam ∧ w.fam.seq < w'.fam.seq := by
-  obtain ⟨_, plan, hplan, v, hv, paid, _, _, _, n, hn, rfl⟩ := h
+  obtain ⟨_, sp, _, plan, hplan, v, hv, paid, _, _, _, n, hn, rfl⟩ := h
   have hidp := (hg.pools _ _ hp).id
   have hel : ∀ y ∈ plan.2, y.1 ∈ ordered w.fam.hf.members x.pool := by
     intro y hy

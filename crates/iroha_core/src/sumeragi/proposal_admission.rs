@@ -97,9 +97,32 @@ impl core::fmt::Debug for NativeProposalAdmission {
             .finish_non_exhaustive()
     }
 }
+
+impl NativeProposalAdmission {
+    /// Only the original receipts can establish custody. A busy writer also
+    /// refuses this nonblocking observation, without retiring the paid owner.
+    fn inputs_current(&self) -> bool {
+        match &self.inputs {
+            Some(SigningInputs::Global(inputs)) => {
+                cfg!(all(test, sumeragi_core_mutation = "HC876"))
+                    || inputs
+                        .queue
+                        .upgrade()
+                        .is_some_and(|queue| queue.admits_first_proposal(inputs))
+            }
+            Some(SigningInputs::Lane(lease)) => {
+                cfg!(all(test, sumeragi_core_mutation = "HC877")) || lease.admits_first_proposal()
+            }
+            None => true,
+        }
+    }
+}
+
 impl ProposalAdmissionOwner for NativeProposalAdmission {
-    fn superseded(&self) -> bool {
-        matches!(&self.inputs, Some(SigningInputs::Lane(lease)) if lease.publication_changed())
+    fn defer_reservation(&self) -> bool {
+        !cfg!(all(test, sumeragi_core_mutation = "HC1045"))
+            && self.source.block_hash.is_none()
+            && !self.inputs_current()
     }
 
     fn check(&self, request: &ProposalSigningRequest) -> Result<(), SigningError> {
@@ -125,24 +148,8 @@ impl ProposalAdmissionOwner for NativeProposalAdmission {
         {
             return Err(SigningError::InvalidInput);
         }
-        if fresh {
-            let current = match &self.inputs {
-                Some(SigningInputs::Global(inputs)) => {
-                    cfg!(all(test, sumeragi_core_mutation = "HC876"))
-                        || inputs
-                            .queue
-                            .upgrade()
-                            .is_some_and(|queue| queue.admits_first_proposal(inputs))
-                }
-                Some(SigningInputs::Lane(lease)) => {
-                    cfg!(all(test, sumeragi_core_mutation = "HC877"))
-                        || lease.admits_first_proposal()
-                }
-                None => true,
-            };
-            if !current {
-                return Err(SigningError::Refused);
-            }
+        if fresh && !self.inputs_current() {
+            return Err(SigningError::Refused);
         }
         if !request.certified() && !cfg!(all(test, sumeragi_core_mutation = "HC377")) {
             let now = self.clock.now();
@@ -297,6 +304,7 @@ mod tests {
                     Err(SigningError::Refused),
                     "a withdrawn receipt must not sign its own payload after same-hash readmission"
                 );
+                assert!(payment.admission.defer_reservation());
                 let certified = proposal_signing_request(body, hash, 0, Hash32::ZERO, true);
                 assert_eq!(payment.admission.check(&certified), Ok(()));
                 let ExecDone::Built(Ok(Some(fresh))) = chain.replay_worker(ExecOp::Build {
@@ -315,6 +323,12 @@ mod tests {
                     body.payload().as_slice()
                 ));
                 assert_ne!(fresh.admission, payment.admission);
+                assert!(!fresh.admission.defer_reservation());
+                {
+                    let _busy = queue.hold_payload_mutation_fence_for_test();
+                    assert!(fresh.admission.defer_reservation());
+                }
+                assert!(!fresh.admission.defer_reservation());
                 assert!(
                     matches!(
                         fresh.admission.check(&request),
@@ -336,6 +350,7 @@ mod tests {
                 else {
                     panic!("recover the exact signed RS16 body");
                 };
+                assert!(!recovered.defer_reservation());
                 assert_eq!(recovered.check(&request), Ok(()));
                 assert_eq!(queue.queued_len(), 1);
                 assert_eq!(chain.height(), 1);

@@ -1,0 +1,20 @@
+# TODO: Not checked on Linux yet: systemd-analyze verify soranet-audit-shipper.service soranet-audit-shipper.timer
+[Unit]
+Description=Ship the compliance records of the SoraNet relay
+After=soranet-relay.service network-online.target
+Wants=network-online.target
+ConditionPathIsDirectory=/var/lib/soranet-relay/audit-spool
+
+[Service]
+Type=oneshot
+User=soranet
+Group=soranet
+UMask=0077
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/soranet-relay/audit-archives /var/lib/soranet-relay/audit-processed
+# The program soranet-audit-ship is yours. It gets the path of one archive and succeeds only
+# when the collector has the complete file. Until it exists the unit fails and moves nothing.
+ExecStart=/usr/local/bin/soranet_audit_spool_shipper.py --ship-command /usr/local/libexec/soranet-audit-ship {archive}
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/soranet-relay

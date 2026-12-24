@@ -108,12 +108,18 @@ enum RequiredEvent {
         optional: Option<u32>,
     },
 }
-#[derive(Debug, PartialEq, Eq, norito_derive::FastJson)]
-#[norito(tag = "kind", content = "payload")]
-enum FastRequiredEvent {
-    Record {
-        #[norito(required)]
-        optional: Option<u32>,
+#[derive(Debug, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(
+    tag = "kind",
+    content = "payload",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+enum RenamedVariants {
+    FirstCase {
+        plain_field: u32,
+        #[norito(rename = "explicitName")]
+        renamed_field: u32,
     },
 }
 fn decode_fast<'a, T: FastFromJson<'a>>(input: &'a str) -> Result<T, norito::Error> {
@@ -662,7 +668,7 @@ fn derived_missing_fields_remain_structured_on_every_object_decode_path() {
         "optional",
     );
     assert_fast_structured_missing_field(
-        decode_fast::<FastRequiredEvent>(r#"{"kind":"Record","payload":{}}"#)
+        decode_fast::<RequiredEvent>(r#"{"kind":"Record","payload":{}}"#)
             .expect_err("fast enum omission must reject"),
         "optional",
     );
@@ -786,11 +792,11 @@ fn required_option_is_enforced_in_tagged_enum_named_fields() {
         "optional",
     );
     assert_eq!(
-        decode_fast::<FastRequiredEvent>(explicit).expect("fast enum explicit null"),
-        FastRequiredEvent::Record { optional: None }
+        decode_fast::<RequiredEvent>(explicit).expect("fast enum explicit null"),
+        RequiredEvent::Record { optional: None }
     );
     assert_missing_field(
-        decode_fast::<FastRequiredEvent>(r#"{"kind":"Record","payload":{}}"#)
+        decode_fast::<RequiredEvent>(r#"{"kind":"Record","payload":{}}"#)
             .expect_err("fast enum omission must reject"),
         "optional",
     );
@@ -827,6 +833,22 @@ fn tagged_enum_rejects_unknown_envelope_and_variant_fields() {
         json::from_slice::<StrictEvent>(br#"{"kind":"Record","payload":{"id":1,"future":false}}"#)
             .expect_err("strict enum payload must reject unknown field");
     assert_unknown_field(payload, "future");
+}
+#[test]
+fn enum_rename_all_names_variants_and_leaves_their_fields_alone() {
+    let value = RenamedVariants::FirstCase {
+        plain_field: 1,
+        renamed_field: 2,
+    };
+    let text = r#"{"kind":"FIRST_CASE","payload":{"plain_field":1,"explicitName":2}}"#;
+    assert_eq!(json::to_json(&value).expect("write"), text);
+    assert_eq!(json::from_json::<RenamedVariants>(text).unwrap(), value);
+    assert_eq!(decode_fast::<RenamedVariants>(text).unwrap(), value);
+    let renamed = r#"{"kind":"FIRST_CASE","payload":{"PLAIN_FIELD":1,"explicitName":2}}"#;
+    assert_unknown_field(
+        json::from_json::<RenamedVariants>(renamed).expect_err("the container rule must not apply"),
+        "PLAIN_FIELD",
+    );
 }
 #[test]
 fn tagged_enum_rejects_duplicate_tag_and_content_on_direct_parser_path() {
@@ -914,13 +936,8 @@ fn named_fields_track_presence_per_key_before_decoding_a_duplicate() {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, JsonDeserialize, JsonSerialize, norito_derive::FastJson)]
-#[norito(
-    tag = "kind",
-    content = "payload",
-    deny_unknown_fields,
-    no_fast_from_json
-)]
+#[derive(Debug, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(tag = "kind", content = "payload", deny_unknown_fields)]
 enum StrictHelperEvent {
     Combined {
         #[norito(json = "helper_bytes")]

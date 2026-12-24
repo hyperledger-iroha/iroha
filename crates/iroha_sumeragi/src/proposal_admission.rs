@@ -73,10 +73,10 @@ impl ProposalSigningRequest {
 
 /// Trusted nonblocking application check for the exact original fresh proposal source.
 pub trait ProposalAdmissionOwner: Send + Sync + core::fmt::Debug {
-    /// Has the application irrevocably superseded this selection during authoring?
-    /// This can only cancel unreserved work. Transient contention and clock waits
-    /// must keep their owner, and a negative answer never authorizes signing.
-    fn superseded(&self) -> bool {
+    /// Should Core wait for the builder before reserving a fresh view?
+    /// This nonblocking observation cannot authorize a signature. A busy
+    /// builder keeps the original paid selection for its next attempt.
+    fn defer_reservation(&self) -> bool {
         false
     }
 
@@ -97,9 +97,10 @@ impl ProposalAdmission {
     ) -> Self {
         Self(owner)
     }
-    /// An irrevocably overtaken selection must not acquire a new reservation.
-    pub fn superseded(&self) -> bool {
-        self.0.superseded()
+
+    /// Ask the original owner whether a fresh reservation must wait.
+    pub fn defer_reservation(&self) -> bool {
+        self.0.defer_reservation()
     }
 
     /// Recheck the exact fresh source at the actual first-signing boundary.

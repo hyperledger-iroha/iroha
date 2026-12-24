@@ -30,6 +30,7 @@ fn fixture() -> (
         key: Arc::new(key),
         completion_signer: authority.clone(),
         state: Arc::new(OnceLock::new()),
+        shutdown: Arc::new(OnceLock::new()),
     });
     let policy = MusubiProviderAttestationJournalPolicyV1::default();
     let journal = SorafsProviderAttestationJournal {
@@ -298,4 +299,60 @@ fn source_capacity_refusal_remains_retryable_instead_of_rejecting_the_signer() {
         map_execution_attempt(&ExecutionAttemptError::Rejected(())),
         MusubiProviderAttestationSignerErrorV1::Rejected,
     );
+}
+
+struct ScriptedStep {
+    outcomes: std::collections::VecDeque<
+        Result<(), ProviderIngestCompletedMusubiAttestationDriveErrorV1>,
+    >,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl AttestationStep for ScriptedStep {
+    async fn step(&mut self) -> Result<(), ProviderIngestCompletedMusubiAttestationDriveErrorV1> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.outcomes.pop_front().unwrap_or(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn a_refused_attestation_step_stops_attesting_but_not_the_node() {
+    use ProviderIngestCompletedMusubiAttestationDriveErrorV1 as DriveError;
+    for refusal in [
+        DriveError::BindingRejected,
+        DriveError::CapacityBlocked,
+        DriveError::ApprovalBlocked,
+        DriveError::IntegrityRejected,
+    ] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown = ShutdownSignal::new();
+        let task = tokio::spawn(supervise(
+            ScriptedStep {
+                outcomes: [
+                    Ok(()),
+                    Err(DriveError::EffectUnavailable),
+                    Err(refusal),
+                    Ok(()),
+                ]
+                .into(),
+                calls: Arc::clone(&calls),
+            },
+            Duration::from_millis(1),
+            shutdown.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while calls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a temporary failure is retried");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(!task.is_finished(), "a returning child ends the whole node");
+        shutdown.send();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("shutdown is observed")
+            .expect("the child does not panic");
+    }
 }

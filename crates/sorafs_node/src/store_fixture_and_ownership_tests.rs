@@ -26,7 +26,10 @@ fn store_opens_reject_symlinks_in_every_component() {
         assert!(write_atomic(&redirected, b"changed!").is_err());
         assert_eq!(fs::read(&original).unwrap(), b"original");
     }
-    assert_eq!(read_bounded_regular_file(&original, 8).unwrap(), b"original");
+    assert_eq!(
+        read_bounded_regular_file(&original, 8).unwrap(),
+        b"original"
+    );
 }
 fn temp_config(temp_dir: &TempDir) -> StorageConfig {
     let temp_path = temp_dir.path().canonicalize().expect("canonical tempdir");
@@ -140,13 +143,38 @@ fn rewrite_manifest_record(
     )
     .expect("rewrite manifest metadata");
 }
+/// Every index file with its content.
+fn index_snapshot(backend: &StorageBackend) -> BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(&backend.index_dir)
+        .expect("read the index directory")
+        .map(|file| {
+            let path = file.expect("index file").path();
+            let bytes = fs::read(&path).expect("read index file");
+            (path, bytes)
+        })
+        .collect()
+}
+/// The index file of a store whose manifests all belong to one.
+fn only_index_file(backend: &StorageBackend) -> PathBuf {
+    let mut files = index_snapshot(backend).into_keys();
+    let file = files.next().expect("an index file");
+    assert!(files.next().is_none(), "one index file only");
+    file
+}
+fn write_empty_index(path: &Path) {
+    let bytes = norito::encode_canonical(&ManifestIndex::default()).expect("encode empty index");
+    write_atomic(path, &bytes).expect("write empty index file");
+}
 fn rewrite_manifest_index(backend: &StorageBackend, mutate: impl FnOnce(&mut ManifestIndex)) {
-    let bytes = fs::read(&backend.index_path).expect("read manifest index");
+    rewrite_index_file(&only_index_file(backend), mutate);
+}
+fn rewrite_index_file(path: &Path, mutate: impl FnOnce(&mut ManifestIndex)) {
+    let bytes = fs::read(path).expect("read manifest index");
     let mut index: ManifestIndex =
         norito::decode_from_bytes(&bytes).expect("decode manifest index");
     mutate(&mut index);
     fs::write(
-        &backend.index_path,
+        path,
         norito::to_bytes(&index).expect("encode manifest index"),
     )
     .expect("rewrite manifest index");
@@ -158,9 +186,9 @@ fn first_pdp_sample() -> Vec<PdpSampleV1> {
     }]
 }
 fn replace_with_empty_index(config: &StorageConfig) {
-    let index_path = config.data_dir().join("index.norito");
-    let bytes = norito::to_bytes(&ManifestIndex::default()).expect("encode empty index");
-    write_atomic(&index_path, &bytes).expect("replace storage index");
+    for file in fs::read_dir(config.data_dir().join(INDEX_DIR_NAME)).expect("index directory") {
+        write_empty_index(&file.expect("index file").path());
+    }
 }
 struct GatedReader {
     bytes: Cursor<Vec<u8>>,

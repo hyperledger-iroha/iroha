@@ -81,7 +81,7 @@ structure Position where
 def capture (e : Env P) (w : World (State P)) (k : Nat × Nat) : Option Position := do
   let t ← w.fam.routes.get k.1
   let x ← t.revs.get k.2
-  let b ← units e w.ledger t
+  let b ← units e w.ledger k.1 t
   return ⟨t.escrow, b, t.stranded, x.liability⟩
 
 /-- `CloseGuard::verify` uses original positive face totals independently of the counts
@@ -171,7 +171,7 @@ def body (e : Env P) (c : Cut) (a : AccountId) (q : Quote) : Prog (State P) Unit
   let w ← view
   checkAll (checks c a q w)
   let t ← expect (w.fam.routes.get q.n) .notFound
-  transfer e.kernel slot .sccpLock a ⟨a, e.xor, .global⟩ (escrowKey e t) (q.amount * unit)
+  transfer e.kernel slot .sccpLock a ⟨a, e.asset q.n, .global⟩ (escrowKey e q.n t) (q.amount * unit)
   modifyFam (fun s => credit s q.n q.r q.amount)
 
 def exec (e : Env P) (c : Cut) (a : AccountId) (q : Quote) : Prog (State P) Unit :=
@@ -181,7 +181,7 @@ theorem ok_iff (e : Env P) (c : Cut) (a : AccountId) (q : Quote) (w w' : World (
     (exec e c a q).run w = .ok ((), w') ↔
       captured e w.ledger w.fam = true ∧
       ((∀ g ∈ checks c a q w, g.1 = true) ∧ ∃ t p l, w.fam.routes.get q.n = some t ∧
-        Paid e.kernel w.authz .sccpLock a ⟨a, e.xor, .global⟩ (escrowKey e t) (q.amount * unit)
+        Paid e.kernel w.authz .sccpLock a ⟨a, e.asset q.n, .global⟩ (escrowKey e q.n t) (q.amount * unit)
           w.fam.pol w.ledger p l ∧
         w' = ⟨l, w.authz, credit { w.fam with pol := p } q.n q.r q.amount⟩) ∧
       balanced e w.ledger w.fam w'.ledger w'.fam = true := by
@@ -202,10 +202,10 @@ theorem within (e : Env P) (c : Cut) (a : AccountId) (q : Quote) :
   unfold body
   effects [checkAll_within, transfer_within _ rfl rfl]
 
-/-- The selected wire debits the authority's XOR for the designated escrow. -/
+/-- The selected wire debits the authority's holding of the route's asset for the designated escrow. -/
 theorem payer {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok ((), w')) :
     c.selected = true ∧ ∃ t p, w.fam.routes.get q.n = some t ∧ t.escrow ≠ a ∧
-      Paid e.kernel w.authz .sccpLock a ⟨a, e.xor, .global⟩ (escrowKey e t) (q.amount * unit)
+      Paid e.kernel w.authz .sccpLock a ⟨a, e.asset q.n, .global⟩ (escrowKey e q.n t) (q.amount * unit)
         w.fam.pol w.ledger p w'.ledger := by
   obtain ⟨_, ⟨hc, t, p, l, ht, hp, rfl⟩, _⟩ := (ok_iff ..).1 h
   have ha := hc (w.fam.routes.all (fun t => t.2.escrow != a), .policy) (by simp [checks])
@@ -304,7 +304,7 @@ theorem funded_close {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok ((
   | none => simp [rev, ht] at hx
   | some t =>
     simp only [rev, ht, Option.bind_some] at hx
-    cases hu : units e due.ledger t <;> simp [Closed.capture, ht, hx, hu] at hp
+    cases hu : units e due.ledger q.n t <;> simp [Closed.capture, ht, hx, hu] at hp
     subst p
     rfl
 
@@ -400,7 +400,8 @@ structure Store where
   current : Nat
   route : Key → Option Deployment
   height : Nat
-  client : Nat → ProgressClient
+  /-- The light client of the route's source chain (`SccpNetworkV1::source_chain`). -/
+  client : (route : Nat) → ProgressClient
   proven : Key → Option (Nat × Pin)
   lc : Nat
   /-- Returns a well-formed retained successor from the original parent only. -/

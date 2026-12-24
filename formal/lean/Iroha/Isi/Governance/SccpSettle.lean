@@ -118,11 +118,12 @@ def claim (s : State P) (n r face : Nat) : State P :=
       reserveResidual { s with recon := put s.recon (n, r) (some c') } n r else s
   | none => s
 
-def payAll (e : Env P) (esc : AccountId) : List (AccountId × Nat) → Prog (State P) Unit
+/-- Credits out of route `n`'s escrow, each in the route's asset. -/
+def payAll (e : Env P) (n : Nat) (esc : AccountId) : List (AccountId × Nat) → Prog (State P) Unit
   | [] => pure ()
   | c :: cs => do
-    transfer e.kernel slot .sccpRelease esc ⟨esc, e.xor, .global⟩ ⟨c.1, e.xor, .global⟩ (c.2 * unit)
-    payAll e esc cs
+    transfer e.kernel slot .sccpRelease esc ⟨esc, e.asset n, .global⟩ ⟨c.1, e.asset n, .global⟩ (c.2 * unit)
+    payAll e n esc cs
 
 /-- `plan` and `write_planned` of an outbound record. -/
 def outboundOk (e : Env P) (s : State P) (n r q : Nat) (sender : AccountId) (recipient : Nat) : Bool :=
@@ -198,7 +199,7 @@ def settleInbound (e : Env P) (i : Nat) : Prog (State P) Bool := do
   let d := decideInbound e w.fam w.ledger i
   checkAll (effectChecks e m d w.fam)
   register (newAccount d)
-  payAll e (((w.fam.routes.get m.network).map Route.escrow).getD ⟨0⟩) (payouts d)
+  payAll e m.network (((w.fam.routes.get m.network).map Route.escrow).getD ⟨0⟩) (payouts d)
   modifyFam (inboundAfter e i m d)
   pure (match d with
     | .hold r new => m.status != .pending r || new.isSome

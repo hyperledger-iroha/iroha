@@ -17,7 +17,11 @@ fn seed_three_reporters(
         insert_active_public_lane_validator(stx, validator.clone(), 500);
     }
     for validator in [&*ALICE_ID, &*BOB_ID, &*CARPENTER_ID] {
-        let capability = sample_inrou_host_capability(validator.clone(), 1, u64::MAX);
+        let capability = sample_inrou_host_capability(
+            validator.clone(),
+            1,
+            iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
+        );
         stx.world
             .soracloud_inrou_host_capabilities
             .insert(validator.clone(), capability);
@@ -195,13 +199,9 @@ fn inrou_rollover_refuses_premature_settlement_and_preserves_exact_fit() -> Resu
     // additional rows. Its placed reporter would preclude settlement.
     let name = &baseline.service.service_name;
     let version = &baseline.service.service_version;
-    let error = isi::RollbackSoracloudService {
-        service_name: name.clone(),
-        target_version: version.clone(),
-        provenance: rollback_provenance(name, version),
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect_err("a partial rollback cannot strand the revision on one free row");
+    let error = rollback_from_current(&stx, name, version)
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("a partial rollback cannot strand the revision on one free row");
     assert_invalid_parameter_contains(&error, "new reporter checkpoints");
     report(&mut stx, &candidate, &slots[2], 1, 0, false)?;
     let deployment = stx.world.soracloud_service_deployments.get(name).unwrap();

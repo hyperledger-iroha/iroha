@@ -368,9 +368,15 @@ Run `make deploy-taira` from a clean, signed `optimizations` checkout on a
 [provisioned controller](./docs/source/taira_release.md#deploy-taira). It builds
 and verifies all nine programs, discovers the four validators and generates the
 deployment records. Compatible updates keep the ledger. If all four validators
-confirm incompatible history, the command automatically launches a new signed
-testnet and retains the old signed transactions, including BPNG, in a private
-archive. Verified empty seats also get fresh genesis.
+confirm incompatible history, the command stops and leaves them running. It
+never replaces an occupied ledger, except the one network for which the owner
+[approved a replacement](./docs/source/taira_release.md#replace-the-one-approved-network)
+with `--replace-network`. Retain all four stores and the controller's
+`network.json`, and never clear a store to get past this stop. A new genesis
+for any other occupied network needs the separately authorized
+[full-State cutover](./specs/account_id_commitment.md#92-owner-decision-and-taira),
+which this command cannot perform. Apart from the approved replacement, only
+four verified vacant seats get fresh signed genesis.
 
 For a disposable four-validator Taira rehearsal, use a native x86_64 Linux
 host with KVM API 12 and the required locked Inrou identities. As uid 0,

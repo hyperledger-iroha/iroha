@@ -458,6 +458,17 @@ sorafs_hedging_billing_acknowledged	sorafs_hedging_billing_acknowledged	Durably 
 sorafs_hedging_billing_dead_letter	sorafs_hedging_billing_dead_letter	Terminal SoraFS billing statement delivery dead letters	registered
 sorafs_hedging_billing_hedge_intents	sorafs_hedging_billing_hedge_intents	Generated SoraFS hedge intents retained without automatic execution	registered
 sorafs_hedging_billing_runtime_ticks_total	sorafs_hedging_billing_runtime_ticks_total	Supervised committed SoraFS hedging/billing ticks by result	registered
+soracloud_hosting_state	soracloud_hosting_state	Whether this node hosts Inrou guests, one series per state: disabled, fenced, hosting or stopping	registered
+soracloud_failed_workloads	soracloud_failed_workloads	Services and apartments that this node could not run in its last pass	registered
+soracloud_local_replicas	soracloud_local_replicas	Hosted replicas that the ledger assigns to this node, by last observed health	registered
+soracloud_local_replicas_without_egress	soracloud_local_replicas_without_egress	Running local replicas that may not answer until the ledger commits their next egress checkpoint	registered
+soracloud_local_lease_remaining_blocks	soracloud_local_lease_remaining_blocks	Blocks until the first lease of a service with a replica on this node ends. Zero without one	registered
+soracloud_service_leases	soracloud_service_leases	Hosted services on the ledger by the status of their lease: active, exhausted or expired	registered
+soracloud_service_egress_remaining_percent	soracloud_service_egress_remaining_percent	Smallest percentage of its egress allowance that an active service has left. 100 without an active service	registered
+soracloud_last_clean_pass_timestamp_seconds	soracloud_last_clean_pass_timestamp_seconds	Unix time of the last runtime pass that ended without a node-wide error	registered
+soracloud_runtime_passes_total	soracloud_runtime_passes_total	SoraCloud runtime passes by result	registered
+soracloud_guest_starts_total	soracloud_guest_starts_total	Inrou guest starts by result, counted when the guest first serves or fails	registered
+soracloud_guest_replacements_total	soracloud_guest_replacements_total	Running Inrou guests that this node replaced, by reason	registered
 torii_sorafs_fee_projection_nanos	torii_sorafs_fee_projection_nanos	SoraFS fee projection (nano units) per provider	registered
 torii_sorafs_disputes_total	torii_sorafs_disputes_total	Total SoraFS capacity disputes submitted via Torii	registered
 torii_sorafs_orders_issued_total	torii_sorafs_orders_issued_total	SoraFS replication orders issued per provider	registered

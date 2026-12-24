@@ -11,8 +11,8 @@ Scheme/manifest authority remain required.
 Build and test the example from the same source candidate as the issuer:
 
 ```sh
-cargo iroha-fast -- test -p iroha --example kagemusha_eligibility_operator
-cargo iroha-fast -- build -p iroha --example kagemusha_eligibility_operator
+scripts/cargo_fast.sh -- test -p iroha --example kagemusha_eligibility_operator
+scripts/cargo_fast.sh -- build -p iroha --example kagemusha_eligibility_operator
 python3 -m pytest scripts/tests/kagemusha_eligibility_https_test.py
 ```
 

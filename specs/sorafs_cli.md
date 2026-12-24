@@ -354,19 +354,20 @@ orchestrator. A machine-readable summary is emitted to stdout (and, when
   file and atomic rename; symlink, hard-link, and permissive-file targets fail
   closed. Guard-cache persistence is unavailable on platforms that cannot
   enforce those owner/mode/link checks.
-- The `guard-directory` subcommand helps you keep snapshots current:
+- `iroha app sorafs guard-directory` (part of the `iroha` program) helps you keep
+  snapshots current:
 
   ```bash
-  sorafs_cli guard-directory fetch \
+  iroha app sorafs guard-directory fetch \
     --url https://directory.soranet.dev/mainnet_snapshot.norito \
     --output ./state/guard_directory.norito \
     --expected-snapshot-digest <snapshot-digest-hex>
 
-  sorafs_cli guard-directory verify \
+  iroha app sorafs guard-directory verify \
     --path ./state/guard_directory.norito \
     --expected-snapshot-digest <snapshot-digest-hex>
 
-  sorafs_cli guard-directory inspect \
+  iroha app sorafs guard-directory inspect \
     --path ./state/guard_directory.norito
   ```
 
@@ -424,6 +425,13 @@ orchestrator. A machine-readable summary is emitted to stdout (and, when
 
 `--output` streams verified chunks to disk while downloads are still in flight,
 making it easy to compare the reconstructed payload against canonical fixtures.
+
+## Private reads
+
+`iroha app sorafs private-read` reads a public object through three SoraNet relays. It never
+contacts a gateway and refuses to start while the QUIC transport awaits qualification. The
+commands `evidence`, `update` and `fetch`, and what each party learns, are described in the
+[private read specification](soranet/private_reads.md).
 
 ## Moderation reproducibility validator
 

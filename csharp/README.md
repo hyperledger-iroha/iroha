@@ -552,6 +552,62 @@ join, leave and end pass the same complete bundle type. Usage accepts a
 `KaigiUsageArtifactsV1`. The node determines the call's privacy mode and verifies
 the supplied proof against trusted state.
 
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native bridge derives the public outputs, proves the action and verifies the proof
+before the builder returns. Proving blocks, so run it on a worker thread.
+
+```csharp
+using var blinding = KaigiBlindingV1.Generate();
+SavePrivately(blinding.ExportCopy()); // leaving needs the same opening
+var participation = await torii.GetKaigiCallParticipationAsync(callId);
+var join = KaigiPrivateCallsV1.Join(participation.CallState(hostId), blinding);
+```
+
+`torii` is a `ToriiClient` with canonical request credentials. Its read is signed by the
+account and returns only that account's standing. A missing call fails with
+`ToriiApiException` status 404 and a refused signature with 401 or 403. An account that
+was rekeyed also passes the identity it was created with. Without it the read is refused,
+and the exception carries the account that the answer named as `NamedAccountId`: the call
+knows this member as that account; pass it as the original account if it is a former ID of
+yours.
+
+`Create`, `Leave`, `End` and `RecordUsage` work the same way; only a first join needs the
+host from the invitation. When `KaigiStaleStateV1.FromRejection` recognizes
+a rejection, the call changed after the proof was made: read the participation
+again and build a new instruction. Every refusal of the native bridge is a
+`KaigiProofExceptionV1` with a stable `KaigiProofErrorCodeV1`.
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `SetMediaKey`,
+`WithdrawMediaKey`, `SetTariff`, `FundUsage`, `TopUpUsage`, `ClaimUsage`,
+`RefundUsage` and `Prune`. A member pays by opening a deposit and signing vouchers
+for the service it received; the host claims with the newest voucher. A closed call
+stays readable for its members for seven days; the ledger refuses `Prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person, open
+a deposit with exactly that tariff and instance, then read the serial number that the
+vouchers name.
+
+```csharp
+var view = await torii.GetKaigiCallAsync(callId);
+var tariff = view.Tariff ?? throw new InvalidOperationException("the host has not set a tariff");
+await ConfirmPriceAsync(tariff); // the person agrees to exactly this tariff
+var call = view.CallInstance();
+using var key = KaigiVoucherKeyV1.Generate();
+SavePrivately(key.ExportCopy()); // every voucher of this deposit needs the same key
+await SubmitAsync(KaigiSessionCallsV1.FundUsage(call, tariff, key, "12.5"));
+
+var paying = await torii.GetKaigiCallParticipationAsync(callId);
+var serial = paying.Deposit!.Serial;
+var voucher = key.Sign(new KaigiUsageVoucherBodyV1(call, paying.OriginalAccountId, serial, servedMs));
+SendToHost(voucher.Frame);
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or instance
+differs from the stored one. A voucher with a wrong serial or instance pays nothing.
+`CallInstance()` refuses a call that is not typed. `KaigiMediaKeyIdV1.Of(publicKey)`
+identifies the media key that `SetMediaKey` names. This SDK does not carry encrypted
+media: it has no handshakes, rooms or certified roster reads.
+
 `KaigiAuthorizationScalarV1` retains exactly 32 little-endian bytes below the
 Pasta Fp modulus, including zero. Commitment and nullifier wrappers each have
 one field. Scalar JSON is an exact 32-element byte array. No hash marker,
@@ -581,13 +637,15 @@ requires the ABI-34 Rust key admission export; missing native validation raises
 members are in canonical order (`CanonicalMultisigMembers`); the node admits its keys at
 registration. Canonical I105 parsing rejects surrounding Unicode whitespace.
 Signature verification remains a separate operation.
-The C# SDK does not yet generate Kaigi proofs or expose a native Kaigi prover.
 
 The nine transparent instructions and complex private-create bytes are pinned
 against the shared Rust-decoded and re-encoded fixture at
 `python/iroha_python/tests/fixtures/kaigi_instruction_wire_v1.json`. All five
 private actions also match the exact scalar fixture at
 `tests/Hyperledger.Iroha.Sdk.Tests/Fixtures/kaigi_private_instruction_wire_v1.json`.
+Private proofs and typed-call instructions and vouchers are tested over the fixtures
+that every SDK shares, `fixtures/kaigi/private_proofs_v1.json` and
+`fixtures/kaigi/session_instructions_v1.json`.
 The retained
 record fixture at `tests/Hyperledger.Iroha.Sdk.Tests/Fixtures/kaigi_record_v1.json`
 was emitted and round-tripped by the final Rust data-model owner, with its

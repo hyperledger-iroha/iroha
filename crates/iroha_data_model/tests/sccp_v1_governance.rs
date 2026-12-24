@@ -1445,17 +1445,21 @@ fn light_client_defaults_follow_the_per_chain_table() {
     assert_eq!(SccpLightClientParamsV1::defaults_for(TAIRA), None);
     assert_eq!(SccpLightClientParamsV1::defaults_for(TON_KUSD), None);
     let expected = [
-        (ETH, 14 * DAY_MS, 8_192),
-        (BSC, 5 * DAY_MS, 8_192),
-        (TON, 0, 0),
-        (TON_TEST, 0, 0),
+        (ETH, 14 * DAY_MS, 28, 8_192),
+        (BSC, 5 * DAY_MS, 10, 8_192),
+        (TON, 0, 7, 0),
+        (TON_TEST, 0, 7, 0),
     ];
-    for (network, ws_bound_ms, stride) in expected {
+    for (network, ws_bound_ms, retention_days, stride) in expected {
         let params = lc_params(network);
         assert_eq!(params.network, network);
         assert_eq!(params.ws_bound_ms, ws_bound_ms, "{network:?}");
         assert_eq!(params.checkpoint_stride, stride, "{network:?}");
-        assert_eq!(params.set_retention_ms, 180 * DAY_MS, "{network:?}");
+        assert_eq!(
+            params.set_retention_ms,
+            retention_days * DAY_MS,
+            "{network:?}"
+        );
         assert_eq!(params.checkpoint_prune_after_ms, 30 * DAY_MS, "{network:?}");
         assert_eq!(params.max_backfill_headers, 256, "{network:?}");
         assert!(params.max_advance_bytes >= 262_144, "{network:?}");

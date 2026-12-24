@@ -127,7 +127,7 @@ inductive Step (e : Env P) : World (State P) → World (State P) → Prop
   | void {c n r p} : (Void.exec e c n r p).run w = .ok ((), w') → Step e w w'
   /-- Anything else that leaves escrow balances and route positions alone. -/
   | other : (∀ n t, w'.fam.routes.get n = some t → ∃ t', w.fam.routes.get n = some t' ∧ t'.escrow = t.escrow ∧
-      backing t' = backing t ∧ w'.ledger.amount (escrowKey e t) = w.ledger.amount (escrowKey e t)) → Step e w w'
+      backing t' = backing t ∧ w'.ledger.amount (escrowKey e n t) = w.ledger.amount (escrowKey e n t)) → Step e w w'
 
 inductive Reachable (e : Env P) (start : World (State P)) : World (State P) → Prop
   | start : Reachable e start start
@@ -143,7 +143,7 @@ theorem step_solvent {e : Env P} {w w' : World (State P)} (hs : Solvent e w) (h 
     intro n t ht
     obtain ⟨t', ht', he, hb, ha⟩ := h n t ht
     have := hs n t' ht'
-    have hk : escrowKey e t' = escrowKey e t := by unfold escrowKey; rw [he]
+    have hk : escrowKey e n t' = escrowKey e n t := by unfold escrowKey; rw [he]
     unfold covered at this ⊢
     rw [ha, ← hk, this, hb]
 

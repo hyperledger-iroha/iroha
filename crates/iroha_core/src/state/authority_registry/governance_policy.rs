@@ -49,6 +49,11 @@ static RUNTIME_UPGRADE_PROVENANCE_V1: RuntimeUpgradeProvenanceV1 = RuntimeUpgrad
     signature_threshold: 0,
 };
 
+/// Handle slot of the deleted Parliament TLE signer binding. Together with the revision and
+/// policy digest slots it stays absent, as every governance authority without that signer
+/// committed it.
+static PARLIAMENT_TLE_SIGNER_HANDLE_V1: Option<String> = None;
+
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, NoritoSchema)]
 #[norito(deny_unknown_fields)]
 #[norito_schema(name = "iroha:state:viral-incentives:v1")]
@@ -334,13 +339,10 @@ impl GovernanceAuthorityV1 {
                 session_lifetime_blocks: tle.session_lifetime_blocks,
                 max_fresh_ballots_per_session: tle.max_fresh_ballots_per_session,
             },
-            parliament_tle_partial_release_signer_provider_handle: config
-                .parliament_tle_partial_release_signer_provider_handle
+            parliament_tle_partial_release_signer_provider_handle: PARLIAMENT_TLE_SIGNER_HANDLE_V1
                 .clone(),
-            parliament_tle_partial_release_signer_provider_revision: config
-                .parliament_tle_partial_release_signer_provider_revision,
-            parliament_tle_partial_release_signer_provider_policy_digest: config
-                .parliament_tle_partial_release_signer_provider_policy_digest,
+            parliament_tle_partial_release_signer_provider_revision: None,
+            parliament_tle_partial_release_signer_provider_policy_digest: None,
             rules_committee_size: u64::try_from(config.rules_committee_size)
                 .expect("supported usize fits u64"),
             agenda_council_size: u64::try_from(config.agenda_council_size)
@@ -490,9 +492,9 @@ pub(super) fn borrowed(config: &Governance) -> impl norito::SerializePayload + '
             tle.session_lifetime_blocks,
             tle.max_fresh_ballots_per_session
         ),
-        Ref(&config.parliament_tle_partial_release_signer_provider_handle),
-        config.parliament_tle_partial_release_signer_provider_revision,
-        config.parliament_tle_partial_release_signer_provider_policy_digest,
+        Ref(&PARLIAMENT_TLE_SIGNER_HANDLE_V1),
+        None::<u64>,
+        None::<[u8; 32]>,
         u64::try_from(config.rules_committee_size).expect("supported usize fits u64"),
         u64::try_from(config.agenda_council_size).expect("supported usize fits u64"),
         u64::try_from(config.interest_panel_size).expect("supported usize fits u64"),
@@ -525,6 +527,15 @@ mod tests {
         assert_eq!(
             GovernanceAuthorityV1::nominal_name(),
             "iroha:state:governance:v1"
+        );
+        // The slots of the deleted Parliament TLE signer binding stay absent.
+        assert_eq!(
+            (
+                &projected.parliament_tle_partial_release_signer_provider_handle,
+                projected.parliament_tle_partial_release_signer_provider_revision,
+                projected.parliament_tle_partial_release_signer_provider_policy_digest,
+            ),
+            (&None, None, None)
         );
         let encoded = norito::encode_canonical(&projected).unwrap();
         assert_eq!(

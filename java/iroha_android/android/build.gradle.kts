@@ -118,6 +118,10 @@ android {
             if (!harnessFilter.isNullOrBlank()) {
                 it.systemProperty("android.test.mains", harnessFilter)
             }
+            val nativeLibPath = System.getenv("IROHA_NATIVE_LIBRARY_PATH")
+            if (!nativeLibPath.isNullOrBlank()) {
+                it.jvmArgs("-Djava.library.path=$nativeLibPath")
+            }
         }
     }
 }

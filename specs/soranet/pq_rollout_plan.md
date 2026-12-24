@@ -135,7 +135,7 @@ in lock-step with the configured phase.
      orchestrator and the participating relay manifests.
    - Monitor `Policy Events per Outcome` and `Brownout Rate` in the PQ Ratchet
      dashboard (now featuring the rollout panel) for 2× the guard cache TTL.
-   - Cut `sorafs_cli guard-directory fetch` snapshots before and after the run
+   - Cut `iroha app sorafs guard-directory fetch` snapshots before and after the run
      for audit storage.
 
 3. **Client/SDK canary (T+1 week)**  
@@ -153,7 +153,7 @@ in lock-step with the configured phase.
 
 | Wave | Relay action | Client action | Evidence & uploads | Notes |
 |------|--------------|---------------|--------------------|-------|
-| Wave 1 — APAC (T0–T+48 h) | Flip the APAC relay manifests plus the gateway orchestrator to `rollout_phase = "ramp"` and pin the `anon-majority-pq` anonymity override for the designated PoPs. Run `cargo xtask soranet-rollout-plan --regions apac --phase ramp --start <UTC> --window 6h` so the artefact bundle records the launch window. | Keep clients inheriting the `canary` phase while the relay fleet burns in; only the APAC SDK preview cohort receives `anon-majority-pq` overrides. | `artifacts/soranet_pq_rollout/<stamp>_apac/rollout_plan.{json,md}`, paired `sorafs_cli guard-directory fetch` snapshots, and a `cargo xtask soranet-rollout-capture --label apac-relay` bundle. | Use this wave to validate Argon2 ticket cost and guard cache churn before onboarding end users. |
+| Wave 1 — APAC (T0–T+48 h) | Flip the APAC relay manifests plus the gateway orchestrator to `rollout_phase = "ramp"` and pin the `anon-majority-pq` anonymity override for the designated PoPs. Run `cargo xtask soranet-rollout-plan --regions apac --phase ramp --start <UTC> --window 6h` so the artefact bundle records the launch window. | Keep clients inheriting the `canary` phase while the relay fleet burns in; only the APAC SDK preview cohort receives `anon-majority-pq` overrides. | `artifacts/soranet_pq_rollout/<stamp>_apac/rollout_plan.{json,md}`, paired `iroha app sorafs guard-directory fetch` snapshots, and a `cargo xtask soranet-rollout-capture --label apac-relay` bundle. | Use this wave to validate Argon2 ticket cost and guard cache churn before onboarding end users. |
 | Wave 2 — EU/MEA (T+48 h→T+96 h) | Promote EU/MEA relays to `ramp` once the APAC telemetry stays green. Re-run `soranet-rollout-plan` with `--regions apac,emea` so the Markdown summary documents the completed wave and pending regions. | Enable the EU/MEA SDK cohorts by setting `rollout_phase = "ramp"` in their configs or by passing `anon-majority-pq` overrides to the Android/Swift/JS SDK helpers. | Capture per-region policy metrics (`sorafs_orchestrator_policy_events_total{region="emea"}`) and drop a signed `soranet-rollout-capture --label emea-client` bundle alongside governance minutes. | This wave unlocks brownout-free Stage B coverage in two continents, proving the majority-PQ policy before final promotion. |
 | Wave 3 — Americas (T+96 h→T+144 h) | Switch the remaining relays to `ramp` (or directly to `default` if governance approves) and regenerate the rollout plan so all three regions appear in the schedule artefact. | Promote the remaining client cohorts to the next phase and stage the `rollout_phase = "default"` configs that will ship once the burn-in completes. | Signed `soranet-rollout-capture --label americas` bundle (telemetry screenshots + promtool output), plus the guard-directory diffs collected immediately before the Stage C promotion vote. | Treat this wave as the dress rehearsal for the fleet-wide flip; verify that Alertmanager remains silent while the downgrade panels stay flat. |
 
@@ -167,9 +167,9 @@ in lock-step with the configured phase.
 
 | Phase change | Promotion gate | Evidence bundle | Dashboards & alerts |
 |--------------|----------------|-----------------|---------------------|
-| Canary → Ramp *(Stage B preview)* | Stage-A brownout rate <1 % over the trailing 14 days, `sorafs_orchestrator_pq_candidate_ratio` ≥0.7 per promoted region, Argon2 ticket verify p95 <50 ms, and the governance slot for the promotion booked. | `cargo xtask soranet-rollout-plan` JSON/Markdown pair, paired `sorafs_cli guard-directory fetch` snapshots (before/after), signed `cargo xtask soranet-rollout-capture --label canary` bundle, and canary minutes referencing `specs/soranet/pq_ratchet_runbook.md`. | `dashboards/grafana/soranet_pq_ratchet.json` (Policy Events + Brownout Rate), `dashboards/grafana/soranet_privacy_metrics.json` (SN16 downgrade ratio), telemetry references in `specs/soranet/snnet16_telemetry_plan.md`. |
-| Ramp → Default *(Stage C enforcement)* | 30-day SN16 telemetry burn-in met, `sn16_handshake_downgrade_total` flat at baseline, `sorafs_orchestrator_brownouts_total` zero during client canary, and the proxy toggle rehearsal logged. | `sorafs_cli proxy set-mode --mode gateway|direct` transcript, `promtool test rules dashboards/alerts/soranet_handshake_rules.yml` output, `sorafs_cli guard-directory verify` log, and a signed `cargo xtask soranet-rollout-capture --label default` bundle. | Same PQ Ratchet board plus the SN16 downgrade panels documented in `specs/sorafs_orchestrator_rollout.md` and `dashboards/grafana/soranet_privacy_metrics.json`. |
-| Emergency demotion / rollback readiness | Triggered when downgrade counters spike, guard-directory verification fails, or the `/policy/proxy-toggle` buffer records sustained downgrade events. | Checklist from `specs/ops/soranet_transport_rollback.md`, `sorafs_cli guard-directory import` / `guard-cache prune` logs, `cargo xtask soranet-rollout-capture --label rollback`, incident tickets, and notification templates. | `dashboards/grafana/soranet_pq_ratchet.json`, `dashboards/grafana/soranet_privacy_metrics.json`, and both alert packs (`dashboards/alerts/soranet_handshake_rules.yml`, `dashboards/alerts/soranet_privacy_rules.yml`). |
+| Canary → Ramp *(Stage B preview)* | Stage-A brownout rate <1 % over the trailing 14 days, `sorafs_orchestrator_pq_candidate_ratio` ≥0.7 per promoted region, Argon2 ticket verify p95 <50 ms, and the governance slot for the promotion booked. | `cargo xtask soranet-rollout-plan` JSON/Markdown pair, paired `iroha app sorafs guard-directory fetch` snapshots (before/after), signed `cargo xtask soranet-rollout-capture --label canary` bundle, and canary minutes referencing `specs/soranet/pq_ratchet_runbook.md`. | `dashboards/grafana/soranet_pq_ratchet.json` (Policy Events + Brownout Rate), `dashboards/grafana/soranet_privacy_metrics.json` (SN16 downgrade ratio), telemetry references in `specs/soranet/snnet16_telemetry_plan.md`. |
+| Ramp → Default *(Stage C enforcement)* | 30-day SN16 telemetry burn-in met, `sn16_handshake_downgrade_total` flat at baseline, `sorafs_orchestrator_brownouts_total` zero during client canary, and the proxy toggle rehearsal logged. | `sorafs_cli proxy set-mode --mode gateway|direct` transcript, `promtool test rules dashboards/alerts/soranet_handshake_rules.yml` output, `iroha app sorafs guard-directory verify` log, and a signed `cargo xtask soranet-rollout-capture --label default` bundle. | Same PQ Ratchet board plus the SN16 downgrade panels documented in `specs/sorafs_orchestrator_rollout.md` and `dashboards/grafana/soranet_privacy_metrics.json`. |
+| Emergency demotion / rollback readiness | Triggered when downgrade counters spike, guard-directory verification fails, or the `/policy/proxy-toggle` buffer records sustained downgrade events. | Checklist from `specs/ops/soranet_transport_rollback.md`, `iroha app sorafs guard-directory verify` output, `cargo xtask soranet-rollout-capture --label rollback`, incident tickets, and notification templates. | `dashboards/grafana/soranet_pq_ratchet.json`, `dashboards/grafana/soranet_privacy_metrics.json`, and both alert packs (`dashboards/alerts/soranet_handshake_rules.yml`, `dashboards/alerts/soranet_privacy_rules.yml`). |
 
 - Store every artefact under `artifacts/soranet_pq_rollout/<timestamp>_<label>/` with
   the generated `rollout_capture.json` so governance packets contain the
@@ -211,7 +211,7 @@ default phases trigger separate policy thresholds (`dashboards/alerts/soranet_ha
 ### Default → Ramp (Stage C → Stage B)
 
 1. Demote the orchestrator with
-   `sorafs_cli config set --config orchestrator.json sorafs.gateway.rollout_phase ramp`
+   `"rollout_phase": "ramp"` in its JSON file and a restart
    (and mirror the same phase across SDK configs) so Stage B resumes fleet-wide.
 2. Force clients into the safe transport profile via
    `sorafs_cli proxy set-mode --mode direct --note "sn16 rollback"`, capturing
@@ -223,9 +223,10 @@ default phases trigger separate policy thresholds (`dashboards/alerts/soranet_ha
 
 ### Ramp → Canary (Stage B → Stage A)
 
-1. Import the guard-directory snapshot captured before promotion with
-   `sorafs_cli guard-directory import --guard-directory guards.json` and rerun
-   `sorafs_cli guard-directory verify` so the demotion packet includes hashes.
+1. Check the guard-directory snapshot captured before promotion with
+   `iroha app sorafs guard-directory verify`, so that the demotion packet includes its
+   hashes, and start the orchestrator with it (`--guard-directory`,
+   `--guard-directory-digest`). An expired snapshot is refused; fetch the current one.
 2. Set `rollout_phase = "canary"` (or override with `anonymity_policy anon-guard-pq`)
    on orchestrator and client configs, then replay the PQ ratchet drill from
    `specs/soranet/pq_ratchet_runbook.md` to prove the downgrade pipeline.

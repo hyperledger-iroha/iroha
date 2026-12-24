@@ -1701,11 +1701,9 @@ pub mod manifest {
         Eq,
         PartialOrd,
         Ord,
-        DeriveFast,
         DeriveJsonSer,
         DeriveJsonDe,
     )]
-    #[norito(no_fast_from_json)]
     #[norito(tag = "kind", content = "value", deny_unknown_fields)]
     pub enum EntrypointAuthorizationV1 {
         /// Any caller may enter; ledger operations still require their own authority.
@@ -1726,11 +1724,9 @@ pub mod manifest {
         Eq,
         PartialOrd,
         Ord,
-        DeriveFast,
         DeriveJsonSer,
         DeriveJsonDe,
     )]
-    #[norito(no_fast_from_json)]
     #[norito(tag = "kind", content = "value", deny_unknown_fields)]
     pub enum ContractPermissionScopeV1 {
         /// An instance-local token bound to the canonical deployed contract address.
@@ -2245,11 +2241,9 @@ pub mod manifest {
         Eq,
         PartialOrd,
         Ord,
-        DeriveFast,
         DeriveJsonSer,
         DeriveJsonDe,
     )]
-    #[norito(no_fast_from_json)]
     #[norito(tag = "kind", content = "value")]
     pub enum EntryPointKind {
         /// Transaction dispatcher entrypoint (`kotoage`/`言挙げ fn`).

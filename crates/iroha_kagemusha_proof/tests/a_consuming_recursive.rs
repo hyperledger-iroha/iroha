@@ -1095,7 +1095,10 @@ fn native_installed_consuming_differential(
     proving_key: iroha_plonk::ProvingKey<Eq>,
     original: &(Vec<u8>, [u8; 544]),
 ) {
-    use iroha_kagemusha_proof::a_relation::{native::consuming as native, own::OwnPolicy};
+    use iroha_kagemusha_proof::a_relation::{
+        native::{Error as NativeError, consuming as native},
+        own::OwnPolicy,
+    };
     use iroha_plonk::cs::{
         CircuitDescriptorV2, CurveV1, InstanceModeV1, InstanceType, ProofSuffixV1, TranscriptV2,
     };
@@ -1159,7 +1162,7 @@ fn native_installed_consuming_differential(
     let install = |plan: native::Plan,
                    terminal: &NativeConsumingOriginal,
                    config|
-     -> Result<native::Prover, native::Error> {
+     -> Result<native::Prover, NativeError> {
         let prover = native::Prover::from_artifacts(plan, terminal.metadata()?)?;
         prover.import_terminal(&terminal.pk, config)?;
         Ok(prover)
@@ -1266,7 +1269,7 @@ fn native_installed_consuming_differential(
         .prepare(input.clone(), budget)
         .unwrap()
         .into_retained();
-    assert!(matches!(other.resume(detached), Err(native::Error::Input)));
+    assert!(matches!(other.resume(detached), Err(NativeError::Input)));
     drop(other);
     let fold = FoldConfig::default();
     let key_seal = installed.import_terminal(&terminal.pk, config).unwrap();
@@ -1285,7 +1288,7 @@ fn native_installed_consuming_differential(
                 common::fresh_randomness(),
                 ProverConfig::default(),
             ),
-            Err(native::Error::Artifact)
+            Err(NativeError::Artifact)
         ));
     }
     // The same public tape reproduces the reference fold, so only the proof differs.
@@ -1454,9 +1457,9 @@ impl NativeConsumingOriginal {
         &self,
     ) -> Result<
         iroha_kagemusha_proof::a_relation::native::artifact::KeyArtifact<C>,
-        iroha_kagemusha_proof::a_relation::native::consuming::Error,
+        iroha_kagemusha_proof::a_relation::native::Error,
     > {
-        use iroha_kagemusha_proof::a_relation::native::{artifact::KeyArtifact, consuming::Error};
+        use iroha_kagemusha_proof::a_relation::native::{Error, artifact::KeyArtifact};
         let binding = iroha_plonk::DescriptorBinding::decode_v2(&self.descriptor)
             .map_err(|_| Error::Artifact)?;
         let key =

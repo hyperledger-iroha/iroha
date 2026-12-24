@@ -142,8 +142,8 @@ fn restored_kaigi_record_refusal_is_deferred_and_retries_original_snapshot() {
         restored
             .kaigi_account_dependencies
             .view()
-            .get(&host)
-            .is_some_and(|rows| rows.contains(&(2, domain.clone(), key.clone())))
+            .get(&(host.clone(), (2, domain.clone(), key.clone())))
+            .is_some()
     );
     drop(restored);
     reclaim(&pool, counter_bytes);

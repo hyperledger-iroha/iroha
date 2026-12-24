@@ -20,6 +20,11 @@ FIELD = "crates/iroha_zkp_vole/src/field.rs"
 ACCEL = "crates/iroha_zkp_vole/src/field/accel.rs"
 FIELD_DELTA = "docs/validation/parliament_ballot_resource_bindings_20261220/field-source-delta.json"
 HISTORICAL_FIELD_SHA256 = "df65fd59ae7970752ec71c18212e3aee09fc8f498068dff29e3ac23da9d5e3a8"
+# The compared source gained one inline hint on each addition operator.
+REVIEWED_INLINE_HINTS = tuple(
+    f"            #[allow(clippy::{lint})]\n            #[inline]\n            fn {name}("
+    for lint, name in (("suspicious_arithmetic_impl", "add"), ("suspicious_op_assign_impl", "add_assign"))
+)
 # The previous source differed from the historical source by this attribute.
 REVIEWED_LINT_ATTRIBUTE = '''    #[expect(
         clippy::chunks_exact_to_as_chunks,
@@ -28,7 +33,7 @@ REVIEWED_LINT_ATTRIBUTE = '''    #[expect(
 '''
 ACCOUNTING = "docs/validation/parliament_ballot_ideal_sampler_accounting/report.json"
 PINS = {
-    FIELD: "d2979567f5e862261413341038f02f7201788c48e18c1f0624b67f819bb63e5c",
+    FIELD: "fe41c3a8b0fa1a1ab345e26a39201f101a0f3fe6b375544e68b503b8d32a3d8b",
     ACCEL: "dd38650d39ca70632c92eda57181ce0033bba369a40f80169755146ec8fab943",
     FIELD_DELTA: "ada49ef2495bb6c2a0e7762ce816724f8ca3fb948e64537caf170b9a2050a1ec",
     ACCOUNTING: "32f13e842ac39f7f3c3d08ae2135a8ebdffd442acc776002e2229c36610ad043",
@@ -221,14 +226,19 @@ def source_geometry(source):
 
 
 def field_source_correspondence(source, delta_bytes):
-    """Check exact current, pre-acceleration and historical source identities."""
+    """Check exact current, compared, pre-acceleration and historical source identities."""
     current = hashlib.sha256(source.encode()).hexdigest()
     require(current == PINS[FIELD], "field source differs beyond the reviewed changes")
     require(hashlib.sha256(delta_bytes).hexdigest() == PINS[FIELD_DELTA],
             "field source comparison changed")
     delta = json.loads(delta_bytes)
-    require(delta["current_sha256"] == current, "field comparison source differs")
-    lines = source.splitlines(keepends=True)
+    compared = source
+    for hint in REVIEWED_INLINE_HINTS:
+        require(compared.count(hint) == 1, "reviewed field inline hint differs")
+        compared = compared.replace(hint, hint.replace("            #[inline]\n", ""), 1)
+    require(hashlib.sha256(compared.encode()).hexdigest() == delta["current_sha256"],
+            "field comparison source differs")
+    lines = compared.splitlines(keepends=True)
     for hunk in reversed(delta["replacements"]):
         lines[hunk["start"]:hunk["end"]] = hunk["previous"]
     previous = "".join(lines)
@@ -241,8 +251,9 @@ def field_source_correspondence(source, delta_bytes):
             "field source differs beyond reviewed lint attribute")
     return {"historical_sha256": HISTORICAL_FIELD_SHA256,
             "current_sha256": current,
+            "compared_sha256": delta["current_sha256"],
             "previous_sha256": delta["previous_sha256"],
-            "change": "Pinned field dispatch, inlining, tests and the earlier decoder lint attribute.",
+            "change": "Two addition inline hints, pinned field dispatch, inlining, tests and the earlier decoder lint attribute.",
             "historical_accounting_requalified": False}
 
 

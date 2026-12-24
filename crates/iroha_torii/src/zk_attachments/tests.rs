@@ -1771,6 +1771,15 @@ fn sandboxed_sanitizer_command_uses_bwrap_from_search_path() {
             .any(|arg| *arg == OsStr::new("--die-with-parent"))
     );
     assert!(args.iter().any(|arg| *arg == OsStr::new("--clearenv")));
+    assert!(
+        args.windows(2)
+            .any(|window| window == [OsStr::new("--cap-drop"), OsStr::new("ALL")]),
+        "the sandbox must drop every capability, also when the node runs as root"
+    );
+    assert!(
+        !args.iter().any(|arg| *arg == OsStr::new("--cap-add")),
+        "no option may restore a dropped capability"
+    );
     assert!(args.iter().any(|arg| *arg == OsStr::new("--setenv")));
     assert_eq!(
         args.last().copied(),

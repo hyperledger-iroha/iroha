@@ -21,9 +21,12 @@ use iroha_private_settlement::{
     FilePrivateSettlementArtifacts, FilePrivateSettlementWallet,
     MAX_PRIVATE_SETTLEMENT_WALLET_BYTES, OneCallPrivateSettlementOperation,
     OneCallPrivateSettlementRequest, PrivateSettlementBusinessTerms,
-    PrivateSettlementRestrictedOpening,
+    PrivateSettlementRestrictedOpening, RetainedPrivateSettlementContexts,
 };
 use std::sync::{Arc, Mutex, mpsc};
+
+#[path = "atomic_private_settlement_route_metrics.rs"]
+pub(super) mod route_metrics;
 
 /// Interval of the Prepare audit wait in every measured call.
 ///
@@ -211,6 +214,17 @@ fn applied_registration(
     Ok((height, signed.signed_transaction_hash))
 }
 
+/// What a wallet authenticated itself before it staged a payment. The operation continues
+/// from this verifier and verifies these originals again. It does not repeat the reads.
+#[cfg_attr(
+    not(feature = "atomic-private-settlement-smoke"),
+    expect(dead_code, reason = "only the smoke cases construct a cut")
+)]
+pub(super) struct AuthenticatedCut {
+    pub(super) verifier: SumeragiFinalityVerifier,
+    pub(super) contexts: RetainedPrivateSettlementContexts,
+}
+
 pub(super) struct Case {
     operation: OneCallPrivateSettlementOperation,
     runtime: tokio::runtime::Runtime,
@@ -220,6 +234,7 @@ pub(super) struct Case {
     starting_balance: Quantity,
     manifest: AtomicPrivateSettlementV1,
     same_promotion_height: bool,
+    pending_reads: bool,
     _custody: tempfile::TempDir,
 }
 
@@ -305,6 +320,7 @@ impl Case {
             wallet,
             terms,
             custody,
+            None,
         )
     }
 
@@ -320,31 +336,13 @@ impl Case {
         wallet: FilePrivateSettlementWallet,
         terms: Vec<PrivateSettlementBusinessTerms>,
         custody: tempfile::TempDir,
+        cut: Option<AuthenticatedCut>,
     ) -> Result<Self> {
         let intent = manifest.proof_intent();
         let path = custody.path();
         let key = zeroize::Zeroizing::new(rand::random::<[u8; 32]>());
         let genesis = network.genesis().0;
-        let wire = genesis.encode_wire()?;
-        let mut roster: Vec<_> = network.validators().iter().map(|p| p.id()).collect();
-        roster.sort();
-        let pins = SignedGenesisPinsV1 {
-            chain_id: network.chain_id().to_string(),
-            network_id: network.network_id(),
-            genesis_hash: genesis.hash(),
-            signed_genesis_sha256: Sha256::digest(&wire).into(),
-            genesis_public_key: iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_KEYPAIR
-                .public_key()
-                .clone(),
-            roster,
-            mode: ConsensusMode::Npos,
-        };
-        let authenticated = authenticate_signed_genesis_v1(&wire, &pins)?;
-        let verifier = SumeragiFinalityVerifier::new(
-            authenticated.block(),
-            &pins.chain_id,
-            authenticated.validators().to_vec(),
-        )?;
+        let account = sponsor.client().account_client()?;
         let request = OneCallPrivateSettlementRequest::new(
             intent.clone(),
             terms,
@@ -370,17 +368,30 @@ impl Case {
             checkpoints: step_sender,
             certificates: send,
         });
-        let operation = OneCallPrivateSettlementOperation::new(
-            sponsor.client().account_client()?,
-            request,
-            journal.clone(),
-            Arc::new(FilePrivateSettlementArtifacts::open(
-                path.join("artifacts"),
-                &key,
-            )?),
-            Arc::new(wallet),
-            verifier,
-        )?;
+        let artifacts = Arc::new(FilePrivateSettlementArtifacts::open(
+            path.join("artifacts"),
+            &key,
+        )?);
+        let wallet = Arc::new(wallet);
+        let operation = match cut {
+            None => OneCallPrivateSettlementOperation::new(
+                account,
+                request,
+                journal.clone(),
+                artifacts,
+                wallet,
+                genesis_verifier(network)?,
+            )?,
+            Some(cut) => OneCallPrivateSettlementOperation::with_source(
+                account,
+                request,
+                journal.clone(),
+                artifacts,
+                Arc::new(cut.contexts),
+                wallet,
+                cut.verifier,
+            )?,
+        };
         Ok(Self {
             operation,
             runtime: tokio::runtime::Builder::new_multi_thread()
@@ -393,12 +404,22 @@ impl Case {
             starting_balance: sponsor_nexus_fee_balance(sponsor)?,
             manifest: manifest.clone(),
             same_promotion_height: false,
+            pending_reads: true,
             _custody: custody,
         })
     }
 
+    // A sustained run omits the two pending reads of every replica, which other cases keep.
+    // The order of the durable phases and one fee sample remain required.
+    #[cfg(feature = "atomic-private-settlement-smoke")]
+    pub(super) fn without_pending_reads(mut self) -> Self {
+        self.pending_reads = false;
+        self
+    }
+
     // Keep height in the signed material compared for N16. Both wallets
     // must finish promotion and Prepare before either can register.
+    #[cfg(feature = "atomic-private-settlement-smoke")]
     pub(super) fn require_same_promotion_height(mut self) -> Self {
         self.same_promotion_height = true;
         self
@@ -455,6 +476,7 @@ impl Case {
         let runtime = &self.runtime;
         let checkpoints = self.checkpoints;
         let bundle = self.manifest.bundle_id;
+        let pending_reads = self.pending_reads;
         let (receipt, audits, fee_before_finalization, finished) = thread::scope(
             |scope| -> Result<_> {
                 let work = thread::Builder::new()
@@ -471,9 +493,14 @@ impl Case {
                 let (audits, checkpoint_result) = thread::scope(|observers| {
                     let handle = &work;
                     let reader = observers.spawn(move || {
-                        observe_checkpoints(checkpoints, network, sponsor, bundle, || {
-                            handle.is_finished()
-                        })
+                        let done = || handle.is_finished();
+                        if pending_reads {
+                            observe_checkpoints(checkpoints, network, sponsor, bundle, done)
+                        } else {
+                            observe_registration(&checkpoints, &done, || {
+                                sponsor_nexus_fee_balance(sponsor)
+                            })
+                        }
                     });
                     // Independent auditors observe original availability certificates. A premature
                     // SDK refusal is a failed attempt. Never replay the call to construct a latency.
@@ -600,6 +627,31 @@ impl Case {
     }
 }
 
+/// Authenticate the signed genesis against this network's pins and start there.
+pub(super) fn genesis_verifier(network: &Network) -> Result<SumeragiFinalityVerifier> {
+    let genesis = network.genesis().0;
+    let wire = genesis.encode_wire()?;
+    let mut roster: Vec<_> = network.validators().iter().map(|p| p.id()).collect();
+    roster.sort();
+    let pins = SignedGenesisPinsV1 {
+        chain_id: network.chain_id().to_string(),
+        network_id: network.network_id(),
+        genesis_hash: genesis.hash(),
+        signed_genesis_sha256: Sha256::digest(&wire).into(),
+        genesis_public_key: iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_KEYPAIR
+            .public_key()
+            .clone(),
+        roster,
+        mode: ConsensusMode::Npos,
+    };
+    let authenticated = authenticate_signed_genesis_v1(&wire, &pins)?;
+    Ok(SumeragiFinalityVerifier::new(
+        authenticated.block(),
+        &pins.chain_id,
+        authenticated.validators().to_vec(),
+    )?)
+}
+
 fn wait_for_checkpoint(
     checkpoints: &mpsc::Receiver<Checkpoint>,
     expected: usize,
@@ -617,6 +669,44 @@ fn wait_for_checkpoint(
             Err(mpsc::RecvTimeoutError::Timeout) if !done() => {}
             Err(_) => return Err(eyre!("one-call checkpoint {expected} absent")),
         }
+    }
+}
+
+/// Require the durable phases in order and take one sample after Register.
+fn observe_registration<T>(
+    checkpoints: &mpsc::Receiver<Checkpoint>,
+    done: &impl Fn() -> bool,
+    sample: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    wait_for_checkpoint(checkpoints, 1, done)?;
+    wait_for_checkpoint(checkpoints, 2, done)?;
+    let sample = sample()?;
+    wait_for_checkpoint(checkpoints, 3, done)?;
+    Ok(sample)
+}
+
+#[test]
+fn registration_sample_needs_every_durable_phase_in_order() {
+    let run = |indices: &[usize]| {
+        let (send, checkpoints) = mpsc::channel();
+        for &index in indices {
+            send.send(Checkpoint {
+                index,
+                paired: None,
+            })
+            .unwrap();
+        }
+        let mut samples = 0;
+        let result = observe_registration(&checkpoints, &|| true, || {
+            samples += 1;
+            Ok(samples)
+        });
+        (result.ok(), samples)
+    };
+    assert_eq!(run(&[1, 2, 3]), (Some(1), 1));
+    assert_eq!(run(&[1, 2]), (None, 1));
+    for early in [&[][..], &[1], &[2], &[1, 3], &[2, 1, 3]] {
+        assert_eq!(run(early), (None, 0));
     }
 }
 

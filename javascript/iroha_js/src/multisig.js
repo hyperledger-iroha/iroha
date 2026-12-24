@@ -95,7 +95,7 @@ function writeVarint(value) {
  */
 export function parseMultisigMemberPublicKey(text, context = "public key") {
   if (typeof text !== "string" || text.length === 0 || text.length % 2 !== 0
-      || !/^[0-9A-Fa-f]+$/u.test(text)) {
+      || !/^[0-9A-Fa-f]+$/.test(text)) {
     throw new TypeError(`${context} must be a public key multihash string`);
   }
   const bytes = Buffer.from(text, "hex");

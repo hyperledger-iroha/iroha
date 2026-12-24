@@ -1,11 +1,12 @@
 """Control mutations and source cross-checks for the retained ARM64 expansion paths."""
 
-import hashlib
 import json
 from pathlib import Path
 import struct
 
 import pytest
+
+from parliament_ballot_measurement import measured_tool_digest
 
 import parliament_ballot_worker_expansion as audit
 
@@ -76,6 +77,44 @@ def test_portable_helpers_and_source_dispatch():
         audit.compose("portable", result, {**detail, "provider_drops": 1})
 
 
+@pytest.mark.parametrize("mode", ["accel", "portable"])
+def test_allocation_and_publication_path_checks_every_instruction(mode):
+    arm = mode == "accel"
+    begin, store, end = (206, 262, 274) if arm else (15, 57, 69)
+    addr = {"ctor": 0x2000, "alloc": 0x1000, "shim": 0x400, "memcpy": 0x8000}
+    shim = struct.pack("<I", 0xd65f03c0)
+    words = [0] * end
+    words[begin:begin + 10] = [
+        0, 0x52807800, 0x52800201 if arm else 0x52800101, 0, 0xb4000880 if arm else 0xb4000740,
+        0xaa0003f4, 0x910003e1 if arm else 0x911803e1, 0x52807802, 0, 0x52800048,
+    ]
+    for offset, target in ((0, "shim"), (3, "alloc"), (8, "memcpy")):
+        i = begin + offset
+        words[i] = 0x94000000 + (((addr[target] - addr["ctor"]) // 4 - i) % 2**26)
+    ret = list(audit.RETURN_PATHS[mode])
+    if not arm:
+        ret.insert(6, 0)  # skipped invalid-length store
+    words[store:] = ret
+    code = bytearray(struct.pack(f"<{end}I", *words))
+    assert audit.allocation_path(mode, code, addr, shim) == {
+        "constructor_overhead_instructions": 39 if arm else 38, "box_requests": 1,
+        "box_requested_bytes": 960, "box_memcpy_bytes": 960,
+    }
+    for i in [*range(begin, begin + 10), *range(store, end)]:
+        if i != 63:
+            code[4 * i] ^= 1
+            with pytest.raises(ValueError):
+                audit.allocation_path(mode, code, addr, shim)
+            code[4 * i] ^= 1
+    for delta in (1, 1 << 28, -(1 << 28)):
+        with pytest.raises(ValueError, match="target"):
+            audit.allocation_path(mode, code, {**addr, "alloc": addr["alloc"] + delta}, shim)
+    with pytest.raises(ValueError, match="truncated"):
+        audit.allocation_path(mode, code[:-1], addr, shim)
+    with pytest.raises(ValueError, match="shim"):
+        audit.allocation_path(mode, code, addr, bytes(4))
+
+
 def test_refuse_ambiguous_or_truncated_routines(monkeypatch):
     binary = bytes(16)
     label = "00000010 <aes::backends::soft::fixslice::aes256::key_schedule::<u64>>:\n"
@@ -100,16 +139,8 @@ def test_measured_cases_and_analysis_sources_match():
     assert not any(result[field] for field in ("worker_executed", "actual_dispatch_verified", "independent_review",
                                                "production_qualified", "complete_workspace_certificate",
                                                "complete_native_cost_certificate"))
-    # The images were measured before two shared tools changed. The delta
-    # names both versions. Every other tool still matches this tree.
-    update = json.loads((DATA / "model-update.json").read_bytes())
     for name in (*audit.provider.TOOLS, Path(audit.__file__).name):
-        current = hashlib.sha256((ROOT / "scripts" / name).read_bytes()).hexdigest()
-        if name in update["superseded_tool_sha256"]:
-            assert update["updated_sha256"]["scripts/" + name] == current
-            assert result["tool_sha256"][name] == update["superseded_tool_sha256"][name] != current
-        else:
-            assert result["tool_sha256"][name] == current
+        assert result["tool_sha256"][name] == measured_tool_digest(name)
     cases = {c["row"] + "/" + c["role"]: c["backend"]["prg_detail"]
              for c in audit.provider.schedule.report()["cases"]}
     assert len(result["workers"]) == 4
@@ -123,6 +154,10 @@ def test_measured_cases_and_analysis_sources_match():
         for label, case in totals.items():
             assert case == audit.compose(mode, record["per_key"], cases[label])
             assert case["instruction_visits"] == (809 if mode == "accel" else 6042) * case["keys"]
+            assert case["constructor_overhead_instructions"] == (39 if mode == "accel" else 38) * case["keys"]
+            assert case["box_requests"] == case["keys"]
+            assert case["box_requested_bytes"] == case["box_memcpy_bytes"] == case["keys"] * 960
+            assert case["box_requested_bytes"] == baseline["ordinary_case_ceilings"][label]["drop_byte_stores"]
         assert totals["candidate/vote"]["keys"] == 19_133
 
 

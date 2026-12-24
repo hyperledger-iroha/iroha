@@ -450,6 +450,37 @@ def test_load_manifest_rejects_non_positive_integer_ttl(
         MODULE.load_manifest(path)
 
 
+@pytest.mark.parametrize("repeated", ["fixtures", "nonce"])
+def test_load_manifest_rejects_duplicate_json_keys(tmp_path: Path, repeated: str) -> None:
+    path = _write_manifest(tmp_path / "manifest.json", creation_time_ms=100)
+    raw = path.read_text(encoding="utf-8")
+    first = {"fixtures": '"fixtures": [], ', "nonce": '"nonce": 7, '}[repeated]
+    assert raw.count(f'"{repeated}":') == 1
+    path.write_text(raw.replace(f'"{repeated}":', f'{first}"{repeated}":'), encoding="utf-8")
+
+    with pytest.raises(SystemExit, match=f"duplicate JSON object key '{repeated}'"):
+        MODULE.load_manifest(path)
+
+
+def test_main_fails_when_nothing_is_compared(tmp_path: Path) -> None:
+    path = _write_manifest(tmp_path / "manifest.json", creation_time_ms=100)
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"fixtures": []}', encoding="utf-8")
+    report = tmp_path / "report.json"
+    options = ["--no-default-targets", "--json-out", str(report)]
+
+    for allow_drift in ([], ["--allow-drift"]):
+        with pytest.raises(SystemExit, match="no manifest to compare"):
+            MODULE.main(["--canonical", str(path), *options, *allow_drift])
+        with pytest.raises(SystemExit, match="lists no fixtures to compare"):
+            MODULE.main(["--canonical", str(empty), *options, "--target", f"sdk={empty}", *allow_drift])
+    with pytest.raises(SystemExit, match="'sdk' was given twice"):
+        MODULE.main(["--canonical", str(path), *options, "--target", f"sdk={empty}", "--target", f"sdk={path}"])
+    assert not report.exists()
+    assert MODULE.main(["--canonical", str(path), *options, "--target", f"sdk={path}"]) == 0
+    assert json.loads(report.read_text(encoding="utf-8"))["targets"][0]["status"] == "ok"
+
+
 def test_load_manifest_rejects_duplicate_fixture_names(tmp_path: Path) -> None:
     path = tmp_path / "manifest.json"
     entry = _fixture_entry(creation_time_ms=100)

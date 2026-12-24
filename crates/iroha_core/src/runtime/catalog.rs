@@ -32,8 +32,17 @@ mod child_admin;
 mod contract_lifecycle;
 mod deferred_consent;
 pub(crate) mod generic_carriers;
+mod global_foundation;
+pub(crate) use global_foundation::{
+    GlobalFoundation, has_foundation_form, names_global_foundation,
+};
+pub use global_foundation::{
+    private_swap_genesis_parameter_v1, sccp_genesis_parameter_v1,
+    sorafs_reliability_genesis_parameter_v1,
+};
 pub(crate) mod ivm_c10;
 mod kagemusha_spartan;
+pub(crate) mod kaigi_sessions;
 mod kernel_lifecycle;
 pub mod migrations;
 mod native_amx_capture;
@@ -45,9 +54,6 @@ pub(crate) mod private_settlement_padding;
 mod retirement;
 pub(crate) mod sccp;
 mod service_addition;
-mod signed_foundation;
-pub(crate) use signed_foundation::{SignedFoundation, is_signed_foundation_id};
-pub use signed_foundation::{private_swap_genesis_parameter_v1, sccp_genesis_parameter_v1};
 mod stock_replay;
 
 use std::{
@@ -190,6 +196,8 @@ pub struct ReleaseCatalog {
     pub(super) sorafs_reliability_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Compiled SCCP accounting owners keyed by the exact monetary predecessor bundle.
     sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Typed Kaigi call owners keyed by the predecessor bundle that answers the call instructions.
+    kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Pool policy successors keyed by the exact preceding native bundle.
     padding_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
@@ -209,8 +217,8 @@ pub struct ReleaseCatalog {
     /// The anonymous Parliament family with its G3 result service, by predecessor services
     /// profile (`parliament_runtime_enactment`).
     parliament_anonymous_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
-    /// Fixed signed-genesis global recipes, compiled once with the immutable catalog.
-    signed_foundations: Vec<SignedFoundation>,
+    /// Optional signed-genesis selections of a new universal root (`global_foundation`).
+    global_foundations: Vec<GlobalFoundation>,
     /// Fixed signed-genesis child recipe, compiled once with the immutable catalog.
     child_foundation: Option<(
         RootSelectionV1,
@@ -678,6 +686,7 @@ impl ReleaseCatalog {
             multisig_registration_compositions: BTreeMap::new(),
             sorafs_reliability_compositions: BTreeMap::new(),
             sccp_risk_compositions: BTreeMap::new(),
+            kaigi_session_compositions: BTreeMap::new(),
             padding_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
@@ -691,7 +700,7 @@ impl ReleaseCatalog {
             child_admin_compositions: BTreeMap::new(),
             parliament_anonymous_compositions: BTreeMap::new(),
             child_foundation: None,
-            signed_foundations: Vec::new(),
+            global_foundations: Vec::new(),
             generic_carriers: None,
             parameter_additions: BTreeMap::new(),
             ironwood: None,
@@ -893,6 +902,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
                 || addition.module == additions::SCCP_RISK.module
+                || addition.module == additions::KAIGI_SESSIONS.module
                 || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
                 || addition.module == additions::SORAFS_RELIABILITY.module
@@ -972,6 +982,7 @@ impl ReleaseCatalog {
         super::multisig_registration::compile(&mut catalog)?;
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
+        catalog.compile_kaigi_sessions()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
@@ -1024,13 +1035,14 @@ impl ReleaseCatalog {
         super::multisig_registration::compile(&mut catalog)?;
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
+        catalog.compile_kaigi_sessions()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_stock_replay()?;
         catalog.publish_migrations(migrations)?;
         catalog.publish_sccp_profiles(
             &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
         )?;
-        catalog.compile_signed_foundations()?;
+        catalog.compile_global_foundations()?;
 
         Ok(catalog)
     }
@@ -1649,6 +1661,8 @@ impl ReleaseCatalog {
             self.spartan_for_selection(current)?
         } else if module == additions::SCCP_RISK.module {
             self.sccp_risk_for(current)?
+        } else if module == additions::KAIGI_SESSIONS.module {
+            self.kaigi_sessions_for(current)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             self.padding_for(current)?
         } else if module == additions::SORAFS_RELIABILITY.module {
@@ -1725,6 +1739,8 @@ impl ReleaseCatalog {
             Some("iroha.grant")
         } else if module == additions::SCCP_RISK.module {
             Some(additions::SCCP_RISK.rebinds[0])
+        } else if module == additions::KAIGI_SESSIONS.module {
+            Some(additions::KAIGI_SESSIONS.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])
         } else if module == additions::SORAFS_RELIABILITY.module {

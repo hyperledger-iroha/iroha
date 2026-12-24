@@ -1,0 +1,34 @@
+groups:
+  - name: soranet-relay
+    interval: 1m
+    rules:
+      - alert: SoranetComplianceRecordsLost
+        expr: increase(soranet_compliance_records_lost_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "SoraNet relay lost compliance records"
+          description: "The audit log has a gap, and states how many records are missing. Check the disk and the audit spool of the relay."
+      - alert: SoranetCircuitsUnfinished
+        expr: increase(soranet_circuits_unfinished_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "SoraNet circuits ended without their last records"
+          description: "The last usage or settlement records of these circuits are not on disk. Check the disk of the relay, and compare the settlement records with the last checkpoints."
+      - alert: SoranetAdmissionFaults
+        expr: increase(soranet_admission_faults_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "SoraNet relay cannot check its clients"
+          description: "The relay refuses clients because of its own replay stores, revocation list or certificate, not because of them. The handshake log names the cause. A store that was backed up by a hard link, or whose owner changed, works again after a restart."
+      - alert: SoranetAdminListenerFailing
+        expr: increase(soranet_admin_accept_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SoraNet relay cannot accept admin connections"
+          description: "Metrics and health checks may fail although the relay works. The usual cause is a limit on open files."

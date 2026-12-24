@@ -495,10 +495,11 @@ network and `BCK26_POLL_MS` the client's status poll. They default to the
 protocol cadence of one second and the shared 250 ms poll.
 `BCK26_TX_GOSSIP_MS` selects the node-local transaction gossip period of all
 twelve processes, with the generated localnet's 100 ms resend and reshuffle
-horizon. Without it the processes keep the node default of one second: a peer
-forwards the transactions it admitted once per period, so a carrier submitted
-to a peer that is not proposing waits up to that long before the proposer can
-see it. The rows print the period in effect as `gossip_ms`.
+horizon. Without it the processes keep the node default of one second. The
+period paces the ticks that send resends. A peer forwards a newly admitted
+transaction after at most 5 ms ([P2P](p2p.md)), so a carrier submitted to a
+peer that is not proposing waits for a tick only when it has to be sent again.
+The rows print the period in effect as `gossip_ms`.
 `BCK26_OFFER=every` makes the sponsor of a direct run offer each signed carrier
 once to every global validator, where the default `one` offers it to the first
 validator only. Every validator must acknowledge the same transaction

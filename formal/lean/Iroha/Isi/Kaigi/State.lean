@@ -37,6 +37,9 @@ structure State where
   allow : Nat → Option (Option (List AccountId))
   /-- `kaigi_account_dependencies`. -/
   deps : AccountId → List Dep
+  /-- Calls in the typed tables, which only the relay guard of this family reads. A root that does not
+  select typed calls has none. -/
+  typed : CallId → Option TypedUse := fun _ => none
   lineage : Lineage
   authVerifier : Option Verifier
   usageVerifier : Option Verifier
@@ -75,6 +78,13 @@ def shares (g : Lineage) (l : Ledger) (a b : AccountId) : Option Bool :=
 /-- The same with its own graph. -/
 def sharesFresh (g : Lineage) (l : Ledger) (a b : AccountId) : Option Bool :=
   if g.graphOk [a, b] = true then shares g l a b else none
+
+/-- The lineage as the graph of one seed shows it: an account of another component stands alone, so an
+ID that somebody else gave up is not recognized as such. -/
+def Lineage.seeded (g : Lineage) (seed : AccountId) : Lineage :=
+  { g with
+    component := fun a => if (g.component seed).contains a then g.component a else [a]
+    terminal := fun a => if (g.component seed).contains a then g.terminal a else a }
 
 /-- `relay_domain_with_graph`: the active subject's active, domain-qualified home. -/
 def relayDomain (f : State) (l : Ledger) (a : AccountId) : Option Nat :=

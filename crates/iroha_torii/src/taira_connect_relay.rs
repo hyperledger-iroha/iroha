@@ -259,3 +259,6 @@ pub async fn serve(port: u16) -> io::Result<()> {
         _ = cleaner => Err(io::Error::other("Connect expiry service stopped")),
     }
 }
+
+#[cfg(test)]
+mod tests;

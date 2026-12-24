@@ -17,6 +17,12 @@ import {
   type StakingEpochAuthorizationV1,
   type StakingValidatorGenerationV1,
   type StakingUnsignedV1,
+  buildBondPublicLaneStakeInstruction,
+  buildClaimPublicLaneRewardsInstruction,
+  buildFinalizePublicLaneUnbondInstruction,
+  buildRegisterPublicLaneValidatorInstruction,
+  noritoEncodeInstruction,
+  type StakingInstructionPinsV1,
 } from "../../../index.js";
 import {
   encodeValidatorStakingPreparationFrameV1 as encodePreparationNorito,
@@ -24,6 +30,7 @@ import {
   validateValidatorStakingPreparationV1 as validatePreparationNorito,
   encodeValidatorStakingValueV1 as encodeNorito,
   decodeValidatorStakingValueV1 as decodeNorito,
+  buildClaimPublicLaneRewardsInstruction as buildClaimNorito,
 } from "../../../norito.js";
 
 declare const plan: StakingMonetaryPlanV1;
@@ -126,6 +133,28 @@ client.preparePublicLanePlan(preparationRequest, pinnedXor, { canonicalAuth: {} 
 
 void [checked, checkedViaNorito, observation, largeHeight, claimIntent, roundedObservedHeight,
   roundedExecutionHeight, retiredEpochCut, retiredWithdrawal];
+
+const pqAuthorization: StakingEpochAuthorizationV1 = { ...authorization, version: 2, beacon: { kind: "pq_v1", value: null } };
+// @ts-expect-error the PQ beacon carries no credential
+const pqCredential: StakingEpochAuthorizationV1 = { ...authorization, beacon: { kind: "pq_v1", value: { session_id: bytes, transcript_hash: bytes } } };
+const pins: StakingInstructionPinsV1 = { networkId, networkPrefix: 753, xorAssetDefinitionId: pinnedXor, laneId: 0 };
+const registered = buildRegisterPublicLaneValidatorInstruction(prepared, {
+  ...pins, validator: "account", peerId: "peer", initialStake: "1000",
+  delegation: { limitXorMinor: 18446744073709551615n, commissionBps: 525 }, metadata: { purpose: "nomination" },
+});
+const bonded = buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "account", staker: "account", amount: "1" });
+const finalized = buildFinalizePublicLaneUnbondInstruction(prepared, { ...pins, validator: "account", staker: "account", requestId: "hash" });
+const claimed = buildClaimPublicLaneRewardsInstruction(prepared, { ...pins, recipient: "account" });
+const signable: Buffer[] = [registered, bonded, finalized, claimed].map((instruction) => noritoEncodeInstruction(instruction, 753));
+const stakeAccount: string = registered.RegisterPublicLaneValidator.stake_account;
+// @ts-expect-error every builder requires the signer's own network and XOR pins
+buildClaimNorito(prepared, { laneId: 0, recipient: "account" });
+// @ts-expect-error a withdrawal names its exact request, not an amount
+buildFinalizePublicLaneUnbondInstruction(prepared, { ...pins, validator: "account", staker: "account", amount: "1" });
+// @ts-expect-error a delegation limit without its commission is not a delegation
+buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: { limitXorMinor: 1n } });
+
+void [pqAuthorization, pqCredential, signable, stakeAccount];
 
 declare const browserClient: ToriiBrowserClient;
 // @ts-expect-error preparation belongs to the canonical native ToriiClient owner

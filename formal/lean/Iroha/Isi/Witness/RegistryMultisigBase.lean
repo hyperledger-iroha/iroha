@@ -40,7 +40,7 @@ def msCodec : MultisigPropose.Codec :=
 def emptySelection : DeferredCapture.Selection := ⟨0, 0, 0, [], [], [], [], []⟩
 
 def msBase : Multisig.State :=
-  ⟨5, 10, 0, some 7, [], fun _ => none, fun _ => none, fun _ => none, none, 0⟩
+  ⟨5, 10, 0, some 7, [], fun _ => none, fun _ => none, fun _ => none, fun _ => false, none, 0⟩
 
 /-- A live proposal of the multisig account approved by alice. -/
 def msLiveRow : (Nat × String) × Multisig.Bytes := ((100, "77"), [9, 1])

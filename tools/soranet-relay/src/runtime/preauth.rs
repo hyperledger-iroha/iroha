@@ -4,7 +4,7 @@ use super::{
     Connection, HandshakeError, QUIC_CONNECTION_RECEIVE_WINDOW_BYTES_V1, QUIC_MAX_BIDI_STREAMS_V1,
     QUIC_MAX_PENDING_HANDSHAKES_V1, QUIC_MAX_UNI_STREAMS_V1, SORANET_QUIC_ALPN, VarInt,
 };
-use crate::canonical_remote_ip;
+use crate::client_network;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
@@ -36,7 +36,7 @@ impl PendingHandshakes {
     // Bounded scans under a single lock. No waiting tasks, per-IP queues,
     // allocations or history survive the last pending handshake from a source.
     pub(super) fn acquire(self: &Arc<Self>, remote: SocketAddr) -> Option<PendingHandshake> {
-        let ip = canonical_remote_ip(remote);
+        let ip = client_network(remote.ip());
         let mut slots = self.slots.lock().ok()?;
         if slots.iter().filter(|slot| **slot == Some(ip)).count() >= self.per_ip {
             return None;
@@ -53,7 +53,7 @@ impl PendingHandshakes {
 
 impl PendingHandshake {
     pub(super) fn matches(&self, remote: SocketAddr) -> bool {
-        self.ip == canonical_remote_ip(remote)
+        self.ip == client_network(remote.ip())
     }
 }
 
@@ -130,6 +130,21 @@ mod tests {
         occupied.push(pending.acquire(another).unwrap());
         drop(occupied);
         assert!(pending.slots.lock().unwrap().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn hosts_of_one_ipv6_network_share_the_pending_slots() {
+        let pending = PendingHandshakes::new(1);
+        let slot = pending
+            .acquire("[2001:db8:1:2::1]:9001".parse().unwrap())
+            .unwrap();
+        let neighbour = "[2001:db8:1:2:ffff::9]:9001".parse().unwrap();
+        assert!(pending.acquire(neighbour).is_none());
+        let other = "[2001:db8:1:3::1]:9001".parse().unwrap();
+        assert!(!slot.matches(other));
+        assert!(pending.acquire(other).is_some());
+        drop(slot);
+        assert!(pending.acquire(neighbour).is_some());
     }
 
     #[tokio::test]

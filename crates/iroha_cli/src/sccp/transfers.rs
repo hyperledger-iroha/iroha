@@ -123,8 +123,7 @@ pub(super) fn refund(context: &mut impl RunContext, args: RefundArgs) -> Result<
         Action::SettleRefund
     };
     if flows::recover_taira(context, &original, &flow, action)? {
-        flows::finish_message(context, &original, &flow, &id)?;
-        return Ok(());
+        return finish_refund(context, &original, &flow, &id);
     }
     if flows::recover_advance(context, &original, &flow)? {
         return Ok(());
@@ -140,17 +139,19 @@ pub(super) fn refund(context: &mut impl RunContext, args: RefundArgs) -> Result<
         .record;
     let (deployment, _) =
         route_deployment(&client, &original, record.network, Some(record.revision))?;
-    let Some(tx_hash) = args.tx_hash else {
+    // A proof of the same void, as of a frozen range, may have come first. Another one changes
+    // nothing and is refused, so only the refund is left to settle.
+    let proven = record.status.is_refund_pending();
+    let Some(tx_hash) = args.tx_hash.filter(|_| !proven) else {
         flows::taira(
             context,
             &original,
             &flow,
-            action,
+            Action::SettleRefund,
             vec![SettleSccpV1::refund(record.network, record.revision, record.nonce).into()],
             vec![flows::evidence("taira.outbound_before_refund", &status)?],
         )?;
-        flows::finish_message(context, &original, &flow, &id)?;
-        return Ok(());
+        return finish_refund(context, &original, &flow, &id);
     };
     let event = match deployment {
         iroha::data_model::sccp::deployment::SccpDeploymentV1::Evm(_) => SourceEventRefV1::Evm {
@@ -231,7 +232,39 @@ pub(super) fn refund(context: &mut impl RunContext, args: RefundArgs) -> Result<
         ],
         retained,
     )?;
-    flows::finish_message(context, &original, &flow, &id)?;
+    finish_refund(context, &original, &flow, &id)
+}
+
+/// Retain the final state, or name the command that settles a refund which its proof left
+/// waiting: a void of a range refunds only its first nonces at once.
+fn finish_refund(
+    context: &mut impl RunContext,
+    original: &origin::AuthenticatedOrigin,
+    flow: &flows::Flow,
+    id: &[u8; 32],
+) -> Result<()> {
+    if flows::finish_message(context, original, flow, id)? {
+        return Ok(());
+    }
+    let status = blocking(context)?.sccp().message(id)?;
+    if status
+        .outbound()
+        .is_some_and(|view| view.record.status.is_refund_pending())
+    {
+        // A settlement that ended only recorded why the refund waits, and does not repeat by
+        // itself.
+        let ended = match flow.latest(Action::SettleRefund)? {
+            Some(step) => step.outcome()?.is_some(),
+            None => false,
+        };
+        context.println(if ended {
+            "The void is proven and its refund still waits. Once the reason in its status has \
+             cleared, run the same command without --tx-hash and with --retry to settle it."
+        } else {
+            "The void is proven and its refund waits. Run the same command without --tx-hash to \
+             settle it."
+        })?;
+    }
     Ok(())
 }
 
@@ -431,8 +464,12 @@ pub(super) fn void(context: &mut impl RunContext, args: &VoidArgs) -> Result<()>
             args_transfer.ton_wallet.as_deref(),
             key_file,
         )?;
+        let fresh = flows::needs_preparation(&flow, Action::Void)?;
+        if fresh {
+            destination.require_open(&client, &original, record.nonce)?;
+        }
         let profiles = original.light_client_profiles(&client)?;
-        let bundle = if !args.frozen && flows::needs_preparation(&flow, Action::Void)? {
+        let bundle = if !args.frozen && fresh {
             let bundle = client
                 .sccp()
                 .message_proof(&id, parse_proof_height(&args_transfer.at)?)?;
@@ -470,10 +507,10 @@ pub(super) fn void(context: &mut impl RunContext, args: &VoidArgs) -> Result<()>
                     &original,
                     &profiles,
                     step,
-                    iroha_sccp::ton_watch::TerminalEvent::Voided {
-                        message_id: if args.frozen { [0; 32] } else { id },
-                        first_nonce: record.nonce,
-                        count: 1,
+                    ton::SettlementIntent {
+                        message_id: id,
+                        nonce: record.nonce,
+                        void: true,
                     },
                 )
             },
@@ -547,12 +584,17 @@ fn require_void_binding(
         return Err(eyre!("proof is not a void event"));
     };
     ensure!(
-        emitter.matches(deployment) && *first_nonce == nonce && *count == 1,
+        emitter.matches(deployment)
+            && nonce
+                .checked_sub(*first_nonce)
+                .is_some_and(|offset| offset < *count),
         "void event names another deployment or requested nonce"
     );
+    // Taira applies a frozen range as a whole, and no nonce of it can be voided again. Whoever
+    // sent the void, its proof is therefore the only way to this refund.
     ensure!(
         match kind {
-            SccpVoidKindV1::Expired => message_id_or_zero == id,
+            SccpVoidKindV1::Expired => *count == 1 && message_id_or_zero == id,
             SccpVoidKindV1::Frozen => *message_id_or_zero == [0; 32],
         },
         "void event identity differs from requested outbound record"
@@ -601,8 +643,17 @@ mod tests {
             SccpSourceEmitterV1::Evm([9; 20]),
         );
         assert!(require_void_binding(&foreign, &deployment, &[5; 32], 7).is_err());
+        // Another relayer may have voided this nonce in a range; no narrower void can follow.
         let range = event(SccpVoidKindV1::Frozen, 7, 2, [0; 32], emitter);
-        assert!(require_void_binding(&range, &deployment, &[5; 32], 7).is_err());
+        for (nonce, covered) in [(6, false), (7, true), (8, true), (9, false)] {
+            assert_eq!(
+                require_void_binding(&range, &deployment, &[5; 32], nonce).is_ok(),
+                covered,
+                "{nonce}"
+            );
+        }
+        let expired_range = event(SccpVoidKindV1::Expired, 7, 2, [5; 32], emitter);
+        assert!(require_void_binding(&expired_range, &deployment, &[5; 32], 7).is_err());
         let frozen = event(SccpVoidKindV1::Frozen, 7, 1, [0; 32], emitter);
         assert!(require_void_binding(&frozen, &deployment, &[5; 32], 7).is_ok());
         let wrong_sentinel = event(SccpVoidKindV1::Frozen, 7, 1, [5; 32], emitter);

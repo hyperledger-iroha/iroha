@@ -1262,7 +1262,12 @@ impl Execute for SubmitSorafsProofOutcome {
                 invalid_parameter("proof outcome has no current governed signer policy")
             })?;
         validate_outcome_against_current_policy(&prepared, &policy.policy, now / 1_000)?;
-        if !prepared.has_provider_proof
+        // The provider signs a PDP proof, but nobody signs the archive that carries the decision.
+        // The first archive settles the challenge for good, so its submitter must answer for it.
+        let decision_is_unsigned = !prepared.has_provider_proof
+            || (matches!(prepared.projection, ProofOutcomeProjectionV1::Pdp(_))
+                && super::sorafs::reliability::enabled(state_transaction.world())?);
+        if decision_is_unsigned
             && !has_scheduler_permission(state_transaction, authority, prepared.provider_id)
         {
             return Err(invalid_parameter(
@@ -2096,6 +2101,58 @@ mod tests {
                 expected
             );
         }
+    }
+    #[test]
+    fn sorafs_reliability_only_the_recorder_decides_a_signed_pdp_proof() {
+        let manager = ed25519_keypair(0x01);
+        let scheduler = ed25519_keypair(0x02);
+        let relayer_a = ed25519_keypair(0x03);
+        let relayer_b = ed25519_keypair(0x04);
+        let pdp_key = ed25519_keypair(0x11);
+        let potr_key = mldsa_keypair(0x12);
+        let gateway_key = ed25519_keypair(0x13);
+        let mut state = state_with_accounts(&manager, &scheduler, &relayer_a, &relayer_b);
+        crate::runtime::activate_additions_for_testing(&state.world, "iroha.sorafs.reliability.v1")
+            .expect("select the reliability rules");
+        activate_policy(
+            &mut state,
+            2,
+            NOW,
+            &manager,
+            signer_policy(1, None, &pdp_key, &potr_key, &gateway_key),
+        );
+        // The proof is genuine. Only the unsigned decision around it differs.
+        let genuine = signed_pdp_archive(&pdp_key, 1, 0x21);
+        let mut forged: PdpGovernanceArchiveV1 =
+            norito::decode_from_bytes(&genuine).expect("decode the genuine archive");
+        forged.decision = PdpTerminalDecisionV1::Rejected(PdpRejectionReasonV1::InvalidProof);
+        let forged = norito::to_bytes(&forged).expect("encode the forged archive");
+        for archive in [forged, genuine.clone()] {
+            assert_instruction_error_contains(
+                transact(&mut state, 3, NOW + 1, |state_transaction| {
+                    pdp_submission(archive).execute(&account(&relayer_a), state_transaction)
+                }),
+                "CanRecordSorafsProofOutcome",
+            );
+        }
+        transact(&mut state, 3, NOW + 1, |state_transaction| {
+            pdp_submission(genuine.clone()).execute(&account(&scheduler), state_transaction)
+        })
+        .expect("the recorder settles the challenge with the genuine decision");
+        transact(&mut state, 4, NOW + 2, |state_transaction| {
+            pdp_submission(genuine).execute(&account(&relayer_a), state_transaction)
+        })
+        .expect("an exact replay changes nothing");
+        // Both parties signed a PoTR receipt, status included, so anybody may still relay it.
+        let receipt = signed_potr_receipt(&gateway_key, &potr_key, 0x31, 40);
+        transact(&mut state, 5, NOW + 3, |state_transaction| {
+            potr_submission(&receipt).execute(&account(&relayer_b), state_transaction)
+        })
+        .expect("a relayer submits the signed PoTR receipt");
+        let page = query_events(&state, None, None, 10).expect("query committed proof outcomes");
+        assert_eq!(page.events.len(), 2);
+        assert_eq!(page.events[0].outcome.submitted_by, account(&scheduler));
+        assert_eq!(page.events[1].outcome.submitted_by, account(&relayer_b));
     }
     #[test]
     fn signed_pdp_and_potr_relay_permissionlessly_and_split_peer_replay_is_single_event() {

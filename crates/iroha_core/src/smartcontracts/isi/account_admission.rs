@@ -291,6 +291,7 @@ pub(super) fn ensure_receiving_account(
     if state_transaction.world.account(destination).is_ok() {
         return Ok(false);
     }
+    super::kaigi::ensure_receiving_id_was_not_given_up(state_transaction, destination)?;
     let policy = load_account_admission_policy(state_transaction)?;
     if policy.mode != AccountAdmissionMode::ImplicitReceive {
         return Err(AccountAdmissionError::ImplicitAccountCreationDisabled.into());

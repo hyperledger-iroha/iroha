@@ -23,6 +23,7 @@ EXPECTED_DEFAULT_BINS = frozenset(
         # Explicit operator provisioning; serving startup opens an existing journal only.
         ("iroha_core", "kagemusha_enrollment_journal_init"),
         ("iroha_kagami", "kagami"),
+        ("iroha_kaigi_route", "kaigi-hub"),
         ("iroha_monitor", "iroha_monitor"),
         ("iroha_python_rs", "iroha_privacy_wallet_worker"),
         ("iroha_torii", "attachment_sanitizer"),

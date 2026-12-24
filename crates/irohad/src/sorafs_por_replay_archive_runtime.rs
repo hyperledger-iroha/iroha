@@ -5,6 +5,7 @@
 //! boundary. When finalized replay archival is configured, the same bounded
 //! worker also uses the archive already qualified and installed in
 //! [`sorafs_node::NodeHandle`].
+use crate::sorafs_service_supervision::retry_pause;
 use iroha_futures::supervisor::{Child, OnShutdown, ShutdownSignal};
 use sorafs_node::{
     NodeHandle, PorReputationReconcileOutcomeV1,
@@ -127,6 +128,7 @@ fn start_supervised(
     let task = tokio::task::spawn(async move {
         let mut interval = tokio::time::interval(poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failures = 0_u32;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
@@ -151,14 +153,26 @@ fn start_supervised(
                         }
                     })
                     .await;
-                    if !matches!(result, Ok(Ok(_))) {
-                        iroha_logger::error!(
-                            ?mode,
-                            "supervised finalized PoR reputation worker failed closed"
-                        );
-                        shutdown_signal.send();
-                        return;
-                    }
+                    // Every step is durable and starts again from the oldest unacknowledged
+                    // record, so a failed tick loses nothing and is safe to repeat.
+                    let failure = match result {
+                        Ok(Ok(_)) => {
+                            failures = 0;
+                            continue;
+                        }
+                        Ok(Err(error)) => error.to_string(),
+                        Err(error) => error.to_string(),
+                    };
+                    failures = failures.saturating_add(1);
+                    let pause = retry_pause(poll_interval, failures);
+                    interval.reset_after(pause);
+                    iroha_logger::error!(
+                        ?mode,
+                        failures,
+                        pause_ms = pause.as_millis(),
+                        %failure,
+                        "finalized PoR reputation tick failed, retrying later"
+                    );
                 }
                 () = shutdown_signal.receive() => return,
                 else => return,
@@ -252,8 +266,9 @@ mod tests {
             Err(ReputationRuntimeError::RuntimeBindingMismatch)
         }
     }
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct DeferredAdmission {
+        states: AtomicU64,
         calls: AtomicU64,
         active: AtomicBool,
         state_error: AtomicBool,
@@ -262,6 +277,7 @@ mod tests {
         fn activation_state(
             &self,
         ) -> Result<PorTerminalReputationAdmissionStateV1, ReputationRuntimeError> {
+            self.states.fetch_add(1, Ordering::Relaxed);
             if self.state_error.load(Ordering::Relaxed) {
                 Err(ReputationRuntimeError::RuntimeBindingMismatch)
             } else if self.active.load(Ordering::Relaxed) {
@@ -419,11 +435,7 @@ mod tests {
     #[test]
     fn worker_idles_while_reputation_is_deferred_and_fails_closed_on_state_error() {
         let (node, _temp) = configured_idle_node();
-        let deferred = DeferredAdmission {
-            calls: AtomicU64::new(0),
-            active: AtomicBool::new(false),
-            state_error: AtomicBool::new(false),
-        };
+        let deferred = DeferredAdmission::default();
         assert_eq!(
             reconcile_and_compact_once(&node, &deferred, 1),
             Ok(PorReplayArchiveTickOutcomeV1 {
@@ -447,5 +459,29 @@ mod tests {
             reconcile_and_compact_once(&node, &deferred, 1),
             Err(PorReplayArchiveWorkerErrorV1::ReputationReconciliation)
         );
+    }
+    #[tokio::test]
+    async fn a_failing_tick_is_repeated_and_never_ends_the_node() {
+        let (node, _temp) = configured_idle_node();
+        let admission = Arc::new(DeferredAdmission::default());
+        admission.state_error.store(true, Ordering::Relaxed);
+        let shutdown = ShutdownSignal::new();
+        let _child = start_reputation_reconciliation(
+            node,
+            admission.clone(),
+            Duration::from_millis(1),
+            1,
+            shutdown.clone(),
+        )
+        .expect("valid worker bounds");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while admission.states.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the failed step is repeated");
+        assert!(!shutdown.is_sent());
+        shutdown.send();
     }
 }

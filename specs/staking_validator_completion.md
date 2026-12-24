@@ -23,6 +23,33 @@ balances alone cannot establish those facts. If the history is unavailable,
 settle the affected obligations before switching. Verify current and predecessor
 restoration and escrow conservation before adoption.
 
+The candidate also refuses an account rekey that would strand a monetary
+policy's own account, a staking policy successor without registered and enabled
+custody, and disabling the staking currency's enrollment while it holds custody.
+It lets an issuer's retail enrollment reach its native check. It refuses a payout
+lifecycle whose reward lane has no staking owner, and refuses to retire or move
+that lane once the lifecycle is enacted: the first conversion of either root
+would have stopped the chain. Conversion now uses the reference observations
+published with its offer, so a report admitted later in the same block cannot
+change the funded terms. These rules change no block of a root that never
+carried such an instruction. All validators of a root must run the same release,
+and a root whose history contains one needs a governed successor.
+
+Two restart rules follow from the election's own inputs:
+
+- The last block B of an epoch with an ML-DSA beacon elects from the rows of both
+  B−2 and B−1. The snapshot writer skips B−1, and startup passes over a retained
+  checkpoint at that height and restores an older generation
+  ([beacon recovery](../docs/source/sumeragi_pq_beacon.md)).
+- A seat that resumes its key ceremony keeps the expiry its first attempt signed.
+  A restart cannot extend it.
+
+TODO: refuse, or make restorable, an NPoS genesis whose founding voters have no
+matching bond. Such a root executes, but its snapshots cannot be restored
+because every committee seat needs a recorded owner, so its nodes replay from
+genesis on each restart. `kagami` writes these bonds itself, so this affects only
+a hand-written genesis.
+
 | Milestone | Completion gate | Current state |
 | --- | --- | --- |
 | Custody and lifecycle | All focused staking, reserve, snapshot and restoration controls pass | Focused Core staking custody, rollback, reward, penalty and lane-evidence controls pass on current source; the shared beacon custody API and typed restoration errors still await their own runtime checks, followed by unchanged-candidate network qualification |
@@ -470,8 +497,15 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   helper requests and consumes a genuine sortition pulse during E+1 while current
   and pending credentials coexist; it separately verifies the fresh epoch-boundary
   scheduling pulse and rejects early activation. These scenarios require compilation
-  and execution on one unchanged candidate. No scenario enacts a retail
-  validation-fee policy: see "Real-network reward gate" below.
+  and execution on one unchanged candidate.
+- The governance scenario enacts the payout lifecycle and then the retail price
+  through all nine Parliament bodies on four peers, with ordinary paid
+  transactions only. It checks what must hold before the price activates:
+  payments in the policy currency cost no validation fee, neither the wallet
+  nor its issuer can enroll an allowance, and unrelated deposits to the fee
+  treasury and reward pool create no earned credit. All four peers must agree
+  after restart. Charging and rewards need the later activation month: see
+  "Resumable ledger qualification" below.
 - Real-peer double-sign (`support/committee_equivocation.rs`). Consensus evidence
   enters only through the authenticated consensus peer path
   ([evidence API](sumeragi_evidence_api.md)); there is no HTTP, CLI or
@@ -589,6 +623,11 @@ an institutional payment in the enacted policy's distinct currency. It checks
 the signed Nexus cap, the signed retail assessment and the available balance
 of each asset. Paid business rejections must roll back both transfers while
 preserving the inclusion burn. A bond alone incurs no retail payment fee.
+A node quotes for the block it expects next: the later of its last block's time
+and its own clock, because an idle chain's last block can be older than a quote
+may live. The quote expires ten seconds before the protocol's limit, which leaves
+room for a proposer whose clock runs behind. Execution decides from the time of
+the block that carries the payment.
 The retail case uses all 50 included payments, rejects a stale zero-fee quote
 and retries with a fresh overage quote. Recovery must reproduce the two bond
 lots, separate fee balances and treasury reserve. The recovered node exports
@@ -621,9 +660,18 @@ validation_fee_rewards_evidence_verify --network-id "$NETWORK_ID" \
 ```
 
 Each exporter writes a `manifest.json` identifying the file, size, SHA-256,
-network and both certified endpoints. Obtain the expected network ID and
-anchor digest independently of the proof producer. Pin the proof and both
-release artifacts before verification. Use lowercase hex for all digests.
+network and both certified endpoints. A range that exceeds one window's bounds
+is written in the same replay as `proof.nrt`, `proof-2.nrt` and so on, and the
+manifest lists the later files in order under `continuation`. Pass each file to
+the verifier in that order with its own `--proof` and `--proof-sha256`. Obtain
+the expected network ID and anchor digest independently of the proof producer.
+Pin the proof and both release artifacts before verification. Use lowercase hex
+for all digests.
+
+Every report names the network, both checkpoints and the complete accounting
+window as checked. It names a further check, such as receipt, conversion or claim
+inclusion, only if the window holds a record of that kind. A window without one
+proves nothing about it.
 
 For an active pricing policy before the first conversion, use
 `--require-staking-fees` alone with the network, anchor, proof and their pins.
@@ -659,7 +707,7 @@ notice interval is a consumer-protection rule and is not a test parameter. Do
 not seed an enacted registry or pending credit, shorten the notice, or
 substitute a fabricated chain clock for this gate.
 
-The fresh real-peer scenarios therefore qualify absence: no validation-fee
+The fresh committee scenarios therefore qualify absence: no validation-fee
 registry exists, and after genuine service, a slash and a pending withdrawal the
 node refuses to prepare a reward claim: `POST /v1/nexus/staking/prepare` answers
 HTTP 409 with the error code `staking_preparation_refused` and the reason "no
@@ -680,6 +728,32 @@ crash recovery. The registry and earning-month inputs are component fixtures.
 TODO: qualify a positive funded conversion and
 signed validator and nominator claims on an authentically aged network; this is
 the one staking gate a disposable run cannot close.
+
+### Resumable ledger qualification
+
+`scripts/validator_staking_ledger.py` carries one private four-validator ledger
+through the gate above while real time passes. `init` builds and pins every
+executable and records the source manifest. `advance` starts the peers from
+their durable stores and does whatever the certified blocks show is still
+undone: both enactments, the payments before activation, every charge and
+refusal, the settlement, and the claims with their refused replays. It then
+restarts all peers, writes the resume time to `status.json` and stops them. The
+ledger needs no process while it waits, because an idle chain creates no block.
+`repin` builds a newer release for the next sessions and keeps the record of
+each earlier one. `verify` runs the evidence verifier with all four staking
+requirements and the pool and wrapper artifacts.
+
+A session trusts no local progress file. It replays the certified blocks from
+genesis and derives the next step from them, so an interrupted session repeats
+nothing that was applied. Ballot secrets live only in memory. A session that
+stops during a ballot lets that attempt end under the protocol's own rules, and
+the next one starts a new attempt.
+
+The ledger is a private loopback network. One operator holds the genesis key,
+all four validator seats, every juror key and all release-key shares, and the
+reference price is a fixed one-to-one quote from five private reporters. It
+qualifies the software path on real peers with real elapsed time. It is no
+evidence of independent governance, independent custody or a market price.
 
 For an existing native fee evidence window, run
 `validation_fee_rewards_evidence_verify` (Core feature `dev-tools`) with
@@ -735,10 +809,17 @@ lane in the universal data space. The projection reports
 `staking_conversion_from_enacted_fee_collections` and
 `staking_claims_and_replay_authority_xor_burns` only when both checks succeed.
 For a release result, supply all four pool and wrapper artifact flags together
-with the funding flag. The verifier accepts one contiguous window of 2 to
-65,536 certified blocks, a proof up to 128 MiB and a JSON projection up to
-256 MiB. Independent windows cannot be combined to assert a single funding
-result. Real ledger age, independent checkpoint provenance and peer restart
+with the funding flag. One window holds 2 to 65,536 certified blocks in a proof
+of up to 128 MiB, and its JSON projection may take 256 MiB. An ordered chain of
+windows covers a longer period. Neighbours share their boundary block, and the
+anchor pins only the first opening and the final closing. Each window must open
+at the exact height, hash and retained finality decision where the previous one
+closed, and its accounting state must verify under that same decision. The
+verifier carries receipt cursors, monthly collections, exposure progress and
+unclaimed credit across the boundary, all derived from blocks it has already
+verified. After any refusal it accepts no further window. Windows that do not
+join this way cannot be combined. The projection is returned only for a single
+window. Real ledger age, independent checkpoint provenance and peer restart
 history still require separate operational evidence.
 
 The canonical reward plan requires one positive `fee_claim` with exact lifecycle,
@@ -946,6 +1027,14 @@ coordinator are retired. CLI and disposable-network orchestration remain to be
 qualified. Exact incumbent-quorum
 transcript finalization, all-seat readiness and boundary activation still need
 their separate authenticated evidence; an all-edge receipt is not activation.
+
+The live ML-DSA ceremony holds private records for the current round and the
+last finished one. The worker removes older rounds once State has applied their
+boundary, after durably raising a floor below which that custody never deals
+again. The staged public frames of a removed round go with it if the archive
+holds both certified originals. Retention over many epochs on real peers and a
+backup restored under a newer State still require qualification. The
+[beacon guide](../docs/source/sumeragi_pq_beacon.md) gives the backup rules.
 
 The staking release checks require per-seat progress authentication,
 network and generation binding of BLS consent and beacon readiness, the

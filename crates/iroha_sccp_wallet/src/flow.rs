@@ -59,6 +59,16 @@ pub enum SccpFlowActionV1 {
 }
 
 impl SccpFlowActionV1 {
+    /// Whether the chain refuses, or ignores, a second transaction for the same operation.
+    ///
+    /// Such a step may be closed as failed once its original can no longer be included, even
+    /// though an earlier inclusion cannot be ruled out: a new attempt then costs at most its
+    /// fee. A repeated [`Self::Record`] or [`Self::Burn`] is a second transfer.
+    #[must_use]
+    pub const fn repeats_safely(self) -> bool {
+        !matches!(self, Self::Record | Self::Burn)
+    }
+
     fn accepts_phase(self, phase: SccpFlowPhaseV1) -> bool {
         match (phase, self) {
             (SccpFlowPhaseV1::Complete, _)

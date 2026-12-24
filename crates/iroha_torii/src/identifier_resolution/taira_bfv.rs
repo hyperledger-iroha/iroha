@@ -52,7 +52,7 @@ pub(crate) async fn execute(
         // against the same snapshot used to derive the signed receipt metadata.
         let (program_digest, parameter_digest, evaluation_key_digest) =
             taira_bfv_execution_metadata(&policy, &chain_id, &network_id)
-                .map_err(identifier_internal_error)?;
+                .map_err(|error| identifier_internal_error(error.to_string()))?;
         let hidden_program =
             (policy.backend == RamLfeBackend::BfvProgrammedV1).then_some(&runtime.hidden_program);
         let evaluated = evaluate_taira_bfv_with_hidden_program(

@@ -72,7 +72,7 @@
     "placement_targets": [],
     "route": {
       "host": "portal.sora",
-      "path_prefix": "/app",
+      "path_prefix": "/api",
       "service_port": 8080,
       "visibility": {
         "visibility": "Public",

@@ -657,13 +657,14 @@ fn privacy_release_rayon_pool_fresh_process_child_v1() {
 #[test]
 fn privacy_release_rayon_pool_is_one_time_and_exact_at_api_boundary_v1() {
     let executable = std::env::current_exe().expect("resolve core unit-test executable");
-    let output = std::process::Command::new(executable)
-        .arg("privacy_release_rayon_pool_fresh_process_child_v1")
-        .arg("--nocapture")
-        .env(RAYON_POOL_CHILD_MARKER_V1, "1")
-        .env("RUST_MIN_STACK", "1048576")
-        .output()
-        .expect("execute release Rayon API child");
+    let output = crate::unit_test_support::test_child_output(
+        std::process::Command::new(executable)
+            .arg("privacy_release_rayon_pool_fresh_process_child_v1")
+            .arg("--nocapture")
+            .env(RAYON_POOL_CHILD_MARKER_V1, "1")
+            .env("RUST_MIN_STACK", "1048576"),
+    )
+    .expect("execute release Rayon API child");
     assert!(
         output.status.success(),
         "release Rayon API child failed\nstdout:\n{}\nstderr:\n{}",

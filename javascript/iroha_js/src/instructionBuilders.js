@@ -23,7 +23,7 @@ import {
 import { canonicalizeDomainId, canonicalizeDomainIdLabel } from "./domainId.js";
 
 import { parseCanonicalContractAddress } from "./contractAddress.js";
-import { stringifyStrictLosslessIntegerJson } from "./strictLosslessJson.js";
+import { isStandardBase64Text, stringifyStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 export {
   buildActivateRetailDailyLimitV1InstructionJson,
   buildBindRetailIdentityV1InstructionJson,
@@ -838,7 +838,7 @@ function normalizeOptionalExactBase64String(value, name) {
   if (literal.length === 0 || literal.trim() !== literal || /\s/u.test(literal)) {
     fail(V_CODE_INVALID_STRING, `${name}${TEXT_MUST_BE_EXACT_STANDARD_BASE64}`, name);
   }
-  if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(literal) || literal.length % 4 !== 0) {
+  if (!isStandardBase64Text(literal) || literal.length % 4 !== 0) {
     fail(V_CODE_INVALID_STRING, `${name}${TEXT_MUST_BE_EXACT_STANDARD_BASE64}`, name);
   }
   try {

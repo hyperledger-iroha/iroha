@@ -302,10 +302,11 @@ fn outbound(
         .lane_bytes(&TAIRA_NETWORK_ID_V1)
         .map_err(|_| 625u32)?;
     let source = literal(&row.sender)?;
+    let revision = row.revision;
     if !payload.is_outbound()
         || payload.target() != Some(row.network)
         || payload.nonce != row.nonce
-        || payload.route_revision != row.revision
+        || payload.route_revision != revision
         || payload.amount != row.amount
         || payload.deadline_ms != row.deadline_ms
         || payload.sender.bytes != source

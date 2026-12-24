@@ -45,9 +45,10 @@ fn emit(
         let destination = ton::TonDestination::connect(
             &context.sccp_config()?,
             &args.rpc_url,
-            deployment.master_account,
+            &deployment,
             route,
         )?;
+        destination.require_open(client, original, record.nonce)?;
         let (action, messages) = match observe_next(
             client,
             original,
@@ -223,6 +224,10 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &FinalizeArgs) -> Result
             key_file,
         )?;
         let fresh_finalize = flows::needs_preparation(&flow, Action::Finalize)?;
+        if fresh_finalize {
+            // Before any prerequisite of the finalization is paid for.
+            destination.require_open(&client, &original, record.nonce)?;
+        }
         if fresh_finalize
             && !ton_ready(
                 context,
@@ -285,9 +290,10 @@ pub(super) fn run<C: RunContext>(context: &mut C, args: &FinalizeArgs) -> Result
                     &original,
                     &profiles,
                     step,
-                    iroha_sccp::ton_watch::TerminalEvent::Finalized {
+                    ton::SettlementIntent {
                         message_id,
                         nonce: record.nonce,
+                        void: false,
                     },
                 )
             },

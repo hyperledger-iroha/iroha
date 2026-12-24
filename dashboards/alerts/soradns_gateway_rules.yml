@@ -39,6 +39,7 @@ groups:
             (min_ttl={{ printf "%.0f" $value }}s). Refresh the directory or pause promotions
             to avoid serving stale bundles.
 
+      # Needs the transparency log, which no program in this repository writes. See specs/reports/soradns_transparency.md.
       - alert: SoraDnsCidDriftDetected
         expr: increase(soradns_bundle_cid_drift_total[15m]) > 0
         for: 0m

@@ -1,7 +1,12 @@
 # Kaigi final V1 authorization and retained state
 
-This is the implementation-coupled specification for the first-release Kaigi
-cutover. Core, model and SDK integration is being validated; the source changes
+This is the implementation-coupled specification of the Kaigi proofs and of the
+baseline call record, with which every root starts. A root that selects the governed
+addition `iroha.kaigi.sessions.v1` creates its calls in typed tables instead
+([kaigi_sessions.md](kaigi_sessions.md)). The proofs, identities, governed keys, admission
+rules and relay registry in this document apply to both.
+
+Core, model and SDK integration is being validated; the source changes
 are not a deployment qualification. Current evidence and outstanding release
 gates are recorded in [privacy_first_release_closure.md](privacy_first_release_closure.md).
 
@@ -110,7 +115,8 @@ A call's permanent identity is its genesis-derived network and canonical
 `KaigiId`. Create rejects an existing call, including an ended call. Protected
 native metadata cannot be overwritten or deleted through generic metadata
 instructions, and the containing domain cannot be unregistered while it retains
-that state. Reusing the call name cannot create a second proof incarnation.
+that state. A call in domain metadata is never removed, so its name serves only once. For typed
+calls see [kaigi_sessions.md](kaigi_sessions.md#admission).
 
 Room admission and proof policy are independent. In an authenticated room (the
 default), the host signs an artifact-free `JoinKaigi` targeting the participant
@@ -180,19 +186,31 @@ history. Full rekey/undo/lifecycle qualification remains a release gate.
 The ledger owns every public input, so a client reads them before proving.
 `GET /v1/kaigi/calls/{call_id}/participation` is signed by the caller's account and
 reports only that account's standing, from one committed state: the retained
-original subject, the sequence, any live commitment, the roster root and the usage
-segment. The signed `admission_granted` flag allows the CLI to check the invitation
-or ban before generating a join proof. It never guarantees remaining capacity. It cannot be used to probe another account's membership. It reveals the
-original host only to the host and to retained participants, so a first join takes
-the host from the invitation. A private create binds the deterministic empty roster
-root and sequence zero, so it needs no read.
+original subject, the sequence, any live commitment, the roster root, the usage
+segment and, in a [typed call](kaigi_sessions.md), the instance and the account's own
+deposit. The signed `admission_granted` flag allows the CLI to check the invitation
+or ban before generating a join proof. It never guarantees remaining capacity. The route
+cannot be used to probe another account's membership. It reveals the original host only to
+the host and to retained participants, so a first join takes the host from the invitation.
+A private create binds the deterministic empty roster root and sequence zero, so it needs
+no read.
 
 `iroha app kaigi` runs this flow with `--secret-file` and proves locally. The file holds
 one owner-only scalar, is created on first use, and is required again to leave or
 end the call. Comparing the computed commitment with the stored one lets a wrong
-secret fail before any proof work or fee. `iroha_core_zk::kaigi_client_v1` owns the
-same construction for other Rust clients. JavaScript exposes
-`generateKaigiBlindingV1`, `KAIGI_EMPTY_ROSTER_ROOT_HEX_V1` and the two proof builders.
+secret fail before any proof work or fee.
+
+Every SDK proves through one Rust owner, `iroha_core_zk::kaigi_client_v1`. A client states
+a private action as one canonical `KaigiStatementV1` Norito frame: the network, the call,
+its original host, and one of HostCreate, Join, Leave, HostEnd or Usage with the ledger
+state that the action binds. The owner derives the public outputs, proves, checks its own
+proof, and verifies the proof of somebody else under a pinned key hash. The C and JNI
+bridge, the Python extension and the Node host only adapt it. A refusal carries one of the
+stable codes -701 to -707. `fixtures/kaigi/private_proofs_v1.json` holds one valid case of
+every action and the negatives that every SDK must refuse. The example
+`kaigi_sdk_fixtures` of that crate writes it and verifies the proofs that the SDKs made.
+Encrypted media, meaning handshakes, rooms and certified roster reads, exists only in the
+Rust SDK.
 
 A join or leave proof stays valid across changes to other participants. This lets
 several people prove from one snapshot and submit independently. Each action
@@ -248,26 +266,9 @@ Verification gas accounts for the proof and the authorization or usage circuit's
 public rows on create, join, leave, end and usage. Execution fees are separate
 from these host-reported amounts.
 
-The Rust SDK supports [pairwise and group media](soranet/kaigi_over_soranet.md#membership-and-media-keys).
-It derives a private roster's membership epoch from committed participation
-sequences and binds the current signer lineages. Group speakers encrypt each
-frame once. Every participant needs the current authenticated roster and
-committed clock to detect revocation. The [certified private roster reader](soranet/kaigi_over_soranet.md#certified-private-membership)
-verifies the domain and original signer rows at one Global block on a keyed
-State network. It requires existing row grants. Transparent rooms and successor
-signers still require independent membership evidence. The roster and timing
-remain ledger-visible.
-
-The Rust SDK's pairwise `KaigiMediaSession::acknowledge_usage` and `verify_usage_receipt`
-support a separate participant acknowledgment of host-published media. Peers
-supply independently observed durations and their own cumulative limits. The
-signature binds the encrypted channel and peer pair, accepted frame sequence,
-current segment, rate, previous totals, duration and resulting total. Both
-sides require new frames and an advanced ledger segment before accepting
-another receipt. Refresh the trusted snapshot after every accepted report.
-This exchange does not make receipts mandatory on chain. A host claim alone
-cannot establish delivery. No instruction selects a payee, exchanges gas for
-an asset or debits participants. Do not settle on a usage summary alone.
+Encrypted media, certified roster reads for members and payment exist only for
+[typed calls](kaigi_sessions.md). The baseline record names no media key and holds no money.
+Its reported totals are a statistic of the host. Do not settle on them.
 
 Protected domain metadata holds the authoritative record. A live change still
 decodes and re-encodes the entire record. The dependency check copies the prior
@@ -323,9 +324,9 @@ manifest. Both are host-signed, and a replacement manifest is admitted only from
 live registered descriptors. Participants learn of the rotation from the call event
 stream's `relay_manifest_updated`, then re-read the manifest from the call view.
 
-Nothing consumes the relay keys yet: routing over SoraNet remains disabled and its
-trust model undecided, as [kaigi_over_soranet.md](soranet/kaigi_over_soranet.md)
-records. Actual three-hop interoperability and transport recovery remain to be
+The [SoraNet route](soranet/kaigi_over_soranet.md) for typed calls goes through one exit
+relay and has its own credentials. Nothing consumes the relay keys or multi-hop manifests of
+this registry. Three-hop interoperability and transport recovery remain to be
 qualified with that work. Circuit
 and SDK unit results do not establish relay anonymity, hardware parity, an
 external cryptographic audit, pricing/settlement assurance, or four-validator

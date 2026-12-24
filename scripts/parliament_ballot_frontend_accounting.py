@@ -21,7 +21,7 @@ else:
     import check_parliament_ballot_resource_accounting as model
 
 ROOT = Path(__file__).resolve().parents[1]
-REVIEWED_SOURCE_SHA256 = "3ad210059dec9f429b40d7f3929aac62b0bb3e21638c8c61656e7f3887a6f935"
+REVIEWED_SOURCE_SHA256 = "a1d8cbdbd08dcf952c7c6d7652288127dd88b89b6d517913b6a796ac74a6c4dd"
 ROWS = {"candidate": (33, 10538), "comparator": (22, 10463)}
 PROOF_BYTES = {("candidate", "registration"): 160148, ("candidate", "vote"): 233012,
                ("comparator", "registration"): 109498, ("comparator", "vote"): 158074}

@@ -576,6 +576,17 @@ def test_inconsistent_work_and_non_candidate_adapters_refused(cases):
     "crates/norito/src/core/encoder.rs", "crates/norito/src/core/byte_sequence.rs",
     "crates/norito_derive/src/binary_decode.rs",
     "crates/norito_derive/src/schema_identity.rs",
+    "crates/norito_derive/src/lib.rs",
+    "crates/norito_derive/Cargo.toml",
+    "crates/norito_derive/src/decode_validation.rs",
+    "crates/norito_derive/src/field_destination.rs",
+    "crates/norito_derive/src/field_destination/enum_destination.rs",
+    "crates/norito_derive/src/slice_decode.rs",
+    "crates/norito_derive_syntax/Cargo.toml",
+    "crates/norito_derive_syntax/src/attributes.rs",
+    "crates/norito_derive_syntax/src/enum_index.rs",
+    "crates/norito_derive_syntax/src/lib.rs",
+    "crates/norito_derive_syntax/src/rename.rs",
 ])
 def test_refuses_changed_implementation_or_formula(path, monkeypatch):
     original = Path.read_bytes

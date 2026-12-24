@@ -26,7 +26,7 @@ Roles are reviewed classifications. The check enforces what is mechanical:
 every scanned file is classified and no entry is stale; a `canonical` site
 calls the canonical API and a non-test site that calls it is `canonical`; an
 `in-relation` site lives in the zk-X509 engine; a `record` lives under
-`specs/`, `fixtures/` or `scripts/`; a test file carries `test`; `transport`
+`specs/`, `fixtures/`, `scripts/` or in the Python SDK README. A test file carries `test`. `transport`
 and `definition` are exclusive; every `deferred` site is pinned to the exact
 hand-written source lines it was reviewed against, so an edit there fails
 until the site is re-reviewed or migrated; and every recorded build gate is
@@ -670,8 +670,9 @@ def role_problems(path: str, roles: list[str], text: str, definition: str) -> li
         problems.append(f"{path}: calls the canonical definition but is not `canonical`")
     if "in-relation" in chosen and not path.startswith(IN_RELATION_PREFIX):
         problems.append(f"{path}: `in-relation` site is outside {IN_RELATION_PREFIX}")
-    if "record" in chosen and (chosen != {"record"} or not path.startswith(RECORD_PREFIXES)):
-        problems.append(f"{path}: `record` is exclusive and lives under {RECORD_PREFIXES}")
+    record_path = path.startswith(RECORD_PREFIXES) or path == "python/iroha_python/README.md"
+    if "record" in chosen and (chosen != {"record"} or not record_path):
+        problems.append(f"{path}: `record` is exclusive to {RECORD_PREFIXES} and the Python SDK README")
     if "transport" in chosen and chosen != {"transport"}:
         problems.append(f"{path}: `transport` is exclusive")
     if is_test_path(path) and "test" not in chosen and "record" not in chosen:

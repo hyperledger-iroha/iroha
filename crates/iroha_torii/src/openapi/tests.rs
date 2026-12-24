@@ -1639,9 +1639,9 @@ fn uploaded_private_model_runtime_openapi_surface_is_absent() {
         );
     }
     let runtime_snapshot = schemas
-        .get("SoracloudRuntimeSnapshot")
+        .get("SoracloudRuntimeStatus")
         .and_then(Value::as_object)
-        .expect("SoracloudRuntimeSnapshot schema");
+        .expect("SoracloudRuntimeStatus schema");
     assert!(
         !runtime_snapshot
             .get("properties")
@@ -1656,7 +1656,7 @@ fn uploaded_private_model_runtime_openapi_surface_is_absent() {
             .is_some_and(|required| required
                 .iter()
                 .all(|field| field.as_str() != Some("hf_sources"))),
-        "SoracloudRuntimeSnapshot must not require a retired HF runtime field"
+        "SoracloudRuntimeStatus must not require a retired HF runtime field"
     );
 
     let soracloud_tag = document["tags"]

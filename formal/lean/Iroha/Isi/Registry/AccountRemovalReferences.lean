@@ -55,6 +55,16 @@ def monetary (s : Monetary) (a : AccountId) : Guards :=
    (!st.any (·.names a),.policy), (!s.pending.fees.any (·.names a),.policy),
    (!s.pending.stake.any (·.names a),.policy)]
 
+/-- The accounts of one cut that a rekey may not retire. Unlike removal, a rekey does not look at
+the claim-fee exemptions, and an absent policy names nobody. -/
+def Cut.pays (c : Cut) (a : AccountId) : Bool :=
+  c.fees.any (fun f => f.sink == a || f.sponsorVault == a) || c.stake.any (·.names a)
+
+/-- `ensure_account_rekey_preserves_monetary_policy`: both cuts are bound, so a pending
+replacement does not release an account that this block still pays. -/
+def Monetary.rekeyClear (s : Monetary) (a : AccountId) : Bool :=
+  !s.predecessor.pays a && !s.pending.pays a
+
 structure Lock where
   key : AccountId
   owner : AccountId

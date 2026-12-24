@@ -47,6 +47,41 @@ def networkAsset (s : State) (l : Ledger) (d : AssetDefId) : Except Err Unit := 
   let sp ← get (l.spec d)
   check (sp.scale == some 9 && s.globalDefinition d)
 
+def validateRewardsRegistry (s : State) (l : Ledger) : Except Err Unit := do
+  let r := s.rewards
+  let _ ← Oracle.Fee.active r.feeCodec r.feeState l (fun d => !s.globalDefinition d) s.height.toUInt64
+  return ()
+
+/-- `validation_fee_rewards::ensure_current_owner`. Recovery binds an identity to its successor for
+good, so rewards of new stake under the old identity could never be claimed by its signer. An
+account without a recovery record passes. -/
+def rewardIdentity (s : State) (l : Ledger) (a : AccountId) : Except Err Unit := do
+  validateRewardsRegistry s l
+  let some b ← s.rewards.retained | return ()
+  let original ← s.rewards.root b a
+  if (← s.rewards.revisions (b.coordinates,original)).isNone then return ()
+  let v ← s.rewards.authenticatedOwner b original
+  check (v.account == a)
+
+theorem stake_bind_ok {x : Except Err α} {f : α → Except Err β} {b : β} (h : (x >>= f) = .ok b) :
+    ∃ a, x = .ok a ∧ f a = .ok b := by
+  cases x with
+  | error e => cases h
+  | ok a => exact ⟨a,rfl,h⟩
+
+/-- Once rewards have a recorded owner, only that owner passes. -/
+theorem rewardIdentity_owner {s : State} {l : Ledger} {a original : AccountId} {b : Binding} {n : Nat}
+    (h : rewardIdentity s l a = .ok ()) (policy : s.rewards.retained = .ok (some b))
+    (root : s.rewards.root b a = .ok original)
+    (recorded : s.rewards.revisions (b.coordinates,original) = .ok (some n)) :
+    ∃ v, s.rewards.authenticatedOwner b original = .ok v ∧ v.account = a := by
+  unfold rewardIdentity at h
+  obtain ⟨_,_,h⟩ := stake_bind_ok h
+  simp only [policy,root,recorded,Except.bind,bind,Option.isNone_some,Bool.false_eq_true,if_false] at h
+  cases hv : s.rewards.authenticatedOwner b original with
+  | error e => simp [hv,pure,Except.pure] at h
+  | ok v => exact ⟨v,rfl,by simpa [hv,check,pure,Except.pure] using h⟩
+
 def storeShare (s : State) (key : ShareKey) (sh : Share) : State :=
   let rows := s.shares.filter (·.1 != key)
   if sh.bonded == 0 && sh.pending.isEmpty then {s with shares := rows} else
@@ -121,6 +156,7 @@ def bondDelta (s : State) (l : Ledger) (x : BondRequest) : Except Err BondDelta 
   check (x.amount > 0)
   let m ← s.monetary.read
   networkAsset s l m.asset
+  rewardIdentity s l x.key.2.2
   let src := (⟨x.key.2.2,m.asset,.global⟩ : AssetKey)
   let dst := (⟨m.escrow,m.asset,.global⟩ : AssetKey)
   let sp ← get (l.spec m.asset)
@@ -180,9 +216,30 @@ theorem bond_authority (a x) {w w' : World State} (h : (bond a x).run w = .ok ((
 theorem bond_conservation (a x) {w w' : World State} (h : (bond a x).run w = .ok ((),w')) :
     w'.ledger.supply = w.ledger.supply := (bond_within ..).supply_eq rfl rfl rfl h
 
+theorem bondDelta_identity {s : State} {l : Ledger} {x : BondRequest} {b : BondDelta}
+    (h : bondDelta s l x = .ok b) : rewardIdentity s l x.key.2.2 = .ok () := by
+  unfold bondDelta at h
+  iterate 3 obtain ⟨_,_,h⟩ := stake_bind_ok h
+  obtain ⟨⟨⟩,hr,_⟩ := stake_bind_ok h
+  exact hr
+
+/-- An account adds stake only while it owns its reward identity: if that identity has a recorded
+owner, the owner is the signer. -/
+theorem bond_identity (a x) {w w' : World State} (h : (bond a x).run w = .ok ((),w')) :
+    ∃ s, lifecycle w.fam = .ok s ∧ rewardIdentity s w.ledger a = .ok () ∧
+      ∀ b original n, s.rewards.retained = .ok (some b) → s.rewards.root b a = .ok original →
+        s.rewards.revisions (b.coordinates,original) = .ok (some n) →
+        ∃ v, s.rewards.authenticatedOwner b original = .ok v ∧ v.account = a := by
+  obtain ⟨_,rfl,s,_,_,hs,hd,_⟩ := (bond_ok ..).mp h
+  have current := bondDelta_identity hd
+  exact ⟨s,hs,current,fun _ _ _ policy root recorded => rewardIdentity_owner current policy root recorded⟩
+
 isi "iroha.instruction.v1::staking::BondPublicLaneStake" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for BondPublicLaneStake",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn stake_context(",
+    "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub fn ensure_current_owner(",
+    "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub(super) fn owner_in_world(",
+    "crates/iroha_core/src/validation_fee.rs::pub(crate) fn retained_payout_custody_binding(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn ensure_accepts_bonds(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_new_share_capacity(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_floor(",
@@ -212,6 +269,7 @@ isi "iroha.instruction.v1::staking::BondPublicLaneStake" where
   effects := [bond_within]
   authority := [bond_authority]
   conservation := [bond_conservation]
+  invariant := [bond_identity]
 
 structure FinalizeRequest where
   key : ShareKey

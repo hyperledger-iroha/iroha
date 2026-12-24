@@ -271,6 +271,7 @@ impl NetworkBuilder {
                 && self.topology_genesis_isi.is_empty()
                 && !self.genesis_committee_keys_for_global_peers
                 && self.npos_genesis_bootstrap_stake.is_none()
+                && self.npos_genesis_validator_metadata == Metadata::default()
                 && matches!(self.ivm_fuel, IvmFuelConfig::Unset)
                 && self.genesis_key_pair == *SAMPLE_GENESIS_ACCOUNT_KEYPAIR
                 && !self.private_settlement_route_control
@@ -308,17 +309,35 @@ impl NetworkBuilder {
         let _scope =
             iroha_data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
         let max_validator_capacity = self.max_validator_capacity.unwrap_or(self.n_peers);
-        let env = Environment::new();
+        let env = self
+            .durable_directory
+            .as_ref()
+            .map_or_else(Environment::new, DurableNetworkDirectory::environment);
+        // Peers follow the signed roster, but a durable seat keeps the index that
+        // generated its transport identities and names its directory.
+        let seats = validator_keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| match (&self.durable_directory, &self.seed) {
+                (Some(_), Some(seed)) => {
+                    DurableNetworkDirectory::seat_of(seed, validator_keys.len(), key)
+                }
+                (Some(_), None) => Err(eyre!("a durable network needs its identity seed")),
+                (None, _) => Ok(index),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let durable = self.durable_directory.is_some();
         let peers = validator_keys
             .into_iter()
-            .enumerate()
-            .map(|(index, key)| {
+            .zip(seats)
+            .map(|(key, index)| {
                 let seed = self
                     .seed
                     .as_ref()
                     .map(|seed| format!("{seed}-peer-{index}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|seed| seed.as_bytes()))
+                    .with_durable_seat(durable.then_some(index))
                     .with_validator_key(key)
                     .build_with_program(&env, Program::Irohad)
             })

@@ -117,7 +117,7 @@ impl QuicDatagramIngress {
         let (terminal_tx, terminal) = watch::channel(None::<Arc<str>>);
         let (activation_tx, mut activation_rx) = oneshot::channel::<QuicDatagramActivation>();
         let task_connection = connection.clone();
-        // Locked quinn-proto 0.11.18 charges fixed per-entry overhead before
+        // Locked quinn-proto charges fixed per-entry overhead before
         // this pump polls. TODO: Complete transport qualification before
         // enabling the shipping QUIC endpoint constructors.
         let task = tokio::spawn(async move {

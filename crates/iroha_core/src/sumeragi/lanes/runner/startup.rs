@@ -263,6 +263,7 @@ impl Inner {
                     let lane = RunningLane {
                         instance: pending.instance,
                         driver,
+                        last_proposal_ceiling: None,
                         retiring,
                     };
                     let replaced = { self.running.lock().insert(key, lane) };

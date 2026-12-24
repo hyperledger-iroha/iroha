@@ -8030,9 +8030,10 @@ pub mod message {
     /// Opaque ownership guard for the retained bytes behind a [`PeerMessage`].
     ///
     /// Consumers that move the payload into an asynchronous operation must keep
-    /// this guard alive until that operation finishes. Dropping it releases the
-    /// corresponding inbound byte-budget reservation and any attached
-    /// authenticated-source queue credit.
+    /// this guard alive until that operation finishes, or until another owner
+    /// with its own bound holds a copy of what the operation still needs.
+    /// Dropping it releases the corresponding inbound byte-budget reservation
+    /// and any attached authenticated-source queue credit.
     pub struct PeerMessageRetentionGuard {
         retention: Option<PeerMessageRetention>,
         authenticated_via: PeerId,

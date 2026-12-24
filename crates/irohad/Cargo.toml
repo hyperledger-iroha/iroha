@@ -197,6 +197,7 @@ time = { workspace = true }
 ivm = { workspace = true, features = ["cuda"] }
 
 [target.'cfg(unix)'.dependencies]
+iroha_inrou_owner = { workspace = true }
 rustix = { version = "1.1.4", features = ["event", "fs", "net", "pipe", "process"] }
 
 [package.metadata.cargo-all-features]

@@ -2,6 +2,7 @@
 //!
 //! These subcommands build Kaigi ISIs and submit them through the CLI runtime.
 //! With `--secret-file` they also run a private call end to end: see [`private`].
+mod payment;
 mod private;
 use crate::cli_output::print_with_optional_text;
 use crate::{Run, RunContext};
@@ -58,6 +59,14 @@ pub enum Command {
     End(EndArgs),
     /// Record usage statistics for a Kaigi session.
     RecordUsage(RecordUsageArgs),
+    /// Set the price of a typed call as host. It cannot change later.
+    SetTariff(payment::SetTariffArgs),
+    /// Pay the host for service that a member's voucher acknowledges.
+    Claim(payment::ClaimArgs),
+    /// Return the rest of a member's deposit.
+    Refund(payment::RefundArgs),
+    /// Remove a bounded part of a typed call that closed at least seven days ago.
+    Prune(payment::PruneArgs),
     /// Report the health status of a relay used by a Kaigi session.
     ReportRelayHealth(ReportRelayHealthArgs),
     /// Show the public view of a Kaigi session.
@@ -79,6 +88,10 @@ impl Run for Command {
             Command::Leave(args) => args.run(context),
             Command::End(args) => args.run(context),
             Command::RecordUsage(args) => args.run(context),
+            Command::SetTariff(args) => args.run(context),
+            Command::Claim(args) => args.run(context),
+            Command::Refund(args) => args.run(context),
+            Command::Prune(args) => args.run(context),
             Command::ReportRelayHealth(args) => args.run(context),
             Command::Show(args) => args.run(context),
             Command::Standing(args) => args.run(context),
@@ -1069,14 +1082,24 @@ impl Run for StandingArgs {
 fn render_fields(value: &Value, keys: &[&str]) -> String {
     let mut out = String::new();
     for key in keys {
-        let rendered = match value.get(*key) {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Null) | None => continue,
-            Some(other) => norito::json::to_json(other).unwrap_or_default(),
-        };
-        let _ = writeln!(out, "{key}: {rendered}");
+        render_field(&mut out, key, value.get(*key));
     }
     out
+}
+fn render_field(out: &mut String, name: &str, value: Option<&Value>) {
+    let rendered = match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Null) | None => return,
+        Some(other) => norito::json::to_json(other).unwrap_or_default(),
+    };
+    let _ = writeln!(out, "{name}: {rendered}");
+}
+/// Write every member of the object under `key` as a `key.member: value` line.
+fn render_object(out: &mut String, value: &Value, key: &str) {
+    let members = value.get(key).and_then(Value::as_object);
+    for (member, value) in members.into_iter().flatten() {
+        render_field(out, &format!("{key}.{member}"), Some(value));
+    }
 }
 fn render_call_text(view: &Value) -> String {
     let mut out = render_fields(
@@ -1100,8 +1123,10 @@ fn render_call_text(view: &Value) -> String {
             "total_duration_ms",
             "total_billed_gas",
             "segments_recorded",
+            "instance_hex",
         ],
     );
+    render_object(&mut out, view, "tariff");
     if let Some(manifest) = view.get("relay_manifest") {
         let hops = manifest
             .get("hops")
@@ -1116,7 +1141,7 @@ fn render_call_text(view: &Value) -> String {
     out
 }
 fn render_standing_text(standing: &Value) -> String {
-    render_fields(
+    let mut out = render_fields(
         standing,
         &[
             "call_id",
@@ -1132,8 +1157,11 @@ fn render_standing_text(standing: &Value) -> String {
             "active_commitment_hex",
             "roster_root_hex",
             "segments_recorded",
+            "instance_hex",
         ],
-    )
+    );
+    render_object(&mut out, standing, "deposit");
+    out
 }
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayHealthStatusArg {
@@ -1330,6 +1358,32 @@ mod tests {
                 other => panic!("unexpected command {other:?}"),
             }
         }
+    }
+    #[test]
+    fn payment_and_cleanup_commands_name_one_call() {
+        let call = ["--domain", "kaigi.universal", "--call-name", "daily"];
+        let parse = |name: &'static str, rest: &[&'static str]| {
+            parse_command(&[&[name], call.as_slice(), rest].concat())
+        };
+        let Command::SetTariff(tariff) = parse(
+            "set-tariff",
+            &["--asset", "id", "--price-per-minute", "1.5"],
+        ) else {
+            panic!("expected set-tariff");
+        };
+        assert_eq!(tariff.claim_window_minutes, 60);
+        assert!(matches!(
+            parse("claim", &["--voucher", "voucher.norito"]),
+            Command::Claim(args) if args.voucher == Path::new("voucher.norito")
+        ));
+        assert!(matches!(
+            parse("refund", &["--payer", PARTICIPANT_ACCOUNT]),
+            Command::Refund(args) if args.payer == PARTICIPANT_ACCOUNT
+        ));
+        assert!(matches!(
+            parse("prune", &[]),
+            Command::Prune(args) if args.call.call_name == "daily"
+        ));
     }
     #[test]
     fn clap_parses_create_with_final_privacy_mode() {
@@ -1899,6 +1953,25 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("title"), "{text}");
+        assert!(!text.contains("tariff"), "{text}");
+    }
+    #[test]
+    fn a_typed_call_shows_its_price_and_the_own_deposit() {
+        let view = norito::json!({
+            "instance_hex": "ab",
+            "tariff": { "asset": "credit", "price_per_minute": "2", "claim_window_ms": 600000 },
+        });
+        let text = render_call_text(&view);
+        for line in [
+            "instance_hex: ab\n",
+            "tariff.asset: credit\n",
+            "tariff.price_per_minute: 2\n",
+            "tariff.claim_window_ms: 600000\n",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+        let standing = norito::json!({ "deposit": { "serial": 3, "departed_at_ms": null } });
+        assert_eq!(render_standing_text(&standing), "deposit.serial: 3\n");
     }
     #[test]
     fn clap_parses_record_usage_with_privacy_fields() {

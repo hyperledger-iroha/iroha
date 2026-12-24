@@ -829,6 +829,8 @@ fn build_helper_ticket_hex(
             &record.tunnel_addresses,
             record.mtu_bytes,
         ),
+        exit_class: VpnExitClassV1::try_from_label(&record.exit_class)
+            .map_err(|err| conversion_error(err.to_string()))?,
         valid_after_ms: record.connected_at_ms,
         expires_at_ms,
     }

@@ -152,6 +152,102 @@ mod tests {
     }
 
     #[test]
+    fn native_amx_restore_requires_exact_open_and_closed_yes_records() {
+        use crate::{
+            sumeragi_amx::{AmxForeignInstanceV1, AmxPreparedEntryV1, AmxVoteV1},
+            sumeragi_finality::{
+                CertifiedResultScope, authenticated_genesis, test_fixtures::NativeFinalityFixture,
+            },
+        };
+        let fixture = NativeFinalityFixture::start("native-escrow");
+        let anchor = authenticated_genesis(fixture.genesis())
+            .unwrap()
+            .into_parts()
+            .0;
+        let global = AmxForeignInstanceV1::new(
+            fixture.verifier().instance().0,
+            anchor,
+            CertifiedResultScope::TairaGlobal,
+        )
+        .unwrap();
+        let ds = DataSpaceId::new(19);
+        let id = |seed| {
+            AccountId::new(
+                KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                    .public_key()
+                    .clone(),
+            )
+        };
+        let leg = AmxTransferLegV1 {
+            source: AssetId::with_scope(
+                crate::asset::AssetDefinitionId::derive_from_components(
+                    DomainId::try_new("native", "amx").unwrap(),
+                    "currency".parse().unwrap(),
+                ),
+                id(1),
+                AssetBalanceScope::Dataspace(ds),
+            ),
+            destination: id(2),
+            amount: 17_u32.into(),
+        };
+        let effects_hash = native_transfer_effects_hash(&leg).unwrap();
+        let mut state = NativeAmxParticipantStateV1 {
+            global_genesis: fixture.genesis().encode_wire().unwrap(),
+            // The model checks source shape. Native installation authenticates G1/H2.
+            global_successor: vec![1],
+            global_chain_label: b"native-escrow".to_vec(),
+            participant: AmxParticipantStateV1::new(ds, global),
+            custody: id(3),
+            escrows: Vec::new(),
+        };
+        state.participant.global_height = 2;
+        for (key, vote, settled) in [
+            (1, AmxVoteV1::Yes(effects_hash), None),
+            (2, AmxVoteV1::No, None),
+            (3, AmxVoteV1::Yes(effects_hash), Some(AmxOutcomeV1::Commit)),
+        ] {
+            let tx = [key; 32];
+            state.participant.prepared.push(AmxPreparedEntryV1 {
+                tx,
+                begun_at: 2,
+                begun_time_ms: 1,
+                deadline: 3,
+                expires_at_ms: 2,
+                vote,
+                settled,
+            });
+            if matches!(vote, AmxVoteV1::Yes(_)) {
+                state.escrows.push(AmxTransferEscrowV1 {
+                    tx,
+                    effects_hash,
+                    leg: leg.clone(),
+                    custody: state.custody.clone(),
+                    settled,
+                });
+            }
+        }
+        state.validate().unwrap();
+        let bytes = norito::encode_canonical(&state).unwrap();
+        assert_eq!(
+            norito::decode_canonical::<NativeAmxParticipantStateV1>(&bytes).unwrap(),
+            state
+        );
+        for slot in 0..2 {
+            let mut missing = state.clone();
+            missing.escrows.remove(slot);
+            assert!(missing.validate().is_err());
+        }
+        let mut altered = state.clone();
+        altered.escrows[1].settled = Some(AmxOutcomeV1::Abort);
+        assert!(altered.validate().is_err());
+        state.escrows[1].tx = [2; 32];
+        assert!(
+            state.validate().is_err(),
+            "a No cannot retain a closed escrow"
+        );
+    }
+
+    #[test]
     fn native_monetary_leg_roundtrips_and_binds_every_effect() {
         let id = |seed| {
             AccountId::new(
@@ -272,7 +368,7 @@ pub struct AmxTransferEscrowV1 {
     pub settled: Option<AmxOutcomeV1>,
 }
 
-/// Native participant authority and permanently protected original monetary records.
+/// Native participant authority and the original monetary records of its retained Yes votes.
 /// Runtime installation separately admits every allocation in the original State pool.
 #[derive(
     Clone,
@@ -299,7 +395,7 @@ pub struct NativeAmxParticipantStateV1 {
     pub participant: AmxParticipantStateV1,
     /// Genesis-installed protocol-only account retaining local numeric escrow balances.
     pub custody: AccountId,
-    /// Original Yes escrows in strict transaction order; closed custody remains protected.
+    /// One escrow per retained Yes in strict transaction order. The custody account is permanent.
     pub escrows: Vec<AmxTransferEscrowV1>,
 }
 fn validate_original_sources(
@@ -344,7 +440,7 @@ impl NativeAmxParticipantStateV1 {
         }
         validate_original_sources(genesis, successor, label)
     }
-    /// Check local scope, canonical order and consistency with every unsettled Yes vote.
+    /// Check local scope, canonical order and exact correspondence with the retained Yes votes.
     /// # Errors
     /// Rejects any malformed participant or detached/mismatched monetary record.
     pub fn validate(&self) -> Result<(), AmxError> {
@@ -355,12 +451,31 @@ impl NativeAmxParticipantStateV1 {
             &self.global_chain_label,
         )?;
         let ds = self.participant.dataspace;
+        if self.escrows.len() > self.participant.prepared.len() {
+            return Err(AmxError::State(
+                "native AMX escrow count exceeds prepared votes",
+            ));
+        }
         if self.escrows.windows(2).any(|pair| pair[0].tx >= pair[1].tx) {
             return Err(AmxError::State(
                 "native AMX escrows are not strictly ascending",
             ));
         }
+        // Both tables are strictly ordered. Walk them once so a detached
+        // closed record can neither inflate State nor substitute for a live Yes.
+        let mut votes = self.participant.prepared.iter().filter_map(|entry| {
+            if let super::AmxVoteV1::Yes(effects) = entry.vote {
+                Some((entry.tx, effects, entry.settled))
+            } else {
+                None
+            }
+        });
         for record in &self.escrows {
+            if votes.next() != Some((record.tx, record.effects_hash, record.settled)) {
+                return Err(AmxError::State(
+                    "native AMX escrow lost its matching Yes vote",
+                ));
+            }
             if record.leg.amount.is_zero()
                 || record.leg.source.scope() != &AssetBalanceScope::Dataspace(ds)
                 || record.leg.source.account() == &record.leg.destination
@@ -377,33 +492,11 @@ impl NativeAmxParticipantStateV1 {
                     "native AMX escrow effects do not bind its complete monetary leg",
                 ));
             }
-            if record.settled.is_none()
-                && !self.participant.entry(&record.tx).is_some_and(|entry| {
-                    entry.vote == super::AmxVoteV1::Yes(record.effects_hash)
-                        && entry.settled.is_none()
-                })
-            {
-                return Err(AmxError::State(
-                    "native AMX escrow lost its original unsettled Yes vote",
-                ));
-            }
         }
-        for entry in &self.participant.prepared {
-            if let super::AmxVoteV1::Yes(effects) = entry.vote {
-                let record = self
-                    .escrows
-                    .binary_search_by_key(&entry.tx, |record| record.tx)
-                    .ok()
-                    .map(|index| &self.escrows[index])
-                    .ok_or(AmxError::State(
-                        "native AMX Yes vote lost its original escrow",
-                    ))?;
-                if record.effects_hash != effects || record.settled != entry.settled {
-                    return Err(AmxError::State(
-                        "native AMX escrow and prepared vote disagree",
-                    ));
-                }
-            }
+        if votes.next().is_some() {
+            return Err(AmxError::State(
+                "native AMX Yes vote lost its original escrow",
+            ));
         }
         Ok(())
     }

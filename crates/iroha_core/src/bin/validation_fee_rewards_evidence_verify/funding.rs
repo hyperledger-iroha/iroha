@@ -1,5 +1,5 @@
 //! Trace newly collected fees through the exact earning month to a paid conversion.
-//! Only consume blocks already authenticated by the complete-window verifier.
+//! Only consume blocks already authenticated by the chain verifier, in chain order.
 
 use iroha_data_model::{
     NetworkId,

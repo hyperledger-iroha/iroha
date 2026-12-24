@@ -4,23 +4,24 @@
 package org.hyperledger.iroha.sdk.offline
 
 import java.security.MessageDigest
-import org.bouncycastle.crypto.params.MLDSAParameters
-import org.bouncycastle.crypto.params.MLDSAPublicKeyParameters
-import org.bouncycastle.crypto.signers.MLDSASigner
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 
-/** Both peer and issuer signatures use pure ML-DSA-65 with the default empty context. */
+/**
+ * Both peer and issuer signatures use pure ML-DSA-65 with the default empty context.
+ * Only the native bridge verifies them. A runtime without it throws [IllegalStateException].
+ */
 internal fun verifySpartanPqSignatureV1(key: ByteArray, signature: ByteArray, digest: () -> ByteArray) {
     require(signature.size == SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH) {
         "Expected a raw ML-DSA-65 signature"
     }
     val original = signature.copyOf()
     val message = digest()
-    val signer = MLDSASigner()
-    signer.init(false, MLDSAPublicKeyParameters(MLDSAParameters.ml_dsa_65, key))
-    signer.update(message, 0, message.size)
-    require(signer.verifySignature(original)) { "Spartan ML-DSA-65 signature rejected" }
+    require(NativeSignerBridge.verifyDetached(SigningAlgorithm.ML_DSA, key, message, original)) {
+        "Spartan ML-DSA-65 signature rejected"
+    }
 }
 
 /**
@@ -134,7 +135,8 @@ class IrohaPeerSpartanPqV1(
 
     /**
      * Verify the current stage's detached signature using the pinned role only.
-     * Throws [IllegalArgumentException] on a malformed transcript or rejected signature.
+     * Throws [IllegalArgumentException] on a malformed transcript or rejected signature, and
+     * [IllegalStateException] when the native bridge that verifies it is not installed.
      */
     @JvmOverloads
     fun verify(

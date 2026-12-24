@@ -6559,37 +6559,16 @@ redistributable schemas, and official trust/revocation bundles.
     quotient-only verifier once the V1 quotient commitment/opening API lands;
     this is a performance follow-up, not permission to accept synthetic AXT or
     placeholder proofs.
-- Carry the SoraNet VPN escrow hardening through the remaining ledger and
-  deployment corridor.
-  - The Torii/relay/helper control plane now requires XOR quote payments,
-    non-operator escrow custody, client usage vouchers, one-use helper tickets,
-    relay TLS pinning, helper-ticket-bound metering keys, and tariff-derived
-    relay settlement.
-  - Native lease escrow ISIs, WSV lease records, verified tariff settlement,
-    relay/helper streaming voucher debt-window enforcement, Torii native
-    `OpenVpnLeaseEscrow` quote skeletons, and Torii native `SettleVpnLease`
-    receipt skeleton responses through the generic `tx_instructions`
-    tooling convention are implemented. Torii active-session lookup and receipt
-    settlement now reload authoritative lease state from WSV instead of relying
-    on process-local VPN session caches.
-  - Relay/backend deployment now uses `vpn.backend_endpoint`; Unix sockets are
-    the default privileged path, while TCP requires a shared bootstrap secret
-    and Norito MAC envelopes with timestamp/nonce replay checks.
-  - Hidden helper workers now receive magic-prefixed Norito connect-payload
-    frames over stdin and batch magic-prefixed Norito traffic-state persistence.
-  - Relay operators can set `vpn.receipt_spool_dir` to persist the exact
-    `/v1/vpn/receipts` request body for voucher-backed sessions, so settlement
-    no longer depends on reconstructing receipt bytes from logs.
-  - `soranet-vpn-settlement` consumes those artifacts and signs deterministic
-    Torii receipt headers/body, or renders curl, using runtime-only operator seed
-    material.
-  - The JavaScript, C#, Swift, Python, Kotlin/JVM, and Java Android Torii
-    clients now expose the quote-first open flow and operator receipt
-    submission helpers with native instruction skeletons.
-  - Next, finish the focused Cargo validation once the current shared target
-    locks clear, then run a public relay/helper/Torii canary that opens a native
-    XOR VPN lease from the wallet flow, submits a spooled operator receipt, and
-    signs the returned `SettleVpnLease` transaction.
+- Finish the qualification of the SoraNet paid VPN. `specs/soranet_vpn.md` describes
+  the implemented protocol and its limits.
+  - Run the listed Linux checks on a disposable privileged host, and add the missing
+    ones: routes and name servers of a real host, `connect` of the installed program,
+    and a session between two hosts.
+  - Block routes that are longer than the two default halves, for example from DHCP
+    option 121. This needs policy routing.
+  - Decide whether the network worker gets a user of its own and a Landlock sandbox.
+  - After the transport qualification, open a lease from a wallet, resume and close
+    its session, and settle it with `iroha tx` on a public test network.
 - Carry the IVM/Kotodama vector and syscall hardening through the next clean
   validation corridor.
   - `cargo test -p ivm_abi`,
@@ -8361,10 +8340,6 @@ redistributable schemas, and official trust/revocation bundles.
 
 ## Targeted follow-ups
 
-- Migrate the remaining operator VPN workflows to submit the Torii-returned
-  native `OpenVpnLeaseEscrow` and `SettleVpnLease` transactions, then retire
-  the legacy in-memory receipt endpoint after a public relay/helper/Torii
-  canary.
 - Broaden Kura replay determinism beyond the current unit and consensus
   integration corridor.
   - Sidecar recovery semantics are now aligned with the memory-only WSV model:

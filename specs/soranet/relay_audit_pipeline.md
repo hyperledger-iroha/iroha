@@ -12,7 +12,7 @@ is rejected. Events land in two places:
   size (`compliance.max_log_bytes`, default 64 MiB)
 - `pipeline_spool_dir` – per-event JSON blobs ready for downstream shipping
 
-Every correlation identifier (client address, descriptor, circuit, exit-route
+Every correlation identifier (client network, descriptor, circuit, exit-route
 IDs, bandwidth measurement, relay, verifier, and adapter destination) is
 recorded only as a field-domain-separated keyed BLAKE3 digest. Negotiated
 capability labels and bounded stable reason codes remain in clear text.
@@ -25,98 +25,154 @@ pre-provisioned as owner-owned mode-`0700` directories; files are mode `0600`.
 Beyond the handshake lifecycle, the relay also records:
 
 - `circuit_closed` — emitted when a QUIC circuit terminates, including the
-  observed lifetime, negotiated padding/KEM set, restart state, and the
-  post-close active circuit count.
-- `exit_route_opened` — emitted whenever an exit adapter accepts a route,
+  observed lifetime, negotiated padding/KEM set, and the post-close active
+  circuit count. Its `reason` is one of `closed_by_client`, `closed_by_relay`,
+  `timed_out`, `reset`, `transport_error`, `transport_unavailable`,
+  `relay_shutdown`, `task_failed`, `transport_trust_expired` and `cancelled`.
+  A client chooses the text of its own close, so that text is not logged.
+- `exit_route_opened` — emitted before an exit adapter serves a route,
   capturing keyed hashes of the channel/route/stream/room identifiers, access
   mode, optional padding budget, and keyed hashes of the configured multiaddr
   and adapter target.
 - `exit_route_rejected` — emitted when exit routing fails, preserving the
   stream type, keyed channel hash (if known), and stable rejection code so
   operators can correlate policy denials without persisting raw identifiers.
+- `exit_route_closed` — emitted when an opened route ends, with a stable reason.
+- `bandwidth_proof` — emitted for every authentic measurement, with `accepted`
+  and, for one that does not count, the reason (`duplicate_measurement`,
+  `foreign_relay`, `epoch_outside_window` or `incentive_capacity`).
+- `records_lost` — states how many records are missing before it (`count`).
 
 These events follow the same hashing rules for remote addresses and are written
 to both the rotating JSONL log and the audit spool directory.
 
-## Shipping the Spool Directory
+### What a record guarantees
 
-Use `scripts/soranet_audit_spool_shipper.py` to batch spool files into archives
-and hand them off to your audit transport. Pre-provision the spool, archive, and
-processed directories as distinct absolute paths owned by the service account
-with mode `0700`; event files must be direct, single-link `0600` regular files.
-The shipper bounds every input and archive, publishes a fully synced archive
-without clobbering, and moves the exact scanned JSON inode only after shipping
-succeeds. The spool and processed directories must share a filesystem: the
-move uses an atomic no-clobber hard-link publication and then removes the spool
-name, rejecting replacements before, during, or after either read. An exclusive
-lock on the validated spool-directory inode covers scanning, shipping, and
-processed publication, so overlapping timer invocations fail instead of
-shipping the same evidence twice.
+One thread writes all records and syncs them in batches. The queue in front of it
+is bounded:
+
+- `handshake_accepted`, `exit_route_opened` and an accepted `bandwidth_proof` are
+  on disk before the relay acts. The relay refuses the circuit, the route or the
+  proof when the queue is full, when the disk fails, or when it does not answer
+  in time.
+- `circuit_closed` and `exit_route_closed` always get a place in the queue. Their
+  number is bounded by the circuits and routes that are open.
+- Rejections share a small part of the queue, because anyone can cause them.
+  Those that do not fit are counted in `records_lost` and in the
+  `soranet_compliance_records_lost_total` metric.
+
+A record of the first group states that the relay was about to act, and it can
+stand alone: the circuit may end while it waits for the disk, or the disk may
+answer after the relay has given up. Do not count `handshake_accepted` against
+`circuit_closed`, or `exit_route_opened` against `exit_route_closed`.
+
+A relay that stops completes the log as its last step and warns if the disk does
+not confirm the remaining records in time.
+
+## Shipping the spool directory
+
+`scripts/soranet_audit_spool_shipper.py` packs spool files into archives and hands each
+archive to a program of yours. The defaults match the systemd sample of the relay:
+
+| Option | Default | Content |
+| --- | --- | --- |
+| `--spool-dir` | `/var/lib/soranet-relay/audit-spool` | Records that wait, `compliance.pipeline_spool_dir` |
+| `--archive-dir` | `/var/lib/soranet-relay/audit-archives` | One JSON Lines file for each batch |
+| `--processed-dir` | `/var/lib/soranet-relay/audit-processed` | Shipped records |
+
+All three are distinct directories with mode `0700`, owned by the relay account. Spool and
+processed directory must share a file system. The Kubernetes sample keeps its spool in
+`/var/spool/soranet/audit` and ships no shipper.
 
 ```bash
 scripts/soranet_audit_spool_shipper.py \
-  --spool-dir /var/spool/soranet/audit \
-  --archive-dir /var/lib/soranet/audit-archives \
-  --processed-dir /var/lib/soranet/audit-processed \
   --ship-command /usr/bin/scp '{archive}' audit@collector:/srv/audit/inbox
 ```
 
-The command runs once per archive. Its executable must be an absolute, trusted,
-non-link path, and exactly one literal `{archive}` argument is replaced with the
-archive path. No shell parsing or expansion occurs. The same path is also
-available as `SORANET_AUDIT_ARCHIVE` for a purpose-built transport. The child
-receives a minimal fixed environment; explicitly forward a required runtime
-credential or socket with `--ship-env NAME` before `--ship-command`. Dynamic
-loader and language-path variables are never forwarded. Add the script to a
-cron job or systemd timer to run every few minutes.
+The command runs once for each archive, without a shell. It needs an absolute path to a
+trusted executable and exactly one `{archive}` argument. `SORANET_AUDIT_ARCHIVE` holds the
+same path. The environment is minimal. `--ship-env NAME` before `--ship-command` forwards one
+variable, except those that change loaders or language paths. `--dry-run` changes nothing.
 
-### Dry Runs
+### Schedule
 
-Pass `--dry-run` to confirm which files would be archived without touching the
-spool directory. This is useful when validating new shipping targets.
-
-## Tuning Congestion Limits with Metrics
-
-The metrics endpoint exposes the guard descriptor commitment alongside core
-handshake counters and quota-aware telemetry:
-
-- `soranet_handshake_success_total`
-- `soranet_handshake_failure_total`
-- `soranet_handshake_throttled_total`
-- `soranet_handshake_capacity_reject_total`
-- `soranet_handshake_throttled_remote_quota_total`
-- `soranet_handshake_throttled_cooldown_total`
-- `soranet_handshake_pow_difficulty`
-- `soranet_abuse_remote_cooldowns`
-- `soranet_abuse_descriptor_cooldowns`
-
-Download a snapshot and feed it into the helper script to receive tuning hints.
+The systemd samples `soranet-audit-shipper.service` and `soranet-audit-shipper.timer` in
+`tools/soranet-relay/deploy/systemd/` run the shipper every five minutes. Before you enable
+the timer, install the script in `/usr/local/bin` and provide
+`/usr/local/libexec/soranet-audit-ship`, which sends one archive to your collector. Without
+this program every run fails and the records stay in the spool.
 
 ```bash
-curl -sS http://relay.example:9090/metrics > /tmp/metrics.txt
+sudo systemctl enable --now soranet-audit-shipper.timer
+```
+
+Other deployments must schedule the script themselves. Alert if it fails or does not run: the
+relay does not limit the spool, and it refuses circuits when the disk is full.
+
+### What the shipper guarantees
+
+- **At least once.** A record leaves the spool only after the command has succeeded. If a run
+  fails or is killed before that, the next run ships the record again. The collector can
+  therefore receive a record twice.
+- **Stable names.** The name of an archive follows from its content. The same batch keeps its
+  archive and name in every attempt, so a collector can discard a repeated file. A batch that
+  was not full can grow between two attempts and then has another name.
+- **Interrupted moves.** A shipped record gets a second link in the processed directory before
+  its spool name is removed. The next run completes a move that stopped in between.
+- **Large backlogs.** One run takes the oldest 100,000 records and says if more are waiting.
+  Temporary files of a killed relay do not count.
+- **One shipper.** A lock on the spool directory makes a second concurrent run fail.
+- **Refusals.** A record that is a link, larger than 256 KiB, not a JSON object or accessible
+  to others stops the run with an error that names it. Nothing after it is shipped until you
+  have dealt with it.
+
+### Retention
+
+The shipper deletes neither archives nor processed records, because they are evidence. Both
+directories grow by about the size of the log. Remove files from them after your retention
+period, and only while the timer is stopped. An archive may go once the collector has
+confirmed it. Never remove a file from the spool by hand. A killed shipper can leave
+`.compliance-archive-*` files, which may be deleted at the same time.
+
+## Tuning congestion limits with metrics
+
+The admin listener serves the metrics. It accepts loopback connections only, and every
+request needs the bearer token of `admin_auth_token_path`. Run this on the relay host, as an
+account that can read the token:
+
+```bash
+token=/etc/soranet/relay/secrets/admin-token
+printf 'header = "Authorization: Bearer %s"\n' "$(cat "$token")" |
+  curl -fsS --config - http://127.0.0.1:9090/metrics > metrics.txt
 scripts/soranet_guard_capacity_report.py \
-  /tmp/metrics.txt \
+  metrics.txt \
   --mode entry \
   --max-circuits 12 \
   --handshake-cooldown 250
 ```
 
-The report prints the observed counters and suggests whether to increase
-`max_circuits_per_client` (within the configured `max_active_circuits` global
-corridor) or lower the cooldown based on the ratios it observes. Global circuit
-capacity failures remain fail-closed rather than allocating another remote
-tracker or circuit-registry entry. The quota-specific metrics expose throttles
-caused by per-remote limits, while the corresponding `soranet_abuse_*` gauge
-surfaces the number of active cooldowns in effect. The retired per-descriptor
-counter and gauge remain at zero for telemetry compatibility because the
-descriptor is relay-static. Combine these with the compliance spool, where each
-`handshake_rejected` entry now includes an optional `throttle` object describing
-the enforced scope, cooldown, burst limit, and observation window for downstream
-analytics.
+`--config -` keeps the token out of the process list. For remote collection, see the
+[deployment guide](../../tools/soranet-relay/deploy/README.md).
 
-The helper fails closed if the requested relay mode is absent or any of the four
-core handshake counters are missing, and rejects non-positive circuit or
-cooldown settings instead of producing a healthy-looking empty report.
+The report uses these counters:
+
+- `soranet_handshake_success_total`
+- `soranet_handshake_failure_total`
+- `soranet_handshake_throttled_total`
+- `soranet_handshake_capacity_reject_total`
+
+It can suggest a higher `max_circuits_per_client` or a shorter cooldown. Keep the first within
+`max_active_circuits`. The report fails if the mode is absent, a counter is missing or a setting is not positive.
+
+These metrics show the cause of a throttled handshake:
+
+- `soranet_handshake_throttled_remote_quota_total`
+- `soranet_handshake_throttled_cooldown_total`
+- `soranet_handshake_pow_difficulty`
+- `soranet_abuse_remote_cooldowns`, the number of cooldowns in effect
+
+A `handshake_rejected` record has an optional `throttle` object with the scope, cooldown,
+burst limit and observation window.
 
 ## CLI Overrides for Staging
 
@@ -137,8 +193,8 @@ same invariants (non-zero rotation size, valid paths) still hold.
 1. Provision the log parent and optional spool directory with mode `0700`, and
    ensure `/var/log/soranet/relay_compliance.jsonl` rotates and retains the
    expected number of backups (default five).
-2. Schedule the audit shipper to collect archives from
-   `/var/spool/soranet/audit`.
+2. Schedule the audit shipper, alert on its failures and set a retention period for its
+   archives and processed records.
 3. Monitor `soranet_guard_descriptor_commit` to confirm guard manifests match
    the directory consensus.
 4. Review capacity reports weekly and adjust relay flags as traffic scales.

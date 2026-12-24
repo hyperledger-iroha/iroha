@@ -3,7 +3,10 @@
 use super::*;
 use crate::state::authority_registry::original_stream::capture_committed_keyed_image;
 use crate::state::canonical_runtime::CanonicalRuntimeAcquisitionError;
-use crate::{execution_attempt::ExecutionAttemptError, sumeragi::certified_chain::CertifiedChain};
+use crate::{
+    execution_attempt::ExecutionAttemptError,
+    sumeragi::certified_chain::{CertifiedBlock, CertifiedChain},
+};
 
 impl State {
     /// Authenticate a State decoded from a snapshot under the keyed commitment and install
@@ -92,7 +95,10 @@ impl State {
         if self.kura.has_taira_archive() {
             // Restore walked the archive and suffix. Recheck the original
             // current pair before publication, even if Kura cached both bodies.
-            return Self::taira_snapshot_header(view, claim, successor_hash);
+            let (block, successor) =
+                CertifiedChain::certified_taira_snapshot_pair(view, successor_hash)
+                    .map_err(history_error)?;
+            return Self::taira_snapshot_header(claim, &block, &successor);
         }
         let chain = CertifiedChain::for_snapshot(
             self.chain_id_ref(),
@@ -163,17 +169,14 @@ impl State {
         Ok(header)
     }
 
-    /// Resolve a restored Taira tip against the authenticated canonical history without
-    /// opening a retired genesis body.
+    /// Match a restored Taira claim with its original block and certified successor, both
+    /// authenticated from canonical history without opening a retired genesis body.
     fn taira_snapshot_header(
-        view: &StateView<'_>,
         claim: RestoredKeyedClaim,
-        successor_hash: HashOf<BlockHeader>,
+        block: &CommittedBlock,
+        successor: &CertifiedBlock,
     ) -> Result<BlockHeader, WorldStateVerificationError> {
         use WorldStateVerificationError as Error;
-        let (block, successor) =
-            CertifiedChain::certified_taira_snapshot_pair(view, successor_hash)
-                .map_err(history_error)?;
         if successor
             .committed()
             .commitment()
@@ -484,7 +487,9 @@ fn history_error<E: std::fmt::Display>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::native_execution_tip::NativeExecutionTipRecord;
     use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+    use iroha_data_model::block::consensus::SumeragiRootScope;
 
     #[test]
     fn keyed_execution_requires_the_policy_at_its_published_predecessor() {
@@ -915,6 +920,165 @@ mod tests {
         drop(prepared);
     }
 
+    /// A new root whose signed genesis schedules the kernel adoption at height four and the
+    /// keyed cutover at height five. The universal lane admits support under Parliament's
+    /// module, as deployed nodes configure it.
+    fn scheduled_keyed_root() -> CertifiedTestChain {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::{
+            crypto_admission_policy::CryptoAdmissionPolicyV1,
+            parameter::{Parameter, RuntimeUpgradePolicyV1},
+            prelude::*,
+            runtime::lifecycle::RuntimeNoticeV1,
+        };
+        use iroha_test_samples::ALICE_ID;
+
+        let key = |seed: u8| KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa);
+        let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+        let mut config = TestChainConfig::new(world, 1_000);
+        config.genesis_key = key(0x51);
+        config.validator_keys = Some((0x52..=0x55).map(key).collect());
+        let floor = RuntimeNoticeV1 {
+            blocks: 3,
+            ms: 1_000,
+            approval_cushion_ms: 500,
+        };
+        let notice = RuntimeUpgradePolicyV1 {
+            activation: floor,
+            disable: floor,
+            support_window_blocks: std::num::NonZeroU64::MIN,
+        };
+        let (recipe, _) =
+            runtime::keyed_state::genesis_recipe([4, 5], [[0x43; 32], [0xac; 32]]).unwrap();
+        config.genesis_parameters.extend([
+            Parameter::Custom(notice.to_custom_parameter().unwrap()),
+            Parameter::Custom(recipe),
+        ]);
+        let mut nexus = iroha_config::parameters::actual::Nexus::default();
+        nexus.governance.default_module = Some("parliament".to_owned());
+        nexus.governance.modules.insert(
+            "parliament".to_owned(),
+            iroha_config::parameters::actual::GovernanceModule {
+                module_type: Some("parliament_sortition_jit".to_owned()),
+                ..Default::default()
+            },
+        );
+        config.nexus = Some(nexus);
+        let crypto =
+            CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::MlDsa]).unwrap();
+        let prepared = CertifiedTestChain::prepare_with_crypto_policy(config, crypto).unwrap();
+        CertifiedTestChain::from_prepared(prepared).unwrap()
+    }
+
+    /// The cutover block executes on a World root and publishes the first keyed one, so its
+    /// snapshot is the first a restart may accept. No earlier snapshot of this root and no
+    /// cutover snapshot without its certified successor can stand in for original execution.
+    #[test]
+    fn the_first_snapshot_of_a_governed_cutover_restores_only_under_its_successor() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::{
+            isi::runtime_upgrade::AttestRuntimeSupportV1,
+            runtime::{keyed_state::profile_id, lifecycle::ChangeSetStatusV1},
+        };
+        use iroha_test_samples::ALICE_KEYPAIR;
+
+        let mut chain = scheduled_keyed_root();
+        let committee: Vec<_> = chain
+            .validators()
+            .iter()
+            .map(|(peer, _)| peer.public_key().clone())
+            .collect();
+        // Every validator signs its own support for both schedules. Another account relays
+        // the statements as ordinary transactions of one certified block.
+        let mut support = Vec::new();
+        {
+            let view = chain.state().view();
+            let world = view.world();
+            assert_eq!(world.runtime_change_sets().len(), 2);
+            for (id, _) in world.runtime_change_sets().iter() {
+                for seed in 0x52..=0x55 {
+                    let validator = KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa);
+                    support.push(
+                        runtime::attestation::sign_support(
+                            world, &committee, 1, *id, &validator, [0x75; 32],
+                        )
+                        .expect("this release supports both scheduled successors"),
+                    );
+                }
+            }
+        }
+        let relayed: Vec<_> = support
+            .into_iter()
+            .map(|attestation| {
+                chain.sign(
+                    &ALICE_KEYPAIR,
+                    [AttestRuntimeSupportV1 { attestation }.into()],
+                    1_999,
+                )
+            })
+            .collect();
+        assert_eq!(chain.commit_at(2_000, relayed), [true; 8]);
+        chain.commit_at(3_000, Vec::new());
+        chain.commit_at(4_000, Vec::new());
+        let before = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        let world_only = chain.committed(4).commitment().execution.world_state_root;
+        assert!(!runtime::keyed_state::selected(
+            chain.state().world_view().runtime_selection()
+        ));
+
+        chain.commit_at(5_000, Vec::new());
+        {
+            let world = chain.state().world_view();
+            assert_eq!(world.runtime_selection().commitment_profile, profile_id());
+            for (_, record) in world.runtime_change_sets().iter() {
+                assert_eq!(
+                    record.status,
+                    ChangeSetStatusV1::Activated(record.change_set.effective_height)
+                );
+                assert_eq!(record.attestations.len(), 4);
+            }
+        }
+        let cutover = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        let published = chain.state().verify_replayed_state_commitment().unwrap();
+        let executed = chain.committed(5).commitment().execution;
+        assert_eq!(executed.parent_world_state_root, world_only);
+        assert_ne!(published, world_only);
+        assert!(matches!(
+            decode(&chain, cutover.as_json()),
+            Err(StateRestoreError::SuccessorRequired { height: 5 })
+        ));
+
+        chain.commit_at(6_000, Vec::new());
+        assert_eq!(
+            chain
+                .committed(6)
+                .commitment()
+                .execution
+                .parent_world_state_root,
+            published
+        );
+        chain.commit_at(7_000, Vec::new());
+        assert!(matches!(
+            decode(&chain, before.as_json()),
+            Err(StateRestoreError::NativeExecutionReplayRequired)
+        ));
+        let restored: Arc<State> = Arc::from(decode(&chain, cutover.as_json()).unwrap());
+        assert_eq!(restored.committed_height(), 5);
+        let _prepared = replay_successors(&chain, &restored);
+        assert_eq!(restored.committed_height(), 7);
+        assert_eq!(
+            restored.verify_replayed_state_commitment().unwrap(),
+            chain.state().verify_replayed_state_commitment().unwrap()
+        );
+        assert_eq!(
+            CapturedStateSnapshot::capture(&restored).unwrap().as_json(),
+            CapturedStateSnapshot::capture(chain.state())
+                .unwrap()
+                .as_json(),
+            "the restored root reproduces the original publication above the cutover"
+        );
+    }
+
     #[test]
     fn native_schema_is_funded_once_by_its_original_pool_until_the_last_reader() {
         use iroha_allocation::AllocationBudget;
@@ -1302,6 +1466,64 @@ mod tests {
         assert!(restored.keyed_versions.lock().restored_claim() == Some(claim));
         assert!(restored.authenticate_restored_keyed_state().unwrap());
         assert!(!restored.authenticate_restored_keyed_state().unwrap());
+    }
+
+    /// The archived-history reader authenticates the block pair. This comparison alone ties
+    /// that pair to the snapshot's claim, so each claimed field must be refused by itself.
+    #[test]
+    fn taira_snapshot_claim_matches_every_field_of_its_certified_pair() {
+        let (chain, snapshot) = keyed_chain_with_snapshot();
+        let restored = decode(&chain, snapshot.as_json()).unwrap();
+        let claim = restored.keyed_versions.lock().restored_claim().unwrap();
+        let view = chain.state().view();
+        let block = chain.committed(2);
+        let successor = CertifiedChain::new(&view).unwrap().certified(3).unwrap();
+        assert_eq!(
+            State::taira_snapshot_header(claim, &block, &successor).unwrap(),
+            block.block().header()
+        );
+
+        let refused = |claim, expected: &str| {
+            assert!(matches!(
+                State::taira_snapshot_header(claim, &block, &successor),
+                Err(WorldStateVerificationError::Capture(reason)) if reason.contains(expected)
+            ));
+        };
+        let foreign = chain.committed(3);
+        refused(
+            RestoredKeyedClaim {
+                certified: foreign.commitment().execution.world_state_root,
+                ..claim
+            },
+            "certified successor",
+        );
+        let altered =
+            |alter: fn(&mut NativeExecutionTipRecord, &CommittedBlock)| RestoredKeyedClaim {
+                tip: claim.tip.altered_for_test(|tip| alter(tip, &foreign)),
+                ..claim
+            };
+        refused(altered(|tip, _| tip.height += 1), "certified tip");
+        refused(
+            altered(|tip, foreign| tip.iroha_hash = foreign.block_hash()),
+            "certified tip",
+        );
+        refused(
+            altered(|tip, foreign| tip.core_hash = foreign.core_hash().0),
+            "certified tip",
+        );
+        refused(
+            altered(|tip, foreign| tip.result = foreign.result().0),
+            "certified tip",
+        );
+        refused(
+            altered(|tip, _| {
+                tip.root_scope = SumeragiRootScope::Dataspace {
+                    parent_network_id: NetworkId::from_genesis_hash(tip.iroha_hash),
+                    dataspace_id: DataSpaceId::new(7),
+                };
+            }),
+            "certified tip",
+        );
     }
 
     #[test]

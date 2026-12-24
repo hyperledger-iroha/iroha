@@ -3,6 +3,7 @@
 //! and the Unloads whose claim pays it, which any signer may relay.
 //! Returned data requires independent block-finality verification before wallet use.
 use super::*;
+use crate::kagemusha_wallet_finality::decode_rows;
 use iroha_allocation::AllocationBudget;
 use iroha_core::{
     kagemusha_wallet_v1::CommittedLoadReceipts,
@@ -309,17 +310,23 @@ async fn read(
     let response =
         routing::run_admitted_blocking(admission, "KAGEMUSHA issuance worker failed", move || {
             let budget = AllocationBudget::new(bytes);
-            let limits = norito::DecodeLimits::new(maximum, maximum, maximum * 4, maximum * 4, 128);
-            let _decoded = budget
-                .try_reserve_bytes(maximum * 4)
-                .map_err(|_| crate::native_projection_response::capacity())?;
+            // Allowance for the World rows this source decodes. Each read holds it only while
+            // its rows live, so a certificate decode still has the request's working set.
+            let row_bytes = maximum * 4;
+            let limits = norito::DecodeLimits::new(maximum, maximum, row_bytes, row_bytes, 128);
+            let refused = |_| crate::native_projection_response::capacity();
             let view = state.view();
-            let source =
-                CommittedLoadReceipts::new(&view, maximum, limits).map_err(|_| unavailable())?;
+            let source = decode_rows(&budget, row_bytes, || {
+                CommittedLoadReceipts::new(&view, maximum, limits)
+            })
+            .map_err(refused)?
+            .map_err(|_| unavailable())?;
             let bytes = if matches!(original, Original::Finality | Original::Epoch(_)) {
-                let receipt = source
-                    .receipt_for(&payer, &scheme, &wallet, &request)
-                    .map_err(|_| unavailable())?;
+                let receipt = decode_rows(&budget, row_bytes, || {
+                    source.receipt_for(&payer, &scheme, &wallet, &request)
+                })
+                .map_err(refused)?
+                .map_err(|_| unavailable())?;
                 let deadline = std::time::Instant::now()
                     .checked_add(finality_timeout)
                     .ok_or_else(unavailable)?;
@@ -334,7 +341,7 @@ async fn read(
                 } else {
                     (
                         crate::kagemusha_wallet_finality::evidence(
-                            &view, &source, &payer, &receipt, &budget, deadline,
+                            &view, &source, row_bytes, &payer, &receipt, &budget, deadline,
                         )
                         .map_err(|_| unavailable())?,
                         iroha_data_model::kagemusha::KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1,
@@ -347,9 +354,11 @@ async fn read(
                 }
                 original
             } else {
-                let receipt = source
-                    .receipt_for(&payer, &scheme, &wallet, &request)
-                    .map_err(|_| unavailable())?;
+                let receipt = decode_rows(&budget, row_bytes, || {
+                    source.receipt_for(&payer, &scheme, &wallet, &request)
+                })
+                .map_err(refused)?
+                .map_err(|_| unavailable())?;
                 crate::native_projection_response::encode_canonical(
                     &receipt,
                     maximum.min(512),

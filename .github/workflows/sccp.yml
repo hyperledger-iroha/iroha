@@ -59,6 +59,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Reserve capacity for the Core build
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          python3 -I -S ci/provision_hosted_build_swap.py
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
           cache: "false"
@@ -82,11 +92,15 @@ jobs:
           cargo test --locked -p norito --test exact_field_streaming_allocations -- canonical_controls prepared_canonical --test-threads=1 2>&1 | tee target/qualification/sccp/policy-decoder-allocator.log
       - name: Check original-pool UID binding graphs and canonical parity
         run: |
-          cargo test --locked -p iroha_data_model --lib -- asset::uid::binding_custody invalid_multisig_policies_reject_inside_ordinary_and_funded_complete_uid_bindings --test-threads=1 2>&1 | tee target/qualification/sccp/uid-binding.log
+          cargo test --locked -p iroha_data_model --lib -- asset::uid::binding_custody multisig_invalid_policies_reject_in_policy_controller_account_and_slice_decoders --test-threads=1 2>&1 | tee target/qualification/sccp/uid-binding.log
       - name: Check Core governance, fast-pause, forgery and liability fixtures
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: |
           cargo test --locked -p iroha_core --lib -- sccp state::asset_uid uid_binding_retry_tests execution_attempt::policy_decode certified_chain::successor_context state::world_acquisition --test-threads=1 2>&1 | tee target/qualification/sccp/core-reference.log
       - name: Check shared asset policy and scope behavior
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: |
           cargo test --locked -p iroha_core --lib smartcontracts::isi::asset 2>&1 | tee target/qualification/sccp/asset-policy.log
           cargo test --locked -p iroha_core --lib direct_home_tests 2>&1 | tee target/qualification/sccp/asset-scope.log
@@ -94,6 +108,8 @@ jobs:
           cargo test --locked -p iroha_primitives --lib numeric::quantity_accumulator::tests 2>&1 | tee target/qualification/sccp/quantity-accumulator.log
       # Build the daemon and CLI together so their shared feature graph is compiled once.
       - name: Check keeper admission, wallet preflight, signed submission and recovery
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: |
           cargo test --locked -p irohad_lib -p iroha_cli_lib --lib sccp 2>&1 | tee target/qualification/sccp/keeper-cli.log
       - name: Reproduce Python BLS vectors and check the Rust-owned BLS fixture

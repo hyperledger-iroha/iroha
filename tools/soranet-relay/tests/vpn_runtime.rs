@@ -1,3 +1,4 @@
+//! Schedule, pacing and accounting of the cells that a relay sends.
 use iroha_data_model::soranet::vpn::{
     VPN_CELL_LEN, VpnCellClassV1, VpnCellError, VpnCellFlagsV1, VpnCellHeaderV1, VpnCellV1,
     VpnFlowLabelV1,
@@ -6,18 +7,24 @@ use soranet_relay::{
     config::{VPN_MAX_COVER_BURST_CELLS_V1, VpnConfig, VpnCoverTrafficConfig},
     metrics::Metrics,
     vpn::{
-        CoverFrameMeta, ScheduledFrame, VpnFrameBuildError, VpnFrameIoError, VpnOverlay,
-        read_frame, schedule_frames, send_scheduled_frames, write_frame,
+        CoverFrameMeta, ScheduledFrame, VpnFrameBuildError, VpnFrameIoError, VpnOverlay, VpnPacer,
+        VpnSession, read_frame, schedule_frames, send_scheduled_frames, write_frame,
     },
 };
-use std::{
-    future::poll_fn,
-    pin::pin,
-    sync::Arc,
-    task::Poll,
-    time::{Duration, Instant},
-};
+use std::{future::poll_fn, pin::pin, sync::Arc, task::Poll, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+fn session() -> VpnSession {
+    VpnSession::from_parts(Arc::new(Metrics::new()))
+}
+
+/// Pacer that admits the first cell at once and the next one after `gap`.
+fn one_cell_every(gap: Duration) -> VpnPacer {
+    let cell = VPN_CELL_LEN as u64;
+    let rate = u128::from(cell) * 1_000_000 / gap.as_micros();
+    VpnPacer::new(u64::try_from(rate).expect("fixture rate"), cell)
+}
+
 #[tokio::test]
 async fn frame_io_roundtrip_validates_payload() {
     let overlay = VpnOverlay::from_config(VpnConfig::default());
@@ -76,75 +83,6 @@ async fn frame_io_rejects_invalid_class() {
         other => panic!("unexpected error {other:?}"),
     }
 }
-#[tokio::test]
-async fn scheduler_applies_pacing_without_cover() {
-    let mut cfg = VpnConfig::default();
-    cfg.cover.enabled = false;
-    cfg.pacing_millis = 25;
-    let pacing = cfg.pacing_millis;
-    let overlay = Arc::new(VpnOverlay::from_config(cfg));
-    let cover_meta = CoverFrameMeta {
-        circuit_id: [0x01; 16],
-        flow_label: VpnFlowLabelV1::from_u32(1).expect("flow"),
-        ack: 0,
-        flags: VpnCellFlagsV1::new(true, false, false, false),
-        start_sequence: 0,
-    };
-    let data_cell = VpnCellV1 {
-        header: VpnCellHeaderV1 {
-            version: 1,
-            class: VpnCellClassV1::Data,
-            flags: VpnCellFlagsV1::new(false, false, false, false),
-            circuit_id: [0x01; 16],
-            flow_label: VpnFlowLabelV1::from_u32(1).expect("flow"),
-            sequence: 0,
-            ack: 0,
-            padding_budget_ms: overlay.config().padding_budget_ms,
-            payload_len: 0,
-        },
-        payload: vec![0xAA; 4],
-    };
-    let schedule = schedule_frames(
-        &overlay,
-        vec![data_cell.clone(), data_cell],
-        cover_meta,
-        [0x11; 32],
-    )
-    .expect("schedule");
-    assert_eq!(schedule.len(), 2);
-    assert!(
-        schedule
-            .windows(2)
-            .all(|pair| pair[1].deadline >= pair[0].deadline)
-    );
-    let (mut writer, mut reader) = duplex(2 * iroha_data_model::soranet::vpn::VPN_CELL_LEN);
-    let send_schedule = schedule;
-    let send_handle = tokio::spawn(async move {
-        send_scheduled_frames(&send_schedule, &mut writer, None)
-            .await
-            .expect("schedule sent");
-    });
-    let read_overlay = Arc::clone(&overlay);
-    let read_handle = tokio::spawn(async move {
-        let mut arrivals = Vec::new();
-        for _ in 0..2 {
-            let _ = read_frame(&read_overlay, &mut reader).await.expect("frame");
-            arrivals.push(Instant::now());
-        }
-        arrivals
-    });
-    send_handle.await.expect("send joined");
-    let arrivals = read_handle.await.expect("read joined");
-    assert_eq!(arrivals.len(), 2);
-    let delta = arrivals[1]
-        .checked_duration_since(arrivals[0])
-        .expect("monotonic instants");
-    assert!(
-        delta + Duration::from_millis(5) >= Duration::from_millis(pacing),
-        "pacing gap should respect configured minimum (delta: {delta:?})"
-    );
-}
-
 #[test]
 fn due_frames_resume_after_backpressure_without_a_timer() {
     // A timer-free runtime makes an accidental sleep on either due frame observable.
@@ -153,21 +91,24 @@ fn due_frames_resume_after_backpressure_without_a_timer() {
         .expect("runtime")
         .block_on(async {
             let later = Duration::from_millis(1);
-            let schedule = [
-                paced_data_frame(1, Duration::ZERO),
-                paced_data_frame(2, later),
-            ];
+            let schedule = [data_frame(1), data_frame(2)];
+            let (session, mut pacer) = (session(), one_cell_every(later));
             let mut bytes = vec![0; 2 * VPN_CELL_LEN];
             let (mut writer, mut reader) = duplex(bytes.len());
             writer.write_all(&bytes).await.expect("fill writer");
-            let mut send = pin!(send_scheduled_frames(&schedule, &mut writer, None));
+            let mut send = pin!(send_scheduled_frames(
+                &schedule,
+                &mut writer,
+                &session,
+                &mut pacer
+            ));
             assert!(
                 poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
                     .await
                     .is_pending()
             );
 
-            // Both deadlines have passed by the time the writer becomes available.
+            // The second frame is due as well by the time the writer becomes available.
             std::thread::sleep(later);
             reader.read_exact(&mut bytes).await.expect("release writer");
             let resumed = poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await;
@@ -183,13 +124,13 @@ fn due_frames_resume_after_backpressure_without_a_timer() {
 
 #[tokio::test]
 async fn due_frame_is_written_while_a_future_frame_waits() {
-    let schedule = [
-        paced_data_frame(1, Duration::ZERO),
-        paced_data_frame(2, Duration::from_hours(1)),
-    ];
+    let schedule = [data_frame(1), data_frame(2)];
+    let (session, mut pacer) = (session(), one_cell_every(Duration::from_secs(1_000)));
     let mut bytes = Vec::new();
     {
-        let mut send = pin!(send_scheduled_frames(&schedule, &mut bytes, None));
+        let mut send = pin!(send_scheduled_frames(
+            &schedule, &mut bytes, &session, &mut pacer
+        ));
         assert!(
             poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
                 .await
@@ -202,13 +143,16 @@ async fn due_frame_is_written_while_a_future_frame_waits() {
 #[tokio::test]
 async fn due_frame_yields_when_the_task_budget_is_exhausted() {
     tokio::spawn(async {
-        let schedule = [paced_data_frame(1, Duration::ZERO)];
+        let schedule = [data_frame(1)];
+        let (session, mut pacer) = (session(), one_cell_every(Duration::from_secs(1)));
         let mut bytes = Vec::new();
         while tokio::task::coop::has_budget_remaining() {
             tokio::task::coop::consume_budget().await;
         }
         {
-            let mut send = pin!(send_scheduled_frames(&schedule, &mut bytes, None));
+            let mut send = pin!(send_scheduled_frames(
+                &schedule, &mut bytes, &session, &mut pacer
+            ));
             assert!(
                 poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
                     .await
@@ -222,7 +166,7 @@ async fn due_frame_yields_when_the_task_budget_is_exhausted() {
     .expect("sender task");
 }
 
-fn paced_data_frame(sequence: u8, deadline: Duration) -> ScheduledFrame {
+fn data_frame(sequence: u8) -> ScheduledFrame {
     let overlay = VpnOverlay::from_config(VpnConfig::default());
     let cell = overlay
         .data_cell(
@@ -236,7 +180,6 @@ fn paced_data_frame(sequence: u8, deadline: Duration) -> ScheduledFrame {
         .expect("data cell");
     let padded = overlay.pad_cell(cell).expect("padded cell");
     ScheduledFrame {
-        deadline,
         frame: padded.frame,
         payload_len: padded.payload_len,
         sequence: u64::from(sequence),
@@ -286,7 +229,6 @@ fn scheduler_clamps_programmatic_cover_bursts_to_a_bounded_prefix() {
             // Zero jitter is replaced by the default, which must not exceed the heartbeat.
             max_jitter_millis: 1,
         },
-        pacing_millis: 1,
         ..VpnConfig::default()
     };
     assert!(
@@ -348,7 +290,6 @@ async fn cover_frames_are_injected_when_enabled() {
             max_cover_burst: 2,
             max_jitter_millis: 0,
         },
-        pacing_millis: 10,
         ..VpnConfig::default()
     };
     let overlay = Arc::new(VpnOverlay::from_config(cfg));
@@ -379,11 +320,6 @@ async fn cover_frames_are_injected_when_enabled() {
         schedule.iter().any(|frame| frame.is_cover),
         "cover frames should be present"
     );
-    assert!(
-        schedule
-            .windows(2)
-            .all(|pair| pair[1].deadline >= pair[0].deadline)
-    );
 }
 #[tokio::test]
 async fn cover_and_data_metrics_accounted_separately() {
@@ -395,7 +331,6 @@ async fn cover_and_data_metrics_accounted_separately() {
             max_cover_burst: 2,
             max_jitter_millis: 0,
         },
-        pacing_millis: 5,
         ..VpnConfig::default()
     };
     let overlay = Arc::new(VpnOverlay::from_config(cfg));
@@ -428,12 +363,13 @@ async fn cover_and_data_metrics_accounted_separately() {
     assert!(cover_frames > 0, "schedule should inject cover frames");
     let metrics = Arc::new(Metrics::new());
     metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-    let session = overlay.start_session(Arc::clone(&metrics));
+    let session = VpnSession::from_parts(Arc::clone(&metrics));
     let (mut writer, mut reader) = duplex(2 * iroha_data_model::soranet::vpn::VPN_CELL_LEN);
     let schedule_len = schedule.len();
     let send_schedule = schedule;
     let send = tokio::spawn(async move {
-        send_scheduled_frames(&send_schedule, &mut writer, Some(&session))
+        let mut pacer = VpnPacer::new(1_000_000, 1_000_000);
+        send_scheduled_frames(&send_schedule, &mut writer, &session, &mut pacer)
             .await
             .expect("schedule sent");
     });
@@ -449,7 +385,6 @@ async fn cover_and_data_metrics_accounted_separately() {
     let frames = frames.expect("read frames");
     assert_eq!(frames.len() as u64, data_frames + cover_frames);
     let snapshot = metrics.snapshot();
-    assert_eq!(snapshot.vpn_sessions, 1);
     assert_eq!(snapshot.vpn_egress_frames, data_frames + cover_frames);
     assert_eq!(snapshot.vpn_data_frames, data_frames);
     assert_eq!(snapshot.vpn_cover_frames, cover_frames);

@@ -933,22 +933,10 @@ impl<'a> FastFromJson<'a> for SoranetPrivacySummary {
 pub struct SoranetVpnSummary {
     /// Whether the VPN surface is enabled.
     pub enabled: bool,
-    /// Fixed cell size (bytes).
-    pub cell_size_bytes: u16,
     /// Flow label width (bits).
     pub flow_label_bits: u8,
-    /// Cover-to-data ratio (permille).
-    pub cover_to_data_per_mille: u16,
-    /// Maximum burst of cover cells.
-    pub max_cover_burst: u16,
-    /// Heartbeat cadence (milliseconds).
-    pub heartbeat_ms: u16,
-    /// Maximum jitter (milliseconds).
-    pub jitter_ms: u16,
     /// Padding budget (milliseconds).
     pub padding_budget_ms: u16,
-    /// Guard/exit refresh cadence (seconds).
-    pub guard_refresh_secs: u64,
     /// Lease duration (seconds).
     pub lease_secs: u64,
     /// DNS push interval (seconds).
@@ -961,7 +949,7 @@ pub struct SoranetVpnSummary {
     pub operator_account_id: String,
     /// Fixed prepaid XOR lease fee.
     pub lease_fee: Quantity,
-    /// Grace window after disconnect before unearned escrow can be refunded.
+    /// Time after the lease expiry in which only the operator can settle it. Then anyone can refund it.
     pub settlement_grace_secs: u64,
     /// Routes pushed to VPN clients.
     pub route_pushes: Vec<String>,
@@ -974,14 +962,8 @@ pub struct SoranetVpnSummary {
 impl<'a> FastFromJson<'a> for SoranetVpnSummary {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
         let mut enabled = None;
-        let mut cell_size_bytes = None;
         let mut flow_label_bits = None;
-        let mut cover_to_data_per_mille = None;
-        let mut max_cover_burst = None;
-        let mut heartbeat_ms = None;
-        let mut jitter_ms = None;
         let mut padding_budget_ms = None;
-        let mut guard_refresh_secs = None;
         let mut lease_secs = None;
         let mut dns_push_interval_secs = None;
         let mut exit_class = None;
@@ -995,14 +977,8 @@ impl<'a> FastFromJson<'a> for SoranetVpnSummary {
         visit_fields(w, |w, field| {
             match field {
                 "enabled" => enabled = Some(w.parse_bool_inline()?),
-                "cell_size_bytes" => cell_size_bytes = Some(read_u16(w)?),
                 "flow_label_bits" => flow_label_bits = Some(read_u8(w)?),
-                "cover_to_data_per_mille" => cover_to_data_per_mille = Some(read_u16(w)?),
-                "max_cover_burst" => max_cover_burst = Some(read_u16(w)?),
-                "heartbeat_ms" => heartbeat_ms = Some(read_u16(w)?),
-                "jitter_ms" => jitter_ms = Some(read_u16(w)?),
                 "padding_budget_ms" => padding_budget_ms = Some(read_u16(w)?),
-                "guard_refresh_secs" => guard_refresh_secs = Some(w.parse_u64_inline()?),
                 "lease_secs" => lease_secs = Some(w.parse_u64_inline()?),
                 "dns_push_interval_secs" => dns_push_interval_secs = Some(w.parse_u64_inline()?),
                 "exit_class" => exit_class = Some(read_string(w, arena)?),
@@ -1031,13 +1007,7 @@ impl<'a> FastFromJson<'a> for SoranetVpnSummary {
             lease_secs: u64::from(lease_secs),
             exit_class,
             enabled: required(enabled, "enabled")?,
-            cell_size_bytes: required(cell_size_bytes, "cell_size_bytes")?,
-            cover_to_data_per_mille: required(cover_to_data_per_mille, "cover_to_data_per_mille")?,
-            max_cover_burst: required(max_cover_burst, "max_cover_burst")?,
-            heartbeat_ms: required(heartbeat_ms, "heartbeat_ms")?,
-            jitter_ms: required(jitter_ms, "jitter_ms")?,
             padding_budget_ms: required(padding_budget_ms, "padding_budget_ms")?,
-            guard_refresh_secs: required(guard_refresh_secs, "guard_refresh_secs")?,
             dns_push_interval_secs: required(dns_push_interval_secs, "dns_push_interval_secs")?,
             meter_family: required(meter_family, "meter_family")?,
             operator_account_id: required(operator_account_id, "operator_account_id")?,

@@ -36,7 +36,7 @@ function sampleAccountId() {
 
 const SAMPLE_ACCOUNT_ID = sampleAccountId();
 
-const SAMPLE_VPN_HELPER_TICKET_HEX = `5356504e48543100${"00".repeat(780)}`;
+const SAMPLE_VPN_HELPER_TICKET_HEX = `5356504e48543100${"00".repeat(781)}`;
 const SAMPLE_VPN_RELAY_ID_HEX =
   "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 const SAMPLE_VPN_RELAY_MLDSA65_PUBLIC_KEY_HEX = "55".repeat(1_952);
@@ -1072,7 +1072,7 @@ test("createVpnSession signs the request and normalizes the response", async () 
   });
 });
 
-test("VPN session responses require an exact lowercase 788-byte helper ticket", async () => {
+test("VPN session responses require an exact lowercase 789-byte helper ticket", async () => {
   const canonicalAuth = {
     accountId: CANONICAL_AUTH_ALIAS,
     privateKey: Buffer.alloc(32, 7),
@@ -1090,7 +1090,7 @@ test("VPN session responses require an exact lowercase 788-byte helper ticket", 
 
   const session = await requestSession(SAMPLE_VPN_HELPER_TICKET_HEX);
   assert.equal(session.helperTicketHex, SAMPLE_VPN_HELPER_TICKET_HEX);
-  assert.equal(session.helperTicketHex.length, 1576);
+  assert.equal(session.helperTicketHex.length, 1578);
 
   const invalidTickets = [
     ["prefix", `0x${SAMPLE_VPN_HELPER_TICKET_HEX}`],
@@ -1102,7 +1102,7 @@ test("VPN session responses require an exact lowercase 788-byte helper ticket", 
   for (const [caseName, helperTicketHex] of invalidTickets) {
     await assert.rejects(
       () => requestSession(helperTicketHex),
-      /helper_ticket_hex must contain exactly 1576 lowercase hexadecimal characters/u,
+      /helper_ticket_hex must contain exactly 1578 lowercase hexadecimal characters/u,
       caseName,
     );
   }

@@ -18,7 +18,7 @@ KOTODAMA_MANIFEST = (
 )
 ISO_MANIFEST = ROOT / "crates/ivm/src/assets/iso20022_schema_v1/manifest.json"
 REGISTRY_PROVIDER_SHA256 = (
-    "be61f2608d65361e7dd43ca95d1c19e76833e0f106269a6bd93587fdb7b71502"
+    "a22557726c2a259f8b7e71d786b2b1eef35c42162dfdb1359e8a1704d7449ca5"
 )
 
 
@@ -445,7 +445,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             len(rows),
             inventory.count("built_in_wire_id!(") + inventory.count("governance_wire_id!("),
         )
-        self.assertEqual(len(rows), 467)
+        self.assertEqual(len(rows), 473)
         self.assertEqual(len({row[1] for row in rows}), len(rows))
         self.assertEqual(len({row[3] for row in rows}), len(rows))
         self.assertEqual(
@@ -453,7 +453,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             {
                 "register_slice": 374,
                 "register": 36,
-                "register_tolerant": 48,
+                "register_tolerant": 54,
                 "register_slice_tolerant": 9,
             },
         )
@@ -528,6 +528,19 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
              "register_slice_tolerant", "iroha.instruction.v1::game::CommitStockCheckpointV1"),
             ("base", "game::SettleStockSessionV1",
              "register_slice_tolerant", "iroha.instruction.v1::game::SettleStockSessionV1"),
+            # iroha.kaigi.sessions.v1
+            ("base", "crate::isi::kaigi_session::SetKaigiMediaKeyV1",
+             "register_tolerant", "iroha.kaigi.media_key.set.v1"),
+            ("base", "crate::isi::kaigi_session::SetKaigiTariffV1",
+             "register_tolerant", "iroha.kaigi.tariff.set.v1"),
+            ("base", "crate::isi::kaigi_session::FundKaigiUsageV1",
+             "register_tolerant", "iroha.kaigi.usage.fund.v1"),
+            ("base", "crate::isi::kaigi_session::ClaimKaigiUsageV1",
+             "register_tolerant", "iroha.kaigi.usage.claim.v1"),
+            ("base", "crate::isi::kaigi_session::RefundKaigiUsageV1",
+             "register_tolerant", "iroha.kaigi.usage.refund.v1"),
+            ("base", "crate::isi::kaigi_session::PruneKaigiV1",
+             "register_tolerant", "iroha.kaigi.prune.v1"),
         }
         self.assertTrue(additions.issubset(rows))
         preceding = "".join("\t".join(row) + "\n" for row in rows if row not in additions)

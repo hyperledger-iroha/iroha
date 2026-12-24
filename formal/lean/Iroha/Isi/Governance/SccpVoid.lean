@@ -46,16 +46,17 @@ def loop (e : Env P) (c : Limits) (n r : Nat) (msg : Option Nat) : List Nat → 
         let _ ← loop e c n r msg ks (if x.1 then b - 1 else b)
         pure true
 
-/-- `apply_frozen_void`: the destination froze, so the live revision only drains from now on. -/
+/-- `apply_frozen_void`: the destination froze, so an open revision only drains from now on.
+Anyone can prove a frozen void, so a revision that Parliament paused stays paused. -/
 def freeze (n r : Nat) (s : State P) : State P :=
   let current := ((s.client n).progressRevision s.height).getD 0
   let t := { s with frozenAt := put s.frozenAt (n, r) (max (s.frozenAt (n, r)) current) }
   setRev t n r fun x => { x with
-    destinationFrozen := true, activation := if x.activation.live then .inboundOnly else x.activation }
+    destinationFrozen := true, activation := if x.activation == .bidirectional then .inboundOnly else x.activation }
 
 def freezes (s : State P) (n r : Nat) : Bool :=
   decide (s.frozenAt (n, r) < ((s.client n).progressRevision s.height).getD 0) ||
-  (rev s n r).any fun x => !(x.destinationFrozen && !x.activation.live)
+  (rev s n r).any fun x => !(x.destinationFrozen && x.activation != .bidirectional)
 
 /-- The transaction can still drain a frozen route when the next verifier is
 pending. Only the authenticated revision can raise its evidence marker. -/

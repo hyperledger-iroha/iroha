@@ -225,11 +225,19 @@ inverse column mixes. ARM generates 994,916 new words. x86 issues
 64-bit provider builds one 960-byte schedule per constructor and reuses
 it for all slices under that key. These are cumulative source operations.
 They do not multiply the peak number of simultaneous schedules.
-The [compiled key schedule audit](../scripts/parliament_ballot_worker_expansion.py)
-checks the ordinary 32-byte paths against the retained ARM64 images.
-It covers the local expansion loops and Rust helpers between key-length
-dispatch and allocation. Native zeroing and copying are charged by byte
-count only. Provider selection and exceptional exits remain open.
+The [compiled constructor audit](../scripts/parliament_ballot_worker_expansion.py)
+checks the ordinary 32-byte paths against the four retained ARM64 images.
+It separates expansion loops and helpers from length dispatch, allocation
+arguments, the schedule copy, provider pointer publication and return.
+Each successful constructor requests one 960-byte box and copies 960 bytes
+to it. That request is already in the backend allocation schedule. Count
+native zeroing and copying by bytes only. The [dispatch audit](../scripts/parliament_ballot_worker_dispatch.py)
+checks the ordinary movement of the provider pair from the constructor
+through each of the five direct fill calls to the two encryption call
+sites in each rebuilt image. This assumes the selected constructor
+path, correct relocation, ABI preservation and no unmodeled entry.
+Allocator bodies, actual runtime selection, alternate builds and
+exceptional exits remain open.
 
 Charging every outer schema request as a cache miss gives 1,180 bytes
 across 16 SHA-256 inputs for registration and 1,711 bytes across 20
@@ -312,14 +320,50 @@ from outside the backend during its trace.
   overlap during growth and errors. Byte totals still charge all scratch
   allocations in each stage together.
 
+The [diagnostic inventory](../scripts/parliament_ballot_diagnostic_accounting.py)
+also bounds the error text on six envelope header failures and eighteen
+Norito failures. A malformed envelope retains the inner codec string
+while formatting the block rejection. At most three buffers overlap
+during growth. At full numeric widths they cost at most 543 requested
+bytes or 640 buddy bytes. The canonical worker drops a context error
+without formatting a block rejection. A local refusal retains its
+typed owner before either formatting step. These are alternative
+paths. They cover only the named strings under the pinned append
+algorithm. Other errors, formatting internals and unwind remain open.
+
 The actual excluded allocations still require evidence. The
 [worker measurements](../docs/validation/parliament_ballot_resource_bindings_20261222/README.md)
 separate executable TLS from loader, destructor registration and runtime
-storage. The [exception audit](../scripts/parliament_ballot_worker_exceptions.py)
+storage. On the two retained canonical images the
+[registration audit](../scripts/parliament_ballot_worker_registration.py)
+checks the four calls that register the same Norito observer destructor.
+On a fresh thread with an empty list, ordinary success and no interference
+or reentry, the list requests at most 64 bytes from System. The guard may
+also call the native TLS registration routine once. With no competing,
+recursive or already running initialization, neither wait path runs.
+The 64 bytes exclude native TLS, loader and allocator overhead. They give
+no bound on those components or on alternate exits.
+The [exception audit](../scripts/parliament_ballot_worker_exceptions.py)
 adds the landing pads of reached functions and checks direct branch
 destinations against the four ARM64 images. The analysis leaves indirect
 calls, unwind state, stack depth and native costs open. None of the
 subtotals proves whole-call completion.
+
+On the rebuilt canonical images the [free argument audit](../scripts/parliament_ballot_worker_release.py)
+checks 14 guarded native release sites, including both cleanup sites
+introduced by seeding landing pads. The unsigned difference test
+avoids forming a potentially overflowing end address. It excludes
+arena arguments under the recorded publication, layout and control-flow
+assumptions. The [integrated replay](../scripts/parliament_ballot_worker_replay.py)
+checks the offset of the relocated observer, the destructor callback
+and the runtime call destinations. On these two canonical images the
+[thread object checks](../scripts/parliament_ballot_worker_thread.py)
+give one 56-byte System request per constructor reaching the allocation.
+The two System drops each free the object at most once per slow
+drop entry. Actual call counts, pointer provenance, thread names,
+semaphore storage and allocator overhead still need evidence.
+The [codec inventory](../docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope.json)
+tracks subsequent source changes separately from the measured images.
 
 The worker records the greatest routed buddy-block end over the charged
 interval. That includes backend allocations. A larger observed end alone

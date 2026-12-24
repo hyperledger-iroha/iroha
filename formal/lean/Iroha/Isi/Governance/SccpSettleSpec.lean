@@ -5,14 +5,14 @@ import Iroha.Isi.Governance.SccpSettle
 namespace Iroha.Isi.Governance.Sccp
 variable {P : Type}
 
-def PaidAll (e : Env P) (z : Authz) (esc : AccountId) : List (AccountId × Nat) → P → Ledger → P → Ledger → Prop
+def PaidAll (e : Env P) (z : Authz) (n : Nat) (esc : AccountId) : List (AccountId × Nat) → P → Ledger → P → Ledger → Prop
   | [], p, l, p', l' => p' = p ∧ l' = l
-  | c :: cs, p, l, p', l' => ∃ p₁ l₁, Paid e.kernel z .sccpRelease esc ⟨esc, e.xor, .global⟩
-      ⟨c.1, e.xor, .global⟩ (c.2 * unit) p l p₁ l₁ ∧ PaidAll e z esc cs p₁ l₁ p' l'
+  | c :: cs, p, l, p', l' => ∃ p₁ l₁, Paid e.kernel z .sccpRelease esc ⟨esc, e.asset n, .global⟩
+      ⟨c.1, e.asset n, .global⟩ (c.2 * unit) p l p₁ l₁ ∧ PaidAll e z n esc cs p₁ l₁ p' l'
 
-theorem payAll_ok (e : Env P) (esc : AccountId) (cs : List (AccountId × Nat)) (w w' : World (State P))
-    (u : Unit) : (payAll e esc cs).run w = .ok (u, w') ↔
-      ∃ p l, PaidAll e w.authz esc cs w.fam.pol w.ledger p l ∧
+theorem payAll_ok (e : Env P) (n : Nat) (esc : AccountId) (cs : List (AccountId × Nat)) (w w' : World (State P))
+    (u : Unit) : (payAll e n esc cs).run w = .ok (u, w') ↔
+      ∃ p l, PaidAll e w.authz n esc cs w.fam.pol w.ledger p l ∧
         w' = ⟨l, w.authz, { w.fam with pol := p }⟩ := by
   induction cs generalizing w with
   | nil =>
@@ -28,8 +28,8 @@ theorem payAll_ok (e : Env P) (esc : AccountId) (cs : List (AccountId × Nat)) (
     · rintro ⟨p, l, ⟨p₁, l₁, h₁, h₂⟩, rfl⟩
       exact ⟨(), _, ⟨p₁, l₁, h₁, rfl⟩, (ih _).2 ⟨p, l, h₂, rfl⟩⟩
 
-theorem payAll_within (c : Effects) (hf : c.fam = true) (hm : c.moves = true) (e : Env P) (esc : AccountId)
-    (cs : List (AccountId × Nat)) : (payAll e esc cs).Within c := by
+theorem payAll_within (c : Effects) (hf : c.fam = true) (hm : c.moves = true) (e : Env P) (n : Nat) (esc : AccountId)
+    (cs : List (AccountId × Nat)) : (payAll e n esc cs).Within c := by
   induction cs with
   | nil => exact Prog.Within.pure _
   | cons x xs ih => exact Prog.Within.bind (transfer_within c hf hm _ _ _ _ _ _ _) (fun _ => ih)
@@ -62,7 +62,7 @@ def Settled (e : Env P) (i : Nat) (w w' : World (State P)) (b : Bool) : Prop :=
   ∃ m, w.fam.inbound i = some m ∧
     let d := decideInbound e w.fam w.ledger i
     (∀ g ∈ effectChecks e m d w.fam, g.1 = true) ∧
-    (∃ p l, PaidAll e w.authz (((w.fam.routes.get m.network).map Route.escrow).getD ⟨0⟩) (payouts d)
+    (∃ p l, PaidAll e w.authz m.network (((w.fam.routes.get m.network).map Route.escrow).getD ⟨0⟩) (payouts d)
         w.fam.pol (withAccounts w.ledger (newAccount d)) p l ∧
       w' = ⟨l, w.authz, inboundAfter e i m d { w.fam with pol := p }⟩) ∧
     b = (match d with

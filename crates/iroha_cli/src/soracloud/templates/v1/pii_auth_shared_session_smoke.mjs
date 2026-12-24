@@ -141,9 +141,9 @@ async function main() {
 
   const portA = await freePort();
   replicaA = startReplica(portA, env);
-  await waitForHealth(portA, "/pii/api/healthz");
+  await waitForHealth(portA, "/api/pii/healthz");
 
-  const challenge = await jsonRequest(portA, "POST", "/pii/api/auth/challenge", {
+  const challenge = await jsonRequest(portA, "POST", "/api/pii/auth/challenge", {
     public_key: publicKeyHex
   });
   assert(challenge.status === 200, `challenge failed: ${JSON.stringify(challenge)}`);
@@ -165,7 +165,7 @@ async function main() {
   const otherPublicKeyHex = publicKeyHexFromSpki(
     otherPublicKey.export({ format: "der", type: "spki" })
   );
-  const principalMismatch = await jsonRequest(portA, "POST", "/pii/api/auth/login", {
+  const principalMismatch = await jsonRequest(portA, "POST", "/api/pii/auth/login", {
     public_key: otherPublicKeyHex,
     challenge_id: challenge.body.challenge_id,
     signature: "00".repeat(64)
@@ -179,7 +179,7 @@ async function main() {
     `challenge principal mismatch code mismatch: ${JSON.stringify(principalMismatch.body)}`
   );
 
-  const malformed = await jsonRequest(portA, "POST", "/pii/api/auth/login", {
+  const malformed = await jsonRequest(portA, "POST", "/api/pii/auth/login", {
     public_key: publicKeyHex,
     challenge_id: challenge.body.challenge_id,
     signature: "00".repeat(64)
@@ -190,7 +190,7 @@ async function main() {
     `malformed signature code mismatch: ${JSON.stringify(malformed.body)}`
   );
 
-  const unknown = await jsonRequest(portA, "POST", "/pii/api/auth/login", {
+  const unknown = await jsonRequest(portA, "POST", "/api/pii/auth/login", {
     public_key: publicKeyHex,
     challenge_id: crypto.randomUUID(),
     signature: "00".repeat(64)
@@ -204,7 +204,7 @@ async function main() {
   const signature = crypto
     .sign(null, Buffer.from(challenge.body.message, "utf8"), privateKey)
     .toString("hex");
-  const login = await jsonRequest(portA, "POST", "/pii/api/auth/login", {
+  const login = await jsonRequest(portA, "POST", "/api/pii/auth/login", {
     public_key: publicKeyHex,
     challenge_id: challenge.body.challenge_id,
     signature
@@ -215,13 +215,13 @@ async function main() {
   assert(login.setCookie.includes("SameSite=Strict"), "session cookie must be SameSite=Strict");
   const sessionCookie = login.setCookie.split(";")[0];
 
-  const me = await jsonRequest(portA, "GET", "/pii/api/auth/me", undefined, {
+  const me = await jsonRequest(portA, "GET", "/api/pii/auth/me", undefined, {
     cookie: sessionCookie
   });
   assert(me.status === 200, `auth me should succeed on replica A: ${JSON.stringify(me)}`);
   assert(me.body?.principal === publicKeyHex, "auth me principal mismatch");
 
-  const replay = await jsonRequest(portA, "POST", "/pii/api/auth/login", {
+  const replay = await jsonRequest(portA, "POST", "/api/pii/auth/login", {
     public_key: publicKeyHex,
     challenge_id: challenge.body.challenge_id,
     signature
@@ -232,7 +232,7 @@ async function main() {
     `challenge replay code mismatch: ${JSON.stringify(replay.body)}`
   );
 
-  const expiringChallenge = await jsonRequest(portA, "POST", "/pii/api/auth/challenge", {
+  const expiringChallenge = await jsonRequest(portA, "POST", "/api/pii/auth/challenge", {
     public_key: publicKeyHex
   });
   assert(expiringChallenge.status === 200, "expiring challenge should be issued");
@@ -243,7 +243,7 @@ async function main() {
   const expiringSignature = crypto
     .sign(null, Buffer.from(expiringChallenge.body.message, "utf8"), privateKey)
     .toString("hex");
-  const expired = await jsonRequest(portA, "POST", "/pii/api/auth/login", {
+  const expired = await jsonRequest(portA, "POST", "/api/pii/auth/login", {
     public_key: publicKeyHex,
     challenge_id: expiringChallenge.body.challenge_id,
     signature: expiringSignature
@@ -257,7 +257,7 @@ async function main() {
   const stateOnReplicaA = await jsonRequest(
     portA,
     "GET",
-    "/pii/api/consent/state",
+    "/api/pii/consent/state",
     undefined,
     { cookie: sessionCookie }
   );
@@ -274,11 +274,11 @@ async function main() {
 
   const portB = await freePort();
   replicaB = startReplica(portB, env);
-  await waitForHealth(portB, "/pii/api/healthz");
+  await waitForHealth(portB, "/api/pii/healthz");
   const sharedSession = await jsonRequest(
     portB,
     "GET",
-    "/pii/api/consent/state",
+    "/api/pii/consent/state",
     undefined,
     { cookie: sessionCookie }
   );
@@ -288,7 +288,7 @@ async function main() {
   );
   assert(sharedSession.body?.requested_by === publicKeyHex, "shared session principal mismatch");
 
-  const logout = await jsonRequest(portB, "POST", "/pii/api/auth/logout", undefined, {
+  const logout = await jsonRequest(portB, "POST", "/api/pii/auth/logout", undefined, {
     cookie: sessionCookie
   });
   assert(logout.status === 204, `logout failed: ${JSON.stringify(logout)}`);
@@ -299,7 +299,7 @@ async function main() {
   const postLogout = await jsonRequest(
     portA,
     "GET",
-    "/pii/api/consent/state",
+    "/api/pii/consent/state",
     undefined,
     { cookie: sessionCookie }
   );

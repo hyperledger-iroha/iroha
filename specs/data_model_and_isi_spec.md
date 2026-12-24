@@ -186,8 +186,13 @@ Types: `Grant<O, D>` and `Revoke<O, D>`, with boxed enums for `Permission`/`Role
 it directly or through a role. It authorizes only the signed native
 resource-name and fixed-family authority-original endpoints. Those endpoints
 recheck the current permission before source capture and before egress. It grants
-no generic private query, full-block carrier, event-stream, SoraFS publication,
-or write authority. `CanReadAllLedgerData` remains genesis-only and nondelegable.
+no generic private query, `GET /v1/ledger/block/{height}`, block-stream,
+event-stream, SoraFS publication, or write authority. It does disclose complete
+blocks: every response of the two endpoints embeds a
+`SumeragiFinalityAttestation`, whose two proofs carry the executed genesis and
+tip blocks with the entries of restricted data spaces
+([What these reads disclose](bridge_finality.md#what-these-reads-disclose)).
+`CanReadAllLedgerData` remains genesis-only and nondelegable.
 
 The governed keyed State profile introduces `CanReadStateRow`. Its exact
 payload is a registry `table` and a lowercase `key_hex` containing bare
@@ -195,6 +200,8 @@ Norito key bytes. A current all-ledger reader may issue or revoke a direct
 account grant. This grant authorizes reading that key's value or absence
 on the signed Global State row proof route; it grants no other row or write
 authority. Activation rejects pre-existing direct grants carrying that name.
+Members of a typed Kaigi call read its rows without a grant
+([Who may read a call](kaigi_sessions.md#who-may-read-a-call)).
 
 A subsequent permission-only change selects `CanReadStateScope` on a keyed
 root. The issuer is a holder of the genesis-only `CanReadAllLedgerData`

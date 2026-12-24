@@ -38,7 +38,7 @@
     {
       "path": "pii_app_frontend_app.vue",
       "byte_length": 6435,
-      "sha256": "604b95839b3709020b91ef978e5d8108241ce0449f8029c1660299a6f418b6da",
+      "sha256": "5936c25a79e41c47e1b68fdf0830a2e347f6a52bb8ea3b89a60069facc8e1cd7",
       "layout": "UTF-8 Soracloud template bytes, preserved verbatim",
       "source_preimages": [
         {
@@ -70,8 +70,8 @@
     },
     {
       "path": "http_service_release.sh",
-      "byte_length": 756,
-      "sha256": "3c51c53f6e51fd9dd14cd69dd49b8f10b7730979c82c02ac40aae6643f3af607",
+      "byte_length": 398,
+      "sha256": "d843e0c04394f1f687279587e9a27fea4abe11174e4f7d0821291db20e2f3f5c",
       "layout": "UTF-8 Soracloud template bytes, preserved verbatim",
       "source_preimages": [
         {
@@ -81,8 +81,8 @@
     },
     {
       "path": "http_service_deploy.sh",
-      "byte_length": 766,
-      "sha256": "c81fa92c109d2164774608b787844be71039bca68d4b2c263750c88f3386f3fe",
+      "byte_length": 384,
+      "sha256": "edb4df96668bec5276034c814bcd16d8084f47e2497764baafce2712d5196801",
       "layout": "UTF-8 Soracloud template bytes, preserved verbatim",
       "source_preimages": [
         {
@@ -92,8 +92,8 @@
     },
     {
       "path": "http_service_upgrade.sh",
-      "byte_length": 767,
-      "sha256": "a3b21e68a368963b1b4d9c6f65cd79a46c42219af0fb3642fa877b08edead8a4",
+      "byte_length": 385,
+      "sha256": "7be0f3534bf1d617bb851bc7ea988260c5c9a3be19d6186d046f01581bae9d7e",
       "layout": "UTF-8 Soracloud template bytes, preserved verbatim",
       "source_preimages": [
         {
@@ -124,7 +124,7 @@
       ]
     },
     {
-      "path": "split_app_doctor.sh",
+      "path": "app_doctor.sh",
       "byte_length": 235,
       "sha256": "7decaa7ddf9db620f3c7a6f5e0301ed1c65a23154c8015432098a419cfef4ad0",
       "layout": "UTF-8 Soracloud template bytes, preserved verbatim",
@@ -135,9 +135,9 @@
       ]
     },
     {
-      "path": "split_app_release.sh",
-      "byte_length": 609,
-      "sha256": "6535b7ad696346d1e6130ecf8cbf26d028bb99017ddca78b0e946f36940d830b",
+      "path": "app_release.sh",
+      "byte_length": 246,
+      "sha256": "f775b949e75d55f8d09d6ef9ad0bfc952795b3de05220de454511ccf3f9e4a5f",
       "layout": "UTF-8 Soracloud template bytes, preserved verbatim",
       "source_preimages": [
         {
@@ -149,28 +149,6 @@
       "path": "single_api_build_and_sync.sh",
       "byte_length": 377,
       "sha256": "d1e1136f8e1b2e4bde36aaef963f3d83c429c16e87bc59a036724466b3f8e96e",
-      "layout": "UTF-8 Soracloud template bytes, preserved verbatim",
-      "source_preimages": [
-        {
-          "path": "../../../../soracloud.rs"
-        }
-      ]
-    },
-    {
-      "path": "single_api_doctor.sh",
-      "byte_length": 235,
-      "sha256": "7decaa7ddf9db620f3c7a6f5e0301ed1c65a23154c8015432098a419cfef4ad0",
-      "layout": "UTF-8 Soracloud template bytes, preserved verbatim",
-      "source_preimages": [
-        {
-          "path": "../../../../soracloud.rs"
-        }
-      ]
-    },
-    {
-      "path": "single_api_release.sh",
-      "byte_length": 609,
-      "sha256": "6535b7ad696346d1e6130ecf8cbf26d028bb99017ddca78b0e946f36940d830b",
       "layout": "UTF-8 Soracloud template bytes, preserved verbatim",
       "source_preimages": [
         {

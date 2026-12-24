@@ -173,19 +173,20 @@ theorem ok_iff (a d k v) (w w' : World State) :
 
 theorem within (a d k v) : (exec a d k v).Within Effects.tables := update_within _ _
 
+/-- An enrollment needs the issuer capability of the wallet's primary alias domain. Every other
+key needs ownership or the exact metadata permission. -/
 theorem authority (a d k v) {w w' : World State} (h : (exec a d k v).run w = .ok ((),w')) :
-    (w.fam.base.ctx.genesis = true ∨ a = d ∨
+    (k ≠ Account.enrollment → w.fam.base.ctx.genesis = true ∨ a = d ∨
       w.ledger.account a = true ∧ w.authz.holds a ⟨"CanModifyAccountMetadata", [d.id]⟩ = true) ∧
     (k = Account.enrollment → a ≠ d ∧ ∃ domain, issuerDomain w.fam.retail d = some domain ∧
       isIssuer w.fam.retail w.authz a domain = true) := by
   have g := ((ok_iff _ _ _ _ _ _).1 h).1
   constructor
-  · apply Account.admission_authority (project w) a d k true
+  · intro he
+    apply Account.admission_authority (project w) a d k true (by simpa using he)
     intro p hp
     apply g
-    by_cases he : k = Account.enrollment
-    · simp [guards, he, List.mem_append] at hp ⊢; grind
-    · simp only [guards, if_neg he, Account.ordinaryGuards, List.mem_append]; grind
+    simp only [guards, if_neg he, Account.ordinaryGuards, List.mem_append]; grind
   · rintro rfl
     have hi : ∀ p ∈ issuerGuards w a d, p.1 = true := fun p hp => g p (by simp [guards, initGuards, hp])
     have hs := hi (a != d, .policy) (by simp [issuerGuards])

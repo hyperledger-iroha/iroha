@@ -689,6 +689,10 @@ pub(super) fn sandboxed_sanitizer_command_for_search_path(
                 "--unshare-net",
                 "--unshare-uts",
                 "--unshare-ipc",
+                // Bubblewrap keeps every capability when root starts it. The sanitizer
+                // only reads stdin, lowers its own limits and writes stdout, so it needs none.
+                "--cap-drop",
+                "ALL",
                 "--clearenv",
                 "--tmpfs",
                 "/",

@@ -3740,7 +3740,9 @@ async fn contract_v1_four_peer_native_finality_restart_impl(
     let config_layers = network.config_layers().collect::<Vec<_>>();
     let mut healthy_heights = Vec::with_capacity(restart_index);
     for peer in network.peers().iter().take(restart_index) {
-        healthy_heights.push(peer.status().await?.blocks);
+        let timeout = peer.client().client().torii_request_timeout();
+        let status = crate::status_poll::read_once(timeout, || peer.status()).await?;
+        healthy_heights.push(status.blocks);
     }
     let recovery_height = healthy_heights
         .into_iter()

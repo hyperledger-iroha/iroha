@@ -98,9 +98,13 @@ from iroha_torii_client.client import (
     canonical_query_string,
     canonical_request_message,
     inspect_i105_network_prefix,
+    protected_namespace_list,
 )
 from iroha_torii_client.client import (
     ElectionTally as ElectionTally,
+)
+from iroha_torii_client.client import (
+    ProtectedNamespacesDraft as ProtectedNamespacesDraft,
 )
 from iroha_torii_client.client import (
     ToriiClient as _BaseToriiClient,
@@ -329,6 +333,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         PrivacyExact12CapabilityManifestV1,
         SignedTransactionEnvelope,
     )
+    from .kaigi import KaigiIdV1  # noqa: F401
+    from .kaigi_participation import KaigiCallViewV1, KaigiParticipationV1  # noqa: F401
     from .tx import AssetTransferAvailability, QuantityLike, TransactionDraft
 else:  # pragma: no cover - runtime type aliases
     Instruction = Any  # type: ignore[assignment]
@@ -2381,6 +2387,9 @@ def _normalize_sorafs_reputation_provider_id(value: Any, context: str) -> str:
     return provider_id
 
 
+# A call record holds at most 1 MiB of JSON, and its view adds a few short fields.
+_KAIGI_CALL_RESPONSE_MAX_BYTES = 2_097_152
+_KAIGI_PARTICIPATION_RESPONSE_MAX_BYTES = 65_536
 _SORAFS_REPUTATION_RESPONSE_MAX_BYTES = 4_194_304
 _SORAFS_REPUTATION_SSE_MAX_EVENT_BYTES = 65_536
 _SORAFS_REPUTATION_U64_MAX = (1 << 64) - 1
@@ -15563,6 +15572,76 @@ class ToriiClient(
             entries.append(PeerTelemetryInfo.from_payload(entry))
         return entries
 
+    def get_kaigi_call(self, call_id: "KaigiIdV1") -> "KaigiCallViewV1":
+        """Read one Kaigi call as the ledger shows it to everyone. The read is not signed.
+
+        A missing call raises ``ToriiNotFoundError`` and an answer for another call
+        ``KaigiProofErrorV1``.
+        """
+
+        from .kaigi import _kaigi_id
+        from .kaigi_participation import KaigiCallViewV1
+
+        context = "Kaigi call"
+        network_id = self._require_local_signing_context("get_kaigi_call").network_id
+        _kaigi_id(call_id, "call_id")
+        response = self._request(
+            "GET",
+            f"/v1/kaigi/calls/{quote(str(call_id), safe='')}",
+            headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+            stream=True,
+        )
+        expect_status_without_body(response, (200,), context)
+        payload = self._bounded_strict_json_object_response(
+            response, _KAIGI_CALL_RESPONSE_MAX_BYTES, context
+        )
+        return KaigiCallViewV1._accept(network_id, call_id, payload)
+
+    def get_kaigi_call_participation(
+        self,
+        call_id: "KaigiIdV1",
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
+        original_account_id: Optional[str] = None,
+    ) -> "KaigiParticipationV1":
+        """Read the signing account's own standing in one Kaigi call.
+
+        A missing call raises ``ToriiNotFoundError`` and a refused signature
+        ``ToriiUnauthorizedError`` or ``ToriiForbiddenError``. An answer for another call
+        or account raises ``KaigiProofErrorV1``. ``original_account_id`` is the identity
+        that the ledger keeps across rekeys: pass it when the signing account was rekeyed.
+        The error for another account names it as ``named_account_id``: pass that one if it
+        is a former ID of yours.
+        """
+
+        from .kaigi import _account_id, _kaigi_id
+        from .kaigi_participation import KaigiParticipationV1
+
+        context = "Kaigi call participation"
+        network_id = self._require_local_signing_context("get_kaigi_call_participation").network_id
+        _kaigi_id(call_id, "call_id")
+        account = canonical_auth.account_id if original_account_id is None else original_account_id
+        _account_id(account, "original_account_id")
+        response = self._account_request(
+            "GET",
+            f"/v1/kaigi/calls/{quote(str(call_id), safe='')}/participation",
+            canonical_auth=canonical_auth,
+            headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+            stream=True,
+            context=context,
+        )
+        expect_status_without_body(response, (200,), context)
+        body = read_bounded_identity_response(
+            response,
+            _KAIGI_PARTICIPATION_RESPONSE_MAX_BYTES,
+            context,
+            expected_content_type="application/json",
+        )
+        payload = decode_exact_json_bytes(
+            body, context, maximum_bytes=_KAIGI_PARTICIPATION_RESPONSE_MAX_BYTES
+        )
+        return KaigiParticipationV1._accept(network_id, call_id, account, payload)
+
     def list_kaigi_relays(self) -> Optional[Any]:
         """List registered Kaigi relays with exact-network operator authentication."""
 
@@ -18877,14 +18956,14 @@ class ToriiClient(
         record = payload.get("record") if isinstance(payload, Mapping) else None
         return isinstance(record, Mapping) and record.get("status") == "Active"
 
-    def submit_zk_verifying_key_registration(
+    def request_zk_verifying_key_registration_draft(
         self,
         payload: Mapping[str, Any],
     ) -> requests.Response:
         """Send the low-level unsigned registration-draft request."""
 
         request = _normalize_zk_verifying_key_registration_payload(payload)
-        self._require_local_signing_context("submit_zk_verifying_key_registration")
+        self._require_local_signing_context("request_zk_verifying_key_registration_draft")
         return self._request(
             "POST",
             "/v1/zk/vk/register",
@@ -18920,14 +18999,14 @@ class ToriiClient(
             request=request,
         )
 
-    def submit_zk_verifying_key_update(
+    def request_zk_verifying_key_update_draft(
         self,
         payload: Mapping[str, Any],
     ) -> requests.Response:
         """Send the low-level unsigned update-draft request."""
 
         request = _normalize_zk_verifying_key_update_payload(payload)
-        self._require_local_signing_context("submit_zk_verifying_key_update")
+        self._require_local_signing_context("request_zk_verifying_key_update_draft")
         return self._request(
             "POST",
             "/v1/zk/vk/update",
@@ -20061,24 +20140,35 @@ class ToriiClient(
     # ------------------------------------------------------------------
     # Governance API
     # ------------------------------------------------------------------
-    def set_protected_namespaces(self, namespaces: Sequence[str]) -> Optional[Any]:
-        """Apply the `gov_protected_namespaces` parameter via `POST /v1/gov/protected-namespaces`."""
+    def draft_protected_namespaces(
+        self,
+        namespaces: Sequence[str],
+        *,
+        authority: Optional[str] = None,
+    ) -> ProtectedNamespacesDraft:
+        """Draft the transaction that replaces the protected contract namespaces.
 
-        if isinstance(namespaces, str):
-            raw_values: Sequence[Any] = [namespaces]
-        else:
-            raw_values = namespaces
-        values = []
-        for index, value in enumerate(raw_values):
-            namespace = _require_exact_token_string(value, f"namespaces[{index}]")
-            if not namespace.isascii():
-                raise ValueError(f"namespaces[{index}] must contain only ASCII characters")
-            values.append(namespace)
-        return self.request_json(
-            "POST",
+        ``namespaces`` is the complete new list. The request is signed with the
+        client's ``operator_signing_context`` and changes nothing on the chain.
+        A draft that carries any other change is refused. Sign and submit the
+        returned one with an account that holds ``CanSetParameters``.
+        ``signable_transaction_b64`` is ``None`` unless ``authority`` names that
+        account.
+        """
+
+        request: Dict[str, Any] = {"namespaces": protected_namespace_list(namespaces)}
+        if authority is not None:
+            request["authority"] = authority
+        response = self._operator_post(
             "/v1/gov/protected-namespaces",
-            json_body={"namespaces": values},
-            expected_status=(200,),
+            json.dumps(request, separators=(",", ":")).encode("utf-8"),
+            context="draft_protected_namespaces",
+        )
+        self._expect_status(response, (200,))
+        return ProtectedNamespacesDraft.from_payload(
+            self._maybe_json(response),
+            request,
+            network_id=self.operator_signing_context.network_id.to_bytes(),
         )
 
     def get_protected_namespaces(

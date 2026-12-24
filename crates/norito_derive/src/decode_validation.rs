@@ -38,60 +38,7 @@ pub(super) fn unit_methods(ident: &Ident, hook: Option<&Path>) -> TokenStream {
 
 #[cfg(test)]
 mod tests {
-    use crate::ContainerAttr;
-    use quote::ToTokens as _;
-    use syn::{Data, DeriveInput};
-
-    #[test]
-    fn validate_accepts_a_quoted_function_path_alongside_shared_attributes() {
-        let input: DeriveInput = syn::parse_quote! {
-            #[norito(validate = "Self::checked", decode_from_slice, deny_unknown_fields)]
-            struct Record { value: u8 }
-        };
-        let attrs = ContainerAttr::parse(&input.attrs).unwrap();
-        assert_eq!(
-            attrs.validate.unwrap().to_token_stream().to_string(),
-            "Self :: checked"
-        );
-        assert!(attrs.decode_from_slice);
-        assert!(attrs.deny_unknown_fields);
-    }
-
-    #[test]
-    fn validate_rejects_duplicate_missing_and_non_path_values() {
-        let inputs: [(DeriveInput, &str); 5] = [
-            (
-                syn::parse_quote! {
-                    #[norito(validate = "Self::checked", validate = "Self::other")]
-                    struct Record;
-                },
-                "duplicate `validate` attribute",
-            ),
-            (
-                syn::parse_quote! { #[norito(validate)] struct Record; },
-                "expected `=`",
-            ),
-            (
-                syn::parse_quote! { #[norito(validate = 1)] struct Record; },
-                "expected string literal",
-            ),
-            (
-                syn::parse_quote! { #[norito(validate = "")] struct Record; },
-                "invalid path ``",
-            ),
-            (
-                syn::parse_quote! { #[norito(validate = "Self::checked()")] struct Record; },
-                "invalid path `Self::checked()`",
-            ),
-        ];
-        for (input, diagnostic) in inputs {
-            let Err(error) = ContainerAttr::parse(&input.attrs) else {
-                panic!("invalid validate attribute must reject");
-            };
-            let error = error.to_string();
-            assert!(error.contains(diagnostic), "{error}");
-        }
-    }
+    use syn::DeriveInput;
 
     #[test]
     fn invalid_hook_paths_emit_diagnostics_from_struct_and_enum_generators() {
@@ -106,26 +53,10 @@ mod tests {
             },
         ] {
             let input: DeriveInput = input;
-            let tokens = match &input.data {
-                Data::Struct(data) => crate::derive_struct_deserialize(
-                    &input.ident,
-                    &input.generics,
-                    &data.fields,
-                    &input.attrs,
-                ),
-                Data::Enum(data) => crate::derive_enum_deserialize(
-                    &input.ident,
-                    &input.generics,
-                    data,
-                    &input.attrs,
-                ),
-                Data::Union(_) => unreachable!(),
-            };
-            assert!(tokens.to_string().contains("compile_error"));
-            assert!(
-                tokens
-                    .to_string()
-                    .contains("invalid path `Self::checked()`")
+            let error = crate::expand_deserialize(&input).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid path `Self::checked()`: unexpected token"
             );
         }
     }
@@ -173,21 +104,7 @@ mod tests {
             ),
         ] {
             let input: DeriveInput = input;
-            let tokens = match &input.data {
-                Data::Struct(data) => crate::derive_struct_deserialize(
-                    &input.ident,
-                    &input.generics,
-                    &data.fields,
-                    &input.attrs,
-                ),
-                Data::Enum(data) => crate::derive_enum_deserialize(
-                    &input.ident,
-                    &input.generics,
-                    data,
-                    &input.attrs,
-                ),
-                Data::Union(_) => unreachable!(),
-            };
+            let tokens = crate::expand_deserialize(&input).expect("valid derive input");
             syn::parse2::<syn::File>(tokens.clone()).expect("valid generated Rust items");
             let source = tokens.to_string();
             assert_eq!(

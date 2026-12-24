@@ -194,6 +194,16 @@ impl LiteClientError {
         matches!(self, Self::LiteServer { error, .. } if !error.is_failover())
     }
 
+    /// Whether the last server asked said that it cannot answer the query, as
+    /// for a block or a transaction that it does not have. A query that the
+    /// server ended early, a lost connection and a spent budget say nothing
+    /// about the data.
+    pub fn denies_data(&self) -> bool {
+        // Timeout and cancellation (`tonlib`'s `ErrorCode`).
+        self.lite_server_error()
+            .is_some_and(|error| ![652, 653].contains(&error.code))
+    }
+
     /// Whether the session that produced this error must be dropped (its
     /// cipher streams may be out of step).
     fn breaks_session(&self) -> bool {
@@ -372,9 +382,7 @@ impl LiteClient {
 
     /// Moves the next query to the liteserver after the one that answered
     /// last, for callers whose verification rejected that liteserver's data.
-    /// `TonBuilder::rotate_endpoints` is used by original keeper admission and the
-    /// wallet/CLI's bounded local build-and-verify retries. Changed state, profile
-    /// support, local resource refusal and generic commit failures do not rotate it.
+    /// Builds go through the selections of [`crate::SourceSelection`] instead.
     pub fn rotate_preferred(&self) {
         self.servers.rotate_preferred();
     }

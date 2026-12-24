@@ -55,7 +55,7 @@ export function normalizeMultisigSpecPayload(value, label = "multisig spec") {
   const members = policy.members.map((member, index) => {
     const context = `${label}.policy.members[${index}]`;
     const entry = exactRecord(member, ["public_key", "weight"], context);
-    if (typeof entry.public_key !== "string" || !/^[0-9a-f]+[0-9A-F]*$/u.test(entry.public_key)) {
+    if (typeof entry.public_key !== "string" || !/^[0-9a-f]+(?:[A-F][0-9A-F]*)?$/.test(entry.public_key)) {
       throw new TypeError(`${context}.public_key must be a public key multihash`);
     }
     const weight = positiveInteger(entry.weight, U16_MAX, `${context}.weight`);

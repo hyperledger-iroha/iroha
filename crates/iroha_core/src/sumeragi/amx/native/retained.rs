@@ -75,6 +75,49 @@ mod codec_refusal_tests {
     use super::*;
 
     #[test]
+    fn native_amx_row_refunds_preserve_interleaved_children_and_vector_backing() {
+        // Different child counts and sizes distinguish shifted ledger indexes.
+        let budget = AllocationBudget::new(4096);
+        let mut demand = Demand::default();
+        for bytes in 1..=10 {
+            demand.array::<u8>(bytes).unwrap();
+        }
+        let mut owner = Construction::new_with_control(demand, &budget, 0).unwrap();
+        for bytes in 1..=10 {
+            let charge = owner
+                .reservation
+                .try_split(Layout::array::<u8>(bytes).unwrap())
+                .unwrap();
+            owner.retain(charge).unwrap();
+        }
+        let baseline = budget.reserved_bytes();
+        owner
+            .release_removed(
+                1,
+                &[2, 1, 3, 2],
+                |demand, &count| {
+                    for _ in 0..count {
+                        demand.array::<u8>(1)?;
+                    }
+                    Ok(())
+                },
+                |&count| count != 2,
+            )
+            .unwrap();
+        let remaining = owner.charges.as_ref().unwrap().as_slice();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|charge| charge.layout().size())
+                .collect::<Vec<_>>(),
+            [1, 4, 5, 6, 7, 10]
+        );
+        assert_eq!(baseline - budget.reserved_bytes(), 2 + 3 + 8 + 9);
+        drop(owner);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn clone_refusal_projection_preserves_original_scope_and_intrinsic_rejection() {
         let limit = || norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 8, 64);
         let original = norito::with_decode_limits_scope(limit(), || {
@@ -328,6 +371,7 @@ impl RetainedNativeAmx {
         };
         Candidate {
             value: Some(value),
+            copied: None,
             construction,
             budget: budget.clone(),
         }
@@ -598,6 +642,40 @@ impl Construction {
         }
         Ok(())
     }
+    // Nested allocations are charged in original row order. Once the candidate
+    // has dropped some rows, put just those charges at the end before refunding
+    // them. Keep the vector backing, later insertions and every retained child.
+    fn release_removed<T>(
+        &mut self,
+        start: usize,
+        original: &[T],
+        measure: fn(&mut Demand, &T) -> Result<(), GraphError>,
+        keep: impl Fn(&T) -> bool,
+    ) -> Result<(), GraphError> {
+        let charges = self.charges.as_mut().expect("original AMX ledger");
+        let ledger = charges.as_mut_slice();
+        let (mut read, mut write) = (start, start);
+        for row in original {
+            let mut demand = Demand::default();
+            measure(&mut demand, row)?;
+            let end = read
+                .checked_add(demand.charges)
+                .filter(|end| *end <= ledger.len())
+                .ok_or_else(|| GraphError::Invalid("AMX row charge range lost".into()))?;
+            if keep(row) {
+                for index in read..end {
+                    ledger.swap(write, index);
+                    write += 1;
+                }
+            }
+            read = end;
+        }
+        let removed = read - write;
+        ledger[write..].rotate_left(removed);
+        let retained = ledger.len() - removed;
+        charges.truncate(retained);
+        Ok(())
+    }
     fn buffer<T>(&mut self, count: usize) -> Result<ChargedBuffer<T>, GraphError> {
         ChargedBuffer::from_reservation(count, &mut self.reservation).map_err(Into::into)
     }
@@ -759,19 +837,36 @@ pub(super) struct EscrowInput<'a> {
     pub(super) settled: Option<iroha_data_model::sumeragi_amx::AmxOutcomeV1>,
 }
 
+/// A missing open Yes is an error for validation. Only a completed record
+/// whose prepared row was retired by authenticated observation can leave.
+fn retain_escrow(participant: &AmxParticipantStateV1, record: &AmxTransferEscrowV1) -> bool {
+    cfg!(all(test, sumeragi_core_mutation = "HC1064"))
+        || record.settled.is_none()
+        || participant.entry(&record.tx).is_some()
+}
+
+/// The original monetary records and epoch contexts own nested allocations.
+/// Keep their source order and ledger offsets until authenticated pruning completes.
+struct CopiedRows<'a> {
+    source: &'a NativeAmxParticipantStateV1,
+    contexts_start: usize,
+    escrows_start: usize,
+}
+
 /// Private mutable candidate; payload fields destroy before original ledger refunds.
 /// Its methods are available only to the native AMX owner while no World effects are published.
-pub(super) struct Candidate {
+pub(super) struct Candidate<'a> {
     pub(super) value: Option<NativeAmxParticipantStateV1>,
+    copied: Option<CopiedRows<'a>>,
     construction: Construction,
     budget: AllocationBudget,
 }
-impl Candidate {
+impl<'a> Candidate<'a> {
     /// Prepay a complete canonical successor, with exact insertion capacity and an optional
     /// already authenticated/fixed monetary record. All copied credentials/accounts/quantities
     /// and backing/control allocations belong to this same original State pool.
     pub(super) fn copy(
-        source: &NativeAmxParticipantStateV1,
+        source: &'a NativeAmxParticipantStateV1,
         budget: &AllocationBudget,
         prepared_extra: usize,
         held_extra: usize,
@@ -860,6 +955,12 @@ impl Candidate {
         let previous = previous_source
             .map(|previous| construction.context(previous, budget))
             .transpose()?;
+        let contexts_start = construction
+            .charges
+            .as_ref()
+            .expect("original AMX ledger")
+            .as_slice()
+            .len();
         let mut decision_contexts = construction.buffer(decision_context_count)?;
         for context in source
             .participant
@@ -893,6 +994,12 @@ impl Candidate {
             prepared,
             held,
         };
+        let escrows_start = construction
+            .charges
+            .as_ref()
+            .expect("original AMX ledger")
+            .as_slice()
+            .len();
         let mut escrows = construction.buffer(escrow_count)?;
         for record in &source.escrows {
             escrows.push_reserved(construction.escrow(record)?);
@@ -912,6 +1019,11 @@ impl Candidate {
         };
         Ok(Self {
             value: Some(value),
+            copied: Some(CopiedRows {
+                source,
+                contexts_start,
+                escrows_start,
+            }),
             construction,
             budget: budget.clone(),
         })
@@ -921,11 +1033,45 @@ impl Candidate {
         reason = "private exact-capacity native candidate transfers all original graph allocations into immutable custody"
     )]
     pub(super) fn finish(mut self) -> Result<RetainedNativeAmx, GraphError> {
-        self.value
-            .as_ref()
-            .expect("original AMX candidate")
-            .validate()
-            .map_err(GraphError::from)?;
+        let next = self.value.as_mut().expect("original AMX candidate");
+        if let Some(copied) = self.copied.take() {
+            // copy() checked the entire original graph before the transition.
+            // A missing live vote is corruption, never permission to discard funds.
+            // Prune only after authenticated observation, including late settlement.
+            let before = next.escrows.len();
+            next.escrows
+                .retain(|record| retain_escrow(&next.participant, record));
+            // Process the later ledger range first so the earlier offset stays valid.
+            if next.escrows.len() != before {
+                self.construction.release_removed(
+                    copied.escrows_start,
+                    &copied.source.escrows,
+                    Demand::escrow,
+                    |row| {
+                        next.escrows
+                            .binary_search_by_key(&row.tx, |item| item.tx)
+                            .is_ok()
+                    },
+                )?;
+            }
+            let original = &copied.source.participant.decision_contexts;
+            let retained = &next.participant.decision_contexts;
+            if retained.len() < original.len() {
+                self.construction.release_removed(
+                    copied.contexts_start,
+                    original,
+                    Demand::context,
+                    |row| {
+                        retained
+                            .binary_search_by_key(&row.authorization.epoch, |item| {
+                                item.authorization.epoch
+                            })
+                            .is_ok()
+                    },
+                )?;
+            }
+        }
+        next.validate().map_err(GraphError::from)?;
         let value = self.value.take().expect("original AMX candidate");
         let charges = self
             .construction

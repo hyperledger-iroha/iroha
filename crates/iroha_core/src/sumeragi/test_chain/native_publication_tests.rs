@@ -77,10 +77,6 @@ fn keyed_genesis_refuses_local_tle_policy_drift_before_publication() {
         governance
             .parliament_tle_key_lifecycle
             .session_lifetime_blocks = 1;
-        governance.parliament_tle_partial_release_signer_provider_handle =
-            Some("software://iroha/parliament-tle/primary".into());
-        governance.parliament_tle_partial_release_signer_provider_revision = Some(1);
-        governance.parliament_tle_partial_release_signer_provider_policy_digest = Some([7; 32]);
         config.governance = Some(governance);
         CertifiedTestChain::prepare(config).unwrap()
     };
@@ -116,7 +112,10 @@ fn keyed_genesis_refuses_local_tle_policy_drift_before_publication() {
         ));
     };
     refuse(|gov| gov.parliament_tle_key_lifecycle.session_lifetime_blocks = 2);
-    refuse(|gov| gov.parliament_tle_partial_release_signer_provider_revision = Some(2));
+    refuse(|gov| {
+        gov.parliament_tle_key_lifecycle
+            .max_fresh_ballots_per_session += 1;
+    });
 }
 
 #[test]

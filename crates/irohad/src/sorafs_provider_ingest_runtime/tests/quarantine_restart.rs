@@ -535,6 +535,7 @@ async fn post_admission_quarantine_survives_restart_with_shared_chunks() {
             ),
         ),
         Duration::from_secs(1),
+        ShutdownSignal::new(),
     ));
     assert!(
         matches!(
@@ -562,10 +563,17 @@ async fn post_admission_quarantine_survives_restart_with_shared_chunks() {
             )),
         )
         .expect("build restarted provider-ingest runtime");
-    let outcome = runtime.tick().await.expect("recover interrupted ingest");
+    let started = runtime
+        .tick_with_shutdown(&AtomicBool::new(false))
+        .await
+        .expect("recover interrupted ingest");
+    let ended = runtime
+        .finish_transfers()
+        .await
+        .expect("the recovered job reaches a durable state");
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(outcome.source_jobs_claimed, 1);
-    assert_eq!(outcome.manifests_stored, 0);
+    assert_eq!(started.source_jobs_claimed, 1);
+    assert_eq!(started.manifests_stored + ended.manifests_stored, 0);
     let terminal = node
         .finalized_provider_ingest_status_page(None, 1)
         .expect("post-recovery status page")

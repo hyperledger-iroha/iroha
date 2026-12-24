@@ -1,7 +1,5 @@
 package org.hyperledger.iroha.sdk.core.model
 
-import java.nio.charset.StandardCharsets
-import java.text.Normalizer
 import java.util.LinkedHashMap
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
@@ -69,68 +67,11 @@ class FeeSponsorProgramId(
     override fun hashCode(): Int = 31 * sponsorIdentity.contentHashCode() + name.hashCode()
 
     companion object {
-        private const val MAX_PROGRAM_NAME_UTF8_BYTES = 255
-
         private fun validateProgramName(name: String) {
-            require(name.isNotEmpty()) { "program name must not be empty" }
-            require(name.toByteArray(StandardCharsets.UTF_8).size <= MAX_PROGRAM_NAME_UTF8_BYTES) {
-                "program name exceeds the 255-byte UTF-8 limit"
-            }
-            var offset = 0
-            while (offset < name.length) {
-                val first = name[offset]
-                val codePoint = when {
-                    Character.isHighSurrogate(first) -> {
-                        require(
-                            offset + 1 < name.length && Character.isLowSurrogate(name[offset + 1]),
-                        ) { "program name must contain only Unicode scalar values" }
-                        Character.toCodePoint(first, name[offset + 1])
-                    }
-                    Character.isLowSurrogate(first) ->
-                        throw IllegalArgumentException(
-                            "program name must contain only Unicode scalar values",
-                        )
-                    else -> first.code
-                }
-                require(!Character.isISOControl(codePoint)) {
-                    "program name must not contain Unicode control characters"
-                }
-                require(!isBidiControl(codePoint)) {
-                    "program name must not contain Unicode bidirectional control characters"
-                }
-                require(!isUnicodeWhitespace(codePoint)) {
-                    "program name must not contain whitespace"
-                }
-                require(codePoint != '@'.code && codePoint != '#'.code && codePoint != '$'.code) {
-                    "program name contains a reserved character"
-                }
-                require(codePoint != '/'.code) { "program name must not contain `/`" }
-                offset += Character.charCount(codePoint)
-            }
-            require(Normalizer.normalize(name, Normalizer.Form.NFC) == name) {
-                "program name must use NFC normalization"
-            }
+            val violation = CanonicalName.violation(name)
+            require(violation == null) { "program name $violation" }
+            require('/' !in name) { "program name must not contain `/`" }
         }
-
-        private fun isBidiControl(codePoint: Int): Boolean =
-            codePoint == 0x061C ||
-                codePoint == 0x200E ||
-                codePoint == 0x200F ||
-                codePoint in 0x202A..0x202E ||
-                codePoint in 0x2066..0x2069
-
-        private fun isUnicodeWhitespace(codePoint: Int): Boolean =
-            codePoint in 0x0009..0x000D ||
-                codePoint == 0x0020 ||
-                codePoint == 0x0085 ||
-                codePoint == 0x00A0 ||
-                codePoint == 0x1680 ||
-                codePoint in 0x2000..0x200A ||
-                codePoint == 0x2028 ||
-                codePoint == 0x2029 ||
-                codePoint == 0x202F ||
-                codePoint == 0x205F ||
-                codePoint == 0x3000
 
         /** Parse an exact `sponsor/program` selector without trimming or rewriting it. */
         @JvmStatic

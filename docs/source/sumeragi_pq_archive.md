@@ -128,8 +128,8 @@ four-seat turnover so retiring and incoming observers can recover quorum.
 On a signed PQ epoch the [beacon worker](sumeragi_pq_beacon.md#native-execution-and-replay)
 collects encrypted deliveries over native peer connections and writes
 verified public proposals to `pq-finality/beacon-inbox/`. Keep
-`pq-finality/beacon-custody/` private and back up its original keys and
-delivery records together under single-writer protection. Only the
+`pq-finality/beacon-custody/` private and back up its original keys, delivery
+records and round ledger together under single-writer protection. Only the
 native receipt selects a frame for `pq-finality/beacon-committed/`.
 The execution voter reads the bound archive first, then its own committed
 copy, and verifies the frame again. The inbox and committed evidence

@@ -163,7 +163,7 @@ class KagemushaWalletV1Test {
             // Only the local list install (selector 5) has no retry identity.
             val id = ByteArray(32) { if (selector == 5) 0 else 1 }
             val limits = when (selector) {
-                0 -> intArrayOf(512, 256 * 1024, 0)
+                0 -> intArrayOf(512, 1_064_960, 0)
                 2 -> intArrayOf(10_034, 1_024, 10_034)
                 5 -> intArrayOf(65_536 * 34 + 512, 10_034, 0)
                 6 -> intArrayOf(512, 10_034, 0)

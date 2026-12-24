@@ -2,6 +2,8 @@ package org.hyperledger.iroha.sdk.sorafs
 
 import java.io.InputStream
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Paths
 import java.time.Duration
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
@@ -9,6 +11,7 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.stream.Stream
 import org.hyperledger.iroha.sdk.client.HttpTransportExecutor
+import org.hyperledger.iroha.sdk.client.JsonParser
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.client.transport.StreamingTransportExecutor
@@ -248,7 +251,7 @@ class SorafsGatewayCanonicalInputTest {
                 "retry_budget" to 5,
                 "transport_policy" to "direct-only",
                 "anonymity_policy" to "anon-majority-pq",
-                "write_mode_hint" to "upload-pq-only",
+                "write_mode" to "upload-pq-only",
             ),
             options.toJson(),
         )
@@ -357,6 +360,12 @@ class SorafsGatewayCanonicalInputTest {
 
     @Test
     fun strictTransportFailsBeforeGatewayDispatch() {
+        val name = "fixtures/sdk/sorafs_transport_admission_v1.json"
+        val root = generateSequence(Paths.get("").toAbsolutePath()) { it.parent }
+            .first { Files.isRegularFile(it.resolve(name)) }
+        val fixture = JsonParser.parse(
+            String(Files.readAllBytes(root.resolve(name)), Charsets.UTF_8),
+        ) as Map<*, *>
         val calls = AtomicBoolean(false)
         val executor = object : HttpTransportExecutor {
             override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
@@ -364,24 +373,40 @@ class SorafsGatewayCanonicalInputTest {
                 return NoopExecutor.execute(request)
             }
         }
+        val outcomes = mutableSetOf<Any?>()
         SorafsGatewayClient(URI.create("https://gateway.example/"), executor).use { client ->
-            for (options in listOf(
-                GatewayFetchOptions(transportPolicy = TransportPolicy.SORANET_STRICT),
-                GatewayFetchOptions(
-                    transportPolicy = TransportPolicy.DIRECT_ONLY,
-                    writeModeHint = WriteModeHint.UPLOAD_PQ_ONLY,
-                ),
-            )) {
+            // This SDK has no separate transport override.
+            for (case in (fixture["cases"] as List<*>).map { it as Map<*, *> }
+                .filter { "transport_policy_override" !in it }) {
+                val options = GatewayFetchOptions(
+                    transportPolicy = (case["transport_policy"] as String?)
+                        ?.let { requireNotNull(TransportPolicy.fromLabel(it)) }
+                        ?: TransportPolicy.SORANET_FIRST,
+                    writeModeHint = (case["write_mode"] as String?)
+                        ?.let { requireNotNull(WriteModeHint.fromLabel(it)) }
+                        ?: WriteModeHint.READ_ONLY,
+                )
                 val request = GatewayFetchRequest(
                     MANIFEST_ID_HEX, CHUNKER_HANDLE, options, listOf(sampleProvider()),
                 )
-                for (requestFuture in listOf(client.fetch(request), client.fetchSummary(request))) {
-                    val error = assertThrows(CompletionException::class.java) { requestFuture.join() }
-                    assertEquals("soranet-strict requires an established SoraNet route", error.cause?.message)
+                calls.set(false)
+                for (fetch in listOf(client::fetch, client::fetchSummary)) {
+                    val future = fetch(request)
+                    if (case["admitted"] == true) continue
+                    val error = assertThrows(CompletionException::class.java) { future.join() }
+                    assertEquals(fixture["refusal"], error.cause?.message, "${case["name"]}")
                 }
+                assertEquals(case["admitted"], calls.get(), "${case["name"]}")
+                outcomes += case["admitted"]
             }
         }
-        assertEquals(false, calls.get())
+        assertEquals(setOf<Any?>(true, false), outcomes)
+        for (label in fixture["invalid_transport_policies"] as List<*>) {
+            assertNull(TransportPolicy.fromLabel(label as String), "accepted alias '$label'")
+        }
+        for (label in fixture["invalid_write_modes"] as List<*>) {
+            assertNull(WriteModeHint.fromLabel(label as String), "accepted alias '$label'")
+        }
     }
 
     @Test

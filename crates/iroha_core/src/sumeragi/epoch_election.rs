@@ -542,6 +542,9 @@ impl<'a> SelectedCommittee<'a> {
 
 /// Read only a complete, unbounded Validator-role key, with an actual proof of possession.
 /// Invalid matching stored proofs refuse the source rather than silently altering the pool.
+/// A randomized suite admits many valid proofs for one key, and separate records may retain
+/// different ones. Every record is still verified, and the smallest proof is canonical, so
+/// one key owner cannot stop the epoch boundary.
 fn selection_pop<'a>(
     keys: &[&'a ConsensusKeyRecord],
     peer: &PeerId,
@@ -573,10 +576,7 @@ fn selection_pop<'a>(
             .ok_or("candidate consensus key lacks its original PoP")?;
         iroha_crypto::consensus_pop_verify(peer.public_key(), pop)
             .map_err(|error| error.to_string())?;
-        if found.is_some_and(|previous| previous != pop) {
-            return Err("candidate key has conflicting original proofs".into());
-        }
-        found = Some(pop);
+        found = Some(found.map_or(pop, |previous| previous.min(pop)));
     }
     Ok(found)
 }

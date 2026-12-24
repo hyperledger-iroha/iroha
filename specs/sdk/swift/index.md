@@ -637,7 +637,7 @@ For higher-level walkthroughs, see:
   Change sets can activate within their frozen window without a client call
   (`specs/runtime_upgrades.md`).
 - **Governance:** draft typed V1 deployment proposals
-  (`submitGovernanceDeployContractProposal`), submit standalone plain/ZK
+  (`draftGovernanceDeployContractProposal`) and standalone plain/ZK
   ballots, fetch proposal/lock/tally snapshots, and inspect certificate-driven
   Parliament attempts. Deployment drafts bind typed 32-byte code/ABI hashes,
   numeric ABI version `1`, and optional manifest provenance; there are no

@@ -1,7 +1,9 @@
 [Unit]
 Description=SoraNet relay daemon
 Requires=network-online.target
-After=network-online.target
+Wants=time-sync.target
+# The replay stores need a correct clock. See "After a wrong clock" in the deployment guide.
+After=network-online.target time-sync.target
 
 [Service]
 User=soranet
@@ -18,6 +20,8 @@ ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/soranet-relay/audit-spool /var
 ExecStart=/usr/local/bin/soranet-relay --config /etc/soranet/relay/relay.json
 Restart=on-failure
 RestartSec=5s
+# Longer than an orderly stop with the default shutdown.drain_timeout_millis.
+TimeoutStopSec=60s
 LimitNOFILE=131072
 NoNewPrivileges=true
 PrivateTmp=true

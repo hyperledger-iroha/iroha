@@ -268,6 +268,11 @@ That capture checked encoding, not proof admission.
 These are three-terminal component results. The other three control masks, full
 uniform catalog and loaded-host/physical-device qualification remain open.
 
+`a_relation::native::staged` is the one proof chain that Send, Refresh, Receive
+and Archive share: installation, original-key import, proving, restoration and
+durable checkpoints. Each family implements `StagedRelation`, which supplies its
+checked originals, the relation of every stage and its incoming obligation.
+
 `a_relation::native::send` assembles each fixed-mask five-stage chain with
 fixed Tagged3 columns and installed A/W keys. Its immutable catalog requires one
 source for every mask0..3 and an authorized sigma selector for each; repeated

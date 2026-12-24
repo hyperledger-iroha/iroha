@@ -164,8 +164,7 @@ public final class ParliamentApiV1Tests {
     final Map<String, Object> fullU64PolicyValue =
         objectValue(objectValue(fullU64Policy.get("payload")).get("policy"));
     fullU64PolicyValue.put("policy_version", "18446744073709551615");
-    fullU64PolicyValue.put("previous_policy_hash", repeatedNumbers(32, 1));
-    fullU64PolicyValue.put("effective_from_height", "18446744073709551615");
+    fullU64PolicyValue.put("previous_policy_hash", "01".repeat(32));
     org.hyperledger.iroha.sdk.client.ParliamentApiV1.Proposal.fromJson(encode(fullU64Policy));
 
     for (final String kind :
@@ -241,8 +240,12 @@ public final class ParliamentApiV1Tests {
             sccpSubject("parameters", null),
             sccpSubject("light_client", bscMainnet()),
             sccpSubject("forgery_hold", bscMainnet()))) {
-      org.hyperledger.iroha.sdk.client.ParliamentApiV1.Proposal.fromJson(
-          sccpProposal(proposal -> proposal.put("base_revisions", List.of(subject))));
+      assertThrows(
+          "accepted a subject unrelated to remove_staged: " + subject,
+          IllegalArgumentException.class,
+          () ->
+              org.hyperledger.iroha.sdk.client.ParliamentApiV1.Proposal.fromJson(
+                  sccpProposal(proposal -> proposal.put("base_revisions", List.of(subject)))));
     }
 
     final List<Consumer<Map<String, Object>>> rejected =
@@ -304,8 +307,7 @@ public final class ParliamentApiV1Tests {
 
   @Test
   public void sccpCurrentEnvelopeTagsAndSubjectCoordinatesUseCanonicalKotlin() {
-    // This Java consumer exercises Kotlin's declared envelope contract; native typed
-    // action bodies and exact action-to-subject coverage retain their separate owner.
+    // A recognized action tag still requires its complete typed payload.
     for (final String action : List.of(
         "register_route", "activate_revision", "switch_revision", "deactivate_outbound",
         "retire_revision", "remove_staged", "release_stranded", "set_taira_paused",
@@ -313,10 +315,7 @@ public final class ParliamentApiV1Tests {
         "freeze_light_client", "set_parameters", "activate_light_client_profile",
         "attest_deployment_progress", "quarantine_revision", "open_reconciliation",
         "set_fast_pause_suspended")) {
-      org.hyperledger.iroha.sdk.client.ParliamentApiV1.Proposal.fromJson(
-          sccpProposal(proposal -> proposal.put(
-              "actions", List.of(map("action", action, "payload", map())))));
-      for (final Object payload : Arrays.asList(null, List.of(), "object", true, 0)) {
+      for (final Object payload : Arrays.asList(map(), null, List.of(), "object", true, 0)) {
         assertThrows(
             "accepted " + action + " with payload " + payload,
             IllegalArgumentException.class,
@@ -336,9 +335,17 @@ public final class ParliamentApiV1Tests {
     for (final String subject : List.of(
         "route", "route_control", "light_client", "forgery_hold", "fast_hold", "fast_pause_control")) {
       for (final String network : List.of("ethereum_mainnet", "bsc_mainnet", "ton_mainnet")) {
-        org.hyperledger.iroha.sdk.client.ParliamentApiV1.Proposal.fromJson(
+        final byte[] encoded =
             sccpProposal(proposal -> proposal.put(
-                "base_revisions", List.of(sccpSubject(subject, map("network", network, "profile", null))))));
+                "base_revisions", List.of(sccpSubject(subject, map("network", network, "profile", null)))));
+        if ("route".equals(subject) && "bsc_mainnet".equals(network)) {
+          org.hyperledger.iroha.sdk.client.ParliamentApiV1.Proposal.fromJson(encoded);
+        } else {
+          assertThrows(
+              "accepted a mismatched " + subject + "/" + network + " subject",
+              IllegalArgumentException.class,
+              () -> org.hyperledger.iroha.sdk.client.ParliamentApiV1.Proposal.fromJson(encoded));
+        }
       }
       for (final Object key : Arrays.asList(
           null, "ea0130", map(),
@@ -1144,8 +1151,7 @@ public final class ParliamentApiV1Tests {
           payload =
               map(
                   "proposal_operator", account(1),
-                  "policy", disabledFeePolicy(),
-                  "payout_lifecycle_proposal_id", null);
+                  "policy", monthlyFeePolicy());
       case "ValidationFeePayoutLifecycle" ->
           payload =
               map(
@@ -1208,7 +1214,19 @@ public final class ParliamentApiV1Tests {
     return map("kind", kind, "payload", payload);
   }
 
-  private static Map<String, Object> disabledFeePolicy() {
+  private static Map<String, Object> monthlyFeePolicy() {
+    final List<Object> tiers = new ArrayList<>();
+    for (final int[] tier :
+        new int[][] {{0, 100}, {50_000, 200}, {250_000, 300}, {1_000_000, 500}, {5_000_000, 1_000}}) {
+      tiers.add(map("minimum_average_balance_minor", tier[0], "monthly_fee_minor", tier[1]));
+    }
+    final Map<String, Object> rewardCustody = new LinkedHashMap<>(payoutBinding());
+    rewardCustody
+        .keySet()
+        .retainAll(
+            List.of(
+                "contract_address", "treasury_account_id", "ds_asset_id", "xor_asset_id",
+                "reward_pool_account_id", "validator_lane_id"));
     return map(
         "schema_version", 1,
         "network_id", networkId(),
@@ -1216,32 +1234,43 @@ public final class ParliamentApiV1Tests {
         "previous_policy_hash", null,
         "ds_asset_id", asset(1),
         "ds_scale", 2,
-        "fee", "0",
+        "retail_schedule",
+        map("included_payments", 50, "overage_minor", 10, "maintenance_tiers", tiers),
+        "effective_from_ms", 1_788_181_200_000L,
+        "notice_published_at_ms", 1_785_502_800_000L,
+        "fee", "0.1",
         "treasury_account_id", account(2),
-        "charging_mode", map("charging_mode", "DISABLED", "value", null),
-        "effective_from_height", "10",
-        "expires_after_height", null,
-        "exemption_classes", new ArrayList<Object>(),
-        "treasury_payout_binding", null);
+        "charging_mode", map("charging_mode", "RETAIL_MONTHLY_ALLOWANCE", "value", null),
+        "exemption_classes", List.of("TREASURY_PAYOUT"),
+        "reward_custody", rewardCustody);
   }
 
   private static Map<String, Object> payoutBinding() {
-    final List<Object> recipients = new ArrayList<>();
-    for (int seed = 4; seed <= 7; seed++) {
-      recipients.add(map("account_id", account(seed), "share", "0.25"));
+    final List<Object> providers = new ArrayList<>();
+    for (int seed = 5; seed <= 9; seed++) {
+      providers.add(account(seed));
     }
     return map(
         "contract_address", CONTRACT_ADDRESS,
-        "code_hash", repeatedNumbers(32, 0x31),
+        "code_hash", "31".repeat(32),
         "entrypoint", "autonomous_validation_fee_tick",
         "treasury_account_id", account(2),
         "ds_asset_id", asset(1),
         "xor_asset_id", asset(2),
+        "pool_contract_address", CONTRACT_ADDRESS,
+        "pool_code_hash", "33".repeat(32),
         "pool_vault_account_id", account(3),
-        "batch_ds", "10",
-        "min_xor_out", "4",
-        "max_xor_out", "100",
-        "recipients", recipients);
+        "reward_pool_account_id", account(4),
+        "reference_feed_id", List.of("sbd_xor"),
+        "reference_feed_config_version", 1,
+        "reference_provider_accounts", providers,
+        "max_sbd_per_attempt_minor", 1_000,
+        "max_sbd_per_day_minor", 100_000,
+        "min_interval_ms", 60_000,
+        "max_source_age_ms", 300_000,
+        "max_slippage_bps", 100,
+        "validator_lane_id", 1,
+        "min_reward_claim_xor_minor", 1);
   }
 
   private static byte[] sccpProposal(final Consumer<Map<String, Object>> edit) {

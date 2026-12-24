@@ -23,19 +23,16 @@ the following `privacy` section. These are the relay defaults.
     "min_handshakes": 12,
     "flush_delay_buckets": 1,
     "force_flush_buckets": 6,
-    "max_completed_buckets": 60,
-    "expected_shares": 2,
     "event_buffer_capacity": 4096
   }
 }
 ```
 
-Bucket width, threshold, forced flush interval, completed history and share
-count must be positive. Delay may be zero but cannot exceed the forced
-interval. Both intervals and the completed history are capped at 256. The
-share count is capped at 16. The two admin queues each hold up to 16,384
-events, with zero selecting the default capacity. The relay validates
-`expected_shares` but does not generate or combine collector shares.
+Bucket width, threshold and forced flush interval must be positive. Delay may
+be zero but cannot exceed the forced interval. Both intervals are capped at
+256. The two admin queues each hold up to 16,384 events, with zero selecting
+the default capacity. The relay adds a closed bucket to its exported counters
+and keeps no copy of it. It does not generate or combine collector shares.
 
 ## Relay exports
 

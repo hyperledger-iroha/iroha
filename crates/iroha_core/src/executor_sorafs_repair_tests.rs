@@ -297,6 +297,99 @@ mod sorafs_repair_admission {
     }
 
     #[test]
+    fn an_auditor_can_record_a_loss_after_the_owner_closed_an_earlier_ticket() {
+        // The owner's own node repairs its copies, so the owner may complete a ticket.
+        // A false completion must not hide the loss from an independent auditor.
+        let state = fixture(PROVIDER);
+        let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 2_000, 0));
+        let mut transaction = block.transaction();
+        for (authority, instruction) in [
+            (&*ALICE_ID, submission(&ALICE_ID)),
+            (&*BOB_ID, claim(1, "owner-claim")),
+            (&*BOB_ID, complete(2, 1, "owner-complete")),
+        ] {
+            Executor::Initial
+                .execute_instruction(&mut transaction, authority, &instruction)
+                .expect("the owner repairs its own copy");
+        }
+        transaction.apply();
+
+        const SECOND: &str = "REP-INITIAL-2";
+        let mut report = RepairReportV1 {
+            version: REPAIR_REPORT_VERSION_V1,
+            ticket_id: RepairTicketId(SECOND.to_owned()),
+            auditor_account: ALICE_ID.to_string(),
+            submitted_at_unix: 2,
+            evidence: RepairEvidenceV1 {
+                version: REPAIR_EVIDENCE_VERSION_V1,
+                manifest_digest: MANIFEST,
+                provider_id: PROVIDER,
+                por_history_id: None,
+                cause: RepairCauseV1::Manual(RepairManualCauseV1 {
+                    reason: "the closed repair did not restore the copy".to_owned(),
+                }),
+                evidence_json: None,
+                notes: None,
+            },
+            notes: None,
+        };
+        let submit = |source, report: &RepairReportV1| -> InstructionBox {
+            SubmitSorafsRepairTask::new(
+                source,
+                norito::to_bytes(report).expect("canonical repair report"),
+            )
+            .into()
+        };
+        let act = |revision, action| -> InstructionBox {
+            ApplySorafsRepairTaskAction::new(SECOND.to_owned(), revision, action).into()
+        };
+        // One transaction leaves the owner no block in which to take the new ticket's lease.
+        let mut transaction = block.transaction();
+        for instruction in [
+            submit([0xD5; 32], &report),
+            act(
+                1,
+                SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
+                    lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
+                    idempotency_key: "auditor-claim".to_owned(),
+                }),
+            ),
+            act(
+                2,
+                SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 {
+                    lease_generation: 1,
+                    failure_digest: EVIDENCE,
+                    idempotency_key: "auditor-fail".to_owned(),
+                }),
+            ),
+        ] {
+            Executor::Initial
+                .execute_instruction(&mut transaction, &ALICE_ID, &instruction)
+                .expect("the auditor records the loss");
+        }
+        reject_unchanged(
+            &mut transaction,
+            &BOB_ID,
+            &act(
+                3,
+                SorafsRepairTaskActionV1::Complete(SorafsRepairCompleteV1 {
+                    lease_generation: 1,
+                    evidence_digest: EVIDENCE,
+                    idempotency_key: "owner-overrides".to_owned(),
+                }),
+            ),
+            "terminal outcome",
+        );
+        // The evidence behind the closed ticket cannot be reported twice.
+        report.ticket_id = RepairTicketId("REP-INITIAL-3".to_owned());
+        assert!(
+            Executor::Initial
+                .execute_instruction(&mut transaction, &ALICE_ID, &submit(SOURCE, &report))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn initial_executor_repair_appeal_requires_provider_owner_and_rejects_rebound_replay() {
         let mut state = fixture([0xE1; 32]);
         let header = BlockHeader::new(nonzero!(2_u64), None, None, 2_000, 0);

@@ -1043,6 +1043,31 @@ pub fn quote(
             .min(end),
     })
 }
+/// Part of a quote's lifetime kept for a proposer whose clock runs behind the quoting node.
+pub(crate) const QUOTE_CLOCK_MARGIN_MS: u64 = 10_000;
+
+/// Quote a payment for the block a node expects next, and return that expected block time.
+///
+/// An idle chain creates no blocks. Its last block can be older than a quote may live or can
+/// precede the month a policy starts in, so that time alone would price a payment that is
+/// already expired. Consensus still decides from the time of the block that carries it.
+///
+/// # Errors
+/// Returns every error of [`quote`].
+pub fn quote_at_clock(
+    world: &impl WorldReadOnly,
+    height: u64,
+    ledger_time_ms: u64,
+    clock_ms: u64,
+    request: &RetailFeeQuoteRequestV1,
+) -> Result<(u64, RetailFeeAssessmentV1), FeeReadError> {
+    let expected_ms = ledger_time_ms.max(clock_ms);
+    let mut assessment = quote(world, height, expected_ms, request)?;
+    assessment.expires_at_ms = assessment
+        .expires_at_ms
+        .min(expected_ms.saturating_add(RETAIL_FEE_QUOTE_TTL_MS - QUOTE_CLOCK_MARGIN_MS));
+    Ok((expected_ms, assessment))
+}
 /// Bind the customer's signed assessment before any executable can move value.
 pub(crate) fn admit(
     tx: &SignedTransaction,
@@ -1075,7 +1100,7 @@ pub(crate) fn admit(
     }
     Ok(())
 }
-fn bind_assessment(
+pub(crate) fn bind_assessment(
     stx: &mut StateTransaction<'_, '_>,
     assessment: RetailFeeAssessmentV1,
 ) -> Result<(), TransactionRejectionReason> {

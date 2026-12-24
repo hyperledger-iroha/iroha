@@ -8,13 +8,14 @@ use iroha::data_model::sccp::light_client::{
 };
 use iroha_sccp::{
     ethereum_source::{
-        EthereumNativeMptProofV1, decode_execution_header, mpt_proof, mpt_root, rlp_encode_bytes,
-        rlp_encode_list, rlp_encode_u64, rlp_encode_uint_bytes,
+        EthereumNativeMptProofV1, EthereumReceiptV1, decode_execution_header, encode_receipt,
+        mpt_proof, mpt_root, rlp_encode_bytes, rlp_encode_list, rlp_encode_u64,
+        rlp_encode_uint_bytes,
     },
     light_client::profile::GENESIS_PROFILES,
     v1::hashes::keccak256,
 };
-use iroha_sccp_rpc::evm::{EvmAccountProof, EvmLog, EvmReceipt, EvmStorageProof, U256};
+use iroha_sccp_rpc::evm::{EvmAccountProof, EvmStorageProof, U256};
 use iroha_sccp_wallet::pure::evm::{Eip1559TransactionV1, EvmSigningKey};
 
 fn target() -> ReceiptTarget {
@@ -235,31 +236,34 @@ fn signed_raw(selected: ReceiptTarget, nonce: u64) -> Vec<u8> {
     .clone()
 }
 
-fn rpc_receipt(hash: [u8; 32], index: u64, success: bool) -> EvmReceipt {
-    EvmReceipt {
-        tx_type: 2,
-        status: Some(u8::from(success)),
-        state_root: None,
-        cumulative_gas_used: 21_000 * (index + 1),
-        logs_bloom: [0; 256],
-        logs: vec![],
+fn position(hash: [u8; 32], index: u64, success: bool) -> ReceiptPosition {
+    ReceiptPosition {
         transaction_hash: hash,
         transaction_index: index,
         block_hash: [0; 32],
         block_number: 10,
+        cumulative_gas: 21_000 * (index + 1),
         gas_used: 21_000,
-        effective_gas_price: None,
-        from: None,
-        to: Some(target().contract),
-        contract_address: None,
-        blob_gas_used: None,
-        blob_gas_price: None,
+        status: u8::from(success),
     }
+}
+
+/// The receipt at `position` as its block's receipts trie holds it.
+fn receipt_value(position: &ReceiptPosition, tx_type: u8, logs: Vec<EthereumLogV1>) -> Vec<u8> {
+    encode_receipt(
+        &EthereumReceiptV1 {
+            tx_type,
+            success: position.status == 1,
+            cumulative_gas_used: position.cumulative_gas,
+            logs,
+        },
+        &[0; 256],
+    )
 }
 
 struct InclusionFixture {
     raw: Vec<u8>,
-    receipt: EvmReceipt,
+    position: ReceiptPosition,
     header: iroha_sccp::ethereum_source::EthereumExecutionHeaderFieldsV1,
     transactions: EthereumNativeMptProofV1,
     receipts: EthereumNativeMptProofV1,
@@ -267,27 +271,25 @@ struct InclusionFixture {
 
 impl InclusionFixture {
     fn new(success: bool, state_root: [u8; 32]) -> Self {
-        Self::with_logs(success, state_root, Vec::new())
+        Self::with_receipt(success, state_root, 2, Vec::new())
     }
 
-    fn with_logs(success: bool, state_root: [u8; 32], logs: Vec<EvmLog>) -> Self {
+    fn with_receipt(
+        success: bool,
+        state_root: [u8; 32],
+        tx_type: u8,
+        logs: Vec<EthereumLogV1>,
+    ) -> Self {
         let raw = signed_raw(target(), 1);
         let transactions = vec![
             (rlp_encode_u64(0), signed_raw(target(), 0)),
             (rlp_encode_u64(1), raw.clone()),
         ];
-        let mut receipt = rpc_receipt(keccak256(&[&raw]), 1, success);
-        receipt.logs = logs;
-        let first_receipt = rpc_receipt(keccak256(&[&transactions[0].1]), 0, true);
+        let mut position = position(keccak256(&[&raw]), 1, success);
+        let first = self::position(keccak256(&[&transactions[0].1]), 0, true);
         let receipts = vec![
-            (
-                rlp_encode_u64(0),
-                iroha_sccp_rpc::builders::ethereum::receipt_rlp(&first_receipt),
-            ),
-            (
-                rlp_encode_u64(1),
-                iroha_sccp_rpc::builders::ethereum::receipt_rlp(&receipt),
-            ),
+            (rlp_encode_u64(0), receipt_value(&first, 2, Vec::new())),
+            (rlp_encode_u64(1), receipt_value(&position, tx_type, logs)),
         ];
         let header = decode_execution_header(&header_rlp(
             [1; 32],
@@ -299,10 +301,10 @@ impl InclusionFixture {
             false,
         ))
         .unwrap();
-        receipt.block_hash = header.hash;
+        position.block_hash = header.hash;
         Self {
             raw,
-            receipt,
+            position,
             header,
             transactions: mpt_proof(&transactions, &rlp_encode_u64(1)).unwrap(),
             receipts: mpt_proof(&receipts, &rlp_encode_u64(1)).unwrap(),
@@ -313,7 +315,7 @@ impl InclusionFixture {
         verify_receipt_inclusion(
             target(),
             &self.raw,
-            self.receipt.clone(),
+            self.position,
             self.header,
             &self.transactions,
             &self.receipts,
@@ -326,74 +328,55 @@ fn original_transaction_and_same_index_receipt_prove_success_and_failure() {
     for success in [false, true] {
         let fixture = InclusionFixture::new(success, [0x42; 32]);
         let verified = fixture.verify().unwrap();
-        assert_eq!(verified.status, Some(u8::from(success)));
+        assert_eq!(verified.status, u8::from(success));
         assert_eq!(verified.transaction_hash, keccak256(&[&fixture.raw]));
         assert_eq!(verified.header, fixture.header);
     }
 }
 
 #[test]
-fn authenticated_receipt_logs_reject_rpc_metadata_and_payload_substitution() {
-    let mut fixture = InclusionFixture::with_logs(
-        true,
-        [0x42; 32],
-        vec![EvmLog {
-            address: target().contract,
-            topics: vec![[9; 32]],
-            data: vec![10],
-            log_index: Some(0),
-            transaction_index: Some(1),
-            transaction_hash: None,
-            block_hash: None,
-            block_number: Some(10),
-            removed: false,
-        }],
+fn logs_and_retained_bytes_come_from_the_authenticated_receipt() {
+    let logs = vec![EthereumLogV1 {
+        address: target().contract,
+        topics: vec![[9; 32]],
+        data: vec![10],
+    }];
+    let fixture = InclusionFixture::with_receipt(true, [0x42; 32], 2, logs.clone());
+    let verified = fixture.verify().unwrap();
+    assert_eq!(verified.logs, logs);
+    assert_eq!(
+        verified.rlp(),
+        receipt_value(&fixture.position, 2, logs.clone())
     );
-    fixture.verify().unwrap();
-    fixture.receipt.logs[0].block_hash = Some(fixture.header.hash);
-    fixture.receipt.logs[0].transaction_hash = Some(fixture.receipt.transaction_hash);
-    fixture.verify().unwrap();
-    for change in 0..8 {
-        let mut forged = fixture.receipt.clone();
-        let log = &mut forged.logs[0];
-        match change {
-            0 => log.removed = true,
-            1 => log.block_hash = Some([0; 32]),
-            2 => log.block_number = Some(11),
-            3 => log.transaction_hash = Some([0; 32]),
-            4 => log.transaction_index = Some(0),
-            5 => log.address[0] ^= 1,
-            6 => log.data.push(0),
-            _ => log.topics[0][0] ^= 1,
-        }
-        assert!(
-            verify_receipt_inclusion(
-                target(),
-                &fixture.raw,
-                forged,
-                fixture.header,
-                &fixture.transactions,
-                &fixture.receipts,
-            )
-            .is_err(),
-            "change {change}"
-        );
-    }
+    // Another log needs another receipts root.
+    let mut changed = logs;
+    changed[0].data.push(0);
+    let other = InclusionFixture::with_receipt(true, [0x42; 32], 2, changed);
+    assert!(
+        verify_receipt_inclusion(
+            target(),
+            &fixture.raw,
+            fixture.position,
+            fixture.header,
+            &fixture.transactions,
+            &other.receipts,
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn receipt_metadata_cannot_substitute_transaction_or_receipt_openings() {
     let fixture = InclusionFixture::new(true, [0x42; 32]);
-    for field in 0..7 {
-        let mut receipt = fixture.receipt.clone();
+    for field in 0..6 {
+        let mut receipt = fixture.position;
         match field {
             0 => receipt.transaction_hash[0] ^= 1,
             1 => receipt.transaction_index = 0,
             2 => receipt.block_hash[0] ^= 1,
             3 => receipt.block_number += 1,
-            4 => receipt.status = Some(0),
-            5 => receipt.tx_type = 1,
-            _ => receipt.cumulative_gas_used += 1,
+            4 => receipt.status = 0,
+            _ => receipt.cumulative_gas += 1,
         }
         assert!(
             verify_receipt_inclusion(
@@ -407,8 +390,14 @@ fn receipt_metadata_cannot_substitute_transaction_or_receipt_openings() {
             .is_err()
         );
     }
+    // The retained envelope is EIP-1559, so its receipt has to be as well.
+    assert!(
+        InclusionFixture::with_receipt(true, [0x42; 32], 1, Vec::new())
+            .verify()
+            .is_err()
+    );
     let replacement = signed_raw(target(), 2);
-    let mut receipt = fixture.receipt.clone();
+    let mut receipt = fixture.position;
     receipt.transaction_hash = keccak256(&[&replacement]);
     assert!(
         verify_receipt_inclusion(
@@ -427,7 +416,7 @@ fn receipt_metadata_cannot_substitute_transaction_or_receipt_openings() {
         verify_receipt_inclusion(
             target(),
             &fixture.raw,
-            fixture.receipt.clone(),
+            fixture.position,
             header,
             &fixture.transactions,
             &fixture.receipts
@@ -440,7 +429,7 @@ fn receipt_metadata_cannot_substitute_transaction_or_receipt_openings() {
         verify_receipt_inclusion(
             target(),
             &fixture.raw,
-            fixture.receipt.clone(),
+            fixture.position,
             fixture.header,
             &fixture.transactions,
             &broken
@@ -451,11 +440,10 @@ fn receipt_metadata_cannot_substitute_transaction_or_receipt_openings() {
 
 #[test]
 fn receipt_opening_refuses_noncanonical_status_and_foreign_call_target() {
-    // Both invalid status values project to the same failed-receipt RLP: the
-    // opening succeeds, so rejection must also enforce canonical status metadata.
+    // The opening succeeds, so rejection must also compare the served status.
     let fixture = InclusionFixture::new(false, [0x42; 32]);
-    for status in [None, Some(2)] {
-        let mut receipt = fixture.receipt.clone();
+    for status in [1, 2] {
+        let mut receipt = fixture.position;
         receipt.status = status;
         assert!(
             verify_receipt_inclusion(
@@ -483,7 +471,7 @@ fn receipt_opening_refuses_noncanonical_status_and_foreign_call_target() {
             verify_receipt_inclusion(
                 changed,
                 &fixture.raw,
-                fixture.receipt.clone(),
+                fixture.position,
                 fixture.header,
                 &fixture.transactions,
                 &fixture.receipts
@@ -637,6 +625,62 @@ fn proof_evidence_roundtrips_a_framed_norito_opening() {
         let mut damaged = evidence.bytes.clone();
         *damaged.last_mut().unwrap() ^= 1;
         assert!(norito::decode_from_bytes::<EthereumNativeMptProofV1>(&damaged).is_err());
+    }
+}
+
+#[test]
+fn only_a_finalized_later_nonce_without_a_receipt_shows_that_a_transaction_lapsed() {
+    let selected = target();
+    let raw = signed_raw(selected, 5);
+    let signed = iroha_sccp_wallet::pure::evm::SignedEip1559V1::decode(&raw).unwrap();
+    let hash = signed.hash();
+    let mined = norito::json!({
+        "transactionHash": (format!("0x{}", hex::encode(hash))),
+        "blockHash": (format!("0x{}", "22".repeat(32))),
+        "blockNumber": "0x64",
+        "transactionIndex": "0x0",
+        "status": "0x1",
+        "type": "0x2",
+        "cumulativeGasUsed": "0x5208",
+        "gasUsed": "0x5208",
+        "logsBloom": (format!("0x{}", "00".repeat(256))),
+        "logs": [],
+    });
+    let count: &[&str] = &["eth_getTransactionCount"];
+    let both: &[&str] = &["eth_getTransactionCount", "eth_getTransactionReceipt"];
+    for (next, receipt, calls, lapsed) in [
+        // The nonce is still free, so the original can be included at any time.
+        ("0x4", norito::json::Value::Null, count, false),
+        ("0x5", norito::json::Value::Null, count, false),
+        // The original itself used it.
+        ("0x6", mined, both, false),
+        ("0x6", norito::json::Value::Null, both, true),
+    ] {
+        let (client, worker) = crate::sccp::evm::tests::rpc_endpoint(calls, move |method| {
+            if method == "eth_getTransactionCount" {
+                norito::json!(next)
+            } else {
+                receipt.clone()
+            }
+        });
+        let transport = EvmTransport {
+            client: &client,
+            network: selected.network,
+            contract: selected.contract,
+            code_hash: selected.code_hash,
+            fee_caps: iroha_sccp_wallet::pure::evm::EvmFeeCapsV1 {
+                max_fee_per_gas: 1,
+                max_total_fee: 1,
+            },
+        };
+        let outcome = transport.lapsed(&signed).unwrap();
+        worker.join().unwrap();
+        assert_eq!(outcome.is_some(), lapsed, "finalized nonce {next}");
+        if let Some(outcome) = outcome {
+            assert_eq!(outcome.outcome, SccpStepOutcomeKindV1::Failed);
+            assert_eq!(outcome.transaction, hash);
+            assert_eq!(outcome.evidence[0].label, "evm.nonce_spent");
+        }
     }
 }
 

@@ -120,8 +120,11 @@ pub struct SccpLightClientKeeper {
     /// enabled.
     #[config(default = "defaults::sccp::light_client_keeper::ENABLED")]
     pub enabled: bool,
-    /// Advance a light client once `now - head.last_progress_taira_ms` reaches this many
-    /// milliseconds. `0` (the default) means `ws_bound_ms / 4` of each light client.
+    /// Advance an Ethereum or BSC light client once its finalized source block, or its last
+    /// progress if that is earlier, is this many milliseconds old. `0` (the default) means
+    /// `ws_bound_ms / 4` of each light client, and one hour on BSC, whose validator set changes
+    /// in almost every epoch. The keeper looks for a new TON key block every hour whatever this
+    /// says.
     #[config(default = "ms(defaults::sccp::light_client_keeper::ADVANCE_AFTER_MS)")]
     pub advance_after_ms: DurationMs,
     /// How often each network's local light-client state is checked, in milliseconds (default

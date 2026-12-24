@@ -213,7 +213,7 @@ def output_records(name, output, env, *, expected_heights=None):
     if name == 'load':
         # The Rust exporter verifies native BLS certificates and exact event inclusion.
         item, value = doc('generated.json', 'iroha.kagemusha.generated-native-load-finality.v1')
-        receipt, finality = observe(output / 'receipt.norito', 512), observe(output / 'load-finality.norito', 262144)
+        receipt, finality = observe(output / 'receipt.norito', 512), observe(output / 'load-finality.norito', 1064960)
         require(receipt['sha256'] == env['KAGEMUSHA_EXECUTED_LOAD_RECEIPT_SHA256'], 'Load receipt was replaced')
         require(value.get('native_bls_finality') is True and type(value.get('receipt_height')) is int and value['receipt_height'] == height
                 and type(value.get('registration_height')) is int and value['registration_height'] == registered

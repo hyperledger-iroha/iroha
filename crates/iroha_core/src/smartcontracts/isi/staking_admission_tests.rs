@@ -573,7 +573,7 @@ fn global_activation_checks_the_signed_genesis_suite_after_genesis() {
             let _ = stx.world.peers.push(peer.clone());
             peer
         } else {
-            original.iter().next().expect("genesis voter").clone()
+            original.first().expect("genesis voter").clone()
         };
         seed_validator_consensus_key(&mut stx, &peer, ConsensusKeyStatus::Active);
         insert_validator_record_for_key(

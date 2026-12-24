@@ -337,9 +337,8 @@ fn native_prefix_required_metal_preserves_inputs_full_parity_and_wait_refusal() 
             ));
         }
         assert_eq!(source.0, original);
-        assert!(
-            observed.counts().0
-                >= metal_buffer_page_count(rows * source.0.len()) * METAL_BUFFER_PAGE_WORDS
+        observed.wait_for_cleared(
+            metal_buffer_page_count(rows * source.0.len()) * METAL_BUFFER_PAGE_WORDS,
         );
         assert_eq!(observed.counts().1, 0);
     }

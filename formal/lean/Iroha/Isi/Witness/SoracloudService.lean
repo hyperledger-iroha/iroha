@@ -60,10 +60,19 @@ theorem restricted_release_denied :
 
 def upgraded : W := after (Upgrade.exec alice upgradeArgs) world
 
-/-- Roll service 7 back from revision 2 to revision 1. -/
-theorem rollback_succeeds : (Rollback.exec alice ⟨7, 1, fun _ => true, true⟩).succeeds upgraded = true := by
+/-- Roll service 7 back from revision 2 to revision 1. The signature names revision 2 exactly. -/
+def rollbackArgs : Rollback.Args := ⟨7, 1, .exact true 2 2 2 2 0 0, fun _ => true, true⟩
+
+theorem rollback_succeeds : (Rollback.exec alice rollbackArgs).succeeds upgraded = true := by
   decide +kernel
 witness "soracloud::RollbackSoracloudService" := rollback_succeeds
+
+/-- A rollback that names an earlier process, or runs a second time, is refused. -/
+theorem stale_rollback_refused :
+    (Rollback.exec alice { rollbackArgs with precondition := .exact true 2 2 2 1 0 0 }).succeeds
+      upgraded = false ∧
+    (Rollback.exec alice rollbackArgs).succeeds (after (Rollback.exec alice rollbackArgs) upgraded) =
+      false := by decide +kernel
 
 /-- A canary upgrade at 50 percent traffic, then promoted to 100 percent. -/
 def canaryArgs : Admit.Args :=
@@ -71,9 +80,57 @@ def canaryArgs : Admit.Args :=
 
 def canarying : W := after (Upgrade.exec alice canaryArgs) world
 
-theorem advance_succeeds : (Advance.exec alice ⟨7, 5, true, some 100, fun _ => true, true⟩).succeeds
+theorem advance_succeeds : (Advance.exec alice ⟨7, 5, 5, true, some 100, fun _ => true, true⟩).succeeds
     canarying = true := by decide +kernel
 witness "soracloud::AdvanceSoracloudRollout" := advance_succeeds
+
+/-- The same state with its block clock at `ms`. -/
+def atMs (w : W) (ms : Nat) : W :=
+  { w with fam := { w.fam with env := { w.fam.env with rawMs := ms } } }
+
+def unhealthy (expected : Nat) : Advance.Args :=
+  ⟨7, 5, expected, false, none, fun _ => true, true⟩
+
+/-- The canary after one unhealthy step. -/
+def failedOnce : W := after (Advance.exec alice (unhealthy 5)) canarying
+
+/-- The active version after a second unhealthy step that comes `ms` after the first one. -/
+def versionAfter (ms : Nat) : Option Nat :=
+  ((after (Advance.exec alice (unhealthy 6)) (atMs failedOnce (1000 + ms))).fam.deployment 7).map
+    (·.version)
+
+/-- Two failures inside the 60 second window return the canary to its baseline. A second failure
+after the window starts a new run, and a repeated step is refused. -/
+theorem health_window : versionAfter 60000 = some 1 ∧ versionAfter 60001 = some 2 ∧
+    (Advance.exec alice (unhealthy 6)).succeeds (atMs failedOnce 61001) = true ∧
+    (Advance.exec alice (unhealthy 5)).succeeds failedOnce = false := by decide +kernel
+
+/-- A canary that no longer requires material 3, which its baseline still needs. -/
+def materialCanary : W :=
+  after (Upgrade.exec alice canaryArgs)
+    { world with fam := { state with svc := { state.svc with
+        revisions := fun s v =>
+          if s = 7 ∧ v = 1 then some { bundle 1 with requiredConfigs := [3] } else none
+        deployments := [{ deployment with configs := [(3, ⟨9, 1⟩)] }] } } }
+
+theorem baseline_material_protected :
+    (materialCanary.fam.deployment 7).map (·.version) = some 2 ∧
+    (Materials.DeleteConfig.exec alice ⟨7, 3, none, fun _ => true, true, .plaintext⟩).succeeds
+      materialCanary = false := by decide +kernel
+
+def routed (b : Bundle) (t : Nat) : Bundle := { b with route := some ⟨true, t, 0⟩ }
+
+/-- Service 7 holds public route 5. -/
+def routeHeld : W :=
+  { world with fam := { state with svc := { state.svc with
+      revisions := fun s v => if s = 7 ∧ v = 1 then some (routed (bundle 1) 5) else none } } }
+
+/-- Another service cannot claim a public route that a running service holds. -/
+theorem claimed_route_refused :
+    (Deploy.exec alice { deployArgs with bundle := routed deployArgs.bundle 5 }).succeeds routeHeld =
+      false ∧
+    (Deploy.exec alice { deployArgs with bundle := routed deployArgs.bundle 6 }).succeeds routeHeld =
+      true := by decide +kernel
 
 /-! ## Configuration and secrets -/
 
@@ -218,10 +275,6 @@ witness "soracloud::RecordSoracloudDecryptionRequest" := decryption_succeeds
 theorem fheRevoke_succeeds : (Fhe.Revoke.exec alice ⟨7, 4, 1, 55, true, fun _ => true⟩).succeeds
     richWorld = true := by decide +kernel
 witness "soracloud::RevokeSoracloudFhePolicy" := fheRevoke_succeeds
-
-theorem setRuntime_succeeds : (Receipts.SetRuntime.exec alice ⟨⟨7, 1, 0, 100, 1⟩, true⟩).succeeds
-    richWorld = true := by decide +kernel
-witness "soracloud::SetSoracloudRuntimeState" := setRuntime_succeeds
 
 /-- A certified query receipt of handler 10. -/
 def receipt : Receipt := ⟨1, 7, 1, 10, .query, 3, none, none, 0⟩

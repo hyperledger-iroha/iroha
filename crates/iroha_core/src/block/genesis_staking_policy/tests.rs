@@ -617,6 +617,54 @@ fn combined_selection_requires_exactly_one_signed_crypto_and_staking_policy() {
     }
 }
 
+/// Guards the keyed State recipe in `signs_policy`. A node with configured legacy policies must
+/// refuse a genesis that carries the recipe, even when that genesis signs no policy of its own.
+#[test]
+fn configured_legacy_policies_refuse_a_genesis_that_carries_the_keyed_state_recipe() {
+    // The legacy policies are process-wide and cannot be removed. Install them only in a child.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "block::genesis_staking_policy::tests::configured_legacy_policies_refuse_a_genesis_that_carries_the_keyed_state_recipe",
+    ) {
+        return;
+    }
+    let (recipe, _) =
+        crate::runtime::keyed_state::genesis::genesis_recipe([4, 5], [[0x43; 32], [0xac; 32]])
+            .unwrap();
+    let log = || vec![Log::new(Level::INFO, "pre-policy genesis".into()).into()];
+    let unsigned = source(vec![log()]);
+    let keyed = source(vec![
+        log(),
+        vec![SetParameter::new(Parameter::Custom(recipe)).into()],
+    ]);
+    crate::pipeline_gas_policy::install_legacy_genesis_policies(
+        crate::pipeline_gas_policy::LegacyGenesisPolicies {
+            crypto: iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                iroha_crypto::Algorithm::Ed25519,
+            ])
+            .unwrap(),
+            staking: policy(1_000),
+        },
+    )
+    .unwrap();
+    let selected = |block: &SignedBlock| {
+        authenticate_genesis_block_intents(block, &SAMPLE_GENESIS_ACCOUNT_ID)
+            .unwrap()
+            .initial_policies(block)
+    };
+    // The same genesis without the recipe keeps the configured policies.
+    assert!(selected(&unsigned).unwrap().is_none());
+    let refusal = selected(&keyed).unwrap_err();
+    assert!(
+        matches!(
+            &refusal,
+            BlockValidationError::InvalidGenesis(InvalidGenesisError::CryptoPolicy(reason))
+                if reason == "configured legacy genesis policies cannot accompany a genesis that \
+                              signs its own policy"
+        ),
+        "{refusal:?}"
+    );
+}
+
 #[test]
 fn production_combined_bootstrap_installs_crypto_and_staking_at_one_pristine_cut() {
     use crate::{block::genesis_policies::GenesisPolicies, smartcontracts::Execute as _};

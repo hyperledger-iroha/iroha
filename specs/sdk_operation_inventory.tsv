@@ -596,6 +596,7 @@ protocol.readyz	GET	/readyz	protocol	unauthenticated	public	read	http	always	tru
 protocol.schema	GET	/v1/schema	protocol	torii_default	public	read	http	feature(schema)	false	true	false	false
 protocol.soracloud.local_path	ANY	/api/{*tail}	protocol	unauthenticated	public	read	http	feature(app_api)	false	false	false	false
 protocol.soracloud.local_root	ANY	/api	protocol	unauthenticated	public	read	http	feature(app_api)	false	false	false	false
+protocol.soracloud.local_root_slash	ANY	/api/	protocol	unauthenticated	public	read	http	feature(app_api)	false	false	false	false
 protocol.sorafs.cid_path	GET	/sorafs/cid/{cid}/{*path}	protocol	unauthenticated	public	read	http	always	false	false	false	false
 protocol.sorafs.cid_root	GET	/sorafs/cid/{cid}	protocol	unauthenticated	public	read	http	always	false	false	false	false
 protocol.sorafs.reputation_event_stream	GET	/v1/sorafs/reputation/events/stream	protocol	canonical_account_signature	authenticated_account	stream	sse	feature(app_api)	false	true	false	true

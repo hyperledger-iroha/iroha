@@ -4260,6 +4260,14 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
         let warmup_metrics =
             collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?;
         let steady_start_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
+        let steady_start_approved = steady_start_statuses
+            .iter()
+            .map(|status| status.txs_approved)
+            .min()
+            .unwrap_or(baseline_approved);
+        // The clock covers the submission too: transactions approved while the load is still being
+        // submitted count towards the rate.
+        let steady_start = Instant::now();
         let steady_submit_elapsed = submit_logs(
             warmup_txs,
             steady_txs,
@@ -4272,7 +4280,6 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
             rng_seed,
         )
         .await?;
-        let steady_start = Instant::now();
         let mut samples: Vec<ThroughputSample> = Vec::new();
         let mut last_progress = Instant::now();
         let mut last_min_non_empty = warmup_target_height;
@@ -4368,19 +4375,12 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
             commit_time_quantiles(&warmup_metrics, &after_metrics);
         let commit_p95_ms = commit_p95_ms.unwrap_or_default();
         let commit_p99_ms = commit_p99_ms.unwrap_or_default();
-        let steady_approved = after_statuses
+        let committed_approved = after_statuses
             .iter()
             .map(|status| status.txs_approved)
             .min()
-            .unwrap_or_default()
-            .saturating_sub(
-                steady_start_statuses
-                    .iter()
-                    .map(|status| status.txs_approved)
-                    .min()
-                    .unwrap_or_default(),
-            );
-        let committed_approved = steady_approved.saturating_sub(baseline_approved);
+            .unwrap_or(steady_start_approved)
+            .saturating_sub(steady_start_approved);
         let committed_tps = if steady_elapsed.as_secs_f64() > 0.0 {
             committed_approved as f64 / steady_elapsed.as_secs_f64()
         } else {

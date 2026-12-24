@@ -362,13 +362,13 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
         &dir,
         Some(&publisher),
         "/v1/soracloud/deploy",
-        &mock_soracloud_draft_response(&authority, &publisher),
+        &mock_soracloud_draft_response("/v1/soracloud/deploy", &authority, &publisher),
         &mock_control_plane_status_payload(&[]),
         "encode pin response",
         "encode deploy response",
     );
     let release = wait_tests::receipt_path(&dir);
-    let result = DeployArgs {
+    let result = ServiceReleaseArgs {
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         bundle_file,
@@ -380,6 +380,7 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
         inrou_host_receipts: mixed,
         torii_url: Some(server.base_url.clone()),
         api_token: Some("token".to_owned()),
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &publisher)

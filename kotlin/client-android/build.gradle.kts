@@ -2711,12 +2711,26 @@ tasks.register("buildNativeLibs") {
     dependsOn(requireAndroidArtifactDirectory)
 }
 
-tasks.matching {
+fun isReleaseArtifactTask(name: String): Boolean =
     name == "assembleRelease" ||
         name == "bundleReleaseAar" ||
         name.startsWith("publishRelease")
-}.configureEach {
+
+tasks.matching { isReleaseArtifactTask(it.name) }.configureEach {
     dependsOn(requireAndroidArtifactDirectory)
+}
+
+// An AAR carries no mark of source drift that was only logged. Refuse before any
+// task runs, so that no release artifact comes from a native build of that kind.
+gradle.taskGraph.whenReady {
+    if (!System.getenv("MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG").isNullOrEmpty()) {
+        allTasks.firstOrNull { it.project == project && isReleaseArtifactTask(it.name) }?.let {
+            throw GradleException(
+                "${it.path} refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG: " +
+                    "demo source drift is never release evidence",
+            )
+        }
+    }
 }
 
 afterEvaluate {

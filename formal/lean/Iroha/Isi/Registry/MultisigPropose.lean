@@ -101,7 +101,8 @@ def guards (c : Codec) (who : AccountId) (i : Args) (w : World State) : Guards :
   [((spec c s i.owner).spec.members.all (fun (a,_) => (c.identity.single a).isSome),.policy)] ++
   read ++ [(authorized c s w.authz who i.owner,.unauthorized),
     (i.ttl.all (fun t => t.val ≤ (spec c s i.owner).spec.ttl),.policy),
-    (!(s.base.live.any (fun (k,_) => k == key)) && (s.base.terminals key).isNone,.alreadyExists),
+    (Multisig.unreserved c.proposal s.base p.id && !(s.base.live.any (fun (k,_) => k == key)) &&
+      (s.base.terminals key).isNone,.alreadyExists),
     (decide (s.base.now.toNat + (duration c s i).toNat < 2^64),.arithmetic),
     ((consent s i).isSome,.policy), ((c.encode p).isSome,.malformed)]
 
@@ -144,6 +145,18 @@ theorem no_replay {c who i w w'} (h : (exec c who i).run w = .ok ((),w')) (other
   have bad := gs (false,.alreadyExists) (by simp [guards,after,proposal,key,owner,nonce] at mem ⊢)
   cases bad
 
+/-- A nonce whose occurrence the Taira checkpoint reserved cannot be proposed again. -/
+theorem not_reserved {c who i w w'} (h : (exec c who i).run w = .ok ((),w')) :
+    Multisig.unreserved c.proposal w.fam.base
+      (c.proposal.deriveId w.fam.base.network i.owner i.nonce) = true := by
+  let key := liveKey c.proposal i.owner (c.proposal.deriveId w.fam.base.network i.owner i.nonce)
+  have g := ((exec_ok ..).1 h).1
+    (Multisig.unreserved c.proposal w.fam.base (c.proposal.deriveId w.fam.base.network i.owner i.nonce) &&
+      !(w.fam.base.live.any (fun (k,_) => k == key)) && (w.fam.base.terminals key).isNone,.alreadyExists)
+    (by simp [guards, proposal, key])
+  simp only [Bool.and_eq_true] at g
+  exact g.1.1
+
 isi "iroha.custom" / "Propose" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn execute_propose(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn execute_propose_with_consent(",
@@ -154,6 +167,7 @@ isi "iroha.custom" / "Propose" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn account_role_suffix(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::pub fn fee_proposal_key_is_unused",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::fn validate_registered_account_state",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::pub fn read_registered_account_state",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_multisig(",
@@ -169,6 +183,6 @@ isi "iroha.custom" / "Propose" where
   characterization := [exec_ok]
   effects := [exec_within]
   authority := [exec_authority]
-  invariant := [no_replay]
+  invariant := [no_replay, not_reserved]
 
 end Iroha.Isi.Registry.MultisigPropose

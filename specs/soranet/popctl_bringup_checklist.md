@@ -82,12 +82,17 @@ For brownouts where degraded service is acceptable, add `--allow-degraded`.
 The output prints failed or missing checks alongside the worst-case status,
 making it easy to record in the promotion log.
 
-## Verifying sigstore attestations and PXE logs
+## Checking attestation claims and PXE logs
 
-Before promoting a PoP, verify the image attestation bundle and PXE execution
-records. The attestation must originate from a trusted issuer and include the
-annotations declared in the PoP configuration, while the PXE log must capture a
-successful provisioning run for every declared host.
+Before promoting a PoP, compare the attestation bundle and the PXE execution
+records with the PoP configuration. The bundle must name an allowed issuer and the
+declared annotations, and the PXE log must show a successful provisioning run for
+every declared host.
+
+`attest` does not check any signature: the bundle is a list of claims, and anyone
+who can write the file can write them. Verify the image itself first, with
+`cosign verify` and the certificate identity and issuer that you expect, and
+produce the bundle from that verified result.
 
 ```bash
 cargo run -p soranet-relay --features dev-tools --bin soranet-popctl -- \
@@ -99,8 +104,7 @@ cargo run -p soranet-relay --features dev-tools --bin soranet-popctl -- \
 
 The command fails when annotations drift, an issuer is not on the allow list, or
 PXE logs show missing/failed hosts. These checks integrate cleanly with CI so
-automation can reject promotion attempts that skip attestation review or lack
-PXE success artefacts.
+automation can reject promotion attempts with missing or contradictory records.
 
 ## Local input corridors
 

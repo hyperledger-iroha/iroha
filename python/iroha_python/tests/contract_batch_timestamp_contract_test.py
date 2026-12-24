@@ -102,8 +102,8 @@ def boundary(monkeypatch):
         "_validate_transaction_wait_options", "_extract_pipeline_status_kind",
     })
     _load_source(client_module, "client.py", {
-        "_wait_for_submitted_transaction", "_normalize_public_pipeline_status",
-        "_require_exact_pipeline_transaction_hash",
+        "_invoke_transaction_waiter", "_wait_for_submitted_transaction",
+        "_normalize_public_pipeline_status", "_require_exact_pipeline_transaction_hash",
     }, {"ToriiClient": {
         "_transaction_draft", "_submit_transaction_draft_result", "_sign_transaction_draft", "_submission_waiter",
         "call_contract_batch_and_wait", "_require_chain_discriminant", "submit_transaction_envelope_and_wait",

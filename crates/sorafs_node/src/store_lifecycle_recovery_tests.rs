@@ -37,10 +37,10 @@ fn reads_cannot_roll_back_other_manifest_admission_or_retirement() {
                 .ingest_manifest(&other_manifest, &other_plan, &mut other_payload.as_slice())
                 .unwrap();
         }
-        let committed = fs::read(&backend.index_path).unwrap();
+        let committed = index_snapshot(&backend);
         release_tx.send(()).unwrap();
         reader.join().unwrap();
-        assert_eq!(fs::read(&backend.index_path).unwrap(), committed);
+        assert_eq!(index_snapshot(&backend), committed);
         drop(backend);
         let reopened = StorageBackend::new(config).unwrap();
         assert_eq!(reopened.manifest(&other_id).is_some(), !retire_other);
@@ -164,11 +164,65 @@ fn missing_payload_retains_metadata_and_repair_rebuilds_verified_proofs() {
 fn access_sequence_overflow_fails_without_touching_index() {
     let temp = tempfile::tempdir().unwrap();
     let (_config, backend, id) = ingest_test_payload(&temp, b"sequence exhaustion", 0x55);
-    let before = fs::read(&backend.index_path).unwrap();
+    let before = index_snapshot(&backend);
     backend.access_counter.store(u64::MAX, Ordering::Relaxed);
     assert!(matches!(
         backend.read_payload_range(&id, 0, 1),
         Err(StorageError::CorruptStorageState { .. })
     ));
-    assert_eq!(fs::read(&backend.index_path).unwrap(), before);
+    assert_eq!(index_snapshot(&backend), before);
+}
+
+#[test]
+fn the_largest_capacity_still_opens_the_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = StorageConfig::builder()
+        .enabled(true)
+        .data_dir(temp.path().canonicalize().unwrap().join("storage"))
+        .max_capacity_bytes(iroha_config::base::util::Bytes(u64::MAX))
+        .build();
+    StorageBackend::new(config).expect("a proof memory estimate is advice, not a startup check");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unusable_chunks_directory_withdraws_only_its_own_manifest() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = TempDir::new().unwrap();
+    let (config, mut backend, damaged) = ingest_test_payload(&temp, b"restored badly", 0xD1);
+    let healthy_payload = b"a neighbour in the same store";
+    let plan = single_file_plan(healthy_payload).unwrap();
+    let healthy = backend
+        .ingest_manifest(
+            &test_manifest(healthy_payload, &plan, 0xD2),
+            &plan,
+            &mut &healthy_payload[..],
+        )
+        .unwrap();
+    let chunks = backend.manifests_dir.join(&damaged).join(CHUNKS_DIR_NAME);
+    let moved = chunks.with_file_name("moved");
+    let group_writable = || {
+        fs::set_permissions(&chunks, fs::Permissions::from_mode(0o770)).unwrap();
+    };
+    let symlink = || {
+        fs::rename(&chunks, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &chunks).unwrap();
+    };
+    let file = || {
+        fs::remove_file(&chunks).unwrap();
+        fs::write(&chunks, b"not a directory").unwrap();
+    };
+    for damage in [&group_writable as &dyn Fn(), &symlink, &file] {
+        drop(backend);
+        damage();
+        backend = StorageBackend::new(config.clone()).expect("the store still opens");
+        assert_eq!(
+            backend
+                .read_payload_range(&healthy, 0, healthy_payload.len())
+                .unwrap(),
+            healthy_payload
+        );
+        assert!(backend.manifest(&damaged).is_some());
+    }
+    assert!(!backend.manifest(&damaged).unwrap().payload_available());
 }

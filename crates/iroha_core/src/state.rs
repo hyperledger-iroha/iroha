@@ -63,6 +63,13 @@ use iroha_data_model::governance::{
     },
     types::AssignmentId,
 };
+use iroha_data_model::kaigi::{
+    KaigiId,
+    session::{
+        KaigiCallV1, KaigiDepositV1, KaigiRosterPageKeyV1, KaigiRosterPageV1, KaigiSeatKeyV1,
+        KaigiSeatV1,
+    },
+};
 #[cfg(test)]
 use iroha_data_model::nexus::AUTOSCALE_META_CREATED_HEIGHT;
 use iroha_data_model::nexus::{
@@ -1649,6 +1656,10 @@ macro_rules! with_world_overlay_fields {
             account_signing_keys,
             account_signing_key_reservations,
             private_swap_pools,
+            kaigi_calls,
+            kaigi_roster_pages,
+            kaigi_seats,
+            kaigi_deposits,
             sccp_risk,
             sccp_release_at,
             priced_settlement_bundles,
@@ -2116,6 +2127,10 @@ impl Default for WorldData {
 impl<'world, K: MvKey, V: MvValue> StorageField<'world, K, V> {
     // Keep the unchanged-pair probe in the aggregate. The first probe after
     // an edit still goes through the out-of-line MV checkpoint checks.
+    #[expect(
+        clippy::inline_always,
+        reason = "the unchanged-pair probe belongs in the aggregate"
+    )]
     #[inline(always)]
     fn world_transaction(&mut self) -> WorldMap<'_, 'world, K, V> {
         self.deferred_transaction()
@@ -4617,7 +4632,7 @@ pub struct WorldData {
     pub(crate) kaigi_relay_registry: Storage<AccountId, DomainId>,
     /// Derived reverse index from raw Kaigi account references to typed metadata locations.
     #[norito(skip)]
-    pub(crate) kaigi_account_dependencies: Storage<AccountId, BTreeSet<(u8, DomainId, Name)>>,
+    pub(crate) kaigi_account_dependencies: Storage<(AccountId, (u8, DomainId, Name)), ()>,
     /// Registered accounts.
     pub(crate) accounts: Storage<AccountId, AccountValue>,
     /// Controller records (`specs/account_id_commitment.md` section 7.1): the
@@ -4805,6 +4820,14 @@ pub struct WorldData {
     /// Swap pools of priced private settlement: owner, immutable configuration, initial and
     /// current head (`iroha.private_swap.v1` addition, `specs/private_swap.md`).
     pub(crate) private_swap_pools: Storage<SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+    pub(crate) kaigi_calls: Storage<KaigiId, KaigiCallV1>,
+    /// Live seats of typed Kaigi calls, by page.
+    pub(crate) kaigi_roster_pages: Storage<KaigiRosterPageKeyV1, KaigiRosterPageV1>,
+    /// Participation sequence and admission decision of each Kaigi member.
+    pub(crate) kaigi_seats: Storage<KaigiSeatKeyV1, KaigiSeatV1>,
+    /// Deposits that Kaigi members made for metered service.
+    pub(crate) kaigi_deposits: Storage<KaigiSeatKeyV1, KaigiDepositV1>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -5764,7 +5787,7 @@ pub struct WorldBlockFields<'world> {
     /// Derived reverse index from raw Kaigi account references to typed metadata locations.
     #[norito(skip)]
     pub(crate) kaigi_account_dependencies:
-        StorageField<'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
+        StorageField<'world, (AccountId, (u8, DomainId, Name)), ()>,
     /// Registered accounts.
     pub(crate) accounts: StorageField<'world, AccountId, AccountValue>,
     /// Controller records (`specs/account_id_commitment.md` section 7.1): the
@@ -5962,6 +5985,14 @@ pub struct WorldBlockFields<'world> {
         StorageField<'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: StorageField<'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+    pub(crate) kaigi_calls: StorageField<'world, KaigiId, KaigiCallV1>,
+    /// Live seats of typed Kaigi calls, by page.
+    pub(crate) kaigi_roster_pages: StorageField<'world, KaigiRosterPageKeyV1, KaigiRosterPageV1>,
+    /// Participation sequence and admission decision of each Kaigi member.
+    pub(crate) kaigi_seats: StorageField<'world, KaigiSeatKeyV1, KaigiSeatV1>,
+    /// Deposits that Kaigi members made for metered service.
+    pub(crate) kaigi_deposits: StorageField<'world, KaigiSeatKeyV1, KaigiDepositV1>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: StorageField<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -7335,6 +7366,10 @@ impl WorldBlock<'_> {
             account_signing_keys,
             account_signing_key_reservations,
             private_swap_pools,
+            kaigi_calls,
+            kaigi_roster_pages,
+            kaigi_seats,
+            kaigi_deposits,
             sccp_risk,
             sccp_release_at,
             priced_settlement_bundles,
@@ -7736,7 +7771,7 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) kaigi_relay_registry: WorldMap<'block, 'world, AccountId, DomainId>,
     /// Derived reverse index from raw Kaigi account references to typed metadata locations.
     pub(crate) kaigi_account_dependencies:
-        WorldMap<'block, 'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
+        WorldMap<'block, 'world, (AccountId, (u8, DomainId, Name)), ()>,
     /// Registered accounts.
     pub(crate) accounts: WorldMap<'block, 'world, AccountId, AccountValue>,
     /// Controller records (`specs/account_id_commitment.md` section 7.1): the
@@ -7932,6 +7967,15 @@ pub struct WorldTransaction<'block, 'world> {
         WorldMap<'block, 'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: WorldMap<'block, 'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+    pub(crate) kaigi_calls: WorldMap<'block, 'world, KaigiId, KaigiCallV1>,
+    /// Live seats of typed Kaigi calls, by page.
+    pub(crate) kaigi_roster_pages:
+        WorldMap<'block, 'world, KaigiRosterPageKeyV1, KaigiRosterPageV1>,
+    /// Participation sequence and admission decision of each Kaigi member.
+    pub(crate) kaigi_seats: WorldMap<'block, 'world, KaigiSeatKeyV1, KaigiSeatV1>,
+    /// Deposits that Kaigi members made for metered service.
+    pub(crate) kaigi_deposits: WorldMap<'block, 'world, KaigiSeatKeyV1, KaigiDepositV1>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: WorldMap<'block, 'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -10237,7 +10281,7 @@ pub struct WorldView<'world> {
     pub(crate) kaigi_relay_registry: StorageView<'world, AccountId, DomainId>,
     /// Derived reverse index from raw Kaigi account references to typed metadata locations.
     pub(crate) kaigi_account_dependencies:
-        StorageView<'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
+        StorageView<'world, (AccountId, (u8, DomainId, Name)), ()>,
     /// Registered accounts.
     pub(crate) accounts: StorageView<'world, AccountId, AccountValue>,
     /// Controller records (`specs/account_id_commitment.md` section 7.1): the
@@ -10406,6 +10450,14 @@ pub struct WorldView<'world> {
         StorageView<'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: StorageView<'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+    pub(crate) kaigi_calls: StorageView<'world, KaigiId, KaigiCallV1>,
+    /// Live seats of typed Kaigi calls, by page.
+    pub(crate) kaigi_roster_pages: StorageView<'world, KaigiRosterPageKeyV1, KaigiRosterPageV1>,
+    /// Participation sequence and admission decision of each Kaigi member.
+    pub(crate) kaigi_seats: StorageView<'world, KaigiSeatKeyV1, KaigiSeatV1>,
+    /// Deposits that Kaigi members made for metered service.
+    pub(crate) kaigi_deposits: StorageView<'world, KaigiSeatKeyV1, KaigiDepositV1>,
     /// Per-revision SCCP claim and gross release accounting.
     pub(crate) sccp_risk: StorageView<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     /// SCCP liability-clock unlock by complete, lowercase message ID.
@@ -23018,7 +23070,7 @@ macro_rules! world_ro_accessors {
             storage kaigi_relay_registry: AccountId => DomainId;
             /// Raw Kaigi account reference to typed metadata locations index (read-only).
             storage kaigi_account_dependencies:
-                AccountId => BTreeSet<(u8, DomainId, Name)>;
+                (AccountId, (u8, DomainId, Name)) => ();
             /// Endorsement committees (read-only).
             storage domain_committees: String => DomainCommittee;
             /// Per-domain endorsement policies (read-only).
@@ -23195,6 +23247,14 @@ macro_rules! world_ro_accessors {
             storage account_signing_key_reservations: AccountId => AccountSigningKeyReservationV1;
             /// Swap pools of priced private settlement.
             storage private_swap_pools: SwapPoolIdV1 => SwapPoolRecordV1;
+            /// Typed Kaigi call headers (`iroha.kaigi.sessions.v1` addition, `specs/kaigi_sessions.md`).
+            storage kaigi_calls: KaigiId => KaigiCallV1;
+            /// Live seats of typed Kaigi calls, by page.
+            storage kaigi_roster_pages: KaigiRosterPageKeyV1 => KaigiRosterPageV1;
+            /// Participation sequence and admission decision of each Kaigi member.
+            storage kaigi_seats: KaigiSeatKeyV1 => KaigiSeatV1;
+            /// Deposits that Kaigi members made for metered service.
+            storage kaigi_deposits: KaigiSeatKeyV1 => KaigiDepositV1;
             /// SCCP per-revision exposure accounting.
             storage sccp_risk: u64 => iroha_data_model::sccp::risk::SccpRiskV1;
             /// Liability-clock release time for each registered burn.
@@ -25329,7 +25389,7 @@ impl WorldTransaction<'_, '_> {
                 .parameters
                 .try_retain_authoring(|parameter| {
                     !is_consensus_owned_custom_parameter(parameter.id())
-                        && !crate::runtime::lifecycle_activation::owns_founding_marker(
+                        && !crate::runtime::lifecycle_activation::owns_global_foundation(
                             self,
                             parameter.id(),
                         )
@@ -25611,7 +25671,7 @@ impl WorldTransaction<'_, '_> {
         let selection = self.runtime_selection.get();
         let owned = |id| {
             is_consensus_owned_custom_parameter(id)
-                || crate::runtime::lifecycle_activation::owns_founding_marker(self, id)
+                || crate::runtime::lifecycle_activation::owns_global_foundation(self, id)
                 || (self.runtime_child_admin_state.get().is_some()
                     && id == iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id())
                 || crate::runtime::committed_policy::consensus_owned(selection, id)
@@ -27217,6 +27277,10 @@ impl WorldTransaction<'_, '_> {
             account_signing_keys: _,
             account_signing_key_reservations: _,
             private_swap_pools: _,
+            kaigi_calls: _,
+            kaigi_roster_pages: _,
+            kaigi_seats: _,
+            kaigi_deposits: _,
             sccp_risk: _,
             sccp_release_at: _,
             priced_settlement_bundles: _,
@@ -27709,6 +27773,10 @@ impl WorldTransaction<'_, '_> {
         self.account_signing_keys.apply();
         self.account_signing_key_reservations.apply();
         self.private_swap_pools.apply();
+        self.kaigi_calls.apply();
+        self.kaigi_roster_pages.apply();
+        self.kaigi_seats.apply();
+        self.kaigi_deposits.apply();
         self.sccp_risk.apply();
         self.sccp_release_at.apply();
         self.priced_settlement_bundles.apply();
@@ -30062,6 +30130,7 @@ impl State {
                 return Err("native game session belongs to another network".into());
             }
         }
+        self.validate_kaigi_custody()?;
         self.validate_private_swap_network_binding()?;
         self.validate_musubi_pin_outbox_high_waters()?;
         let leases = self.world.vpn_leases.view();
@@ -30094,6 +30163,7 @@ impl State {
         // time-dependent route checks even on the emergency restore path.
         let kaigi_retained_timestamp_ceiling = self.latest_block_creation_time_ms_fast();
         self.rebuild_kaigi_dependency_layers(kaigi_retained_timestamp_ceiling)?;
+        self.validate_kaigi_custody()?;
         self.validate_private_swap_network_binding()?;
         if emergency_fast {
             iroha_logger::warn!(
@@ -30127,6 +30197,14 @@ impl State {
         }
         drop(leases);
         self.rebuild_snapshot_root_indexes().map_err(Into::into)
+    }
+
+    /// Refuse restored Kaigi calls of another network and deposits that custody does not cover.
+    fn validate_kaigi_custody(&self) -> core::result::Result<(), String> {
+        crate::smartcontracts::isi::kaigi::settlement::validate_restored_kaigi_custody(
+            &self.world.view(),
+            &self.network_id,
+        )
     }
 
     /// Refuse restored swap pools and priced bundles of another network.
@@ -30802,9 +30880,6 @@ impl State {
                     iroha_config::parameters::actual::ParliamentTimedOvn::default(),
                 parliament_tle_key_lifecycle:
                     iroha_config::parameters::actual::ParliamentTleKeyLifecycle::default(),
-                parliament_tle_partial_release_signer_provider_handle: None,
-                parliament_tle_partial_release_signer_provider_revision: None,
-                parliament_tle_partial_release_signer_provider_policy_digest: None,
                 rules_committee_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
                 agenda_council_size:
@@ -42304,7 +42379,7 @@ impl<'state> StateBlock<'state> {
         allow(dead_code, reason = "TODO: wire native state publication")
     )]
     /// Stage fixture metadata without publishing State or granting finality.
-    /// Production callers use [`Self::apply_without_execution_with_sumeragi_commit`].
+    /// Production callers use `Self::apply_without_execution_with_sumeragi_commit`.
     #[cfg(any(test, feature = "iroha-core-tests"))]
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_pass_by_value)]

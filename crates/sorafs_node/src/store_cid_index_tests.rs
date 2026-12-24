@@ -124,7 +124,7 @@ fn cid_index_refused_publication_does_not_replace_a_live_candidate() {
     let id = backend
         .ingest_manifest(&variants[0], &plan, &mut payload.as_slice())
         .unwrap();
-    let before = fs::read(&backend.index_path).unwrap();
+    let before = index_snapshot(&backend);
     let result = backend.ingest_manifest_guarded(
         &variants[1],
         &plan,
@@ -147,7 +147,7 @@ fn cid_index_refused_publication_does_not_replace_a_live_candidate() {
             .manifest_id(),
         id
     );
-    assert_eq!(fs::read(&backend.index_path).unwrap(), before);
+    assert_eq!(index_snapshot(&backend), before);
     assert_eq!(backend.manifest_count(), 1);
     assert_staging_empty(&backend);
     drop(backend);

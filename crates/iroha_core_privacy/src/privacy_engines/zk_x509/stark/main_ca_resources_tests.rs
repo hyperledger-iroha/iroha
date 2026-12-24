@@ -439,7 +439,15 @@ fn retained_scalar_cuts_are_charged_through_finalization_inside_the_original_cap
     )
     .unwrap();
     assert_eq!(plan.common.retained_oracle_cuts, expected);
-    assert!((98_000..110_000).contains(&expected));
+    // Composition has 2^22 leaves. The twelve paired FRI layers have
+    // 2^21..2^10 leaves. The last two retain only their empty option slots.
+    type Cut = aggregate::retained_scalar_commitment::RetainedScalarCutV1;
+    let roots = ((1usize << 23) - (1 << 12)) / 128;
+    assert_eq!(roots * 48, 3_144_192);
+    let headers = 13 * core::mem::size_of::<Option<Cut>>()
+        + core::mem::size_of::<aggregate::AggregateRetainedStreamingFriLaneV1>()
+        + 2 * core::mem::size_of::<Vec<usize>>();
+    assert_eq!(expected, roots * 48 + headers);
     let finalization = plan.required_v1(MainCaBufferPhaseV1::Finalization).unwrap();
     let mut omitted = plan;
     omitted.common.retained_oracle_cuts = 0;

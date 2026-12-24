@@ -20,6 +20,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -164,6 +165,7 @@ class ClaimIdentifierWirePayloadEncoderParityTest {
         val decoded = IdentifierReceiptCanonicalEncoder.decodeAttestation(encoded)
 
         assertEquals("proof", decoded.kind)
+        assertNull(decoded.signature)
         assertEquals("halo2/ipa", decoded.proofBackend)
         assertEquals("AQID", decoded.proofB64)
 
@@ -245,6 +247,48 @@ class ClaimIdentifierWirePayloadEncoderParityTest {
         assertEquals(phone.signature, original.signature)
         assertEquals(payload.networkId, original.payload.networkId)
         assertEquals(accountId, original.payload.accountId)
+    }
+
+    @Test
+    fun `identifier receipt payload and attestation decode every field and reject trailing bytes`() {
+        val payload = samplePayload(openingSignature = "A1B2C3D4")
+        val encoded = IdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        val decoded = IdentifierReceiptCanonicalEncoder.decodePayload(encoded, AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        assertEquals(payload.networkId, decoded.networkId)
+        assertEquals(payload.policyId, decoded.policyId)
+        assertEquals(payload.opaqueId, decoded.opaqueId)
+        assertEquals(payload.receiptHash, decoded.receiptHash)
+        assertEquals(payload.uaid, decoded.uaid)
+        assertEquals(payload.accountId, decoded.accountId)
+        assertEquals(payload.execution.programId, decoded.execution.programId)
+        assertEquals(payload.execution.backend, decoded.execution.backend)
+        assertEquals(payload.execution.verificationMode, decoded.execution.verificationMode)
+        assertEquals(payload.execution.executedAtMs, decoded.execution.executedAtMs)
+        assertEquals(payload.execution.expiresAtMs, decoded.execution.expiresAtMs)
+        assertEquals(payload.opening.payload.programId, decoded.opening.payload.programId)
+        assertEquals(payload.opening.payload.expiresAtMs, decoded.opening.payload.expiresAtMs)
+        assertEquals("a1b2c3d4", decoded.opening.signature)
+        assertFailsWith<IllegalArgumentException> {
+            IdentifierReceiptCanonicalEncoder.decodePayload(encoded + 0, AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        }
+        // A receipt hash is written in lowercase; the same bytes in uppercase are refused.
+        assertFailsWith<IllegalArgumentException> {
+            IdentifierReceiptCanonicalEncoder.encodePayload(samplePayload(receiptHash = "AB".repeat(32)))
+        }
+        IdentifierReceiptCanonicalEncoder.encodePayload(samplePayload(receiptHash = "ab".repeat(32)))
+
+        val signed = IdentifierReceiptCanonicalEncoder.encodeAttestation(
+            IdentifierReceiptAttestation(kind = "signed", signature = "A1B2C3D4", proofBackend = null, proofB64 = null),
+        )
+        val attestation = IdentifierReceiptCanonicalEncoder.decodeAttestation(signed)
+        assertEquals("signed", attestation.kind)
+        assertEquals("a1b2c3d4", attestation.signature)
+        assertNull(attestation.proofBackend)
+        assertNull(attestation.proofB64)
+        assertFailsWith<IllegalArgumentException> { IdentifierReceiptCanonicalEncoder.decodeAttestation(signed + 0) }
+        assertFailsWith<IllegalArgumentException> {
+            IdentifierReceiptCanonicalEncoder.decodeAttestation(signed.copyOf().also { it[0] = 9 })
+        }
     }
 
     @Test

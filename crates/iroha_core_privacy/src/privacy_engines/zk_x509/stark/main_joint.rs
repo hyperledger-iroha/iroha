@@ -294,6 +294,8 @@ impl<'a> MainAwaitingJointPointV1<'a> {
             projection: &self.phase.projection,
             io: &self.phase.io,
         };
+        #[cfg(test)]
+        let operation = timer.operation_v1(OperationV1::DeepKeyOpenings);
         let key_openings = self.phase.key_plan.open_v1(
             &self.phase.layout,
             &self.phase.base_polynomials,
@@ -304,11 +306,15 @@ impl<'a> MainAwaitingJointPointV1<'a> {
                 self.phase.assembly.allocated_payload_bytes_v1(),
             )?,
         )?;
+        #[cfg(test)]
+        operation.complete_v1();
         let mut trace_groups = Vec::new();
         trace_groups
             .try_reserve_exact(FULL_PROFILE_TRACE_GROUPS_V1)
             .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
         for group in 0..FULL_PROFILE_TRACE_GROUPS_V1 {
+            #[cfg(test)]
+            let operation = timer.operation_v1(OperationV1::DeepBaseOpenings);
             let (base_current, base_next) = self.phase.base_polynomials.deep_group_v1(
                 &self.phase.layout,
                 MainTraceColumnKindV1::Base,
@@ -316,6 +322,10 @@ impl<'a> MainAwaitingJointPointV1<'a> {
                 z,
                 &sources,
             )?;
+            #[cfg(test)]
+            operation.complete_v1();
+            #[cfg(test)]
+            let operation = timer.operation_v1(OperationV1::DeepAuxOpenings);
             let (aux_current, aux_next) = self.phase.aux_polynomials.deep_group_v1(
                 &self.phase.layout,
                 MainTraceColumnKindV1::Aux,
@@ -323,6 +333,8 @@ impl<'a> MainAwaitingJointPointV1<'a> {
                 z,
                 &sources,
             )?;
+            #[cfg(test)]
+            operation.complete_v1();
             trace_groups.push(aggregate::AggregateDeepTraceGroupOpeningV1 {
                 base_current: fp4_values_to_wire_v1(base_current),
                 base_next: fp4_values_to_wire_v1(base_next),

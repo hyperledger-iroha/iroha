@@ -6,10 +6,13 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 HOST_OS="$(uname -s)" || exit 1
 PROFILE="focused"
 OUT_DIR="${ROOT_DIR}/dist/soracloud-production-readiness-$(date -u +%Y%m%dT%H%M%SZ)"
-PREPARE_PORTABLE="auto"
-SKIP_PORTABLE=0
+GUEST_ASSETS_DIR=""
+SKIP_GUEST=0
 SKIP_INTEGRATION=0
-OBSERVABILITY_EVIDENCE=""
+PROMETHEUS_URL=""
+PROMETHEUS_JOB="iroha"
+# A step that is stopped early gets this long to clean up before SIGKILL.
+STEP_CLEANUP_SECONDS=10
 STEP_TIMEOUT_SECONDS="${SORACLOUD_READINESS_STEP_TIMEOUT_SECONDS:-7200}"
 CARGO_TARGET_DIR_OVERRIDE="${SORACLOUD_READINESS_CARGO_TARGET_DIR:-}"
 ISOLATE_CARGO_TARGET=0
@@ -19,16 +22,16 @@ usage() {
 Usage: scripts/ci/run_soracloud_production_readiness.sh [options]
 
 Options:
-  --profile focused|full|load       focused runs crate-local gates; full adds portable and multi-peer live flows; load runs route + multi-peer load gates
+  --profile focused|full|load       focused runs crate-local gates; full adds real guests and multi-peer live flows; load runs route + multi-peer load gates
   --out DIR                         report output directory (default: dist/soracloud-production-readiness-<timestamp>)
   --step-timeout-seconds SECONDS    timeout each gate after SECONDS (default: 7200; use 0 to disable)
   --cargo-target-dir DIR            run Cargo gates with this CARGO_TARGET_DIR
   --isolate-cargo-target            run Cargo gates under OUT_DIR/cargo-target to avoid workspace lock contention
-  --prepare-portable-assets         prepare verified Debian genericcloud assets when portable env vars are missing
-  --no-prepare-portable-assets      require caller-provided IROHA_INROU_PORTABLE_* asset paths
-  --skip-portable                   skip PortableVm QEMU smoke even in full profile
+  --guest-assets-dir DIR            use guest images already prepared by prepare_inrou_portable_guest_assets.py; the full profile otherwise downloads and prepares them under the output directory
+  --skip-guest-qualification        skip the real guest qualification even in full profile
   --skip-integration                skip multi-peer integration tests
-  --observability-evidence PATH     validate production metrics/status/alert/dashboard evidence in full/load profile
+  --prometheus-url URL              in full/load profile, check that this Prometheus server watches the deployment's SoraCloud nodes
+  --prometheus-job NAME             scrape job of those nodes (default: iroha)
   -h, --help                        show this help
 USAGE
 }
@@ -59,25 +62,27 @@ while [ "$#" -gt 0 ]; do
       ISOLATE_CARGO_TARGET=1
       shift
       ;;
-    --prepare-portable-assets)
-      PREPARE_PORTABLE=1
-      shift
+    --guest-assets-dir)
+      [ "$#" -ge 2 ] || { echo "ERROR: --guest-assets-dir requires a directory" >&2; exit 2; }
+      GUEST_ASSETS_DIR="$2"
+      shift 2
       ;;
-    --no-prepare-portable-assets)
-      PREPARE_PORTABLE=0
-      shift
-      ;;
-    --skip-portable)
-      SKIP_PORTABLE=1
+    --skip-guest-qualification)
+      SKIP_GUEST=1
       shift
       ;;
     --skip-integration)
       SKIP_INTEGRATION=1
       shift
       ;;
-    --observability-evidence)
-      [ "$#" -ge 2 ] || { echo "ERROR: --observability-evidence requires a path" >&2; exit 2; }
-      OBSERVABILITY_EVIDENCE="$2"
+    --prometheus-url)
+      [ "$#" -ge 2 ] || { echo "ERROR: --prometheus-url requires a URL" >&2; exit 2; }
+      PROMETHEUS_URL="$2"
+      shift 2
+      ;;
+    --prometheus-job)
+      [ "$#" -ge 2 ] || { echo "ERROR: --prometheus-job requires a name" >&2; exit 2; }
+      PROMETHEUS_JOB="$2"
       shift 2
       ;;
     -h|--help)
@@ -134,14 +139,17 @@ cat > "$REPORT" <<EOF
 - Workspace: \`${ROOT_DIR}\`
 - Step timeout seconds: \`${STEP_TIMEOUT_SECONDS}\`
 - Cargo target dir: \`${CARGO_TARGET_DIR:-workspace default}\`
-- Observability evidence: \`${OBSERVABILITY_EVIDENCE:-not provided}\`
+- Prometheus: \`${PROMETHEUS_URL:-not provided}\`
 
 EOF
 
 FAILED=0
 BLOCKED=0
+INTERRUPTED=0
 STEP_INDEX=0
+STEP_PID=""
 OPEN_BLOCKERS=()
+SKIPPED_STEPS=()
 
 slugify() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//'
@@ -172,45 +180,82 @@ record_step() {
   } >> "$REPORT" || exit 1
 }
 
-run_command_with_timeout() {
-  local timeout_seconds="$1"
-  local command="$2"
-  if [ "$timeout_seconds" -eq 0 ]; then
-    bash -lc "$command"
-    return $?
-  fi
-  python3 - "$timeout_seconds" "$command" <<'PY'
+# The step runs in a session of its own. When it takes too long, or when this runner is told to stop,
+# its process group gets the signal and STEP_CLEANUP_SECONDS to clean up, and is then killed.
+# Further signals do not shorten that time. The next step starts when the whole group has ended.
+supervise_step() {
+  cd "$ROOT_DIR" || exit 1
+  exec python3 - "$STEP_TIMEOUT_SECONDS" "$STEP_CLEANUP_SECONDS" "$1" <<'PY'
 import os
 import signal
 import subprocess
 import sys
+import time
 
-timeout_seconds = int(sys.argv[1])
-command = sys.argv[2]
-process = subprocess.Popen(["bash", "-lc", command], start_new_session=True)
-
-try:
-    raise SystemExit(process.wait(timeout=timeout_seconds))
-except subprocess.TimeoutExpired:
-    print(
-        f"ERROR: step timed out after {timeout_seconds}s; terminating child process group",
-        file=sys.stderr,
-    )
+timeout_seconds, cleanup_seconds = map(int, sys.argv[1:3])
+received = []
+for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(number, lambda number, _frame: received.append(number))
+process = subprocess.Popen(["bash", "-lc", sys.argv[3]], start_new_session=True)
+started = time.monotonic()
+while True:
     try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
-        process.wait(timeout=10)
+        raise SystemExit(process.wait(timeout=0.2))
     except subprocess.TimeoutExpired:
+        pass
+    if received:
+        number, status = received[0], 128 + received[0]
+        reason = f"was stopped by {signal.Signals(number).name}"
+        break
+    if timeout_seconds and time.monotonic() - started >= timeout_seconds:
+        number, status = signal.SIGTERM, 124
+        reason = f"timed out after {timeout_seconds}s"
+        break
+
+
+def group_ends_within(seconds, number):
+    """Send `number` to the step's process group until it is empty, for at most `seconds`."""
+    deadline = time.monotonic() + seconds
+    while True:
+        process.poll()
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            os.killpg(process.pid, number)
         except ProcessLookupError:
-            pass
-        process.wait()
-    raise SystemExit(124)
+            return True
+        except PermissionError:
+            pass  # macOS reports this while only exited members are left.
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+print(
+    f"ERROR: step {reason}; its process group has {cleanup_seconds}s to clean up",
+    file=sys.stderr,
+    flush=True,
+)
+try:
+    os.killpg(process.pid, number)
+except (ProcessLookupError, PermissionError):
+    pass
+# The step's shell can end while a descendant that ignores the signal still holds a build lock
+# or a port that the next step needs. Wait for the whole group, not only for the shell.
+if not group_ends_within(cleanup_seconds, 0) and not group_ends_within(10, signal.SIGKILL):
+    print("ERROR: a process of the stopped step may still be running", file=sys.stderr)
+raise SystemExit(status)
 PY
 }
+
+interrupt() {
+  INTERRUPTED="$1"
+  # The first signal already ends the run. A later one must not cut the cleanup or the report short.
+  trap '' HUP INT TERM
+  # SIGTERM also ends a supervisor that has not started its step yet. It may ignore SIGINT then.
+  [ -z "$STEP_PID" ] || kill -TERM "$STEP_PID" 2>/dev/null
+}
+trap 'interrupt 129' HUP
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
 
 run_step() {
   local label="$1"
@@ -222,16 +267,27 @@ run_step() {
   printf -v log_path '%s/logs/%02d-%s.log' "$OUT_DIR" "$STEP_INDEX" "$slug"
   local start
   start="$(date -u +%s)"
-  {
-    printf '+ %s\n' "$command"
-    printf '\n'
-    (cd "$ROOT_DIR" && run_command_with_timeout "$STEP_TIMEOUT_SECONDS" "$command")
-  } >"$log_path" 2>&1
-  local status=$?
+  printf '+ %s\n\n' "$command" > "$log_path" || exit 1
+  local status=0
+  if [ "$INTERRUPTED" -eq 0 ]; then
+    supervise_step "$command" >> "$log_path" 2>&1 &
+    STEP_PID=$!
+    # A trapped signal ends `wait` early, while the step still cleans up.
+    while :; do
+      wait "$STEP_PID"
+      status=$?
+      kill -0 "$STEP_PID" 2>/dev/null || break
+    done
+    STEP_PID=""
+  fi
   local end
   end="$(date -u +%s)"
   local duration=$((end - start))
-  if [ "$status" -eq 0 ]; then
+  if [ "$INTERRUPTED" -ne 0 ]; then
+    FAILED=1
+    record_step "$label" "interrupted(${INTERRUPTED})" "$duration" "$log_path"
+    finish_report
+  elif [ "$status" -eq 0 ]; then
     record_step "$label" "pass" "$duration" "$log_path"
   else
     FAILED=1
@@ -248,6 +304,7 @@ skip_step() {
   local log_path
   printf -v log_path '%s/logs/%02d-%s.log' "$OUT_DIR" "$STEP_INDEX" "$slug"
   printf '%s\n' "$reason" > "$log_path"
+  SKIPPED_STEPS+=("${label}: ${reason}")
   record_step "$label" "skipped" "0" "$log_path"
 }
 
@@ -263,31 +320,6 @@ block_step() {
   BLOCKED=1
   OPEN_BLOCKERS+=("${label}: ${reason}")
   record_step "$label" "blocked" "0" "$log_path"
-}
-
-portable_assets_present() {
-  [ -f "${IROHA_INROU_PORTABLE_KERNEL_IMAGE:-}" ] &&
-    [ -f "${IROHA_INROU_PORTABLE_ROOTFS_IMAGE:-}" ] &&
-    { [ -z "${IROHA_INROU_PORTABLE_INITRD_IMAGE:-}" ] || [ -f "${IROHA_INROU_PORTABLE_INITRD_IMAGE}" ]; }
-}
-
-maybe_prepare_portable_assets() {
-  if portable_assets_present; then
-    return 0
-  fi
-  if [ "$PREPARE_PORTABLE" = "1" ] || { [ "$PREPARE_PORTABLE" = "auto" ] && [ "$PROFILE" = "full" ]; }; then
-    local env_log="${OUT_DIR}/logs/portable-assets-env.log"
-    if (cd "$ROOT_DIR" && python3 scripts/ci/prepare_inrou_portable_guest_assets.py --print-env) >"$env_log" 2>&1; then
-      # shellcheck disable=SC1090
-      source "$env_log"
-      record_step "prepare portable guest assets" "pass" "0" "$env_log"
-      return 0
-    fi
-    FAILED=1
-    record_step "prepare portable guest assets" "fail" "0" "$env_log"
-    return 1
-  fi
-  return 1
 }
 
 run_focused_gates() {
@@ -341,16 +373,34 @@ run_focused_gates() {
     "python3 scripts/ci/run_soracloud_test_gate.py -p irohad_lib --lib -- live_preseed inrou_v1_hosted_capacity \
         inrou_lease_storage_refuses_to_shadow_revision_private_disks \
         build_inrou_user_data_never_formats_existing_portable_block_mounts \
-        build_inrou_user_data_projects_isolated_portable_block_mounts portable_smoke_operator_preseed_artifact \
-        portable_smoke_application_bundle_excludes_guest_artifacts \
+        build_inrou_user_data_projects_isolated_portable_block_mounts operator_preseed_guest_artifact \
+        shutdown_unpublishes_local_plans reconcile_task_ends_only_after shutdown_budget_covers \
         ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy \
         inrou_host_command_capture_caps_output_and_enforces_deadline inrou_handoff_ reporter_target_epoch_ \
         inrou_unmarked_lease_disks inrou_lease_disk_format_requires_this_boot portable_vm_qemu_args_attach_seed \
         ensure_inrou_portable_lease_disks inrou_failed_preflight inrou_lease_disk_binding \
         hosted_http_readiness_requires_guest inrou_bridge_caps_unconfirmed inrou_bridge_splits_remaining \
         inrou_restart_reserves_uncommitted inrou_hosts_at_different_committed_heights inrou_slot_waits_for_a_foreign \
-        inrou_placement_reconcile_accepts_inactive inrou_stale_application_preseed inrou_hydration_retry \
+        inrou_placement_reconcile_accepts_inactive inrou_stale_application_preseed startup_retry_without_hosting \
         fenced_inrou_restart submit_http_service_runtime_state_retries durable_inrou_egress"
+  run_step "guest start, fault isolation and startup custody" \
+    "python3 scripts/ci/run_soracloud_test_gate.py -p irohad_lib --lib -- \
+        a_booting_guest_is_probed a_booting_guest_ends_with a_guest_that_never_gets_ready \
+        a_guest_whose_disks_fail a_guest_that_loses_its_bridge a_guest_that_stops_answering \
+        a_guest_that_cannot_be_proven_dead a_failed_launch_whose_end_is_unproven a_failed_launch_waits_longer \
+        a_failed_service_stops_but_keeps a_lost_local_counter_fails_only a_contradictory_ledger_row_fails_only \
+        a_contradictory_usage_counter_fails_only an_unreadable_egress_record a_replaced_program_file \
+        a_shutdown_ends_the_preparation a_shutdown_stops_an_extraction unproven_startup_custody_reports \
+        a_validator_starts_while_an_earlier_guest a_custody_check_has_the_manager \
+        the_reconcile_task_checks_unproven_custody inrou_validator_preflight_fences \
+        every_lease_of_the_ledger_counts_once"
+  run_step "metered egress and storage of ended leases" \
+    "python3 scripts/ci/run_soracloud_test_gate.py -p irohad_lib --lib -- \
+        an_inrou_window_is_spent a_probe_that_loses_its_metering a_terminal_report_waits small_inrou_responses \
+        a_descriptor_on_a_filesystem a_guest_needs_free_space inrou_storage::"
+  run_step "orphaned worker custody and reclaim" \
+    "python3 scripts/ci/run_soracloud_test_gate.py -p iroha_inrou_owner --lib -- \
+        slot:: command:: custody:: workers:: firewall:: reclaim::"
   if [ "$HOST_OS" = Linux ]; then
     run_step "Linux worker launch and network isolation" \
       "python3 scripts/ci/run_soracloud_test_gate.py -p irohad_lib --lib -- \
@@ -363,24 +413,31 @@ run_focused_gates() {
   fi
 }
 
-run_portable_gate() {
-  if [ "$SKIP_PORTABLE" -eq 1 ]; then
-    block_step "portable inrou smoke" "--skip-portable was set; full production readiness requires the PortableVm QEMU smoke gate."
+run_guest_gate() {
+  local label="stock-daemon guest qualification"
+  if [ "$SKIP_GUEST" -eq 1 ]; then
+    block_step "$label" "--skip-guest-qualification was set; full production readiness requires real guests started by a stock daemon."
     return
   fi
   if [ "$HOST_OS" != Linux ]; then
-    block_step "portable inrou smoke" "The guest boot requires a Linux/KVM supervisor. Disk checks alone cannot qualify the guest."
+    block_step "$label" "Real guests need a root Linux/KVM x86_64 host. No local check replaces them."
     return
   fi
-  if maybe_prepare_portable_assets; then
-    run_step "portable inrou smoke" \
-      "env IROHA_INROU_PORTABLE_KERNEL_IMAGE=$(quote_input_path "$IROHA_INROU_PORTABLE_KERNEL_IMAGE") \
-        IROHA_INROU_PORTABLE_ROOTFS_IMAGE=$(quote_input_path "$IROHA_INROU_PORTABLE_ROOTFS_IMAGE") \
-        IROHA_INROU_PORTABLE_INITRD_IMAGE=$(quote_input_path "${IROHA_INROU_PORTABLE_INITRD_IMAGE:-}") \
-        python3 scripts/ci/run_soracloud_test_gate.py --portable-smoke"
+  local assets
+  if [ -n "$GUEST_ASSETS_DIR" ]; then
+    assets="--guest-assets-dir $(quote_input_path "$GUEST_ASSETS_DIR")"
   else
-    block_step "portable inrou smoke" "Portable guest assets are missing; run scripts/ci/prepare_inrou_portable_guest_assets.py --print-env or pass --prepare-portable-assets."
+    assets="--prepare-guest-assets --guest-assets-dir $(quote_input_path "$OUT_DIR/guest-assets")"
   fi
+  # The harness must stop four hosting validators, which run in sessions of their own. `exec` makes
+  # it the group leader, so that this step waits for it and not for the shell. The time covers its
+  # own limits one after another: a start script that still runs (60 s), four validators (100 s
+  # each), four owner slots (60 s each) and two listings of the filter rules (30 s each).
+  STEP_CLEANUP_SECONDS=900
+  run_step "$label" \
+    "exec python3 scripts/inrou_guest_qualification.py $assets \
+        --evidence $(quote_input_path "$OUT_DIR/inrou-guest-qualification.json")"
+  STEP_CLEANUP_SECONDS=10
 }
 
 run_integration_load_gates() {
@@ -401,12 +458,60 @@ run_integration_load_gates() {
 }
 
 run_observability_gate() {
-  if [ -z "$OBSERVABILITY_EVIDENCE" ]; then
-    block_step "production observability evidence" "No --observability-evidence was provided; public rollout readiness requires operator evidence for Soracloud metrics, status fields, alerts, and dashboards."
+  run_step "SoraCloud alert rules" \
+    "/bin/bash scripts/check_prometheus_rules.sh --test dashboards/alerts/tests/soracloud_rules.test.yml"
+  local label="deployment is observed"
+  if [ -z "$PROMETHEUS_URL" ]; then
+    block_step "$label" "No --prometheus-url was provided; public rollout readiness requires a Prometheus server that scrapes every SoraCloud node and evaluates dashboards/alerts/soracloud_rules.yml."
     return
   fi
-  run_step "production observability evidence" \
-    "python3 scripts/ci/check_soracloud_observability_evidence.py --evidence $(quote_input_path "$OBSERVABILITY_EVIDENCE")"
+  run_step "$label" \
+    "python3 scripts/ci/check_soracloud_observability.py --prometheus-url $(printf '%q' "$PROMETHEUS_URL") \
+        --job $(printf '%q' "$PROMETHEUS_JOB") --out $(quote_input_path "$OUT_DIR/observability.json")"
+}
+
+finish_report() {
+  if [ "$PROFILE" = full ]; then
+    SCOPE_NOTE="A public Taira cutover needs its own evidence; this local runner does not execute or satisfy it."
+  else
+    SCOPE_NOTE="Real guests on a Linux/KVM host and a public Taira cutover need their own evidence; this profile does not execute or satisfy them."
+  fi
+
+  {
+    printf "## Summary\n\n"
+    if [ "$INTERRUPTED" -ne 0 ]; then
+      printf "The runner was stopped before profile \`%s\` was complete. It proves nothing.\n" "$PROFILE"
+    elif [ "$FAILED" -eq 0 ] && [ "$BLOCKED" -eq 0 ]; then
+      printf "Local Soracloud/Inrou readiness profile \`%s\` passed.\n" "$PROFILE"
+    elif [ "$FAILED" -eq 0 ]; then
+      printf "All runnable Soracloud readiness gates passed for profile \`%s\`, but production readiness is blocked by missing required gates.\n" "$PROFILE"
+    else
+      printf "One or more Soracloud production readiness gates failed for profile \`%s\`. Inspect the logs above.\n" "$PROFILE"
+    fi
+    printf "\n%s\n" "$SCOPE_NOTE"
+    if [ "$BLOCKED" -ne 0 ]; then
+      printf "\n### Open Blockers\n\n"
+      for blocker in "${OPEN_BLOCKERS[@]}"; do
+        printf -- "- %s\n" "$blocker"
+      done
+    fi
+    if [ "${#SKIPPED_STEPS[@]}" -ne 0 ]; then
+      printf "\n### Skipped Steps\n\n"
+      for skipped in "${SKIPPED_STEPS[@]}"; do
+        printf -- "- %s\n" "$skipped"
+      done
+    fi
+    printf "\n- TSV: \`%s\`\n" "$TSV"
+  } >> "$REPORT" || exit 1
+
+  printf 'Soracloud readiness report: %s\n' "$REPORT"
+  printf 'Soracloud readiness TSV: %s\n' "$TSV"
+
+  [ "$INTERRUPTED" -eq 0 ] || exit "$INTERRUPTED"
+  if [ "$FAILED" -ne 0 ] || [ "$BLOCKED" -ne 0 ]; then
+    exit 1
+  fi
+  exit 0
 }
 
 run_focused_gates
@@ -415,7 +520,7 @@ case "$PROFILE" in
   focused)
     ;;
   full)
-    run_portable_gate
+    run_guest_gate
     run_integration_load_gates
     run_observability_gate
     ;;
@@ -425,28 +530,4 @@ case "$PROFILE" in
     ;;
 esac
 
-{
-  printf "## Summary\n\n"
-  if [ "$FAILED" -eq 0 ] && [ "$BLOCKED" -eq 0 ]; then
-    printf "Local Soracloud/Inrou readiness profile \`%s\` passed.\n" "$PROFILE"
-  elif [ "$FAILED" -eq 0 ]; then
-    printf "All runnable Soracloud readiness gates passed for profile \`%s\`, but production readiness is blocked by missing required gates.\n" "$PROFILE"
-  else
-    printf "One or more Soracloud production readiness gates failed for profile \`%s\`. Inspect the logs above.\n" "$PROFILE"
-  fi
-  printf "\nNative Linux/KVM four-peer qualification and public Taira cutover are separate evidence gates; this local runner does not execute or satisfy them.\n"
-  if [ "$BLOCKED" -ne 0 ]; then
-    printf "\n### Open Blockers\n\n"
-    for blocker in "${OPEN_BLOCKERS[@]}"; do
-      printf -- "- %s\n" "$blocker"
-    done
-  fi
-  printf "\n- TSV: \`%s\`\n" "$TSV"
-} >> "$REPORT" || exit 1
-
-printf 'Soracloud readiness report: %s\n' "$REPORT"
-printf 'Soracloud readiness TSV: %s\n' "$TSV"
-
-if [ "$FAILED" -ne 0 ] || [ "$BLOCKED" -ne 0 ]; then
-  exit 1
-fi
+finish_report

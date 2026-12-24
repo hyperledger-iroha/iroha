@@ -1,17 +1,3 @@
-#[test]
-fn quantity_to_nanos_checked_rejects_sub_nano_precision() {
-    let exact = "1.000000001"
-        .parse::<Quantity>()
-        .expect("canonical nano quantity");
-    assert_eq!(quantity_to_nanos_checked(&exact), Ok(1_000_000_001));
-    let inexact = "0.0000000001"
-        .parse::<Quantity>()
-        .expect("canonical sub-nano quantity");
-    assert_eq!(
-        quantity_to_nanos_checked(&inexact),
-        Err(QuantityToNanosError::InexactNanos)
-    );
-}
 struct FailingSorafsCliNonceRng;
 #[derive(Debug)]
 struct FailingSorafsCliNonceRngError;

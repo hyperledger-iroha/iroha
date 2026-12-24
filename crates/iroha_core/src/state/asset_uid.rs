@@ -482,13 +482,23 @@ pub fn binding(
     definition: &AssetDefinitionId,
     account: &AccountId,
 ) -> Result<Option<AssetUidBindingV1>, Error> {
+    binding_with_owner(world, definition, account, None)
+}
+
+/// Read a membership without losing the transaction's local decode refusal.
+pub(crate) fn binding_with_owner(
+    world: &impl WorldReadOnly,
+    definition: &AssetDefinitionId,
+    account: &AccountId,
+    owner: Option<&WorldTransaction<'_, '_>>,
+) -> Result<Option<AssetUidBindingV1>, Error> {
     let Some(bytes) = world
         .smart_contract_state()
         .get(&binding_key(definition, account))
     else {
         return Ok(None);
     };
-    let value: AssetUidBindingV1 = decode(bytes)?;
+    let value: AssetUidBindingV1 = decode_with_owner(owner, bytes)?;
     validate_binding(&value, definition, account)?;
     Ok(Some(value))
 }

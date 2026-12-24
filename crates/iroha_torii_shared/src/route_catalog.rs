@@ -1052,7 +1052,11 @@ fn validate_path(route: &RouteDescriptor) -> Result<(), &'static str> {
     if !path.starts_with('/') {
         return Err("path must begin with a slash");
     }
-    if path.len() > 1 && path.ends_with('/') {
+    // Only a gateway that forwards every method may own such a path, because the slash is then data
+    // of the application behind it.
+    let forwards_every_method = matches!(route.path_policy, PathPolicy::ProtocolException { .. })
+        && route.method == HttpMethod::Any;
+    if path.len() > 1 && path.ends_with('/') && !forwards_every_method {
         return Err("path must not have a trailing slash");
     }
     if path.contains("//") {
@@ -1663,8 +1667,8 @@ pub mod core {
     .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
-    /// Complete resource-name originals; the handler additionally requires the
-    /// native genesis-issued full-ledger read permission.
+    /// Complete resource-name originals; the handler additionally requires
+    /// `CanReadCertifiedOriginals` or `CanReadAllLedgerData`.
     pub const RESOURCE_NAMES_STATE: RouteDescriptor = RouteDescriptor::new(
         "ledger.resource_names_state",
         HttpMethod::Get,
@@ -1677,7 +1681,8 @@ pub mod core {
     .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
-    /// Scoped account/fee originals for an existing native full-ledger read holder.
+    /// Scoped account/fee originals; the handler additionally requires
+    /// `CanReadCertifiedOriginals` or `CanReadAllLedgerData`.
     pub const AUTHORITY_ORIGINALS: RouteDescriptor = RouteDescriptor::new(
         "ledger.authority_originals",
         HttpMethod::Post,
@@ -4855,6 +4860,21 @@ pub mod soracloud_gateway {
     .with_path_policy(PathPolicy::ProtocolException {
         reason: "public SoraCloud runtime gateway",
     });
+    /// Forward the root path with a trailing slash, which the wildcard does not match.
+    pub const LOCAL_ROOT_SLASH: RouteDescriptor = RouteDescriptor::new(
+        "protocol.soracloud.local_root_slash",
+        HttpMethod::Any,
+        "/api/",
+        ApiSurface::Protocol,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_authentication(AuthenticationPolicy::Unauthenticated)
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_path_policy(PathPolicy::ProtocolException {
+        reason: "public SoraCloud runtime gateway",
+    });
     /// Forward a path under a local `SoraCloud` public runtime.
     pub const LOCAL_PATH: RouteDescriptor = RouteDescriptor::new(
         "protocol.soracloud.local_path",
@@ -4872,7 +4892,7 @@ pub mod soracloud_gateway {
         reason: "public SoraCloud runtime gateway wildcard",
     });
     /// Canonical public-runtime gateway route set.
-    pub const ROUTES: &[RouteDescriptor] = &[LOCAL_ROOT, LOCAL_PATH];
+    pub const ROUTES: &[RouteDescriptor] = &[LOCAL_ROOT, LOCAL_ROOT_SLASH, LOCAL_PATH];
 }
 /// Raw content and `SoraDNS` directory routes.
 pub mod content_directory {

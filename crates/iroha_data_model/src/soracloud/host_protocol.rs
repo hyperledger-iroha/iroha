@@ -992,15 +992,16 @@ pub fn encode_bundle_with_materials_provenance_payload(
 /// Encode the canonical provenance signature payload for service rollback.
 ///
 /// The payload layout is a Norito tuple in this exact field order:
-/// `(service_name, target_version)`.
+/// `(service_name, target_version, precondition)`.
 ///
 /// # Errors
 /// Returns an encoding error when Norito serialization fails.
 pub fn encode_rollback_provenance_payload(
     service_name: &str,
     target_version: &str,
+    precondition: &SoraServiceMutationPreconditionV1,
 ) -> Result<Vec<u8>, norito::Error> {
-    norito::encode_canonical(&(service_name, target_version))
+    norito::encode_canonical(&(service_name, target_version, precondition.clone()))
 }
 /// Encode the canonical provenance signature payload for service config upserts.
 ///
@@ -1206,13 +1207,15 @@ pub fn derive_soracloud_fhe_input_admission_statement_hash_with_bound_mode(
 /// Encode the canonical provenance signature payload for rollout advancement.
 ///
 /// The payload layout is a Norito tuple in this exact field order:
-/// `(service_name, rollout_handle, healthy, promote_to_percent, governance_tx_hash)`.
+/// `(service_name, rollout_handle, expected_updated_sequence, healthy, promote_to_percent,
+/// governance_tx_hash)`.
 ///
 /// # Errors
 /// Returns an encoding error when Norito serialization fails.
 pub fn encode_rollout_provenance_payload(
     service_name: &str,
     rollout_handle: &str,
+    expected_updated_sequence: u64,
     healthy: bool,
     promote_to_percent: Option<u8>,
     governance_tx_hash: Hash,
@@ -1220,6 +1223,7 @@ pub fn encode_rollout_provenance_payload(
     norito::encode_canonical(&(
         service_name,
         rollout_handle,
+        expected_updated_sequence,
         healthy,
         promote_to_percent,
         governance_tx_hash,
@@ -1726,8 +1730,8 @@ pub fn encode_inrou_host_advertise_provenance_payload(
 }
 /// Encode the canonical provenance signature payload for Inrou host withdrawals.
 ///
-/// The semantic payload is the canonical Norito encoding of
-/// `validator_account_id`. The returned signature preimage wraps those bytes
+/// The semantic payload is a Norito tuple in this exact field order:
+/// `(validator_account_id, advertised_at_ms)`. The returned signature preimage wraps those bytes
 /// with [`SoracloudRuntimeProvenancePurposeV1::InrouHostWithdraw`] through
 /// [`encode_soracloud_runtime_provenance_preimage_v1`].
 ///
@@ -1735,8 +1739,10 @@ pub fn encode_inrou_host_advertise_provenance_payload(
 /// Returns an encoding error when Norito serialization fails.
 pub fn encode_inrou_host_withdraw_provenance_payload(
     validator_account_id: &AccountId,
+    advertised_at_ms: u64,
 ) -> Result<Vec<u8>, norito::Error> {
-    let canonical_payload = norito::encode_canonical(validator_account_id)?;
+    let canonical_payload =
+        norito::encode_canonical(&(validator_account_id.clone(), advertised_at_ms))?;
     encode_soracloud_runtime_provenance_preimage_v1(
         SoracloudRuntimeProvenancePurposeV1::InrouHostWithdraw,
         &canonical_payload,

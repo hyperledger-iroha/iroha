@@ -82,7 +82,10 @@ impl ValidatorLocator {
     fn covers_root_offence(&self, height: u64) -> bool {
         self.root_authority
             && self.activation_height <= height
-            && self.deactivation_height.is_none_or(|end| height < end)
+            && self.deactivation_height.is_none_or(|end| {
+                height < end
+                    || (cfg!(all(test, sumeragi_core_mutation = "HC1046")) && height == end)
+            })
     }
 
     /// Borrow the original prepaid composite key while reading the current overlay.
@@ -1778,6 +1781,29 @@ mod tests {
             vote
         };
         Evidence::from_native(&NativeEvidence::VoteEquivocation(vote(0x31), vote(0x32))).unwrap()
+    }
+
+    /// The signer-one vote conflict signed again for an exact subject height.
+    fn fixture_vote_evidence_at(height: u64) -> Evidence {
+        let iroha_sumeragi::message::Evidence::VoteEquivocation(mut first, mut second) =
+            fixture_vote_evidence(1, 0).decode_native().unwrap()
+        else {
+            panic!("vote fixture")
+        };
+        for vote in [&mut first, &mut second] {
+            vote.height = height;
+            vote.sig = iroha_sumeragi::types::Signature(
+                iroha_crypto::bls::consensus::sign_preimage(
+                    roster_keys()[1].private_key(),
+                    &vote.preimage(),
+                )
+                .expect("canonical native vote signature"),
+            );
+        }
+        Evidence::from_native(&iroha_sumeragi::message::Evidence::VoteEquivocation(
+            first, second,
+        ))
+        .unwrap()
     }
 
     fn set_commit_topology(state: &State, peers: Vec<PeerId>) {
@@ -4155,26 +4181,7 @@ mod tests {
         let mut lanes = state.world.sumeragi_lanes.block();
         lanes.get_mut().custody.push(obligation);
         lanes.commit();
-        let iroha_sumeragi::message::Evidence::VoteEquivocation(mut first, mut second) =
-            fixture_vote_evidence(1, 0).decode_native().unwrap()
-        else {
-            panic!("vote fixture")
-        };
-        for vote in [&mut first, &mut second] {
-            vote.height = 1_000;
-            vote.sig = iroha_sumeragi::types::Signature(
-                iroha_crypto::bls::consensus::sign_preimage(
-                    roster_keys()[1].private_key(),
-                    &vote.preimage(),
-                )
-                .expect("canonical native vote signature"),
-            );
-        }
-        let proof = Evidence::from_native(&iroha_sumeragi::message::Evidence::VoteEquivocation(
-            first, second,
-        ))
-        .unwrap();
-        let key = insert_evidence(&state, proof, 21);
+        let key = insert_evidence(&state, fixture_vote_evidence_at(1_000), 21);
         state
             .world
             .consensus_evidence
@@ -4279,6 +4286,144 @@ mod tests {
             drop((actions, index));
             assert_eq!(budget.reserved_bytes(), before);
         }
+    }
+
+    #[test]
+    fn root_liability_includes_activation_and_excludes_the_deactivation_height() {
+        const OFFENCE: u64 = 5;
+        for (activation, deactivation, liable) in [
+            (OFFENCE, None, true),
+            (OFFENCE + 1, None, false),
+            (1, Some(OFFENCE + 1), true),
+            (1, Some(OFFENCE), false),
+            (OFFENCE, Some(OFFENCE + 1), true),
+            (OFFENCE, Some(OFFENCE), false),
+        ] {
+            let mut state = native_penalty_state();
+            install_one_block_delay_npos(&mut state);
+            let peer = &roster()[1];
+            let validator = add_validator_record(&state, peer);
+            let registration = (LaneId::SINGLE, validator.clone());
+            let mut records = state.world.public_lane_validators.block();
+            let mut record = records.get(&registration).unwrap().clone();
+            record.activation_height = activation;
+            record.deactivation_height = deactivation;
+            records.insert(registration, record);
+            records.commit();
+            let key = insert_evidence(&state, fixture_vote_evidence_at(OFFENCE), OFFENCE + 1);
+            let budget = state.evidence_preparation_budget();
+            let before = budget.reserved_bytes();
+            let snapshot = PenaltyApplier::parent_snapshot(
+                &state.view(),
+                OFFENCE + 2,
+                budget,
+                state.stake_index_budget(),
+            )
+            .unwrap();
+            assert_eq!(
+                snapshot.validator_map.get(peer.public_key()).unwrap().len(),
+                1,
+                "the retained registration stays visible outside its tenure"
+            );
+            let demand = funded_actions::ActionDemand::from_snapshot(&snapshot).unwrap();
+            assert_eq!(
+                demand.action_slots(),
+                1 + usize::from(liable),
+                "HC1046 root liability must use the half-open original tenure"
+            );
+            let (actions, index) = PenaltyApplier::new(&state, None)
+                .derive_consensus_penalty_actions(&penalty_header(OFFENCE + 2), snapshot)
+                .unwrap();
+            assert_eq!(actions.len(), demand.action_slots());
+            assert_eq!(
+                actions
+                    .iter()
+                    .filter(|action| matches!(
+                        action, NposPenaltyAction::ConsensusSlash(slash)
+                            if slash.evidence_key == key && slash.validator == validator
+                    ))
+                    .count(),
+                usize::from(liable)
+            );
+            drop((actions, index));
+            assert_eq!(budget.reserved_bytes(), before);
+        }
+    }
+
+    #[test]
+    fn lane_liability_excludes_a_later_registration_of_the_peer_on_the_same_owner_lane() {
+        use iroha_data_model::sumeragi_lanes::{
+            SumeragiLaneSignerCustody, SumeragiLaneStakeBinding,
+        };
+        let (state, key, original) = lane_penalty_fixture(true);
+        let owner = LaneId::new(42);
+        let peer = &roster()[1];
+        // Another account later registers the same peer on this owner lane. Its own
+        // lane obligation retains the locator after routing retirement.
+        let successor = (
+            owner,
+            add_validator_record_on_lane(&state, owner, &roster()[2]),
+        );
+        let mut records = state.world.public_lane_validators.block();
+        let mut record = records.get(&successor).unwrap().clone();
+        record.peer_id = peer.clone();
+        record.activation_height = 5;
+        records.insert(successor.clone(), record.clone());
+        records.commit();
+        let binding = SumeragiLaneStakeBinding::from_record(
+            &record,
+            &state
+                .view()
+                .world()
+                .public_lane_stake_custody()
+                .get(&successor)
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        let mut lanes = state.world.sumeragi_lanes.block();
+        let mut obligation = lanes.get_mut().custody[0].clone();
+        obligation.lane = LaneId::new(8);
+        obligation.incarnation = [0x81; 32];
+        obligation.instance = [0x51; 32];
+        obligation.created_at = 5;
+        obligation.signers = vec![SumeragiLaneSignerCustody { signer: 1, binding }]
+            .try_into()
+            .unwrap();
+        obligation.validate().unwrap();
+        lanes.get_mut().custody.push(obligation);
+        lanes.commit();
+
+        let budget = state.evidence_preparation_budget();
+        let before = budget.reserved_bytes();
+        let snapshot =
+            PenaltyApplier::parent_snapshot(&state.view(), 22, budget, state.stake_index_budget())
+                .unwrap();
+        let locators = snapshot.validator_map.get(peer.public_key()).unwrap();
+        assert_eq!(locators.len(), 2);
+        assert!(locators.iter().all(|locator| locator.lane_id() == owner));
+        let demand = funded_actions::ActionDemand::from_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            demand.action_slots(),
+            2,
+            "HC1047 a later activation on the owner lane must not consume slash capacity"
+        );
+        let (actions, index) = PenaltyApplier::new(&state, None)
+            .derive_consensus_penalty_actions(&penalty_header(22), snapshot)
+            .unwrap();
+        let slashed = actions
+            .iter()
+            .filter_map(|action| match action {
+                NposPenaltyAction::ConsensusSlash(slash) => {
+                    Some((slash.evidence_key, slash.lane_id, &slash.validator))
+                }
+                NposPenaltyAction::MarkConsensusEvidenceApplied(_) => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(slashed, [(key, owner, &original)]);
+        assert_eq!(actions.len(), demand.action_slots());
+        drop((actions, index));
+        assert_eq!(budget.reserved_bytes(), before);
     }
 
     #[test]

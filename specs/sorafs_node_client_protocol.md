@@ -254,7 +254,8 @@ performs the following steps:
 5. **Failure handling.** When a provider fails a request, the orchestrator
    increments its consecutive failure counter and retries the chunk with the
    next eligible provider until the per-chunk retry budget (default `3`) is
-   exhausted. Providers that exceed `provider_failure_threshold` are disabled
+   exhausted. A provider that answers much more slowly than an idle one loses its
+   earliest request to it, without a failure or a spent retry. Providers that exceed `provider_failure_threshold` are disabled
    for the remainder of the session. If all providers become disabled, the
    client surfaces `MultiSourceError::NoHealthyProviders` to the caller.
 

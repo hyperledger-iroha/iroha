@@ -39,7 +39,6 @@ import org.hyperledger.iroha.norito.NoritoDecoder;
 import org.hyperledger.iroha.norito.NoritoEncoder;
 import org.hyperledger.iroha.norito.NoritoHeader;
 import org.hyperledger.iroha.norito.TypeAdapter;
-import org.hyperledger.iroha.norito.Varint;
 import org.junit.Test;
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
 import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
@@ -93,8 +92,6 @@ public final class TransactionFixtureManifestTests {
   private static final TypeAdapter<String> JSON_ADAPTER = new JsonAdapter();
   private static final TypeAdapter<Long> UINT64_ADAPTER = NoritoAdapters.uint(64);
   private static final TypeAdapter<Long> UINT32_ADAPTER = NoritoAdapters.uint(32);
-  private static final TypeAdapter<Long> UINT8_ADAPTER = NoritoAdapters.uint(8);
-  private static final TypeAdapter<Long> UINT16_ADAPTER = NoritoAdapters.uint(16);
   private static final TypeAdapter<Optional<Long>> TTL_ADAPTER =
       NoritoAdapters.option(NoritoAdapters.uint(64));
   private static final TypeAdapter<Optional<Long>> NONCE_ADAPTER =
@@ -117,12 +114,6 @@ public final class TransactionFixtureManifestTests {
       NoritoAdapters.sequence(new ExecutableBatchItemEnvelopeAdapter());
   private static final TypeAdapter<List<MetadataEntry>> METADATA_ENTRY_LIST_ADAPTER =
       NoritoAdapters.sequence(new MetadataEntryAdapter());
-  private static final TypeAdapter<AccountAddress.MultisigMemberPayload> MULTISIG_MEMBER_ADAPTER =
-      new MultisigMemberPayloadAdapter();
-  private static final TypeAdapter<List<AccountAddress.MultisigMemberPayload>>
-      MULTISIG_MEMBER_LIST_ADAPTER = NoritoAdapters.sequence(MULTISIG_MEMBER_ADAPTER);
-  private static final TypeAdapter<AccountAddress.MultisigPolicyPayload> MULTISIG_POLICY_ADAPTER =
-      new MultisigPolicyPayloadAdapter();
   private static int canonicalChecked = 0;
 
   @Test
@@ -615,16 +606,6 @@ public final class TransactionFixtureManifestTests {
       return decoded;
     } catch (final IllegalArgumentException ex) {
       throw new IllegalStateException(fieldName + " is not valid base64", ex);
-    }
-  }
-
-  private static final class PublicKeyPayload {
-    private final int curveId;
-    private final byte[] keyBytes;
-
-    private PublicKeyPayload(final int curveId, final byte[] keyBytes) {
-      this.curveId = curveId;
-      this.keyBytes = keyBytes;
     }
   }
 
@@ -1173,195 +1154,18 @@ public final class TransactionFixtureManifestTests {
     throw new IllegalStateException(name + ": unknown executable tag " + tag);
   }
 
+  /**
+   * The authority is the counted 50-byte commitment ID ({@code specs/account_id_commitment.md}
+   * section 2.2). It holds no key or policy.
+   */
   private static String decodeAuthorityField(final byte[] payload, final String field) {
-    return decodeAccountIdPayload(payload, field);
-  }
-
-  private static String decodeAccountIdPayload(final byte[] payload, final String field) {
-    final NoritoDecoder decoder = canonicalDecoder(payload);
-    final long controllerTag = UINT32_ADAPTER.decode(decoder);
-    if (controllerTag == 0L) {
-      final byte[] publicKeyField = readField(decoder, field + ".controller.public_key");
-      final byte[] publicKeyPayload =
-          decodeFieldPayload(publicKeyField, BYTE_VECTOR_ADAPTER, field + ".controller.public_key");
-      if (decoder.remaining() != 0) {
-        throw new IllegalArgumentException(field + ": trailing bytes after AccountController payload");
-      }
-      final PublicKeyPayload payloadData = decodeCompactPublicKeyPayload(publicKeyPayload);
-      if (payloadData == null) {
-        throw new IllegalArgumentException(field + ": invalid single-key AccountController payload");
-      }
-      return renderSingleAuthority(payloadData, field);
-    }
-    if (controllerTag == 1L) {
-      final byte[] policyField = readField(decoder, field + ".controller.multisig_policy");
-      final AccountAddress.MultisigPolicyPayload policy =
-          decodeFieldPayload(
-              policyField,
-              MULTISIG_POLICY_ADAPTER,
-              field + ".controller.multisig_policy");
-      if (decoder.remaining() != 0) {
-        throw new IllegalArgumentException(field + ": trailing bytes after AccountController payload");
-      }
-      return renderMultisigAuthority(policy, field);
-    }
-    throw new IllegalArgumentException(field + ": unsupported AccountController tag " + controllerTag);
-  }
-
-  private static PublicKeyPayload decodePublicKeyLiteral(final String literal) {
-    if (literal == null || literal.isBlank()) {
-      return null;
-    }
-    String trimmed = literal.trim();
-    final int colonIndex = trimmed.indexOf(':');
-    if (colonIndex > 0) {
-      trimmed = trimmed.substring(colonIndex + 1);
-    }
-    if (trimmed.startsWith("0x") || trimmed.startsWith("0X")) {
-      return null;
-    }
-    if ((trimmed.length() & 1) == 1) {
-      return null;
-    }
-    if (!trimmed.matches("(?i)[0-9a-f]+")) {
-      return null;
-    }
-    final byte[] bytes = hexToBytes(trimmed);
-    final Varint.DecodeResult code = Varint.decode(bytes, 0);
-    final Varint.DecodeResult len = Varint.decode(bytes, code.nextOffset());
-    if (len.value() > Integer.MAX_VALUE) {
-      return null;
-    }
-    final int payloadOffset = len.nextOffset();
-    final int payloadLength = (int) len.value();
-    if (payloadOffset + payloadLength != bytes.length) {
-      return null;
-    }
-    final int curveId = curveIdForMultihashCode(code.value());
-    if (curveId < 0) {
-      return null;
-    }
-    final byte[] keyBytes =
-        Arrays.copyOfRange(bytes, payloadOffset, payloadOffset + payloadLength);
-    return new PublicKeyPayload(curveId, keyBytes);
-  }
-
-  private static PublicKeyPayload decodeCompactPublicKeyPayload(final byte[] payload) {
-    if (payload == null || payload.length == 0) {
-      return null;
-    }
-    final int curveId = curveIdForCompactAlgorithmTag(payload[0] & 0xFF);
-    if (curveId < 0) {
-      return null;
-    }
-    return new PublicKeyPayload(curveId, Arrays.copyOfRange(payload, 1, payload.length));
-  }
-
-  private static int curveIdForCompactAlgorithmTag(final int tag) {
-    return switch (tag) {
-      case 0 -> 0x01;
-      case 1 -> 0x04;
-      case 2 -> 0x03;
-      case 3 -> 0x05;
-      case 4 -> 0x02;
-      case 5 -> 0x0A;
-      case 6 -> 0x0B;
-      case 7 -> 0x0C;
-      case 8 -> 0x0D;
-      case 9 -> 0x0E;
-      case 10 -> 0x0F;
-      default -> -1;
-    };
-  }
-
-  private static int curveIdForMultihashCode(final long code) {
-    if (code == 0xedL) {
-      return 0x01;
-    }
-    if (code == 0xeeL) {
-      return 0x02;
-    }
-    if (code == 0x1200L) {
-      return 0x0A;
-    }
-    if (code == 0x1201L) {
-      return 0x0B;
-    }
-    if (code == 0x1202L) {
-      return 0x0C;
-    }
-    if (code == 0x1203L) {
-      return 0x0D;
-    }
-    if (code == 0x1204L) {
-      return 0x0E;
-    }
-    if (code == 0x1306L) {
-      return 0x0F;
-    }
-    return -1;
-  }
-
-  private static String renderSingleAuthority(final PublicKeyPayload payload, final String field) {
-    final String algorithm = algorithmForCurveId(payload.curveId);
-    if (algorithm == null) {
-      throw new IllegalArgumentException(
-          field + ": unsupported curve id in AccountController payload");
-    }
+    final byte[] id = decodeFieldPayload(payload, RAW_BYTE_VECTOR_ADAPTER, field);
     try {
-      final AccountAddress address = AccountAddress.fromAccount(payload.keyBytes, algorithm);
-      return address.toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
-    } catch (final AccountAddress.AccountAddressException ex) {
-      throw new IllegalArgumentException(field + ": invalid single-key AccountController payload", ex);
-    }
-  }
-
-  private static String renderMultisigAuthority(
-      final AccountAddress.MultisigPolicyPayload policy,
-      final String field) {
-    try {
-      return AccountAddress.fromMultisigPolicy(policy)
+      return AccountAddress.fromCanonicalBytes(id)
           .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
     } catch (final AccountAddress.AccountAddressException ex) {
-      throw new IllegalArgumentException(field + ": invalid multisig AccountController payload", ex);
+      throw new IllegalArgumentException(field + ": authority is not a canonical account id", ex);
     }
-  }
-
-  private static String algorithmForCurveId(final int curveId) {
-    switch (curveId) {
-      case 0x01:
-        return "ed25519";
-      case 0x02:
-        return "ml-dsa";
-      case 0x0A:
-        return "gost256a";
-      case 0x0B:
-        return "gost256b";
-      case 0x0C:
-        return "gost256c";
-      case 0x0D:
-        return "gost512a";
-      case 0x0E:
-        return "gost512b";
-      case 0x0F:
-        return "sm2";
-      default:
-        return null;
-    }
-  }
-
-  private static byte[] hexToBytes(final String hex) {
-    final int len = hex.length();
-    final byte[] out = new byte[len / 2];
-    for (int i = 0; i < len; i += 2) {
-      final int high = Character.digit(hex.charAt(i), 16);
-      final int low = Character.digit(hex.charAt(i + 1), 16);
-      if (high < 0 || low < 0) {
-        throw new IllegalArgumentException("Invalid hex literal");
-      }
-      out[i / 2] = (byte) ((high << 4) + low);
-    }
-    return out;
   }
 
   private static List<InstructionEnvelope> decodeInstructionEnvelopes(
@@ -1427,44 +1231,6 @@ public final class TransactionFixtureManifestTests {
       throw new IllegalStateException(field + ": trailing bytes after field payload");
     }
     return value;
-  }
-
-  private static final class MultisigPolicyPayloadAdapter
-      implements TypeAdapter<AccountAddress.MultisigPolicyPayload> {
-    @Override
-    public void encode(
-        final NoritoEncoder encoder, final AccountAddress.MultisigPolicyPayload value) {
-      throw new UnsupportedOperationException("Encoding multisig policy payloads is not used");
-    }
-
-    @Override
-    public AccountAddress.MultisigPolicyPayload decode(final NoritoDecoder decoder) {
-      final int version = Math.toIntExact(UINT8_ADAPTER.decode(decoder));
-      final int threshold = Math.toIntExact(UINT16_ADAPTER.decode(decoder));
-      final List<AccountAddress.MultisigMemberPayload> members =
-          MULTISIG_MEMBER_LIST_ADAPTER.decode(decoder);
-      return AccountAddress.MultisigPolicyPayload.of(version, threshold, members);
-    }
-  }
-
-  private static final class MultisigMemberPayloadAdapter
-      implements TypeAdapter<AccountAddress.MultisigMemberPayload> {
-    @Override
-    public void encode(
-        final NoritoEncoder encoder, final AccountAddress.MultisigMemberPayload value) {
-      throw new UnsupportedOperationException("Encoding multisig member payloads is not used");
-    }
-
-    @Override
-    public AccountAddress.MultisigMemberPayload decode(final NoritoDecoder decoder) {
-      final byte[] publicKeyPayload = BYTE_VECTOR_ADAPTER.decode(decoder);
-      final int weight = Math.toIntExact(UINT16_ADAPTER.decode(decoder));
-      final PublicKeyPayload payload = decodeCompactPublicKeyPayload(publicKeyPayload);
-      if (payload == null) {
-        throw new IllegalArgumentException("Invalid multisig member public key");
-      }
-      return AccountAddress.MultisigMemberPayload.of(payload.curveId, weight, payload.keyBytes);
-    }
   }
 
   private static final class SignedParts {

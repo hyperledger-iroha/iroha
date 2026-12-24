@@ -653,6 +653,13 @@ pub fn initialize(
         }
     }
     let light_client = initial.light_client;
+    if initial.purge == SccpLcPurgeV1::DiscardUnvetted {
+        super::reconciliation::forget_unvetted_heights(
+            state_transaction,
+            network,
+            light_client.head.latest_finalized,
+        )?;
+    }
     for index in 0..initial.delta.set_count() {
         let set = initial
             .delta

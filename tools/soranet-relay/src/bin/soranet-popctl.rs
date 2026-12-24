@@ -5,8 +5,8 @@ use soranet_relay::{
     config::read_bounded_direct_regular_file,
     popctl::{
         AttestationError, HealthError, HealthReport, HealthState, PopConfig, PopValidationError,
-        PxeEvent, PxeLogError, SigstoreBundle, TemplateOptions, build_template, evaluate_health,
-        validate_config, verify_attestation, verify_pxe_log,
+        PxeEvent, PxeLogError, SigstoreBundle, TemplateOptions, build_template,
+        check_attestation_claims, evaluate_health, validate_config, verify_pxe_log,
     },
 };
 use std::{
@@ -147,7 +147,7 @@ enum Command {
     Validate(ValidateArgs),
     /// Evaluate a health report against the PoP configuration.
     Health(HealthArgs),
-    /// Verify sigstore attestations and PXE execution logs before promotion.
+    /// Compare attestation claims and PXE logs with the configuration. Checks no signature.
     Attest(AttestArgs),
 }
 #[derive(Args, Debug)]
@@ -304,10 +304,12 @@ fn command_attest(args: &AttestArgs) -> Result<(), String> {
     let config = read_config(&args.config)?;
     let bundle = read_attestation_bundle(&args.bundle)?;
     let events = read_pxe_log(&args.pxe_log)?;
-    verify_attestation(&config.sigstore, &bundle).map_err(|err| format_attestation_error(&err))?;
+    check_attestation_claims(&config.sigstore, &bundle)
+        .map_err(|err| format_attestation_error(&err))?;
     verify_pxe_log(&config, &events).map_err(|err| format_pxe_log_error(&err))?;
-    println!("Attestation issuer: {}", bundle.issuer);
-    println!("Image digest: {}", bundle.image_digest);
+    println!("Claimed attestation issuer: {}", bundle.issuer);
+    println!("Claimed image digest: {}", bundle.image_digest);
+    println!("No signature was checked. Verify the image with `cosign verify`.");
     println!("PXE log validated for {} hosts", events.len());
     Ok(())
 }

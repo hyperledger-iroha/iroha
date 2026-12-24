@@ -17,21 +17,14 @@ impl TonBuilder {
     ) -> Result<TonAccountStateProofV1, BuildError> {
         let light_client = taira.light_client()?;
         let sets = taira.sets()?;
-        let last = self
-            .lite
-            .get_masterchain_info()
-            .map_err(|error| lite(&error))?
-            .last;
-        let state = self
-            .lite
-            .get_account_state(
-                last,
-                AccountId {
-                    workchain: 0,
-                    address: account,
-                },
-            )
-            .map_err(|error| lite(&error))?;
+        let last = self.lite.get_masterchain_info()?.last;
+        let state = self.lite.get_account_state(
+            last,
+            AccountId {
+                workchain: 0,
+                address: account,
+            },
+        )?;
         if state.id != last {
             return Err(BuildError::Inconsistent(
                 "account proof changed masterchain cut".into(),

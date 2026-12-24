@@ -1144,21 +1144,45 @@ fn gateway_fetch_refuses_strict_transport_before_opening_the_plan() {
         "ab".repeat(32),
         "cd".repeat(32)
     );
-    for (base, requested) in [
-        ("soranet-first", "soranet-strict"),
-        ("soranet-strict", "direct-only"),
-    ] {
+    let fixture: Value = norito::json::from_str(include_str!(
+        "../../../fixtures/sdk/sorafs_transport_admission_v1.json"
+    ))
+    .expect("shared transport admission fixture");
+    let refusal = fixture["refusal"].as_str().expect("refusal text");
+    let fetch = |flags: Vec<String>| {
         let output = sorafs_fetch_cmd()
             .arg(&gateway)
-            .arg(format!("--transport-policy={base}"))
-            .arg(format!("--transport-policy-override={requested}"))
+            .args(flags)
             .assert()
             .failure();
-        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
-        assert!(
-            stderr.contains("requires an established SoraNet route"),
-            "{stderr}"
+        String::from_utf8_lossy(&output.get_output().stderr).into_owned()
+    };
+    for case in fixture["cases"].as_array().expect("cases") {
+        // This command only reads, so it has no write mode.
+        if case.get("write_mode").and_then(Value::as_str) == Some("upload-pq-only") {
+            continue;
+        }
+        let flags = [
+            ("transport_policy", "--transport-policy"),
+            ("transport_policy_override", "--transport-policy-override"),
+        ]
+        .into_iter()
+        .filter_map(|(name, flag)| Some(format!("{flag}={}", case.get(name)?.as_str()?)))
+        .collect();
+        let stderr = fetch(flags);
+        assert_eq!(
+            stderr.contains(refusal),
+            !case["admitted"].as_bool().expect("admitted"),
+            "{case:?}: {stderr}"
         );
+    }
+    for label in fixture["invalid_transport_policies"]
+        .as_array()
+        .expect("labels")
+    {
+        let label = label.as_str().expect("label");
+        let stderr = fetch(vec![format!("--transport-policy={label}")]);
+        assert!(stderr.contains("`--transport-policy` must"), "{stderr}");
     }
     for flag in ["--transport-policy", "--transport-policy-override"] {
         let output = sorafs_fetch_cmd()

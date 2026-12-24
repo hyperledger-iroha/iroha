@@ -147,7 +147,7 @@ fn configuration_readback_and_node_local_restart() -> eyre::Result<()> {
         Ok::<_, eyre::Report>(())
     })?;
 
-    let height = network.peers()[1].client().status().get()?.blocks;
+    let height = crate::status_poll::read_client(&runtime, &network.peers()[1].client())?.blocks;
     network.peers()[1].client().submit(
         iroha_data_model::isi::Log::new(Level::INFO, "node-local configuration isolation".into()),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),

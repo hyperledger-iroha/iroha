@@ -626,7 +626,7 @@ pub fn signature_header_value(signature: &Signature) -> Result<String, norito::E
 }
 /// Encode `public_key` as the canonical V1 `X-Iroha-Public-Key` value:
 /// strict padded base64 of the algorithm's canonical key bytes without the
-/// algorithm tag, at most [`CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1`]
+/// algorithm tag, at most `CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1`
 /// characters (`specs/account_id_commitment.md` section 6.3).
 ///
 /// # Errors

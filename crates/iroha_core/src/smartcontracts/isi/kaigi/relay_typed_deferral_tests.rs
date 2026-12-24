@@ -308,7 +308,7 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
     )
     .unwrap();
     let registry = block.world.kaigi_relay_registry.get(&relay).cloned();
-    let dependencies = block.world.kaigi_account_dependencies.get(&relay).cloned();
+    let dependencies = dependencies_of(&block.world.kaigi_account_dependencies, &relay);
     let probe: Name = "relay-unpublished-journal".parse().unwrap();
     {
         let mut transaction = block.transaction();
@@ -365,8 +365,8 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
         registry.as_ref()
     );
     assert_eq!(
-        block.world.kaigi_account_dependencies.get(&relay),
-        dependencies.as_ref()
+        dependencies_of(&block.world.kaigi_account_dependencies, &relay),
+        dependencies
     );
     assert_eq!(
         block.world.smart_contract_state.get(&lease_key),
@@ -396,8 +396,8 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
         registry.as_ref()
     );
     assert_eq!(
-        block.world.kaigi_account_dependencies.get(&relay),
-        dependencies.as_ref()
+        dependencies_of(&block.world.kaigi_account_dependencies, &relay),
+        dependencies
     );
     assert_eq!(
         block.world.smart_contract_state.get(&lease_key),
@@ -434,8 +434,8 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
             registry.as_ref()
         );
         assert_eq!(
-            block.world.kaigi_account_dependencies.get(&relay),
-            dependencies.as_ref()
+            dependencies_of(&block.world.kaigi_account_dependencies, &relay),
+            dependencies
         );
         for (index, key) in retained_keys.into_iter().enumerate() {
             let value = stored.metadata().get(key).unwrap();
@@ -671,7 +671,7 @@ fn checked_record_writer_refusal_keeps_original_create_unpublished_and_retries()
             .get(&key)
             .is_none()
     );
-    assert!(block.world.kaigi_account_dependencies.get(&host).is_none());
+    assert!(dependencies_of(&block.world.kaigi_account_dependencies, &host).is_empty());
     // Retire the refused carrier without publication. Retry the same original
     // instruction in a fresh carrier over the unchanged State and decode owner.
     drop(block);
@@ -685,7 +685,7 @@ fn checked_record_writer_refusal_keeps_original_create_unpublished_and_retries()
             .get(&key)
             .is_none()
     );
-    assert!(block.world.kaigi_account_dependencies.get(&host).is_none());
+    assert!(dependencies_of(&block.world.kaigi_account_dependencies, &host).is_empty());
     let before_retry = context.consumed_allocated_bytes();
     assert!(before_retry > 0 && before_retry <= u64::try_from(demand).unwrap());
     {
@@ -770,8 +770,8 @@ fn live_manifest_dependency_refusal_preserves_original_route_and_retry() {
     let mut rotated = registration.clone();
     rotated.hpke_public_key = test_relay_hpke_key(0xAB);
     let registry = block.world.kaigi_relay_registry.get(&relay).cloned();
-    let dependencies = block.world.kaigi_account_dependencies.get(&relay).cloned();
-    assert!(dependencies.as_ref().unwrap().iter().any(|dependency| {
+    let dependencies = dependencies_of(&block.world.kaigi_account_dependencies, &relay);
+    assert!(dependencies.iter().any(|dependency| {
         dependency.0 == KAIGI_DEPENDENCY_ACTIVE_CALL && dependency.2 == record_key
     }));
 
@@ -863,8 +863,8 @@ fn live_manifest_dependency_refusal_preserves_original_route_and_retry() {
         registry.as_ref()
     );
     assert_eq!(
-        block.world.kaigi_account_dependencies.get(&relay),
-        dependencies.as_ref()
+        dependencies_of(&block.world.kaigi_account_dependencies, &relay),
+        dependencies
     );
     // Refused apply keeps rollback intact and poisons this carrier. A fresh
     // carrier borrows the same committed Json/lease owners and original budget.
@@ -886,8 +886,8 @@ fn live_manifest_dependency_refusal_preserves_original_route_and_retry() {
         registry.as_ref()
     );
     assert_eq!(
-        block.world.kaigi_account_dependencies.get(&relay),
-        dependencies.as_ref()
+        dependencies_of(&block.world.kaigi_account_dependencies, &relay),
+        dependencies
     );
     let before_retry = context.consumed_allocated_bytes();
     assert!(
@@ -930,8 +930,8 @@ fn live_manifest_dependency_refusal_preserves_original_route_and_retry() {
         registry.as_ref()
     );
     assert_eq!(
-        block.world.kaigi_account_dependencies.get(&relay),
-        dependencies.as_ref()
+        dependencies_of(&block.world.kaigi_account_dependencies, &relay),
+        dependencies
     );
     drop(context);
     assert_eq!(

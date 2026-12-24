@@ -329,12 +329,12 @@ fn status_reports_npos_mode_tag_on_start() -> eyre::Result<()> {
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_npos_consensus();
-    let Some((network, _rt)) =
+    let Some((network, rt)) =
         start_network(builder, stringify!(status_reports_npos_mode_tag_on_start))?
     else {
         return Ok(());
     };
-    let status = network.client().status().get()?;
+    let status = crate::status_poll::read_client(&rt, &network.client())?;
     let sumeragi = status
         .sumeragi
         .expect("sumeragi status must be present when telemetry is enabled");

@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -17,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.hyperledger.iroha.android.client.ClientObserver;
 import org.hyperledger.iroha.android.client.ClientResponse;
 import org.hyperledger.iroha.android.client.HttpTransportExecutor;
+import org.hyperledger.iroha.android.client.JsonParser;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
 import org.hyperledger.iroha.android.client.transport.StreamingTransportExecutor;
@@ -26,8 +29,9 @@ public final class SorafsGatewayClientTests {
 
   private SorafsGatewayClientTests() {}
 
-  public static void main(final String[] args) {
+  public static void main(final String[] args) throws Exception {
     fetchPostsJsonAndAppliesHeaders();
+    strictRequestsFailBeforeEncodingOrDispatch();
     failureStatusTriggersException();
     transportErrorPropagatesException();
     fetchSummaryParsesResponse();
@@ -87,6 +91,90 @@ public final class SorafsGatewayClientTests {
     assert observer.requestCount == 1 : "observer should see request";
     assert observer.responseCount == 1 : "observer should see response";
     assert observer.failureCount == 0 : "observer must not see failure";
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void strictRequestsFailBeforeEncodingOrDispatch() throws Exception {
+    Path root = Path.of("").toAbsolutePath();
+    final String name = "fixtures/sdk/sorafs_transport_admission_v1.json";
+    while (!Files.isRegularFile(root.resolve(name))) {
+      root = Objects.requireNonNull(root.getParent(), name + " was not found");
+    }
+    final Map<String, Object> fixture =
+        (Map<String, Object>)
+            JsonParser.parse(new String(Files.readAllBytes(root.resolve(name)), StandardCharsets.UTF_8));
+    int admitted = 0;
+    int refused = 0;
+    for (final Object value : (List<Object>) fixture.get("cases")) {
+      final Map<String, Object> entry = (Map<String, Object>) value;
+      if (entry.containsKey("transport_policy_override")) {
+        continue; // This SDK has no separate override.
+      }
+      final GatewayFetchOptions.Builder options = GatewayFetchOptions.builder();
+      if (entry.containsKey("transport_policy")) {
+        options.setTransportPolicy(
+            TransportPolicy.fromLabel((String) entry.get("transport_policy")));
+      }
+      if (entry.containsKey("write_mode")) {
+        options.setWriteModeHint(WriteModeHint.fromLabel((String) entry.get("write_mode")));
+      }
+      final GatewayFetchRequest request =
+          GatewayFetchRequest.builder()
+              .setManifestIdHex(sampleRequest().manifestIdHex())
+              .setOptions(options.build())
+              .addProvider(sampleRequest().providers().get(0))
+              .build();
+      final RecordingExecutor executor =
+          new RecordingExecutor(
+              new TransportResponse(
+                  200, "{}".getBytes(StandardCharsets.UTF_8), "OK", Map.of(), null, false));
+      final CountingObserver observer = new CountingObserver();
+      final SorafsGatewayClient client =
+          SorafsGatewayClient.builder()
+              .setExecutor(executor)
+              .setBaseUri(URI.create("https://gateway.example"))
+              .addObserver(observer)
+              .build();
+      if ((Boolean) entry.get("admitted")) {
+        admitted++;
+        client.fetch(request).join();
+        assert executor.lastRequest != null : entry.get("name") + " must be dispatched";
+        continue;
+      }
+      refused++;
+      final AtomicBoolean encoded = new AtomicBoolean();
+      final SorafsGatewayClient.RequestPayloadEncoder original =
+          SorafsGatewayClient.requestPayloadEncoder();
+      SorafsGatewayClient.setRequestPayloadEncoder(
+          req -> {
+            encoded.set(true);
+            return original.encode(req);
+          });
+      try {
+        for (final CompletableFuture<?> result :
+            List.of(client.fetch(request), client.fetchSummary(request))) {
+          try {
+            result.join();
+            throw new AssertionError(entry.get("name") + " must be refused");
+          } catch (final CompletionException ex) {
+            assert ex.getCause() instanceof SorafsStorageException;
+            assert fixture.get("refusal").equals(ex.getCause().getMessage());
+          }
+        }
+      } finally {
+        SorafsGatewayClient.setRequestPayloadEncoder(original);
+      }
+      assert !encoded.get() : entry.get("name") + " must not be encoded";
+      assert executor.lastRequest == null : entry.get("name") + " must not be dispatched";
+      assert observer.requestCount == 0 : entry.get("name") + " must not reach observers";
+    }
+    assert admitted > 0 && refused > 0 : "fixture must cover both outcomes";
+    for (final Object label : (List<Object>) fixture.get("invalid_transport_policies")) {
+      assert TransportPolicy.fromLabel((String) label) == null : "accepted alias " + label;
+    }
+    for (final Object label : (List<Object>) fixture.get("invalid_write_modes")) {
+      assert WriteModeHint.fromLabel((String) label) == null : "accepted alias " + label;
+    }
   }
 
   private static void failureStatusTriggersException() {

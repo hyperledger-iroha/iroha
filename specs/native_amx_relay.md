@@ -144,6 +144,11 @@ with fixed zero-length locks. The maximum payload reservation is therefore
 defers fresh carriers before signing, while admitted updates remain possible.
 The dedicated handoff carrier and effect scan are admitted together, so a cold
 route with full ordinary custody can still verify the authority needed to resume it.
+The cold-restart test fills all 64 ordinary slots and both handoff slots, then
+advances the approval floor. After reopening it checks each original signed
+identity, checkpoint digest and authenticated height, including the handoff
+inspection frontier. Neither the newer approval floor nor a fresh carrier can
+replace an outstanding walk.
 On a cold sweep an older boundary can encounter the pair already reserved for a
 later handoff. Only the handoff matching that authenticated reservation may resume
 through this capacity barrier. It still requires the original certified source,
@@ -216,6 +221,28 @@ multisig instructions use the account of the proposal. A Global or genesis
 permission cannot bootstrap private debit consent.
 Native Prepare rechecks the current grant before escrow; later revocation does not block
 settlement or release of an existing Yes escrow.
+
+Before voting Yes the bank checks the original scoped payment to the recipient.
+Closed incoming transfers, insufficient holding capacity and unsupported retail
+legs produce No without posting a debit. A failed read or resource admission
+cannot be converted to No. Funding must still pass the ordinary debit controls.
+For each capped balance, ordinary credits and further Prepares include the
+outstanding Yes amounts that could pay it on Commit or refund it on Abort.
+The bank derives these reservations from the bounded participant entries and
+their original escrow records, including on restart. A decision held before
+Prepare creates no reservation. The monetary table has one row per retained
+Yes, bounded by `MAX_AMX_PENDING`. Authenticated pruning removes a closed
+record together with its expired prepared entry. An open Yes and all required
+decision verifiers survive. When a delayed decision closes an already expired
+Yes, that same transition can retire its record. Signed block history still
+proves the effect, and custody remains a protected account.
+
+Only a verified Decision consuming that exact unsettled Yes authorizes the
+custody movement. A subsequent reduction of the holding limit, closure or
+change in ordinary usage policy cannot prevent the original delivery or
+refund. The new policy still governs subsequent payments. The custody source,
+protected destinations, balance scope, accounts, conserved amount, transcript
+and certified execution remain mandatory.
 
 Before a fresh signature and again after the SDK's asynchronous transport preflight,
 the service verifies the exact grant in a complete authenticated private World cut.
@@ -366,9 +393,10 @@ an existing exact carrier journal then receives only read-only outcome recovery.
 unknown or rejected carrier is never relabelled Applied because another carrier decided
 the obligation. Restart reconstructs authority from history without an extra journal.
 
-TODO: qualify this native idle path on the current whole-node candidate, including a
-carrier delayed beyond the first-Prepare freshness limit, resource refusal, partitions
-and restart. Fresh proposals retain the same signed input while choosing an authenticated
+The independent-root test covers an idle deadline across a pre-expiry relay
+restart with one bank offline. TODO: qualify the combined whole-node path with a
+carrier delayed beyond the first-Prepare freshness limit, resource refusal and
+partitions. Fresh proposals retain the same signed input while choosing an authenticated
 timestamp above the deterministic floors; retained same-view output and certified replay
 keep the original timestamp. A local stale-time refusal is neither rejection nor absence
 and cannot authorize a replacement identity. A valid pre-expiry PrepareQC can finalize
@@ -401,8 +429,9 @@ independently certified Prepare, requires exactly one finalized attempt, audits
 principal and fees on the three roots and checks that the tips remain idle.
 The ordinary daemon has no crash selector.
 
-The silent-bank case requires the funded Expire to be the only input at the
-next Global height after the first Yes. It checks the escrow refund against that
+The silent-bank case checks that Global returns from restart at the first Yes
+while the signed deadline is still in the future. It requires the funded Expire
+to be the only input at the next Global height. It checks the escrow refund against that
 certified Abort before restarting the other bank. The returning bank still has
 an authorized Prepare in flight. A prior Settle holds Abort and the subsequent
 Prepare records No without a debit. If Prepare executes first, the funded leg

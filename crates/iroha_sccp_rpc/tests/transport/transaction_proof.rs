@@ -12,7 +12,7 @@ use iroha_sccp_rpc::{
     builders::ethereum::header_rlp,
     endpoints::PollBudgetGuard,
     evm::{EvmBlock, EvmHeader, format_data},
-    limits::EVM_BLOCK_RESPONSE_BYTES,
+    limits::EVM_BLOCK_TRANSACTIONS,
 };
 
 fn entries(raw: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -55,7 +55,6 @@ fn block(raw: &[Vec<u8>]) -> EvmBlock {
         transactions: raw.iter().map(|raw| keccak256(&[raw])).collect(),
         uncles: vec![],
         size: None,
-        raw: Value::Null,
     };
     rehash(&mut block);
     block
@@ -241,13 +240,16 @@ fn transaction_proof_refuses_wrong_root_order_and_duplicate_envelopes() {
         rehash(&mut block);
         let mock = MockServer::start(replies(&served, 0));
         let (client, _guard) = proof_client(&mock, 4096);
-        assert!(
-            matches!(
-                client.block_transaction_proof(&block, 0, 4096),
-                Err(RpcError::InvalidResponse { .. })
-            ),
-            "case {case}"
-        );
+        let error = client.block_transaction_proof(&block, 0, 4096).unwrap_err();
+        // Every envelope has the listed hash in the first two cases, so the block is wrong.
+        if case < 2 {
+            assert!(matches!(error, RpcError::Inconsistent { .. }), "{error:?}");
+        } else {
+            assert!(
+                matches!(error, RpcError::InvalidResponse { .. }),
+                "{error:?}"
+            );
+        }
         assert_eq!(
             mock.request_count(),
             match case {
@@ -271,7 +273,7 @@ fn transaction_proof_refuses_invalid_header_target_limits_and_count_without_io()
             1 => target = raw.len() as u64,
             2 => limit = 0,
             3 => limit = MAX_MPT_PROOF_BYTES + 1,
-            4 => block.transactions = vec![[0; 32]; EVM_BLOCK_RESPONSE_BYTES / 68 + 1],
+            4 => block.transactions = vec![[0; 32]; EVM_BLOCK_TRANSACTIONS + 1],
             5 => block.transactions.clear(),
             _ => target = u64::MAX,
         }
@@ -563,6 +565,7 @@ fn raw_transaction_stream_enforces_whole_body_ceiling_and_attempt_deadline() {
     )
     .into_bytes();
     let server = MockServer::start(vec![Reply::Drip {
+        status: 200,
         chunk_size: 1,
         body,
         interval: Duration::from_millis(20),

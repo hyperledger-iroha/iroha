@@ -33,6 +33,7 @@ import {
   assertPipelineTransactionStatusMiss,
   createStatusObserver,
   followAbortSignal,
+  followAbortSignals,
   pipelineWaitFailure,
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
@@ -1753,7 +1754,7 @@ class BrowserToriiPipelineClient {
     const controller = new AbortController();
     if (externalSignal != null) abortSignalState(externalSignal);
     const signal = externalSignal == null ? controller.signal
-      : AbortSignal.any([externalSignal, controller.signal]);
+      : followAbortSignals([externalSignal, controller.signal]);
     const timeout = setTimeout(
       () => controller.abort(new Error("Torii request timed out")),
       DEFAULT_TORII_REQUEST_TIMEOUT_MS,
@@ -2894,7 +2895,7 @@ export class NexusAppClient {
       // Keep the guard's signal private. A delegated waiter can stop event
       // propagation, and a local deadline should also stop its pending read.
       const signals = [statusOptions.signal, deadlineController?.signal].filter(Boolean);
-      const signal = signals.length ? AbortSignal.any(signals) : null;
+      const signal = signals.length ? followAbortSignals(signals) : null;
       const observer = createStatusObserver(
         statusOptions.onStatus,
         () => (signal === null || !abortSignalState(signal).aborted) &&

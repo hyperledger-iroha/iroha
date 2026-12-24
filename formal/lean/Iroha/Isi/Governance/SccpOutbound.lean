@@ -94,7 +94,7 @@ def body (e : Env P) (a : AccountId) (n r q recipient : Nat) : Prog (State P) Un
   let w ← view
   checkAll (checks e a n r q recipient w)
   let t ← expect (w.fam.routes.get n) .notFound
-  transfer e.kernel slot .sccpLock a ⟨a, e.xor, .global⟩ (escrowKey e t) (q * unit)
+  transfer e.kernel slot .sccpLock a ⟨a, e.asset n, .global⟩ (escrowKey e n t) (q * unit)
   modifyFam (fun s => writeOutbound e n r q a recipient (credit s n r q))
 
 def exec (e : Env P) (a : AccountId) (n r q recipient : Nat) : Prog (State P) Unit :=
@@ -104,7 +104,7 @@ theorem ok_iff (e : Env P) (a : AccountId) (n r q recipient : Nat) (w w' : World
     (exec e a n r q recipient).run w = .ok ((), w') ↔
       captured e w.ledger w.fam = true ∧
       ((∀ g ∈ checks e a n r q recipient w, g.1 = true) ∧ ∃ t p l, w.fam.routes.get n = some t ∧
-        Paid e.kernel w.authz .sccpLock a ⟨a, e.xor, .global⟩ (escrowKey e t) (q * unit) w.fam.pol
+        Paid e.kernel w.authz .sccpLock a ⟨a, e.asset n, .global⟩ (escrowKey e n t) (q * unit) w.fam.pol
           w.ledger p l ∧
         w' = ⟨l, w.authz, writeOutbound e n r q a recipient (credit { w.fam with pol := p } n r q)⟩) ∧
       balanced e w.ledger w.fam w'.ledger w'.fam = true := by
@@ -128,7 +128,7 @@ theorem within (e : Env P) (a : AccountId) (n r q recipient : Nat) :
 /-- The signer's own balance is locked: source and sender are the signer. -/
 theorem authority {e : Env P} {a n r q recipient w w'}
     (h : (exec e a n r q recipient).run w = .ok ((), w')) : ∃ t p l, w.fam.routes.get n = some t ∧
-      Paid e.kernel w.authz .sccpLock a ⟨a, e.xor, .global⟩ (escrowKey e t) (q * unit) w.fam.pol
+      Paid e.kernel w.authz .sccpLock a ⟨a, e.asset n, .global⟩ (escrowKey e n t) (q * unit) w.fam.pol
         w.ledger p l ∧ w'.ledger = l := by
   obtain ⟨_, ⟨_, t, p, l, ht, hp, rfl⟩, _⟩ := (ok_iff ..).1 h
   exact ⟨t, p, l, ht, hp, rfl⟩
@@ -159,7 +159,11 @@ theorem conserved {e : Env P} {a n r q recipient w w'} (h : (exec e a n r q reci
     w'.ledger.supply = w.ledger.supply := (within e a n r q recipient).supply_eq rfl rfl rfl h
 
 isi "iroha.instruction.v1::sccp::RecordSccpMessage" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    RecordSccpMessage => outbound::execute_record,", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn execute_record(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn plan(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn write_planned(", "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn lock(", "crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs::pub(super) fn forgery_or_quarantine(",
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    RecordSccpMessage => outbound::execute_record,", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn execute_record(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn plan(", "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn write_planned(", "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn lock(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn route_asset(",
+    "crates/iroha_data_model/src/sccp/escrow.rs::pub fn sccp_route_asset_definition_id(",
+    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn source_chain(self)",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs::pub(super) fn forgery_or_quarantine(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn check_new_exposure(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn supported_client(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn usable_in_transaction(",

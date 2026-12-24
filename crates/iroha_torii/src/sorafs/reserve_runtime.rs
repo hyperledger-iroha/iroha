@@ -110,6 +110,7 @@ struct SorafsReserveFinalizedProviderMetricsV1 {
 enum SorafsReserveFinalizedTelemetryRefreshV1 {
     Published,
     CatchingUp,
+    NotActivated,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SorafsReserveFinalizedTelemetryErrorV1 {
@@ -715,6 +716,15 @@ fn collect_reserve_finalized_provider_metrics(
         after_provider_id = page.next_after;
     }
 }
+/// Whether governance has activated reserves. Before that the ledger holds no reserve state,
+/// which is not a failure.
+fn reserve_is_activated(view: &impl StateReadOnly) -> Result<bool, QueryExecutionFail> {
+    match FindSorafsReservePolicy::new().execute(view) {
+        Ok(_) => Ok(true),
+        Err(QueryExecutionFail::Find(FindError::SorafsReservePolicy)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 fn refresh_sorafs_reserve_finalized_telemetry(
     state: &SharedAppState,
     projection: &mut SorafsReserveFinalizedTelemetryProjectionV1,
@@ -722,6 +732,14 @@ fn refresh_sorafs_reserve_finalized_telemetry(
     let view = state.state.view();
     let finalized_cursor = reserve_finalized_cursor_from_view(&view)
         .ok_or(SorafsReserveFinalizedTelemetryErrorV1::FinalizedViewUnavailable)?;
+    if !reserve_is_activated(&view)
+        .map_err(|_| SorafsReserveFinalizedTelemetryErrorV1::QueryFailed)?
+    {
+        state.telemetry.with_metrics(
+            iroha_core::telemetry::Telemetry::mark_sorafs_reserve_finalized_projection_unready,
+        );
+        return Ok(SorafsReserveFinalizedTelemetryRefreshV1::NotActivated);
+    }
     if !consume_reserve_finalized_telemetry_events(&view, finalized_cursor, projection)? {
         state.telemetry.with_metrics(
             iroha_core::telemetry::Telemetry::mark_sorafs_reserve_finalized_projection_unready,
@@ -1114,6 +1132,7 @@ pub async fn run_sorafs_reserve_transaction_forwarder_scan(
             Ok(SorafsReserveFinalizedTelemetryRefreshV1::CatchingUp) => {
                 scan.telemetry_catching_up = 1;
             }
+            Ok(SorafsReserveFinalizedTelemetryRefreshV1::NotActivated) => {}
             Err(error) => {
                 scan.telemetry_failed = 1;
                 state.telemetry.with_metrics(|metrics| {
@@ -2370,6 +2389,15 @@ mod tests {
         assert_eq!(
             classify_local_reserve_transaction_submission(&iroha_core::queue::Error::Expired),
             ReserveTransactionSubmissionDispositionV1::Rejected
+        );
+    }
+    #[tokio::test]
+    async fn reserves_governance_has_not_activated_are_no_failure() {
+        let app = crate::mk_app_state_for_tests();
+        assert!(!reserve_is_activated(&app.state.view()).unwrap());
+        assert_eq!(
+            refresh_sorafs_reserve_finalized_telemetry(&app, &mut Default::default()),
+            Ok(SorafsReserveFinalizedTelemetryRefreshV1::NotActivated)
         );
     }
     #[tokio::test]

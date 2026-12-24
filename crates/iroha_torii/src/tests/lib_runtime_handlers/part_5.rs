@@ -474,6 +474,7 @@ fn pipeline_status_local_read_evicts_stale_queued_cache() {
         tx_hash,
         PipelineStatusEntry::fresh(PipelineStatusKind::Queued, None, None),
     );
+    assert!(live_queued_pipeline_hint(&app, &tx_hash).is_none());
     let response = execute_pipeline_status_local_read(
         &app,
         &PipelineStatusQuery {
@@ -526,6 +527,13 @@ async fn pipeline_status_local_read_keeps_live_pending_queued_cache() {
         tx_hash,
         PipelineStatusEntry::fresh(PipelineStatusKind::Queued, None, None),
     );
+    let hint = live_queued_pipeline_hint(&app, &tx_hash).expect("live uncommitted queue entry");
+    let (entry, source) = pipeline_status_local_entry_checked(&app, &tx_hash)
+        .expect("status")
+        .expect("pending");
+    assert_eq!(source, "cache");
+    assert_eq!(entry.kind, PipelineStatusKind::Queued);
+    assert_eq!(entry.observed_at, hint.observed_at);
     let response = execute_pipeline_status_local_read(
         &app,
         &PipelineStatusQuery {
@@ -538,6 +546,8 @@ async fn pipeline_status_local_read_keeps_live_pending_queued_cache() {
     .expect("local reads should keep genuinely pending queued cache entries");
     assert_eq!(response.status(), StatusCode::OK);
     assert!(app.pipeline_status_cache.lookup(&tx_hash).is_some());
+    app.pipeline_status_cache.invalidate_event_hints();
+    assert!(live_queued_pipeline_hint(&app, &tx_hash).is_none());
 }
 #[test]
 fn pipeline_status_both_scopes_keep_approved_cache() {
@@ -4347,6 +4357,7 @@ async fn pipeline_status_handler_prefers_state_over_stale_queued_cache() {
         tx_hash,
         PipelineStatusEntry::fresh(PipelineStatusKind::Queued, None, None),
     );
+    assert!(live_queued_pipeline_hint(&app, &tx_hash).is_none());
     let resp = pipeline_status_response(app.clone(), tx_hash.to_string(), None, "ok").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let payload = torii_json_body(resp).await;
@@ -4578,6 +4589,7 @@ async fn ledger_state_endpoints_return_exact_native_finality_in_json_and_norito(
         State(Arc::clone(&app)),
         axum::extract::Path(2),
         json_accept.clone(),
+        crate::loopback_connect_info(),
     )
     .await
     .expect("authenticated state-root response");
@@ -4636,6 +4648,7 @@ async fn ledger_state_endpoints_return_exact_native_finality_in_json_and_norito(
         State(Arc::clone(&app)),
         axum::extract::Path(2),
         accept.clone(),
+        crate::loopback_connect_info(),
     )
     .await
     .expect("authenticated state-root Norito response");
@@ -4645,10 +4658,14 @@ async fn ledger_state_endpoints_return_exact_native_finality_in_json_and_norito(
     let decoded: StateFinalityResponse = archived.deserialize();
     assert_eq!(decoded.witnessed_post_state_root, expected_root);
     assert_eq!(decoded.finality_proof, expected_proof);
-    let resp =
-        handler_ledger_state_proof(State(Arc::clone(&app)), axum::extract::Path(2), json_accept)
-            .await
-            .expect("authenticated state-proof JSON response");
+    let resp = handler_ledger_state_proof(
+        State(Arc::clone(&app)),
+        axum::extract::Path(2),
+        json_accept,
+        crate::loopback_connect_info(),
+    )
+    .await
+    .expect("authenticated state-proof JSON response");
     assert_eq!(
         resp.headers().get(axum::http::header::CONTENT_TYPE),
         Some(&HeaderValue::from_static("application/json"))
@@ -4659,9 +4676,14 @@ async fn ledger_state_endpoints_return_exact_native_finality_in_json_and_norito(
     assert_eq!(proof.block_hash, expected_proof.block_header.hash());
     assert_eq!(proof.witnessed_post_state_root, expected_root);
     assert_eq!(proof.finality_proof, expected_proof);
-    let norito_resp = handler_ledger_state_proof(State(app), axum::extract::Path(2), accept)
-        .await
-        .expect("authenticated state-proof Norito response");
+    let norito_resp = handler_ledger_state_proof(
+        State(app),
+        axum::extract::Path(2),
+        accept,
+        crate::loopback_connect_info(),
+    )
+    .await
+    .expect("authenticated state-proof Norito response");
     let norito_bytes = torii_body_bytes(norito_resp, "bytes").await;
     let archived =
         norito::from_bytes::<StateFinalityResponse>(&norito_bytes).expect("state proof archive");
@@ -4697,6 +4719,7 @@ async fn state_proof_http_roundtrip_supports_json_and_norito() {
             route_catalog::core::LEDGER_STATE_PROOF.path(),
             get(handler_ledger_state_proof),
         )
+        .layer(Extension(crate::loopback_connect_info()))
         .with_state(app.clone());
     let request = Request::builder()
         .uri("/v1/ledger/state-proof/2")
@@ -4753,11 +4776,21 @@ async fn ledger_state_endpoints_require_exact_native_quorum() {
     });
     for proof in [false, true] {
         let error = if proof {
-            handler_ledger_state_proof(State(app.clone()), axum::extract::Path(2), HeaderMap::new())
-                .await
+            handler_ledger_state_proof(
+                State(app.clone()),
+                axum::extract::Path(2),
+                HeaderMap::new(),
+                crate::loopback_connect_info(),
+            )
+            .await
         } else {
-            handler_ledger_state_root(State(app.clone()), axum::extract::Path(2), HeaderMap::new())
-                .await
+            handler_ledger_state_root(
+                State(app.clone()),
+                axum::extract::Path(2),
+                HeaderMap::new(),
+                crate::loopback_connect_info(),
+            )
+            .await
         }
         .expect_err("a below-quorum native certificate must fail closed");
         assert_ledger_state_handler_status(error, StatusCode::INTERNAL_SERVER_ERROR);
@@ -4768,36 +4801,64 @@ async fn ledger_state_endpoints_require_exact_native_quorum() {
 async fn ledger_state_endpoints_reject_wrong_height_native_certificate() {
     let (app, block) = native_ledger_state_app(iroha_core::sumeragi::test_chain::Signers::Quorum);
     // Warm the actual reader first: later disk corruption must not use a cached proof.
-    handler_ledger_state_root(State(app.clone()), axum::extract::Path(2), HeaderMap::new())
-        .await
-        .unwrap();
+    handler_ledger_state_root(
+        State(app.clone()),
+        axum::extract::Path(2),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+    )
+    .await
+    .unwrap();
     tamper_native_ledger_certificate(&app, block, |qc| qc.height = 1);
-    let error =
-        handler_ledger_state_root(State(app.clone()), axum::extract::Path(2), HeaderMap::new())
-            .await
-            .expect_err("wrong-height native finality must fail closed");
+    let error = handler_ledger_state_root(
+        State(app.clone()),
+        axum::extract::Path(2),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+    )
+    .await
+    .expect_err("wrong-height native finality must fail closed");
     assert_ledger_state_handler_status(error, StatusCode::INTERNAL_SERVER_ERROR);
-    let error = handler_ledger_state_proof(State(app), axum::extract::Path(2), HeaderMap::new())
-        .await
-        .expect_err("wrong-height native proof must fail closed");
+    let error = handler_ledger_state_proof(
+        State(app),
+        axum::extract::Path(2),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+    )
+    .await
+    .expect_err("wrong-height native proof must fail closed");
     assert_ledger_state_handler_status(error, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[tokio::test]
 async fn ledger_state_endpoints_reject_forged_native_signature() {
     let (app, block) = native_ledger_state_app(iroha_core::sumeragi::test_chain::Signers::Quorum);
-    handler_ledger_state_proof(State(app.clone()), axum::extract::Path(2), HeaderMap::new())
-        .await
-        .unwrap();
+    handler_ledger_state_proof(
+        State(app.clone()),
+        axum::extract::Path(2),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+    )
+    .await
+    .unwrap();
     tamper_native_ledger_certificate(&app, block, |qc| qc.agg_sig.0[0] ^= 1);
-    let error =
-        handler_ledger_state_root(State(app.clone()), axum::extract::Path(2), HeaderMap::new())
-            .await
-            .expect_err("forged native signature must fail closed");
+    let error = handler_ledger_state_root(
+        State(app.clone()),
+        axum::extract::Path(2),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+    )
+    .await
+    .expect_err("forged native signature must fail closed");
     assert_ledger_state_handler_status(error, StatusCode::INTERNAL_SERVER_ERROR);
-    let error = handler_ledger_state_proof(State(app), axum::extract::Path(2), HeaderMap::new())
-        .await
-        .expect_err("forged native proof must fail closed");
+    let error = handler_ledger_state_proof(
+        State(app),
+        axum::extract::Path(2),
+        HeaderMap::new(),
+        crate::loopback_connect_info(),
+    )
+    .await
+    .expect_err("forged native proof must fail closed");
     assert_ledger_state_handler_status(error, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
@@ -4813,6 +4874,7 @@ async fn ledger_state_endpoints_reject_zero_and_uncommitted_heights() {
             State(app.clone()),
             axum::extract::Path(height),
             HeaderMap::new(),
+            crate::loopback_connect_info(),
         )
         .await
         .expect_err("unavailable committed height");
@@ -4821,6 +4883,7 @@ async fn ledger_state_endpoints_reject_zero_and_uncommitted_heights() {
             State(app.clone()),
             axum::extract::Path(height),
             HeaderMap::new(),
+            crate::loopback_connect_info(),
         )
         .await
         .expect_err("unavailable committed height");

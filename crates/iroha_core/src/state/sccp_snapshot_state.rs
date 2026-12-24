@@ -422,18 +422,17 @@ fn validate_release_history(
                     .ok_or_else(mismatch)?;
             }
             // Removing a never-activated staged deployment may discard a pin.
+            // `proof_sources::validate_heights` compares the verified heights.
             let actual = risk.current().get(&encoded).copied().unwrap_or_default();
-            if actual.latest_verified_height < expected.latest_verified_height
-                || (
-                    expected.release_day,
-                    expected.released_today,
-                    expected.released_previous,
-                ) != (
-                    actual.release_day,
-                    actual.released_today,
-                    actual.released_previous,
-                )
-            {
+            if (
+                expected.release_day,
+                expected.released_today,
+                expected.released_previous,
+            ) != (
+                actual.release_day,
+                actual.released_today,
+                actual.released_previous,
+            ) {
                 return Err(mismatch());
             }
         }
@@ -635,7 +634,8 @@ fn validate_risk_windows(
     let refunds = refunds.history();
     // Two individually plausible images can still describe different histories.
     // Reinitialization may restart an open grace period, but cannot rewrite its
-    // source prefix or its duration. Pricing fixes both rates permanently.
+    // duration. Its source prefix changes only with a later verifier revision that
+    // contradicts it (`proof_sources`). Pricing fixes both rates permanently.
     for (key, before) in records.iter_before_block() {
         let after = records.current().get(key).ok_or_else(mismatch)?;
         let id = risk_key(key.0, key.1);
@@ -646,7 +646,8 @@ fn validate_risk_windows(
             || before.settled_face > after.settled_face
             || prior.is_some_and(|old| {
                 next.is_none_or(|new| {
-                    old.source != new.source
+                    (old.source != new.source
+                        && old.light_client_revision >= new.light_client_revision)
                         || old.window_ms != new.window_ms
                         || old.start_lc > new.start_lc
                         || old.light_client_revision > new.light_client_revision
@@ -1084,7 +1085,8 @@ fn validate_revision_obligations(
             }
             if !initial.is_well_formed()
                 || revision.ever_activated != (revision.activation != SccpRouteActivationV1::Staged)
-                || (revision.destination_frozen && revision.activation.is_live())
+                || (revision.destination_frozen
+                    && revision.activation == SccpRouteActivationV1::Bidirectional)
                 || !revision.deployment.fits_network(network)
                 || revision.destination_word != revision.deployment.destination_word()
                 || revision.max_wrapped_supply == 0
@@ -2042,6 +2044,12 @@ impl SnapshotSccpState {
                 &mut light_clients,
                 &mut light_client_checkpoints,
                 &self.sccp_parameters,
+            )?;
+            proof_sources::validate_heights(
+                &mut world.sccp_risk,
+                &mut light_clients,
+                &mut light_client_stride_index,
+                &mut governance_revisions,
             )?;
         }
         // Every structural check and graph admission precedes the first World publication.

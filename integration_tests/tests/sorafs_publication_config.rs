@@ -47,7 +47,8 @@ pub fn set(table: &mut toml::Table, path: &[&str], value: impl Into<toml::Value>
     cursor.insert((*last).to_owned(), value.into());
 }
 
-fn credential(root: &Path, name: &str, key: &KeyPair) -> Result<PathBuf> {
+/// Store one software key in an owner-only directory.
+pub fn credential(root: &Path, name: &str, key: &KeyPair) -> Result<PathBuf> {
     fs::create_dir_all(root)?;
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let path = root.join(name);

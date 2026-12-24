@@ -177,7 +177,7 @@ const PRIVATE_KEY_FIELDS = new Set([
   "private_key", "privateKey", "seed", "mnemonic", "private_key_seed",
 ]);
 const LOWER_HEX_32 = /^[0-9a-f]{64}$/u;
-const LOWER_HEX_BYTES = /^(?:[0-9a-f]{2})+$/u;
+const LOWER_HEX_BYTES = /^(?:[0-9a-f]{2})+$/;
 
 /** Replace the sole read-path placeholder after exact non-zero ID validation. */
 export function parliamentAttemptReadPathV1(governanceAttemptId) {

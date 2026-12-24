@@ -12,7 +12,7 @@ crates/iroha_core/src/smartcontracts/isi/sorafs_topology_authority.rs	// TODO: r
 crates/iroha_data_model/src/isi/sorafs/topology_authority.rs	/// TODO: connect the purpose-owned Core adapter and finalized Check proof before admission.
 crates/iroha_data_model/src/sorafs/release_manifest_authority.rs	//! TODO: Add persisted indices, same-State Check consumer and finalized daemon state source
 crates/iroha_data_model/src/sorafs/topology_authority.rs	//! The typed V1 ISI is registered but Core admission is closed. TODO: integrate this reducer into
-crates/iroha_torii/src/lib.rs	// TODO: submit a ledger transaction once Core can verify its effect certificate.
+crates/iroha_torii/src/hosted_http.rs	// TODO: submit a ledger transaction once Core can verify its effect certificate.
 crates/iroha_torii/src/mcp.rs	// TODO: Move audited `AdditiveOnly` declarations into explicit curated capability entries as
 crates/iroha_torii/src/routing.rs	// TODO(account-id cutover): an authority without a controller record (no
 crates/iroha_torii/src/sorafs/moderation_runtime.rs	// TODO(account-id cutover): an authority without a record (no transaction
@@ -39,7 +39,6 @@ scripts/check_sorafs_production_promotion_bundle.py	# TODO: Connect purpose-owne
 scripts/check_sorafs_production_promotion_bundle.py	# TODO: Replace this with a purpose-owned native custody/operation Check verifier, never
 scripts/check_sorafs_production_promotion_bundle.py	# TODO: Replace this with purpose-owned native custody, Reserve/Complete and finalized
 scripts/check_sorafs_production_promotion_bundle.py	# TODO: Verify the role-16 topology subject, current native Check, exact executed
-scripts/ci/run_soracloud_test_gate.py	# TODO: Drive boot and attestation through a stock daemon supervisor.
 scripts/formal/check_sora_parliament_source_contract.py	# TODO: delete with the timed-OVN ballot path
 scripts/formal/check_sora_parliament_source_contract.py	# TODO: the timed-OVN ballot keeps the only committed-pulse contradiction check, on
 scripts/formal/check_sora_parliament_source_contract.py	# TODO: the timed-OVN release-slot half below leaves with the timed-OVN ballot

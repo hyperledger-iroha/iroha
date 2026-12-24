@@ -1,0 +1,578 @@
+--- a/src/iop/challenger.rs
++++ b/src/iop/challenger.rs
+@@ -22,7 +22,7 @@
+ /// A recursive version of `Challenger`. The main difference is that `RecursiveChallenger`'s input
+ /// buffer can grow beyond `H::Permutation::RATE`. This is so that `observe_element` etc do not need access
+ /// to the `CircuitBuilder`.
+-#[derive(Debug)]
++#[derive(Debug, Clone)]
+ pub struct RecursiveChallenger<F: RichField + Extendable<D>, H: AlgebraicHasher<F>, const D: usize>
+ {
+     sponge_state: H::AlgebraicPermutation,
+--- a/src/iop/witness.rs
++++ b/src/iop/witness.rs
+@@ -128,6 +128,7 @@
+             &proof.plonk_zs_partial_products_cap,
+         )?;
+         self.set_cap_target(&proof_target.quotient_polys_cap, &proof.quotient_polys_cap)?;
++        self.set_target_arr(&proof_target.joint_root, &proof.joint_root)?;
+
+         self.set_fri_openings(
+             &proof_target.openings.to_fri_openings(),
+--- a/src/plonk/get_challenges.rs
++++ b/src/plonk/get_challenges.rs
+@@ -31,6 +31,7 @@
+     wires_cap: &MerkleCap<F, C::Hasher>,
+     plonk_zs_partial_products_cap: &MerkleCap<F, C::Hasher>,
+     quotient_polys_cap: &MerkleCap<F, C::Hasher>,
++    joint_root: &[F; 8],
+     circuit_digest: &<<C as GenericConfig<D>>::Hasher as Hasher<C::F>>::Hash,
+     common_data: &CommonCircuitData<F, D>,
+ ) -> (Challenger<F, C::Hasher>, super::proof::PlonkPrefix<F, D>) {
+@@ -71,6 +72,7 @@
+     let plonk_alphas = challenger.get_n_challenges(num_challenges);
+
+     challenger.observe_cap::<C::Hasher>(quotient_polys_cap);
++    challenger.observe_elements(joint_root);
+     let plonk_zeta = challenger.get_extension_challenge::<D>();
+
+     (
+@@ -90,6 +92,7 @@
+     wires_cap: &MerkleCap<F, C::Hasher>,
+     plonk_zs_partial_products_cap: &MerkleCap<F, C::Hasher>,
+     quotient_polys_cap: &MerkleCap<F, C::Hasher>,
++    joint_root: &[F; 8],
+     openings: &OpeningSet<F, D>,
+     commit_phase_merkle_caps: &[MerkleCap<F, C::Hasher>],
+     final_poly: &PolynomialCoeffs<F::Extension>,
+@@ -112,6 +115,7 @@
+         wires_cap,
+         plonk_zs_partial_products_cap,
+         quotient_polys_cap,
++        joint_root,
+         circuit_digest,
+         common_data,
+     );
+@@ -123,6 +127,16 @@
+         plonk_zeta,
+         &openings.to_fri_openings(),
+     )?;
++    if common_data.degree_bits() == 15 {
++        super::hiding::requests::<F, C, D>(
++            challenger.clone(),
++            plonk_zeta,
++            &tensor,
++            &openings.to_fri_openings(),
++            *joint_root,
++        )?
++        .bind(&mut challenger);
++    }
+     let challenges = ProofChallenges {
+         tensor,
+         plonk_betas,
+@@ -161,6 +175,50 @@
+             .fri_query_indices)
+     }
+
++    /// Derive the joint opening request from a verified tensor proof.
++    pub fn hiding_requests(
++        &self,
++        circuit_digest: &<<C as GenericConfig<D>>::Hasher as Hasher<C::F>>::Hash,
++        common: &CommonCircuitData<F, D>,
++    ) -> anyhow::Result<super::hiding::Requests> {
++        common.check_valid().map_err(anyhow::Error::msg)?;
++        anyhow::ensure!(
++            D == 2
++                && common.degree_bits() == 15
++                && common
++                    .num_constants
++                    .checked_add(common.config.num_routed_wires)
++                    == Some(47)
++                && common.config.num_wires == 53
++                && common.quotient_degree_factor == 8
++                && common.config.num_challenges == 2
++                && common.num_lookup_polys == 0
++                && common.num_lookup_selectors == 0
++                && common.luts.is_empty()
++                && common.num_partial_products == 4, // Two Z columns and 2 × 4 partial products.
++            "unexpected joint opening geometry"
++        );
++        let (mut fs, prefix) = plonk_prefix::<F, C, D>(
++            self.get_public_inputs_hash(),
++            &self.proof.wires_cap,
++            &self.proof.plonk_zs_partial_products_cap,
++            &self.proof.quotient_polys_cap,
++            &self.proof.joint_root,
++            circuit_digest,
++            common,
++        );
++        let claims = self.proof.openings.to_fri_openings();
++        fs.observe_openings(&claims);
++        let tensor = super::tensor::bind(&mut fs, common, prefix.plonk_zeta, &claims)?;
++        super::hiding::requests::<F, C, D>(
++            fs,
++            prefix.plonk_zeta,
++            &tensor,
++            &claims,
++            self.proof.joint_root,
++        )
++    }
++
+     /// PLONK challenges through zeta, before reading any opening claims.
+     pub fn plonk_prefix(
+         &self,
+@@ -173,6 +231,7 @@
+             &self.proof.wires_cap,
+             &self.proof.plonk_zs_partial_products_cap,
+             &self.proof.quotient_polys_cap,
++            &self.proof.joint_root,
+             circuit_digest,
+             common_data,
+         )
+@@ -190,6 +249,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof:
+                 FriProof {
+@@ -205,6 +265,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             commit_phase_merkle_caps,
+             final_poly,
+@@ -229,6 +290,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof:
+                 CompressedFriProof {
+@@ -244,6 +306,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             commit_phase_merkle_caps,
+             final_poly,
+@@ -347,6 +410,7 @@
+         wires_cap: &MerkleCapTarget,
+         plonk_zs_partial_products_cap: &MerkleCapTarget,
+         quotient_polys_cap: &MerkleCapTarget,
++        joint_root: &[Target; 8],
+         openings: &OpeningSetTarget<D>,
+         commit_phase_merkle_caps: &[MerkleCapTarget],
+         final_poly: &FriFinalPolyTarget<D>,
+@@ -396,6 +460,7 @@
+         let plonk_alphas = challenger.get_n_challenges(self, num_challenges);
+
+         challenger.observe_cap(quotient_polys_cap);
++        challenger.observe_elements(joint_root);
+         let plonk_zeta = challenger.get_extension_challenge(self);
+
+         challenger.observe_openings(&openings.to_fri_openings());
+@@ -407,6 +472,19 @@
+             plonk_zeta,
+             &openings.to_fri_openings(),
+         );
++        // The first sizing pass references a smaller provisional circuit.
++        // All pinned active and inactive parents have the full 15-bit shape.
++        if inner_common_data.degree_bits() == 15 {
++            let terminal = super::tensor::circuit::joint::statement(
++                self,
++                challenger.clone(),
++                plonk_zeta,
++                &tensor,
++                &openings.to_fri_openings(),
++                joint_root,
++            );
++            challenger.observe_extension_elements(&terminal);
++        }
+         ProofChallengesTarget {
+             tensor,
+             plonk_betas,
+@@ -440,6 +518,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof:
+                 FriProofTarget {
+@@ -455,6 +534,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             commit_phase_merkle_caps,
+             final_poly,
+--- a/src/plonk/mod.rs
++++ b/src/plonk/mod.rs
+@@ -18,3 +18,4 @@
+ pub(crate) mod vanishing_poly;
+ pub mod vars;
+ pub mod verifier;
++pub mod hiding;
+--- a/src/plonk/proof.rs
++++ b/src/plonk/proof.rs
+@@ -36,6 +36,8 @@
+     pub plonk_zs_partial_products_cap: MerkleCap<F, C::Hasher>,
+     /// Merkle cap of LDEs of the quotient polynomial components.
+     pub quotient_polys_cap: MerkleCap<F, C::Hasher>,
++    /// Joint table commitment absorbed before sampling the PLONK evaluation point.
++    pub joint_root: [F; 8],
+     /// Purported values of each polynomial at the challenge point.
+     pub openings: OpeningSet<F, D>,
+     /// A batch FRI argument for all openings.
+@@ -47,6 +49,8 @@
+     pub wires_cap: MerkleCapTarget,
+     pub plonk_zs_partial_products_cap: MerkleCapTarget,
+     pub quotient_polys_cap: MerkleCapTarget,
++    /// The eight joint commitment words in transcript order.
++    pub joint_root: [Target; 8],
+     pub openings: OpeningSetTarget<D>,
+     pub opening_proof: FriProofTarget<D>,
+ }
+@@ -58,6 +62,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof,
+         } = self;
+@@ -66,6 +71,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof: opening_proof.compress(indices, params),
+         }
+@@ -135,6 +141,8 @@
+     pub plonk_zs_partial_products_cap: MerkleCap<F, C::Hasher>,
+     /// Merkle cap of LDEs of the quotient polynomial components.
+     pub quotient_polys_cap: MerkleCap<F, C::Hasher>,
++    /// Joint table commitment absorbed before sampling the PLONK evaluation point.
++    pub joint_root: [F; 8],
+     /// Purported values of each polynomial at the challenge point.
+     pub openings: OpeningSet<F, D>,
+     /// A compressed batch FRI argument for all openings.
+@@ -155,6 +163,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof,
+         } = self;
+@@ -163,6 +172,7 @@
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof: opening_proof.decompress(
+                 &challenges.core(),
+--- a/src/plonk/prover.rs
++++ b/src/plonk/prover.rs
+@@ -335,6 +335,17 @@
+
+     challenger.observe_cap::<C::Hasher>(&quotient_polys_commitment.merkle_tree.cap);
+
++    // The original caps retain their PLONK deadlines. Commit to a second,
++    // joint coefficient table before sampling the common row point.
++    let joint = super::hiding::commit::<F, C, D>([
++        &prover_data.constants_sigmas_commitment,
++        &wires_commitment,
++        &partial_products_zs_and_lookup_commitment,
++        &quotient_polys_commitment,
++    ])?;
++    let joint_root = joint.commitment().map(F::from_canonical_u64);
++    challenger.observe_elements(&joint_root);
++
+     let zeta = challenger.get_extension_challenge::<D>();
+     // To avoid leaking witness data, we want to ensure that our opening locations, `zeta` and
+     // `g * zeta`, are not in our subgroup `H`. It suffices to check `zeta` only, since
+@@ -362,6 +373,23 @@
+     let mut instance = common_data.get_fri_instance(zeta);
+     let mut projected = openings.to_fri_openings();
+     let tensor = super::tensor::bind(&mut challenger, common_data, zeta, &projected)?;
++    if common_data.degree_bits() == 15 {
++        let statement = super::hiding::requests::<F, C, D>(
++            challenger.clone(),
++            zeta,
++            &tensor,
++            &projected,
++            joint_root,
++        )?;
++        statement.bind(&mut challenger);
++        if super::hiding::begin() {
++            statement.prove(joint)?;
++        } else {
++            drop(joint);
++        }
++    } else {
++        drop(joint);
++    }
+     tensor.apply(&mut instance, &mut projected)?;
+
+     let opening_proof = timed!(
+@@ -387,6 +415,7 @@
+         wires_cap: wires_commitment.merkle_tree.cap,
+         plonk_zs_partial_products_cap: partial_products_zs_and_lookup_commitment.merkle_tree.cap,
+         quotient_polys_cap: quotient_polys_commitment.merkle_tree.cap,
++        joint_root,
+         openings,
+         opening_proof,
+     };
+--- a/src/plonk/tensor/circuit.rs
++++ b/src/plonk/tensor/circuit.rs
+@@ -1,13 +1,13 @@
+ //! Recursively verify the transposed tensor opening under the two original
+ //! FRI denominators. Precompute the change of basis once per parent.
+
+-use super::{BLOCKS, Plan, Projection, ROUNDS, blocks, domain};
++use super::{blocks, domain, Plan, Projection, BLOCKS, ROUNDS};
+ use crate::{
+     field::extension::Extendable,
+     fri::{
+-        FriParams,
+         proof::FriInitialTreeProofTarget,
+         structure::{FriInstanceInfoTarget, FriOpeningsTarget},
++        FriParams,
+     },
+     hash::hash_types::RichField,
+     iop::{challenger::RecursiveChallenger, ext_target::ExtensionTarget, target::Target},
+@@ -17,6 +17,8 @@
+     },
+     util::reducing::ReducingFactorTarget,
+ };
++
++pub(crate) mod joint;
+
+ type Ext<const D: usize> = ExtensionTarget<D>;
+
+--- a/src/plonk/tensor/mod.rs
++++ b/src/plonk/tensor/mod.rs
+@@ -21,7 +21,7 @@
+     iop::challenger::Challenger,
+     plonk::{circuit_data::CommonCircuitData, config::Hasher},
+ };
+-use anyhow::{Result, ensure};
++use anyhow::{ensure, Result};
+
+ pub(crate) mod circuit;
+
+@@ -109,6 +109,12 @@
+     /// The ten values in transcript order, including both shifted evaluations.
+     pub fn values(&self) -> [T; BLOCKS * ROUNDS] {
+         core::array::from_fn(|i| self.rows[i].value)
++    }
++
++    /// Weights on the original local and shifted columns in FRI order.
++    pub(super) fn functional(&self, i: usize) -> (usize, usize, &[T]) {
++        let row = &self.rows[i];
++        (row.block.batch, row.block.start, &row.weights)
+     }
+
+     /// Change both sides of the FRI relation, preserving its two points and
+--- a/src/plonk/validate_shape.rs
++++ b/src/plonk/validate_shape.rs
+@@ -39,6 +39,7 @@
+         wires_cap,
+         plonk_zs_partial_products_cap,
+         quotient_polys_cap,
++        joint_root: _, // The fixed-size array enforces the eight-word shape.
+         openings,
+         // The shape of the opening proof will be checked in the FRI verifier (see
+         // validate_fri_proof_shape), so we ignore it here.
+--- a/src/recursion/conditional_recursive_verifier.rs
++++ b/src/recursion/conditional_recursive_verifier.rs
+@@ -79,6 +79,7 @@
+                     wires_cap: wires_cap0,
+                     plonk_zs_partial_products_cap: plonk_zs_partial_products_cap0,
+                     quotient_polys_cap: quotient_polys_cap0,
++                    joint_root: joint_root0,
+                     openings: openings0,
+                     opening_proof: opening_proof0,
+                 },
+@@ -90,6 +91,7 @@
+                     wires_cap: wires_cap1,
+                     plonk_zs_partial_products_cap: plonk_zs_partial_products_cap1,
+                     quotient_polys_cap: quotient_polys_cap1,
++                    joint_root: joint_root1,
+                     openings: openings1,
+                     opening_proof: opening_proof1,
+                 },
+@@ -113,6 +115,9 @@
+                     wires_cap: selected_wires_cap,
+                     plonk_zs_partial_products_cap: selected_plonk_zs_partial_products_cap,
+                     quotient_polys_cap: selected_quotient_polys_cap,
++                    joint_root: core::array::from_fn(|i| {
++                        self.select(b, joint_root0[i], joint_root1[i])
++                    }),
+                     openings: selected_openings,
+                     opening_proof: selected_opening_proof,
+                 },
+--- a/src/recursion/dummy_circuit.rs
++++ b/src/recursion/dummy_circuit.rs
+@@ -179,6 +179,7 @@
+                 wires_cap: MerkleCapTarget(vec![]),
+                 plonk_zs_partial_products_cap: MerkleCapTarget(vec![]),
+                 quotient_polys_cap: MerkleCapTarget(vec![]),
++                joint_root: [Target::default(); 8],
+                 openings: OpeningSetTarget::default(),
+                 opening_proof: FriProofTarget {
+                     commit_phase_merkle_caps: vec![],
+@@ -195,6 +196,7 @@
+                 wires_cap: MerkleCap(vec![]),
+                 plonk_zs_partial_products_cap: MerkleCap(vec![]),
+                 quotient_polys_cap: MerkleCap(vec![]),
++                joint_root: [F::ZERO; 8],
+                 openings: OpeningSet::default(),
+                 opening_proof: FriProof {
+                     commit_phase_merkle_caps: vec![],
+--- a/src/recursion/recursive_verifier.rs
++++ b/src/recursion/recursive_verifier.rs
+@@ -172,6 +172,7 @@
+             wires_cap: self.add_virtual_cap(cap_height),
+             plonk_zs_partial_products_cap: self.add_virtual_cap(cap_height),
+             quotient_polys_cap: self.add_virtual_cap(cap_height),
++            joint_root: self.add_virtual_target_arr(),
+             openings: self.add_opening_set(common_data),
+             opening_proof: self.add_virtual_fri_proof(&num_leaves_per_oracle, fri_params),
+         }
+--- a/src/util/serialization/mod.rs
++++ b/src/util/serialization/mod.rs
+@@ -174,6 +174,21 @@
+         Ok(F::from_canonical_u64(u64::from_le_bytes(buf)))
+     }
+
++    /// Read the joint commitment as exactly eight canonical base-field words.
++    fn read_joint_root<F: Field64>(&mut self) -> IoResult<[F; 8]> {
++        let mut root = [F::ZERO; 8];
++        for word in &mut root {
++            let mut bytes = [0; 8];
++            self.read_exact(&mut bytes)?;
++            let value = u64::from_le_bytes(bytes);
++            if value >= F::ORDER {
++                return Err(IoError);
++            }
++            *word = F::from_canonical_u64(value);
++        }
++        Ok(root)
++    }
++
+     /// Reads a vector of elements from the field `F` from `self`.
+     #[inline]
+     fn read_field_vec<F>(&mut self, length: usize) -> IoResult<Vec<F>>
+@@ -1036,12 +1051,14 @@
+         let wires_cap = self.read_merkle_cap(config.fri_config.cap_height)?;
+         let plonk_zs_partial_products_cap = self.read_merkle_cap(config.fri_config.cap_height)?;
+         let quotient_polys_cap = self.read_merkle_cap(config.fri_config.cap_height)?;
++        let joint_root = self.read_joint_root()?;
+         let openings = self.read_opening_set::<F, C, D>(common_data)?;
+         let opening_proof = self.read_fri_proof::<F, C, D>(common_data)?;
+         Ok(Proof {
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof,
+         })
+@@ -1053,12 +1070,14 @@
+         let wires_cap = self.read_target_merkle_cap()?;
+         let plonk_zs_partial_products_cap = self.read_target_merkle_cap()?;
+         let quotient_polys_cap = self.read_target_merkle_cap()?;
++        let joint_root = self.read_target_array()?;
+         let openings = self.read_target_opening_set::<D>()?;
+         let opening_proof = self.read_target_fri_proof::<D>()?;
+         Ok(ProofTarget {
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof,
+         })
+@@ -1192,12 +1211,14 @@
+         let wires_cap = self.read_merkle_cap(config.fri_config.cap_height)?;
+         let plonk_zs_partial_products_cap = self.read_merkle_cap(config.fri_config.cap_height)?;
+         let quotient_polys_cap = self.read_merkle_cap(config.fri_config.cap_height)?;
++        let joint_root = self.read_joint_root()?;
+         let openings = self.read_opening_set::<F, C, D>(common_data)?;
+         let opening_proof = self.read_compressed_fri_proof::<F, C, D>(common_data)?;
+         Ok(CompressedProof {
+             wires_cap,
+             plonk_zs_partial_products_cap,
+             quotient_polys_cap,
++            joint_root,
+             openings,
+             opening_proof,
+         })
+@@ -2058,6 +2079,7 @@
+         self.write_merkle_cap(&proof.wires_cap)?;
+         self.write_merkle_cap(&proof.plonk_zs_partial_products_cap)?;
+         self.write_merkle_cap(&proof.quotient_polys_cap)?;
++        self.write_field_vec(&proof.joint_root)?;
+         self.write_opening_set(&proof.openings)?;
+         self.write_fri_proof::<F, C, D>(&proof.opening_proof)
+     }
+@@ -2068,6 +2090,7 @@
+         self.write_target_merkle_cap(&proof.wires_cap)?;
+         self.write_target_merkle_cap(&proof.plonk_zs_partial_products_cap)?;
+         self.write_target_merkle_cap(&proof.quotient_polys_cap)?;
++        self.write_target_array(&proof.joint_root)?;
+         self.write_target_opening_set(&proof.openings)?;
+         self.write_target_fri_proof::<D>(&proof.opening_proof)
+     }
+@@ -2164,6 +2187,7 @@
+         self.write_merkle_cap(&proof.wires_cap)?;
+         self.write_merkle_cap(&proof.plonk_zs_partial_products_cap)?;
+         self.write_merkle_cap(&proof.quotient_polys_cap)?;
++        self.write_field_vec(&proof.joint_root)?;
+         self.write_opening_set(&proof.openings)?;
+         self.write_compressed_fri_proof::<F, C, D>(&proof.opening_proof)
+     }
+@@ -2307,3 +2331,32 @@
+         generator_serializer.read_generator(self, common_data)
+     }
+ }
++
++#[cfg(test)]
++mod joint_root_tests {
++    use super::{Buffer, Read, Write};
++    use crate::field::{
++        goldilocks_field::GoldilocksField as F,
++        types::{Field, Field64},
++    };
++
++    #[test]
++    fn fixed_joint_root_words_are_canonical_and_exact() {
++        let root = [0, 1, 2, 3, 4, 5, 6, F::ORDER - 1].map(F::from_canonical_u64);
++        let mut bytes = Vec::new();
++        bytes.write_field_vec(&root).unwrap();
++        assert_eq!(bytes.len(), 64);
++        for end in 0..64 {
++            assert!(Buffer::new(&bytes[..end]).read_joint_root::<F>().is_err());
++        }
++        bytes.push(42);
++        let mut reader = Buffer::new(&bytes);
++        assert_eq!(reader.read_joint_root::<F>().unwrap(), root);
++        assert_eq!(reader.unread_bytes(), &[42]);
++        for i in 0..8 {
++            let mut bad = bytes.clone();
++            bad[i * 8..i * 8 + 8].copy_from_slice(&F::ORDER.to_le_bytes());
++            assert!(Buffer::new(&bad).read_joint_root::<F>().is_err());
++        }
++    }
++}

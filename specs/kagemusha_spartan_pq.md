@@ -32,7 +32,10 @@ external dependencies.
    and the original SPKI, chain, trusted roots, revocation, hardware policy,
    app identity and challenge. Verify the proof using
    `IrohaPeerSpartanPqAuthorityV1.verifyPossession` and consume the challenge
-   once. Local readback alone cannot establish those guarantees.
+   once. Local readback alone cannot establish those guarantees. A JVM issuer
+   service must install the matching `connect_norito_bridge` library for its
+   platform on `java.library.path`. Without it the call throws
+   `IllegalStateException` and admits nothing.
 3. After admission the issuer signs `authorizationDigest` for each exact
    credential and key. Each participant needs both credential originals,
    the two device public keys and their issuer authorizations. An open
@@ -49,6 +52,7 @@ external dependencies.
 
 All signatures use pure ML-DSA-65 with empty context over a 48-byte signing
 message. Public keys are 1,952 raw bytes and signatures are 3,309 bytes.
+Kotlin and Rust verify them with the same native implementation.
 Let `H` be SHA-384, `||` concatenation, `N` a single zero byte, `A` the
 parameter ID, `D` the policy digest, `I` the issuer public key, `C` the
 596-byte Spartan credential and `K` its ML-DSA public key. Domains are ASCII.
@@ -149,6 +153,7 @@ cargo test --manifest-path experiments/kagemusha-spartan/Cargo.toml --offline --
 cargo test --locked --offline --lib -p iroha_core_zk \
   kagemusha_spartan_native::pq::real_exchange::signed_spartan_exchange \
   -- --ignored --exact --nocapture --test-threads=1
+export IROHA_NATIVE_LIBRARY_PATH="<absolute directory of the same-source host connect_norito_bridge>"
 (cd kotlin && ./gradlew --offline :core-jvm:replaySpartanPqExchange \
   --args="\"$KAGEMUSHA_SPARTAN_PQ_OUTPUT\"")
 ```

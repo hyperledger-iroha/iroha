@@ -114,10 +114,16 @@ fn initial_executor_soracloud_host_lifecycle_preserves_exact_validator_authority
     execute_initial_soracloud(isi::ReconcileSoracloudInrouPlacements, &ALICE_ID, &mut stx)?;
     let withdrawal = isi::WithdrawSoracloudInrouHost {
         validator_account_id: ALICE_ID.clone(),
-        provenance: inrou_host_withdraw_provenance_for(&ALICE_KEYPAIR, &ALICE_ID),
+        advertised_at_ms: capability.advertised_at_ms,
+        provenance: inrou_host_withdraw_provenance_for(
+            &ALICE_KEYPAIR,
+            &ALICE_ID,
+            capability.advertised_at_ms,
+        ),
     };
     let mut forged_withdrawal = withdrawal.clone();
-    forged_withdrawal.provenance = inrou_host_withdraw_provenance_for(&BOB_KEYPAIR, &ALICE_ID);
+    forged_withdrawal.provenance =
+        inrou_host_withdraw_provenance_for(&BOB_KEYPAIR, &ALICE_ID, capability.advertised_at_ms);
     let error = execute_initial_soracloud(forged_withdrawal, &ALICE_ID, &mut stx).unwrap_err();
     assert!(
         matches!(error, ValidationFail::InstructionFailed(_)),
@@ -132,7 +138,7 @@ fn initial_executor_soracloud_host_lifecycle_preserves_exact_validator_authority
         stx.world
             .soracloud_inrou_host_capabilities
             .get(&ALICE_ID)
-            .is_none()
+            .is_some_and(SoraInrouHostCapabilityRecordV1::is_withdrawn)
     );
     Ok(())
 }

@@ -109,7 +109,8 @@ impl Cut {
         let block = chain
             .certified(tip.height())
             .map_err(|_| Refusal::History)?;
-        if block.block_hash() != tip.iroha_hash()
+        let tip_hash = tip.iroha_hash();
+        if block.block_hash() != tip_hash
             || block.core_hash() != tip.core_hash()
             || block.result() != tip.result()
             || block.root_scope() != tip.root_scope()

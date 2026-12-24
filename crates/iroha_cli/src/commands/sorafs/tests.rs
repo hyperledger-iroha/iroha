@@ -1,6 +1,9 @@
 #[path = "reward_epoch_fixtures.rs"]
 mod reward_epoch_fixtures;
-use super::*;
+use super::{
+    reward_audit::{IncentiveAuditScope, audit_budget},
+    *,
+};
 use crate::CliOutputFormat;
 use blake3::Hasher as Blake3Hasher;
 use ed25519_dalek::{SigningKey, VerifyingKey as Ed25519VerifyingKey};
@@ -14,7 +17,7 @@ use iroha_config::{
     parameters::user::Sorafs as UserSorafsConfig,
 };
 use iroha_crypto::{
-    Algorithm, PublicKey,
+    Algorithm,
     soranet::{
         certificate::{
             CapabilityToggle, RelayCapabilityFlagsV1, RelayCertificateV2, RelayEndpointV2,
@@ -29,7 +32,7 @@ use iroha_crypto::{
     },
 };
 use iroha_data_model::{
-    asset::{AssetDefinitionId, AssetId},
+    asset::AssetDefinitionId,
     isi::{InstructionBox, TransferBox},
     soranet::incentives::{
         RelayBondLedgerEntryV1, RelayBondPolicyV1, RelayComplianceStatusV1, RelayEpochMetricsV1,
@@ -51,8 +54,7 @@ use sorafs_manifest::{
     BLAKE3_256_MULTIHASH_CODE, ChunkingProfileV1, DagCodecId, ManifestBuilder, PinPolicy,
     ProfileId, StorageClass as ManifestStorageClass,
 };
-use sorafs_orchestrator::soranet::EndpointTag;
-use sorafs_orchestrator::{incentives::RewardConfig, treasury::ExpectedLedgerTransfer};
+use sorafs_orchestrator::incentives::RewardConfig;
 use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
 use std::{
     fmt::{self, Display},

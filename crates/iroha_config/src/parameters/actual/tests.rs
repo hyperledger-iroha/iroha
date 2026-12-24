@@ -971,6 +971,25 @@ mod tests {
         assert_eq!(hex::encode(policy.fields.encode()), expected);
     }
     #[test]
+    fn frozen_parliament_tle_signer_binding_v1_keeps_its_absent_signed_slots() {
+        // Independently encoded from the three signed V1 slots of the deleted signer
+        // binding: each value is an absent option of its original type (String, u64 and
+        // [u8; 32]), which is what a node without that signer always committed.
+        let expected = concat!(
+            "03000000000000004c4140676f7665726e616e63652e7061726c69616d656e745f",
+            "746c655f7061727469616c5f72656c656173655f7369676e65725f70726f766964",
+            "65725f68616e646c65090100000000000000004e4342676f7665726e616e63652e",
+            "7061726c69616d656e745f746c655f7061727469616c5f72656c656173655f7369",
+            "676e65725f70726f76696465725f7265766973696f6e0901000000000000000053",
+            "4847676f7665726e616e63652e7061726c69616d656e745f746c655f7061727469",
+            "616c5f72656c656173655f7369676e65725f70726f76696465725f706f6c696379",
+            "5f64696765737409010000000000000000",
+        );
+        let mut policy = ExecutionPolicyFieldsV1::default();
+        policy.push_frozen_parliament_tle_signer_binding_v1();
+        assert_eq!(hex::encode(policy.fields.encode()), expected);
+    }
+    #[test]
     fn frozen_quarantine_tx_budget_v1_keeps_its_signed_slot_name() {
         // Independently encoded from the signed V1 slot at a34b1e7a60: the name
         // `pipeline.quarantine_tx_max_cycles` (33 bytes) with a u64 zero budget, the
@@ -1009,21 +1028,9 @@ mod tests {
     }
 
     #[test]
-    fn execution_policy_binds_parliament_tle_limits_and_public_provider_identity() {
-        let mut baseline = super::sora_profile_tests::minimal_root();
-        let unbound = execution_policy_hash(&baseline);
-        baseline
-            .gov
-            .parliament_tle_partial_release_signer_provider_handle =
-            Some("software://iroha/parliament-tle/primary".into());
-        baseline
-            .gov
-            .parliament_tle_partial_release_signer_provider_revision = Some(1);
-        baseline
-            .gov
-            .parliament_tle_partial_release_signer_provider_policy_digest = Some([7; 32]);
+    fn execution_policy_binds_parliament_tle_limits() {
+        let baseline = super::sora_profile_tests::minimal_root();
         let expected = execution_policy_hash(&baseline);
-        assert_ne!(unbound, expected, "provider presence");
         let check = |field, alter: fn(&mut Governance)| {
             let mut changed = baseline.clone();
             alter(&mut changed.gov);
@@ -1035,16 +1042,6 @@ mod tests {
         check("fresh ballots", |gov| {
             gov.parliament_tle_key_lifecycle
                 .max_fresh_ballots_per_session += 1;
-        });
-        check("provider handle", |gov| {
-            gov.parliament_tle_partial_release_signer_provider_handle =
-                Some("software://iroha/parliament-tle/secondary".into());
-        });
-        check("provider revision", |gov| {
-            gov.parliament_tle_partial_release_signer_provider_revision = Some(2);
-        });
-        check("provider policy", |gov| {
-            gov.parliament_tle_partial_release_signer_provider_policy_digest = Some([8; 32]);
         });
     }
 

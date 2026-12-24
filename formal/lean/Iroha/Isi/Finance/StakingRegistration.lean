@@ -21,11 +21,6 @@ registration uses the earliest unfrozen election after its own key becomes ready
 def scheduledEligibility (s : State) (x : Registration) (ready : Nat) : Except Err Nat :=
   if bootstrap s then pure s.height else eligibleHeight s x.key.1 ready (some x.peer)
 
-def validateRewardsRegistry (s : State) (l : Ledger) : Except Err Unit := do
-  let r := s.rewards
-  let _ ← Oracle.Fee.active r.feeCodec r.feeState l (fun d => !s.globalDefinition d) s.height.toUInt64
-  return ()
-
 def capacity (s : State) (l : Ledger) (k : VKey) : Except Err Unit := do
   validateRewardsRegistry s l
   let some b ← s.rewards.active s.height | return ()
@@ -73,6 +68,7 @@ def registrationDelta (s : State) (l : Ledger) (auth : Authz) (a : AccountId)
   let _ ← delegationTerms s x.metadata
   let m ← s.monetary.read
   networkAsset s l m.asset
+  rewardIdentity s l x.stakeAccount
   if x.key.1 == 0 then check (x.amount >= (← admissionPolicy s).minSelf)
   let m ← s.monetary.read
   check (x.amount >= m.minimum)
@@ -145,6 +141,22 @@ theorem registerValidator_authority (a x) {w v : World State}
     (bootstrap w.fam ∨ a = x.key.2) ∧ x.stakeAccount = x.key.2 :=
   ⟨((registerValidator_ok ..).mp h).2.1,((registerValidator_ok ..).mp h).2.2.1⟩
 
+theorem registrationDelta_identity {s : State} {l : Ledger} {z : Authz} {a : AccountId}
+    {x : Registration} {ca : Option CandidateAdmission} {r : RegistrationEffect}
+    (h : registrationDelta s l z a x ca = .ok r) : rewardIdentity s l x.stakeAccount = .ok () := by
+  cases hr : rewardIdentity s l x.stakeAccount with
+  | ok => rfl
+  | error e =>
+    simp only [registrationDelta, hr, bind, Except.bind] at h
+    repeat' first | contradiction | split at h
+
+/-- A validator registers only under the current owner of its reward identity. -/
+theorem registerValidator_identity (a x) {w v : World State}
+    (h : (registerValidator a x).run w = .ok ((),v)) :
+    ∃ s, lifecycle w.fam = .ok s ∧ rewardIdentity s w.ledger x.key.2 = .ok () := by
+  obtain ⟨_,_,same,_,s,_,_,hs,hd,_⟩ := (registerValidator_ok ..).mp h
+  exact ⟨s,hs,same ▸ registrationDelta_identity hd⟩
+
 theorem registerValidator_conservation (a x) {w v : World State}
     (h : (registerValidator a x).run w = .ok ((),v)) : v.ledger.supply = w.ledger.supply :=
   (registerValidator_within ..).supply_eq rfl rfl rfl h
@@ -159,6 +171,8 @@ isi "iroha.instruction.v1::staking::RegisterPublicLaneValidator" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn stake_context(",
+    "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub fn ensure_current_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_registration_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admission_policy(",
     "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
@@ -172,5 +186,6 @@ isi "iroha.instruction.v1::staking::RegisterPublicLaneValidator" where
   effects := [registerValidator_within]
   authority := [registerValidator_authority]
   conservation := [registerValidator_conservation]
+  invariant := [registerValidator_identity]
 
 end Iroha.Isi.Finance.Staking

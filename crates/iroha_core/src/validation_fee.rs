@@ -1462,8 +1462,8 @@ pub(crate) fn enforce_opaque_deferred_instruction_views<'a>(
             &(ValidationFeeAdmissionError::InvalidPolicyRegistry(error.to_string())),
         )
     };
-    let Some(offer) =
-        crate::validation_fee_rewards::conversion_offer(stx, binding).map_err(rewards_error)?
+    let Some(offer) = crate::validation_fee_rewards::published_conversion_offer(stx, binding)
+        .map_err(rewards_error)?
     else {
         return Ok(OpaqueDeferredValidationOutcome::NoOp);
     };

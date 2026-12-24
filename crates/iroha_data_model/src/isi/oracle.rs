@@ -158,42 +158,13 @@ impl crate::seal::Instruction for RollbackOracleChange {}
 impl crate::seal::Instruction for SubmitDefiOracleAttestation {}
 impl crate::seal::Instruction for RecordTwitterBinding {}
 impl crate::seal::Instruction for RevokeTwitterBinding {}
-fn oracle_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterOracleFeed {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
-        let mut offset = 0usize;
-        let feed = super::decode_aos_canonical_field::<FeedConfig>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { feed }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for SubmitOracleObservation {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
-        let mut offset = 0usize;
-        let observation = super::decode_aos_canonical_field::<Observation>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { observation }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(RegisterOracleFeed { feed: FeedConfig });
+super::impl_aos_decode_from_slice!(SubmitOracleObservation {
+    observation: Observation,
+});
 impl<'a> norito::core::DecodeFromSlice<'a> for AggregateOracleFeed {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let feed_id = super::decode_aos_canonical_field::<FeedId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -232,7 +203,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for AggregateOracleFeed {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for OpenOracleDispute {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let feed_id = super::decode_aos_canonical_field::<FeedId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -282,7 +253,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for OpenOracleDispute {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for ResolveOracleDispute {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let dispute_id = super::decode_aos_canonical_field::<OracleDisputeId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -316,7 +287,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for ResolveOracleDispute {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for ProposeOracleChange {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let change_id = super::decode_aos_canonical_field::<OracleChangeId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -360,7 +331,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for ProposeOracleChange {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for VoteOracleChangeStage {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let change_id = super::decode_aos_canonical_field::<OracleChangeId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -399,7 +370,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for VoteOracleChangeStage {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for RollbackOracleChange {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let change_id = super::decode_aos_canonical_field::<OracleChangeId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -427,49 +398,16 @@ impl<'a> norito::core::DecodeFromSlice<'a> for RollbackOracleChange {
         ))
     }
 }
-impl<'a> norito::core::DecodeFromSlice<'a> for SubmitDefiOracleAttestation {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
-        let mut offset = 0usize;
-        let attestation = super::decode_aos_canonical_field::<DefiOracleAttestation>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { attestation }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RecordTwitterBinding {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
-        let mut offset = 0usize;
-        let attestation = super::decode_aos_canonical_field::<TwitterBindingAttestation>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let feed_id = super::decode_aos_canonical_field::<FeedId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                attestation,
-                feed_id,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(SubmitDefiOracleAttestation {
+    attestation: DefiOracleAttestation,
+});
+super::impl_aos_decode_from_slice!(RecordTwitterBinding {
+    attestation: TwitterBindingAttestation,
+    feed_id: FeedId,
+});
 impl<'a> norito::core::DecodeFromSlice<'a> for RevokeTwitterBinding {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = oracle_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let binding_hash = super::decode_aos_canonical_field::<KeyedHash>(
             super::read_aos_field(bytes, &mut offset, flags)?,

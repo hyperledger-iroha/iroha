@@ -687,6 +687,10 @@ poison or recovery checks. This cache changes neither the wire DTO nor visibilit
 | transactions and latest | `authority`, `hash`, `block`, `created_at`, `executable`, `status` |
 | instructions and latest | `authority`, `created_at`, `kind`, `box`, `box.wire_id`, `box.framed_sha256`, `box.instruction`, `transaction_hash`, `transaction_status`, `block`, `index` |
 
+A block row whose body is unavailable, or too large for the feed to read, has an empty string as
+its `created_at`, and `/v1/explorer/blocks/{identifier}` can return such a row. Its time and
+transaction counts are then unknown: the zero counts do not mean that the block was empty.
+
 Instruction boxes contain only `wire_id`, `framed_sha256` (lowercase SHA-256 without a prefix), and `instruction` (canonical padded base64 of the native Norito `InstructionBox` frame). Decode the frame with the SDK native decoder to inspect its complete instruction payload. Transaction detail rejections contain `reason` (the canonical native `TransactionRejectionReason` frame in base64) and its public `message`.
 
 DTO fields accept the complete shared filter AST. The following synthetic

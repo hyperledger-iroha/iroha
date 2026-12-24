@@ -1,7 +1,7 @@
 import Iroha.Isi.Amx.Backing
 
-/-! Settlement keeps custody solvent; and the counterexample that a certified `Commit` can be refused
-by the destination's transfer policy for as long as that policy stands. -/
+/-! Settlement preserves custody solvency. Changes to the policy for new payments
+cannot veto the certified outcome of a funded obligation. -/
 
 namespace Iroha.Isi.Amx
 variable {A : Type}
@@ -89,54 +89,18 @@ theorem Solvent.covers {custody : AccountId} {base : AssetKey → Nat} {w : Worl
     openTotal k (escrowsOf w.fam) ≤ w.ledger.amount k := by
   rw [h.backed k hk]; omega
 
-namespace Veto
+/-- For fixed fees, transcript and ledger, changing every admission check for new
+payments preserves settlement success and the entire resulting participant world. -/
+theorem settle_policy_independent (ctx : PCtx A) (policy : PKernel A) (a : SettleArgs)
+    (w v : World (PState A)) :
+    let next := { ctx with kernel := { ctx.kernel with
+      supported := policy.supported
+      delivery := policy.delivery
+      fundingAllowed := policy.fundingAllowed } }
+    (settle next a).run w = .ok ((), v) ↔ (settle ctx a).run w = .ok ((), v) := by
+  dsimp only
+  rw [settle_ok, settle_ok]
+  constructor <;> rintro ⟨p, d, m, hs, hr, hv⟩ <;>
+    exact ⟨p, d, m, ⟨hs.cohort, hs.participant, hs.decision, hs.guards, hs.graph⟩, hr, hv⟩
 
-def crypto : Crypto := ⟨fun _ => 7, fun _ _ _ _ => true, fun _ _ => true, fun _ => true, fun _ _ => true⟩
-
-/-- Funding is admitted; the delivery to the destination is not (a holding limit, a freeze, a usage
-or identity policy that the destination's own root enforces). -/
-def kernel : PKernel Unit :=
-  ⟨fun _ _ _ => true, fun a _ _ => ([], a), fun funding _ _ _ => funding, fun _ _ _ => (),
-    fun _ _ _ => true⟩
-
-def custody : AccountId := ⟨99⟩
-def leg : TransferLeg := ⟨⟨⟨1⟩, ⟨5⟩, .dataspace ⟨3⟩⟩, ⟨2⟩, 10⟩
-
-def ctx : PCtx Unit :=
-  ⟨crypto, kernel, some (0, 3), false, true, custody, fun _ => some leg, fun _ => 11,
-    fun _ _ => ⟨"CanPrepareAmx", []⟩, fun _ _ => none, fun _ _ _ => 0, fun _ => true⟩
-
-def epoch : Epoch := ⟨0, 1, 1000, 0⟩
-def participant : Participant :=
-  ⟨3, 0, ⟨0, true, epoch, none⟩, 5, [⟨7, 5, 50, 100, 1000, some 11, none⟩], [], [], custody,
-    [⟨7, 11, leg, custody, none⟩]⟩
-
-def world : World (PState Unit) :=
-  ⟨⟨fun _ => none, fun _ => none, fun _ => 0, fun _ => true⟩,
-    ⟨fun _ => [], fun _ => [], fun _ => none⟩,
-    ⟨some participant, false, fun _ => none, none, fun _ => true, fun _ _ => true, [], ()⟩⟩
-
-/-- The coordinator's certified `Commit` of the open `Yes` obligation. -/
-def args : SettleArgs := ⟨3, ⟨.decision ⟨7, .commit⟩, ⟨0, 0, 6, 60, none⟩⟩⟩
-
-/-- Counterexample. Every protocol check of the settlement passes for a certified `Commit` of an open
-escrow, and the instruction is still refused: the leg stays escrowed while the other participants of
-the transaction settle. -/
-theorem commit_vetoed_counterexample :
-    Settles ctx args world participant ⟨7, .commit⟩ ∧ closes participant 7 = true ∧
-      ∀ v, (settle ctx args).run world ≠ .ok ((), v) := by
-  have hs : Settles ctx args world participant ⟨7, .commit⟩ :=
-    ⟨by decide, by decide, rfl, by unfold Passed; decide, rfl⟩
-  refine ⟨hs, by decide, fun v h => ?_⟩
-  obtain ⟨p, d, m, hs', hr, _⟩ := settle_ok.1 h
-  have hp : p = participant := by
-    have := (original_some hs'.participant).1
-    exact (Option.some.inj this).symm
-  have hd : d = ⟨7, .commit⟩ := (Option.some.inj hs'.decision).symm
-  subst hp hd
-  rcases hr with ⟨hc, _⟩ | ⟨_, s, _, _, _, _, _, _, ha, _⟩
-  · exact absurd hc (by decide)
-  · cases ha
-
-end Veto
 end Iroha.Isi.Amx

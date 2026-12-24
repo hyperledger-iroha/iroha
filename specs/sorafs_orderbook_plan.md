@@ -212,6 +212,24 @@ The native ledger surface now exposes six first-release ISIs:
   rotate the matcher at any revision; settlement-authority rotation fails
   closed while any channel bound to the preceding authority remains open.
 
+The governed `iroha.sorafs.reliability.v1` selection changes four of these rules
+([pin registry](sorafs/pin_registry_plan.md#governed-reliability-rules)):
+
+- **Custody surplus.** Anyone can send XOR to the public escrow accounts. The
+  original rules require the balance to equal the recorded remainder, so such a
+  transfer blocks matching, refunds and settlement. The new rules accept a
+  surplus, which stays in custody. They still refuse a missing amount.
+- **Fees after a policy change.** An order locks its price and fees when it is
+  admitted. If governance raises the fee ceilings later, a match can cost more
+  than the bid has locked, and one old order stops the whole book. The new rules
+  charge at most what the bid's lock covers. They reduce the seller's fee first.
+- **Cost of a match.** Orders and channels stay in the ledger after they close.
+  The original rules read all of them for each match and each maintenance call.
+  The new rules keep an index of active orders and one of open channels by expiry
+  time, and they read only those. Activation requires a drained orderbook, so
+  both indexes start complete.
+- **Receipt settlement** uses the same custody check.
+
 These records use durable `smart_contract_state` keys and fail closed if stored
 bytes are oversized, malformed, non-canonical, internally inconsistent, or no
 longer verify cryptographically. Typed signed-query variants expose the active

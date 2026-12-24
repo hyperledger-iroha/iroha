@@ -33,10 +33,6 @@ fn gov_router_proposer_fixture_uses_checked_default_key_generation() {
 }
 #[tokio::test]
 async fn gov_proposal_get_router_mapping() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!("Skipping: gov proposal-get router test gated. Set IROHA_RUN_IGNORED=1 to run.");
-        return;
-    }
     // Minimal in-memory state and a single proposal record
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();

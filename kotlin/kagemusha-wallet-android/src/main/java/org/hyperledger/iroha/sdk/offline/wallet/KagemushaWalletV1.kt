@@ -4,6 +4,7 @@ package org.hyperledger.iroha.sdk.offline.wallet
 
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicLong
+import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLoadSelectionV1
 
 /** Native failure; -4 means the authenticated operation/Λ/Ω artifact loader is unavailable. */
 class KagemushaWalletExceptionV1(
@@ -545,7 +546,7 @@ internal class KagemushaWalletOperationInputV1(
     private val originals: List<ByteArray>
     init {
         val limits = when (selector) {
-            0 -> intArrayOf(512, 256 * 1024, 0)
+            0 -> intArrayOf(512, ToriiKagemushaWalletLoadSelectionV1.FINALITY_MAXIMUM_BYTES, 0)
             2 -> intArrayOf(10_034, 1_024, 10_034)
             3, 4 -> intArrayOf(1_024, 10_034, 0)
             5 -> intArrayOf(65_536 * 34 + 512, 10_034, 0)

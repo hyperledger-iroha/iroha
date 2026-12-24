@@ -243,7 +243,7 @@ pub fn ensure_registered(
 ///
 /// The multisig registration runs every check of a multisig registration, writes no record
 /// (the identical one exists) and charges no record gas, implicit-creation fee or creation
-/// count ([`RegistrationRecordGas::SccpRefund`]): the SCCP rule, not a user, authorizes it.
+/// count (`RegistrationRecordGas::SccpRefund`): the SCCP rule, not a user, authorizes it.
 ///
 /// # Errors
 ///

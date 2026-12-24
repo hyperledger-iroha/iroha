@@ -12,12 +12,19 @@ use iroha_sccp_wallet::journal::{SccpEvidenceItemV1, SccpJournalOutcomeV1, SccpS
 use iroha_torii_shared::{PipelineTransactionDetailsResponse, PipelineTransactionStatusResponse};
 use std::num::NonZeroU64;
 
+/// Read the committed result of `transaction`. With `closes_when_lapsed` a transaction that
+/// can no longer be included, and is not known to have been, counts as failed.
 pub(super) fn observe(
     native: &Client,
     original: &AuthenticatedOrigin,
     transaction: &SignedTransaction,
+    closes_when_lapsed: bool,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
-    let Some(status) = native.get_transaction_status_response_global(transaction.hash())? else {
+    let status = native.get_transaction_status_response_global(transaction.hash())?;
+    if closes_when_lapsed && let Some(outcome) = lapsed(original, transaction, status.as_ref())? {
+        return Ok(Some(outcome));
+    }
+    let Some(status) = status else {
         return Ok(None);
     };
     let Some(height) = candidate_height(original.height(), transaction, &status)? else {
@@ -26,6 +33,47 @@ pub(super) fn observe(
     let proof = native.get_sumeragi_finality_proof(height, SumeragiRootScope::Global)?;
     let details = native.get_transaction_details(transaction.hash_as_entrypoint())?;
     verify_receipt(original, transaction, &status, &proof, &details).map(Some)
+}
+
+/// Unix time in milliseconds from which `transaction` can no longer execute, if it has one.
+pub(super) fn expiry_ms(transaction: &SignedTransaction) -> Result<Option<u64>> {
+    transaction
+        .time_to_live()
+        .and_then(|lifetime| transaction.creation_time().checked_add(lifetime))
+        .map(|expiry| Ok(u64::try_from(expiry.as_millis())?))
+        .transpose()
+}
+
+/// Fail a transaction whose lifetime ended before the certified cut, unless the node reports
+/// it in a block or still on its way. The node could hide an inclusion, so this is only for
+/// steps that were never sent or whose repetition has no second effect.
+fn lapsed(
+    original: &AuthenticatedOrigin,
+    transaction: &SignedTransaction,
+    status: Option<&PipelineTransactionStatusResponse>,
+) -> Result<Option<SccpJournalOutcomeV1>> {
+    let Some(expiry_ms) = expiry_ms(transaction)? else {
+        return Ok(None);
+    };
+    if original.cut_time_ms() <= expiry_ms
+        || status.is_some_and(|status| status.status.kind != "Expired")
+    {
+        return Ok(None);
+    }
+    Ok(Some(SccpJournalOutcomeV1 {
+        outcome: SccpStepOutcomeKindV1::Failed,
+        transaction: transaction.hash().as_ref().to_vec(),
+        evidence: vec![
+            evidence("taira.original_cut", &original.receipt_cut())?,
+            evidence(
+                "taira.transaction_lapsed",
+                &norito::json!({
+                    "expiry_ms": expiry_ms,
+                    "cut_time_ms": (original.cut_time_ms()),
+                }),
+            )?,
+        ],
+    }))
 }
 
 fn candidate_height(

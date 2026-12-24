@@ -4,8 +4,8 @@
 //! independently selected signed genesis and certified epoch successors before Advance.
 
 use super::{
-    WalletResult, decode_frame_v1, encode_frame_v1, invalid_v1, require_canonical_field_v1,
-    require_version_v1,
+    KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1, WalletResult, decode_frame_v1,
+    encode_frame_v1, invalid_v1, require_canonical_field_v1, require_version_v1,
 };
 use crate::{
     events::{
@@ -14,8 +14,8 @@ use crate::{
     },
     isi::kagemusha_wallet::KagemushaWalletLoadReceiptV1,
     sumeragi_finality::{
-        FinalityError, FinalityReadError, SumeragiCommitCertificateV1, SumeragiCommitVerifierV1,
-        SumeragiFinalityVerifier,
+        FinalityError, FinalityReadError, MAX_COMMIT_CERTIFICATE_BYTES_V1,
+        SumeragiCommitCertificateV1, SumeragiCommitVerifierV1, SumeragiFinalityVerifier,
     },
 };
 use iroha_crypto::{HashOf, MerkleProof};
@@ -23,9 +23,13 @@ use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 
 /// Maximum canonical native finality envelope for one receipt certificate and event proof.
+/// The certificate's own 1 MiB frame limit plus 16 KiB of framing total 1,064,960 bytes, so
+/// every certificate that a committee can form for a Load block fits. The ledger envelope's
+/// framing allowance covers this envelope: one audit path, the receipt digest and the version.
 /// Epoch transitions are synchronized separately as bounded original certificates.
 /// This online custody bound does not change the 10,034-byte peer Payment bound.
-pub const KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1: usize = 256 * 1024;
+pub const KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1: usize =
+    MAX_COMMIT_CERTIFICATE_BYTES_V1 + KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1;
 
 /// Original native consensus evidence for one successful ordinary Load receipt.
 /// There are no proving keys, recursive proofs, accumulator claims or delegated signers.
@@ -139,6 +143,55 @@ impl KagemushaWalletLoadFinalityV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        kagemusha::KagemushaWalletValidationErrorV1, sumeragi_finality::MAX_RESULT_PREIMAGE_BYTES,
+    };
+    use iroha_crypto::Hash;
+
+    #[test]
+    fn largest_certificate_shape_round_trips_under_the_derived_bound() {
+        const LIMIT: usize = KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1;
+        const FRAMING: usize = KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1;
+        const _: () = assert!(LIMIT >= MAX_COMMIT_CERTIFICATE_BYTES_V1 + FRAMING);
+        assert_eq!(LIMIT, 1_064_960);
+        // Opaque components at their own limits; none of them is decodable consensus data.
+        let largest = KagemushaWalletLoadFinalityV1 {
+            version: 1,
+            receipt_digest: [2; 32],
+            certificate: SumeragiCommitCertificateV1 {
+                consensus_header: vec![1; 64 * 1024],
+                commit_qc: vec![2; 128 * 1024],
+                result_preimage: vec![3; MAX_RESULT_PREIMAGE_BYTES],
+            },
+            event_proof: MerkleProof::from_audit_path(
+                u32::MAX,
+                vec![Some(HashOf::from_untyped_unchecked(Hash::new(b"event"))); 32],
+            ),
+        };
+        let certificate = norito::canonical_frame_len(&largest.certificate).unwrap();
+        assert!(certificate <= MAX_COMMIT_CERTIFICATE_BYTES_V1);
+        let bytes = largest.to_canonical_bytes().unwrap();
+        assert!(bytes.len() <= certificate + FRAMING);
+        assert_eq!(
+            KagemushaWalletLoadFinalityV1::decode_canonical(&bytes).unwrap(),
+            largest
+        );
+        let one_byte_more: [fn(&mut SumeragiCommitCertificateV1); 3] = [
+            |certificate| certificate.consensus_header.push(0),
+            |certificate| certificate.commit_qc.push(0),
+            |certificate| certificate.result_preimage.push(0),
+        ];
+        for lengthen in one_byte_more {
+            let mut oversized = largest.clone();
+            lengthen(&mut oversized.certificate);
+            assert!(oversized.to_canonical_bytes().is_err());
+        }
+        assert!(matches!(
+            KagemushaWalletLoadFinalityV1::decode_canonical(&vec![0; LIMIT + 1]),
+            Err(KagemushaWalletValidationErrorV1::EncodedSizeExceeded { actual, max: LIMIT })
+                if actual == LIMIT + 1
+        ));
+    }
 
     #[test]
     fn reference_schema_matches_direct_finality() {

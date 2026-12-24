@@ -1,6 +1,7 @@
 //! One-owner-per-seat genesis DKG relay for the signed public-reset deployment.
 
 use super::*;
+use crate::owned_process_group::OwnedProcessGroup;
 use iroha_core::beacon::{
     GlobalThresholdBeaconDkgSnapshotV1, RetainedGlobalThresholdBeaconDkgFinalizationV1,
 };
@@ -14,7 +15,7 @@ use std::{
     os::{
         fd::{AsFd as _, AsRawFd as _, OwnedFd},
         unix::{
-            fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+            fs::{OpenOptionsExt as _, PermissionsExt as _},
             process::CommandExt as _,
         },
     },
@@ -41,20 +42,19 @@ fn private_config_file(root: &Path, config: &[u8]) -> Result<File> {
 }
 
 struct SeatChild {
-    child: Child,
+    /// The seat process until it has completed and is reaped.
+    process: Option<OwnedProcessGroup>,
     public_writer: File,
     finality_writer: File,
     config_file: File,
     _config_root: tempfile::TempDir,
     attempt_path: PathBuf,
-    complete: bool,
 }
 
 impl Drop for SeatChild {
     fn drop(&mut self) {
-        if !self.complete {
-            let _ = terminate_owned_child(&mut self.child);
-        }
+        // End the seat before its config is cleared.
+        drop(self.process.take());
         let _ = self.config_file.set_len(0);
         let _ = self.config_file.sync_all();
     }
@@ -144,8 +144,7 @@ impl SeatChild {
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::from(log("stdout.log")?))
-            .stderr(Stdio::from(log("stderr.log")?))
-            .process_group(0);
+            .stderr(Stdio::from(log("stderr.log")?));
         unsafe {
             command.pre_exec(move || {
                 for fd in [KEY_FD, PUBLIC_FD, FINALITY_FD] {
@@ -158,14 +157,14 @@ impl SeatChild {
                 Ok(())
             });
         }
-        let child = command.spawn()?;
+        let process = OwnedProcessGroup::spawn(&mut command)?;
         drop(private);
         drop(public);
         drop(finality);
         drop(public_reader);
         drop(finality_reader);
         Ok(Self {
-            child,
+            process: Some(process),
             public_writer,
             finality_writer,
             config_file,
@@ -174,12 +173,14 @@ impl SeatChild {
                 "attempt-{}-seat-{signer_index}",
                 hex::encode(session.attempt_id)
             )),
-            complete: false,
         })
     }
 
     fn poll(&mut self) -> Result<Option<ExitStatus>> {
-        let status = self.child.try_wait()?;
+        let process = self.process.as_mut();
+        let status = process
+            .ok_or_else(|| eyre!("genesis DKG seat was already reaped"))?
+            .exit_status()?;
         if status.is_some_and(|value| !value.success()) {
             return Err(eyre!(
                 "one genesis DKG seat failed; its attempt remains consumed"
@@ -563,7 +564,9 @@ impl GenesisRelay {
                 return Err(eyre!("genesis seat private credential is not owner-ready"));
             }
             providers.push(child.attempt_path.join("provider.json"));
-            child.complete = true;
+            if let Some(process) = child.process.take() {
+                process.finish()?;
+            }
         }
         Ok((assembled, providers, self.proofs))
     }

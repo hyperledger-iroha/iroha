@@ -183,6 +183,7 @@ import {
   NumericV1,
   NumericV1Error,
 } from "./numericV1.js";
+import { readKaigiTariffV1 } from "./kaigiSessionCallsV1.js";
 import {
   getCurveEntryByPublicKeyMulticodec,
 } from "./curveRegistry.js";
@@ -218,6 +219,7 @@ import {
   assertPipelineTransactionStatusMiss,
   captureTransactionWaiter,
   followAbortSignal,
+  followAbortSignals,
   PIPELINE_STATUS_MISS_MAX_BYTES,
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
@@ -657,8 +659,21 @@ const KAIGI_CALL_VIEW_FIELDS = new Set([
   "max_participants",
   "scheduled_start_ms",
   "relay_manifest",
+  "instance_hex",
+  "tariff",
   "participant_count",
   "ended_at_ms",
+]);
+const KAIGI_TARIFF_FIELDS = new Set(["asset", "price_per_minute", "claim_window_ms"]);
+const KAIGI_DEPOSIT_FIELDS = new Set([
+  "serial",
+  "voucher_key",
+  "funded",
+  "paid",
+  "claimed_ms",
+  "metered_ms",
+  "present_since_ms",
+  "departed_at_ms",
 ]);
 const KAIGI_CALL_SIGNAL_REQUIRED_FIELDS = new Set([
   "entrypoint_hash",
@@ -1018,6 +1033,8 @@ const KAIGI_CALL_PARTICIPATION_FIELDS = new Set([
   "host_account_id",
   "sequence",
   "active_commitment_hex",
+  "instance_hex",
+  "deposit",
 ]);
 const SORAFS_REPLICATION_STATUS_VALUES = new Set(["pending", "completed", "cancelled", "expired"]);
 const SORAFS_PIN_STATUS_VALUES = new Set(["pending", "approved", "retired"]);
@@ -5713,7 +5730,7 @@ export class ToriiClient {
     let durable;
     try {
       const timeout = AbortSignal.timeout(5_000);
-      const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+      const signal = callerSignal ? followAbortSignals([callerSignal, timeout]) : timeout;
       durable = await readExplorerTransactionRejection(async () => {
         const response = await this._request("GET", `/v1/explorer/transactions/${hash}`, {
           headers: JSON_ACCEPT_HEADERS, signal, canonicalAuth: this.#canonicalRequestAuth,
@@ -7250,10 +7267,10 @@ export class ToriiClient {
    * @param {{signal?: AbortSignal, canonicalAuth: CanonicalRequestAuth}} options
    * @returns {Promise<ToriiGovernanceBallotResponse>}
    */
-  async governanceSubmitPlainBallot(payload, options) {
+  async draftGovernancePlainBallot(payload, options) {
     const normalized = normalizeGovernancePlainBallotPayload(payload);
     const requestIdentity = normalizeGovernanceBallotIdentity(
-      normalized, options, this._localSigningContext, "governanceSubmitPlainBallot",
+      normalized, options, this._localSigningContext, "draftGovernancePlainBallot",
     );
     const body = stringifyStrictLosslessIntegerJson(
       normalized,
@@ -7278,10 +7295,10 @@ export class ToriiClient {
    * @param {{signal?: AbortSignal, canonicalAuth: CanonicalRequestAuth}} options
    * @returns {Promise<ToriiGovernanceBallotResponse>}
    */
-  async governanceSubmitZkBallotV1(payload, options) {
+  async draftGovernanceZkBallotV1(payload, options) {
     const normalized = normalizeGovernanceZkBallotV1Payload(payload);
     const requestIdentity = normalizeGovernanceBallotIdentity(
-      normalized, options, this._localSigningContext, "governanceSubmitZkBallotV1",
+      normalized, options, this._localSigningContext, "draftGovernanceZkBallotV1",
     );
     const body = stringifyStrictLosslessIntegerJson(
       normalized,
@@ -7306,10 +7323,10 @@ export class ToriiClient {
    * @param {{signal?: AbortSignal, canonicalAuth: CanonicalRequestAuth}} options
    * @returns {Promise<ToriiGovernanceBallotResponse>}
    */
-  async governanceSubmitZkBallotProofV1(payload, options) {
+  async draftGovernanceZkBallotProofV1(payload, options) {
     const normalized = normalizeGovernanceZkBallotProofPayload(payload);
     const requestIdentity = normalizeGovernanceBallotIdentity(
-      normalized, options, this._localSigningContext, "governanceSubmitZkBallotProofV1",
+      normalized, options, this._localSigningContext, "draftGovernanceZkBallotProofV1",
     );
     const body = stringifyStrictLosslessIntegerJson(
       normalized,
@@ -7332,25 +7349,36 @@ export class ToriiClient {
   }
 
   /**
-   * Apply the `gov_protected_namespaces` parameter (`POST /v1/gov/protected-namespaces`).
-   * @param {string | string[]} namespaces
-   * @param {{signal?: AbortSignal, canonicalAuth: CanonicalRequestAuth}} options
-   * @returns {Promise<ProtectedNamespacesApplyResponse>}
+   * Draft the transaction that replaces the protected contract namespaces
+   * (`POST /v1/gov/protected-namespaces`, signed with the operator key).
+   *
+   * This changes nothing on the chain. A draft that carries any other change is refused. Sign and
+   * submit the returned one with an account that holds `CanSetParameters`.
+   * `signable_transaction_b64` is null unless `options.authority` names that account.
+   * @param {string | string[]} namespaces complete new list
+   * @param {{authority?: string, signal?: AbortSignal}} [options]
+   * @returns {Promise<ToriiProtectedNamespacesDraft>}
    */
-  async setProtectedNamespaces(namespaces, options = {}) {
+  async draftProtectedNamespaces(namespaces, options = {}) {
+    const context = "draftProtectedNamespaces";
     const values = normalizeProtectedNamespaceList(namespaces);
-    const { signal } = normalizeSignalOnlyOption(options, "setProtectedNamespaces");
+    const { signal } = normalizeSignalOption(options, context);
+    assertSupportedOptionKeys(options, PROTECTED_NAMESPACES_DRAFT_OPTION_KEYS, `${context} options`);
+    const body = { namespaces: values };
+    if (options.authority !== undefined) {
+      body.authority = ToriiClient._requireAccountId(options.authority, `${context} options.authority`);
+    }
+    const operatorSigningContext = requireOperatorSigningContext(this._operatorSigningContext, context);
     const response = await this._request("POST", "/v1/gov/protected-namespaces", {
       headers: JSON_REQUEST_HEADERS,
-      body: JSON.stringify({ namespaces: values }),
+      body: JSON.stringify(body),
       signal,
+      operatorSigningContext,
     });
     await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      rejectError("protected namespaces apply endpoint returned no payload");
-    }
-    return normalizeProtectedNamespacesApplyResponse(payload);
+    const draft = parseProtectedNamespacesDraft(await this._maybeJson(response), body);
+    await requireRequestedProtectedNamespaces(draft, body, operatorSigningContext.networkId);
+    return draft;
   }
 
   /**
@@ -7942,6 +7970,9 @@ export class ToriiClient {
 
   /**
    * Fetch the current Kaigi call view (`GET /v1/kaigi/calls/{call_id}`).
+   *
+   * A typed call has `instance_hex` and, once the host has set it, the `tariff` that a member
+   * agrees to pay.
    * @param {string} callId
    * @param {{signal?: AbortSignal}} [options]
    * @returns {Promise<KaigiCallView | null>}
@@ -7962,7 +7993,7 @@ export class ToriiClient {
       response,
       JSON_RESPONSE_MAX_BYTES,
       "kaigi call endpoint",
-      { signal },
+      { signal, floatingPointPaths: [["metadata"]] },
     );
     return normalizeKaigiCallView(payload, normalizedCallId);
   }
@@ -7972,9 +8003,15 @@ export class ToriiClient {
    * (`GET /v1/kaigi/calls/{call_id}/participation`).
    *
    * Sequence, retained subject and roster root come from one committed state, so
-   * they can be passed directly to `buildKaigiAuthorizationProofV1`.
+   * they can be passed directly to `buildKaigiAuthorizationProofV1`. In a typed call
+   * `deposit` is the account's own open deposit; its vouchers name `deposit.serial`.
+   *
+   * `originalAccountId` is the identity that the ledger keeps across rekeys and defaults
+   * to the signer. Pass it when the signing account was rekeyed or signs under an alias.
+   * An answer for another account is refused with `code` `"INVALID_STATEMENT"`. The error
+   * names that account as `namedAccountId`: pass it if it is a former ID of yours.
    * @param {string} callId
-   * @param {{signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth}} [options]
+   * @param {{signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth, originalAccountId?: string}} [options]
    * @returns {Promise<KaigiCallParticipation | null>} `null` when the call does not exist.
    */
   async getKaigiCallParticipation(callId, options = {}) {
@@ -7982,8 +8019,16 @@ export class ToriiClient {
     const normalizedCallId = requireExactNonEmptyString(callId, "callId");
     const record = requirePlainObjectOption(options, `${context} options`);
     const { signal } = normalizeSignalOption(record, context);
-    assertSupportedOptionKeys(record, new Set(["signal", "canonicalAuth"]), `${context} options`);
+    assertSupportedOptionKeys(
+      record,
+      new Set(["signal", "canonicalAuth", "originalAccountId"]),
+      `${context} options`,
+    );
     const canonicalAuth = this.#requireKaigiCanonicalAuth(record.canonicalAuth, context);
+    const originalAccount = requireKaigiAccount(
+      record.originalAccountId === undefined ? canonicalAuth.accountId : record.originalAccountId,
+      `${context}.originalAccountId`,
+    );
     const response = await this._request(
       "GET",
       `/v1/kaigi/calls/${encodeURIComponent(normalizedCallId)}/participation`,
@@ -7999,7 +8044,9 @@ export class ToriiClient {
       "kaigi call participation endpoint",
       { signal },
     );
-    return normalizeKaigiCallParticipation(payload, normalizedCallId);
+    const standing = normalizeKaigiCallParticipation(payload, normalizedCallId);
+    requireKaigiParticipationAccount(standing.original_account_id, originalAccount);
+    return standing;
   }
 
   /**
@@ -8616,11 +8663,12 @@ export class ToriiClient {
   }
 
   /**
-   * Bind, update, or clear a contract alias (`POST /v1/contracts/aliases`).
+   * Draft the transaction that binds, updates or clears a contract alias
+   * (`POST /v1/contracts/aliases`). Nothing changes until the returned payload is signed and submitted.
    * @param {SetContractAliasRequest} request
    * @returns {Promise<SetContractAliasResponse>}
    */
-  async setContractAlias(request = {}) {
+  async draftContractAlias(request = {}) {
     const payload = normalizeSetContractAliasRequest(request);
     const response = await this._request("POST", "/v1/contracts/aliases", {
       headers: JSON_REQUEST_HEADERS,
@@ -11175,7 +11223,7 @@ export class ToriiClient {
       const hex = trimmed.startsWith("0x") || trimmed.startsWith("0X")
         ? trimmed.slice(2)
         : trimmed;
-      if (/^[0-9a-fA-F]+$/u.test(hex) && hex.length % 2 === 0) {
+      if (/^[0-9a-fA-F]+$/.test(hex) && hex.length % 2 === 0) {
         buffer = Buffer.from(hex, "hex");
       } else {
         buffer = Buffer.from(trimmed, "utf8");
@@ -13765,12 +13813,96 @@ function normalizeProtectedNamespaceList(input) {
   );
 }
 
-function normalizeProtectedNamespacesApplyResponse(payload) {
-  const record = ensureRecord(payload, "protected namespaces apply response");
+const PROTECTED_NAMESPACES_DRAFT_OPTION_KEYS = new Set(["authority", "signal"]);
+
+function parseProtectedNamespacesDraft(payload, request) {
+  const context = "protected namespaces draft response";
+  const record = requireExactGovernanceProposalRecord(
+    payload,
+    ["ok", "namespace_count", "submitted", "tx_instructions", "signable_transaction_b64"],
+    context,
+  );
+  if (record.ok !== true || record.submitted !== false) {
+    rejectType(`${context} must be an unsubmitted draft`);
+  }
+  if (record.namespace_count !== request.namespaces.length) {
+    rejectType(`${context}.namespace_count does not match the requested list`);
+  }
+  if (!arrayIsArray(record.tx_instructions) || record.tx_instructions.length !== 1) {
+    rejectType(`${context}.tx_instructions must contain exactly one instruction`);
+  }
+  const instructionContext = `${context}.tx_instructions[0]`;
+  const instruction = requireExactGovernanceProposalRecord(
+    record.tx_instructions[0],
+    ["wire_id", "payload_hex"],
+    instructionContext,
+  );
+  if (instruction.wire_id !== "iroha.set_parameter") {
+    rejectType(`${instructionContext}.wire_id must be iroha.set_parameter`);
+  }
+  const signable = record.signable_transaction_b64;
+  if ((signable !== null) !== (request.authority !== undefined)) {
+    rejectType(`${context}.signable_transaction_b64 must be present exactly when authority is requested`);
+  }
   return {
-    ok: coerceBoolean(record.ok, "protected namespaces apply response.ok"),
-    applied: coerceInteger(record.applied ?? 0, "protected namespaces apply response.applied"),
+    ok: true,
+    namespace_count: record.namespace_count,
+    submitted: false,
+    tx_instructions: [
+      {
+        wire_id: instruction.wire_id,
+        payload_hex: requireExactLowerEvenHexString(
+          instruction.payload_hex,
+          `${instructionContext}.payload_hex`,
+        ),
+      },
+    ],
+    signable_transaction_b64:
+      signable === null
+        ? null
+        : requireExactNonEmptyString(signable, `${context}.signable_transaction_b64`),
   };
+}
+
+/**
+ * Refuse a draft that differs from the request. The instruction must be the one this client builds
+ * from the list. In the signable payload the network, authority, instruction, fee terms, metadata,
+ * nonce and attachments must be the requested ones. Creation time and time to live are not checked.
+ */
+async function requireRequestedProtectedNamespaces(draft, request, networkId) {
+  const context = "protected namespaces draft response";
+  const {
+    encodeSetProtectedNamespacesV1,
+    inspectCanonicalTransactionPayloadBindings,
+    noritoEncodeFeePaymentIntentArchive,
+  } = await loadToriiOptionalModule();
+  const expected = encodeSetProtectedNamespacesV1(request.namespaces);
+  if (draft.tx_instructions[0].payload_hex !== expected.instructionFrame.toString("hex")) {
+    rejectType(`${context} instruction does not match the requested list`);
+  }
+  if (request.authority === undefined) {
+    return;
+  }
+  let bindings;
+  try {
+    bindings = inspectCanonicalTransactionPayloadBindings(
+      strictDecodeBase64(draft.signable_transaction_b64),
+      request.authority,
+    );
+  } catch (error) {
+    rejectType(`${context} signable transaction must be one canonical payload for the requested authority`, { cause: error });
+  }
+  const feePayment = { payer: "authority", value: { charge_limits: [], gas_limit: null } };
+  for (const [field, wanted, actual] of [
+    ["network", Buffer.from(networkIdBytes(networkId, `${context} networkId`)), bindings.networkId],
+    ["instruction", expected.executableArchive, bindings.executableArchive],
+    ["fee terms", Buffer.from(noritoEncodeFeePaymentIntentArchive(feePayment)), bindings.feePaymentArchive],
+    ["metadata", Buffer.alloc(8), bindings.metadataArchive],
+  ]) {
+    if (!exactArchiveEquals(wanted, actual)) {
+      rejectType(`${context} signable transaction does not match the requested ${field}`);
+    }
+  }
 }
 
 function normalizeProtectedNamespacesGetResponse(payload) {
@@ -15046,6 +15178,20 @@ function requireCanonicalHashLiteral(value, context) {
   return value;
 }
 
+/** Torii writes an empty `created_at` for a block whose time it does not know. */
+function normalizeExplorerBlockTime(value, context) {
+  if (value === "") return null;
+  const seconds = typeof value === JS_TYPE_STRING
+    ? /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?Z$/u.exec(value)?.[1]
+    : undefined;
+  const instant = new Date(seconds === undefined ? Number.NaN : `${seconds}Z`);
+  // The round trip refuses a date such as 30 February, which `Date` moves into March.
+  if (Number.isNaN(instant.getTime()) || instant.toISOString().slice(0, 19) !== seconds) {
+    rejectType(`${context} must be an RFC 3339 UTC time, or empty when the time is unknown`);
+  }
+  return value;
+}
+
 function normalizeExplorerBlockRecord(payload, context) {
   const record = ensureRecord(payload ?? {}, context);
   const prevBlockHashRaw = record.prev_block_hash ?? null;
@@ -15055,10 +15201,7 @@ function normalizeExplorerBlockRecord(payload, context) {
     height: ToriiClient._normalizeUnsignedInteger(record.height ?? 1, `${context}.height`, {
       allowZero: false,
     }),
-    createdAt: requireNonEmptyString(
-      record.created_at ?? "",
-      `${context}.created_at`,
-    ),
+    createdAt: normalizeExplorerBlockTime(record.created_at, `${context}.created_at`),
     prevBlockHash:
       prevBlockHashRaw === null || prevBlockHashRaw === undefined
         ? null
@@ -16786,7 +16929,7 @@ function requireExactLowerHexBytesString(value, name, expectedBytes) {
 
 function requireExactLowerEvenHexString(value, name) {
   const literal = requireExactNonEmptyString(value, name);
-  if (literal.length % 2 !== 0 || !/^[0-9a-f]+$/u.test(literal)) {
+  if (literal.length % 2 !== 0 || !/^[0-9a-f]+$/.test(literal)) {
     throw createValidationError(
       ValidationErrorCode.INVALID_HEX,
       `${name} must be an exact lowercase even-length hex string`,
@@ -17423,11 +17566,11 @@ function normalizeManifestSignaturePayload(value, context) {
         ? literal.slice(literal.indexOf(":") + 1)
         : literal;
   }
-  if (body.length === 0 || body.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/u.test(body)) {
+  if (body.length === 0 || body.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/.test(body)) {
     rejectType(`${context} must be an even-length hexadecimal string`);
   }
   const canonical = body.toUpperCase();
-  if (/^0+$/u.test(canonical)) {
+  if (/^0+$/.test(canonical)) {
     rejectType(`${context} must not be all zero`);
   }
   return canonical;
@@ -18406,14 +18549,14 @@ function normalizeRevokeSpaceDirectoryManifestRequest(input) {
 
 
 function normalizeSetContractAliasRequest(input) {
-  const record = ensureRecord(input, "setContractAlias request");
-  const credentials = normalizeSecretFreeAuthority(record, "setContractAlias");
+  const record = ensureRecord(input, "draftContractAlias request");
+  const credentials = normalizeSecretFreeAuthority(record, "draftContractAlias");
   const contractAddress = record.contract_address ?? record.contractAddress;
   const payload = {
     ...credentials,
     contract_address: requireNonEmptyString(
       contractAddress,
-      "setContractAlias.contractAddress",
+      "draftContractAlias.contractAddress",
     ),
     contract_alias: null,
   };
@@ -18421,7 +18564,7 @@ function normalizeSetContractAliasRequest(input) {
   if (contractAlias !== undefined && contractAlias !== null) {
     payload.contract_alias = requireNonEmptyString(
       contractAlias,
-      "setContractAlias.contractAlias",
+      "draftContractAlias.contractAlias",
     );
   }
   const leaseExpiryValue = record.lease_expiry_ms ?? record.leaseExpiryMs;
@@ -18429,19 +18572,19 @@ function normalizeSetContractAliasRequest(input) {
     if (payload.contract_alias === null) {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
-        "setContractAlias.leaseExpiryMs requires contractAlias",
-        "setContractAlias.leaseExpiryMs",
+        "draftContractAlias.leaseExpiryMs requires contractAlias",
+        "draftContractAlias.leaseExpiryMs",
       );
     }
     const leaseExpiryMs = coerceInteger(
       leaseExpiryValue,
-      "setContractAlias.leaseExpiryMs",
+      "draftContractAlias.leaseExpiryMs",
     );
     if (leaseExpiryMs < 0) {
       throw createValidationError(
         ValidationErrorCode.INVALID_NUMERIC,
-        "setContractAlias.leaseExpiryMs must be a non-negative integer",
-        "setContractAlias.leaseExpiryMs",
+        "draftContractAlias.leaseExpiryMs must be a non-negative integer",
+        "draftContractAlias.leaseExpiryMs",
       );
     }
     payload.lease_expiry_ms = leaseExpiryMs;
@@ -18450,10 +18593,10 @@ function normalizeSetContractAliasRequest(input) {
 }
 
 function normalizeSetContractAliasResponse(payload) {
-  const record = ensureRecord(payload, "setContractAlias response");
+  const record = ensureRecord(payload, "draftContractAlias response");
   const draft = normalizeAppApiTransactionDraft(
     record,
-    "setContractAlias response",
+    "draftContractAlias response",
     ["contract_alias", "contract_address", "dataspace"],
   );
   return {
@@ -18463,15 +18606,15 @@ function normalizeSetContractAliasResponse(payload) {
         ? null
         : requireNonEmptyString(
             record.contract_alias,
-            "setContractAlias.response.contract_alias",
+            "draftContractAlias.response.contract_alias",
           ),
     contract_address: requireNonEmptyString(
       record.contract_address,
-      "setContractAlias.response.contract_address",
+      "draftContractAlias.response.contract_address",
     ),
     dataspace: requireNonEmptyString(
       record.dataspace,
-      "setContractAlias.response.dataspace",
+      "draftContractAlias.response.dataspace",
     ),
   };
 }
@@ -25797,6 +25940,37 @@ function requireKaigiMarkedHash(value, context) {
   return literal;
 }
 
+/** Only a typed call has an instance. */
+function normalizeKaigiInstance(record, context) {
+  return objectHasOwn(record, "instance_hex")
+    ? requireKaigiMarkedHash(record.instance_hex, `${context}.instance_hex`)
+    : undefined;
+}
+
+function normalizeKaigiTariff(value, context) {
+  const record = requireKaigiResponseObject(value, KAIGI_TARIFF_FIELDS, KAIGI_TARIFF_FIELDS, context);
+  return readKaigiTariffV1({
+    asset: record.asset,
+    pricePerMinute: requireExactString(record.price_per_minute, `${context}.price_per_minute`),
+    claimWindowMs: record.claim_window_ms,
+  }, context).json;
+}
+
+function normalizeKaigiDeposit(value, context) {
+  const record = requireKaigiResponseObject(value, KAIGI_DEPOSIT_FIELDS, KAIGI_DEPOSIT_FIELDS, context);
+  const u64 = (name) => normalizeKaigiU64(record[name], `${context}.${name}`);
+  return {
+    serial: u64("serial"),
+    voucher_key: requireExactLowerHex32String(record.voucher_key, `${context}.voucher_key`),
+    funded: requireCanonicalQuantity(record.funded, `${context}.funded`),
+    paid: requireCanonicalQuantity(record.paid, `${context}.paid`),
+    claimed_ms: u64("claimed_ms"),
+    metered_ms: u64("metered_ms"),
+    present_since_ms: record.present_since_ms === null ? null : u64("present_since_ms"),
+    departed_at_ms: record.departed_at_ms === null ? null : u64("departed_at_ms"),
+  };
+}
+
 function parseKaigiSseEventPayload(event, context) {
   if (typeof event?.raw !== JS_TYPE_STRING || event.raw.length === 0) {
     rejectType(`${context}.data must be a JSON object`);
@@ -26221,6 +26395,10 @@ function normalizeKaigiCallView(payload, expectedCallId) {
       record.roster_root_hex,
       "kaigi call.roster_root_hex",
     ),
+    instance_hex: normalizeKaigiInstance(record, context),
+    tariff: objectHasOwn(record, "tariff")
+      ? normalizeKaigiTariff(record.tariff, `${context}.tariff`)
+      : undefined,
     participant_count: hasParticipantCount
       ? normalizeKaigiBoundedUnsignedInteger(
             record.participant_count,
@@ -26376,6 +26554,35 @@ function normalizeKaigiCallSignalsCursor(value, context) {
   return cursor;
 }
 
+/** Canonical payload of one exact I105 account, without its chain prefix. */
+function requireKaigiAccount(value, context) {
+  try {
+    return parseCanonicalI105AccountLiteral(value).canonicalHex;
+  } catch (cause) {
+    if (!(cause instanceof AccountAddressError || cause instanceof TypeError)) throw cause;
+    throw createValidationError(
+      ValidationErrorCode.INVALID_ACCOUNT_ID,
+      `${context} must be an exact canonical I105 account`,
+      context,
+      cause,
+    );
+  }
+}
+
+/** Refuse a participation of another account, naming the account that the answer named. */
+function requireKaigiParticipationAccount(named, originalAccount) {
+  if (requireKaigiAccount(named, "kaigi call participation.original_account_id") === originalAccount) {
+    return;
+  }
+  const error = new TypeError(
+    `the call knows this member as ${named}; `
+      + "pass it as the original account if it is a former ID of yours",
+  );
+  error.code = "INVALID_STATEMENT";
+  error.namedAccountId = named;
+  throw error;
+}
+
 function normalizeKaigiCallParticipation(payload, expectedCallId) {
   const context = "kaigi call participation";
   const record = requireKaigiResponseObject(
@@ -26435,6 +26642,10 @@ function normalizeKaigiCallParticipation(payload, expectedCallId) {
         )
       : undefined,
     roster_root_hex: requireKaigiMarkedHash(record.roster_root_hex, `${context}.roster_root_hex`),
+    instance_hex: normalizeKaigiInstance(record, context),
+    deposit: objectHasOwn(record, "deposit")
+      ? normalizeKaigiDeposit(record.deposit, `${context}.deposit`)
+      : undefined,
     segments_recorded: normalizeKaigiBoundedUnsignedInteger(
       record.segments_recorded,
       `${context}.segments_recorded`,
@@ -29203,7 +29414,7 @@ export function hashIdentifierEncryptedInput(encryptedInput) {
     encryptedInput,
     "hashIdentifierEncryptedInput.encryptedInput",
   );
-  if (!/^(?:[0-9a-f]{2})+$/u.test(literal)) {
+  if (!/^(?:[0-9a-f]{2})+$/.test(literal)) {
     throw createValidationError(
       ValidationErrorCode.INVALID_HEX,
       "hashIdentifierEncryptedInput.encryptedInput must be exact lowercase byte-aligned hex",

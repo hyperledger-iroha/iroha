@@ -16,6 +16,12 @@ artifacts, source, wallet, verifier)` when the caller supplies the authenticated
 context transport. Both constructors preserve the same native preparation and
 verification requirements.
 
+A wallet that selected a received note has already read the pools at one certified
+height. Nodes serve only their exact tip, so a second read of that cut fails once another
+block commits. Pass the original proofs through `RetainedPrivateSettlementContexts` with a
+verifier that has authenticated that height. The source answers only for the same height,
+pools and order, and the operation verifies the originals again before it uses them.
+
 The caller retains exact private business terms, original wallet reservations,
 genesis/schema pins and the encrypted artifact key. The selected context authenticates
 private-payment limits at the same World cut. The request names no audit capsule class:

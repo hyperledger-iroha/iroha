@@ -2,6 +2,10 @@
 # verified, full lowercase Git object ID of the installed Linux release.
 # Load after the distro bwrap and unpriv_bwrap profiles. The child namespace
 # requires setpriv to drop root before the capability-free QEMU exec.
+# Torii's attachment sanitizer is the only other bwrap launch. bwrap creates a
+# user namespace for it, then taira-sanitize leaves the program no capability,
+# mount, namespace or exec. QEMU gets no namespace either, because taira-drop
+# stays in its stack. bwrap sets no_new_privs, so each transition must stack.
 abi <abi/5.0>,
 include <tunables/global>
 profile taira-inrou-@COMMIT@ /srv/taira/taira-validator-[1-4]/releases/@COMMIT@/bin/iroha3d_taira flags=(attach_disconnected,mediate_deleted) {
@@ -25,9 +29,17 @@ profile taira-inrou-@COMMIT@ /srv/taira/taira-validator-[1-4]/releases/@COMMIT@/
     allow mount,
     allow umount,
     allow pivot_root,
+    allow userns create,
+    allow pix /attachment_sanitizer -> &taira-sanitize-@COMMIT@,
     allow pix /inrou/bin/setpriv -> &taira-drop-@COMMIT@,
     allow pix /inrou/bin/qemu -> &unpriv_bwrap,
   }
+}
+# Loaded with the daemon's profile, so no distribution package can remove it.
+profile taira-sanitize-@COMMIT@ flags=(attach_disconnected,mediate_deleted) {
+  allow file rwlkm /{**,},
+  allow ptrace (readby),
+  allow signal,
 }
 profile taira-drop-@COMMIT@ flags=(attach_disconnected,mediate_deleted) {
   allow capability setuid setgid setpcap,

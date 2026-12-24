@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -130,6 +131,19 @@ echo "$((height + 1))" > "$STUB_ROOT/height"
             capture_output=True,
             timeout=25,
         )
+
+    def test_every_searched_peer_log_message_is_printed_by_the_node(self) -> None:
+        printed_by = {
+            "Failed to bind TCP listener": "crates/iroha_p2p/src/lib.rs",
+            "DAG fingerprint mismatch": "crates/irohad/src/main.rs",
+        }
+        patterns = re.findall(r'rg -n "([^"]+)" "\$run_dir"/peer', SCRIPT.read_text(encoding="utf-8"))
+        searched = {message for pattern in patterns for message in pattern.split("|")}
+        # The operating system's own text for an occupied address.
+        searched.remove("Address already in use")
+        self.assertEqual(searched, set(printed_by))
+        for message, source in printed_by.items():
+            self.assertIn(message, (REPO_ROOT / source).read_text(encoding="utf-8"))
 
     def test_fresh_training_starts_with_genesis_and_uses_current_cli(self) -> None:
         result = self.launch()

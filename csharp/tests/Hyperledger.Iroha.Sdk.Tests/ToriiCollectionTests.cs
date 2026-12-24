@@ -137,6 +137,38 @@ public sealed class ToriiCollectionTests
         Assert.Equal("next", ListQuery.FromJson(handler.Requests[1].Body!).Cursor);
     }
 
+    [Fact]
+    public async Task ExplorerBlockWalkContinuesPastABlockWhoseTimeIsUnknown()
+    {
+        // The second row is the one that Torii's test
+        // `block_dto_from_hash_only_reports_verified_hash_fields` expects, in Torii's JSON form.
+        const string UnknownTime = """
+            {"hash":"hash:2222222222222222222222222222222222222222222222222222222222222223#F3BF","height":2,"created_at":"","prev_block_hash":"hash:1111111111111111111111111111111111111111111111111111111111111111#4667","transactions_hash":null,"transactions_rejected":0,"transactions_total":0}
+            """;
+        var pages = new Queue<string>([
+            """{"items":[{"hash":"hash:3333333333333333333333333333333333333333333333333333333333333333#70D6","height":3,"created_at":"2023-11-14T22:13:20.123456789Z","prev_block_hash":"hash:2222222222222222222222222222222222222222222222222222222222222223#F3BF","transactions_hash":"hash:CA7BEBB1579D7F490C23BCBABD27E116BF2F921A7DB69862F0AD28E22257B465#450F","transactions_rejected":1,"transactions_total":1}],"next_cursor":"next"}""",
+            $$"""{"items":[{{UnknownTime}}],"next_cursor":"last"}""",
+            """{"items":[{"hash":"hash:1111111111111111111111111111111111111111111111111111111111111111#4667","height":1,"created_at":"2023-11-14T22:13:19Z","prev_block_hash":null,"transactions_hash":null,"transactions_rejected":0,"transactions_total":0}],"next_cursor":null}""",
+        ]);
+        using var handler = new RecordingHandler(_ => Page(pages.Dequeue()));
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var blocks = new List<ToriiExplorerBlock>();
+        await foreach (var block in client.ExplorerBlocks.EnumerateAsync(
+            new ListQuery { Limit = 1 }, TestContext.Current.CancellationToken))
+            blocks.Add(block);
+
+        Assert.Equal([3UL, 2UL, 1UL], blocks.Select(block => block.Height));
+        Assert.Equal(["2023-11-14T22:13:20.123456789Z", null, "2023-11-14T22:13:19Z"], blocks.Select(block => block.CreatedAt));
+        Assert.Equal(new string('2', 63) + "3", blocks[1].Hash);
+        Assert.Equal(new string('1', 64), blocks[1].PreviousBlockHash);
+        Assert.Null(blocks[1].TransactionsHash);
+        Assert.Equal(UnknownTime.Trim(), JsonSerializer.Serialize(blocks[1]));
+        Assert.Equal(blocks[1], new ToriiExplorerBlock
+        {
+            Hash = blocks[1].Hash, Height = 2, CreatedAt = null, PreviousBlockHash = blocks[1].PreviousBlockHash,
+        });
+    }
+
     [Theory]
     [InlineData("{\"items\":[],\"next_cursor\":null,\"total\":0}")]
     [InlineData("{\"items\":[],\"next_cursor\":null,\"total\":null}")]

@@ -106,6 +106,23 @@ pub fn audit<T: JsonSerialize + ?Sized>(value: &T) {
     audit_write(&ordinary, |out| value.json_serialize_to(out));
     assert!(std::ptr::eq(std::ptr::from_ref(value), original));
 }
+/// [`audit`] one object after fixing its bytes from the listed key order and each
+/// field's own JSON.
+macro_rules! audit_object {
+    ($value:expr, $first:ident $(, $rest:ident)* $(,)?) => {{
+        let value = &$value;
+        let mut expected = String::from(concat!("{\"", stringify!($first), "\":"));
+        norito::json::JsonSerialize::json_serialize(&value.$first, &mut expected);
+        $(
+            expected.push_str(concat!(",\"", stringify!($rest), "\":"));
+            norito::json::JsonSerialize::json_serialize(&value.$rest, &mut expected);
+        )*
+        expected.push('}');
+        assert_eq!(norito::json::to_json(value).unwrap(), expected);
+        $crate::checked_container_refusal_controls::audit(value);
+    }};
+}
+pub(crate) use audit_object;
 /// Fixture authority seeded before any alias or domain context.
 pub fn account(seed: u8) -> crate::account::AccountId {
     let key = iroha_crypto::KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519);

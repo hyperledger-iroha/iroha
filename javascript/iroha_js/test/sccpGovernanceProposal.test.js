@@ -183,7 +183,7 @@ function lightClientParameters(network) {
   return {
     network: external(network),
     ws_bound_ms: tonNetworks.has(network) ? 0 : network === "bsc_mainnet" ? 432_000_000 : 1_209_600_000,
-    set_retention_ms: 15_552_000_000, checkpoint_stride: tonNetworks.has(network) ? 0 : 8192,
+    set_retention_ms: 2_419_200_000, checkpoint_stride: tonNetworks.has(network) ? 0 : 8192,
     checkpoint_prune_after_ms: 2_592_000_000, max_updates_per_advance: 16,
     max_segment_headers: tonNetworks.has(network) ? 32 : 256,
     max_ancestry_headers: tonNetworks.has(network) ? 32 : 256,
@@ -737,7 +737,14 @@ for (const field of ["ws_bound_ms", "set_retention_ms", "checkpoint_stride", "ch
     const params = value.payload.proposal.actions[0].payload.params;
     for (const number of [1, Number.MAX_SAFE_INTEGER]) {
       params[field] = number;
+      // A set must stay as long as a proof may use it.
+      if (field === "ws_bound_ms") params.set_retention_ms = number;
+      if (field === "set_retention_ms") params.ws_bound_ms = number;
       assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
+    }
+    if (field === "set_retention_ms") {
+      params.set_retention_ms = params.ws_bound_ms - 1;
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
     }
     for (const number of [0, -1, 0.5, "1", null, Number.MAX_SAFE_INTEGER + 1]) {
       params[field] = number;

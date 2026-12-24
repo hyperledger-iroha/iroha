@@ -11,6 +11,6 @@ Explicit Norito schema names identify the existing protocol types independently
 of their Rust module location.
 
 Run the verification suite with
-`cargo iroha-fast -- test -p iroha_core_timed_ovn --lib`. The opt-in `test-utils`
+`scripts/cargo_fast.sh -- test -p iroha_core_timed_ovn --lib`. The opt-in `test-utils`
 feature supplies negative fixtures to Core and native bridge tests; shipping
 release feature guards reject it.

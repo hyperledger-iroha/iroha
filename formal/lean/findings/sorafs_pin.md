@@ -23,6 +23,10 @@ Proved: `Capacity.Declare.bricks_telemetry_counterexample`, `Capacity.Declare.ra
 Fix: add the commitment to the accumulated total on first registration only, or keep the committed
 capacity in its own field and leave both accumulated totals to `accrue`.
 
+Reliability selection: a renewal after the first metered window keeps both totals, and a report first
+raises a declared total that an earlier renewal left below the used one. `Reliability.healed_admits`
+and `Witness.SorafsPinCapacity.metered_after_renewal` cover the model.
+
 ## 2. One repair worker can strand a task and prevent its slash (high)
 
 A task holds 64 receipts. `Claim` and `Renew` need three free ones
@@ -51,6 +55,10 @@ Proved: `Pin.Retire.alias_lost_counterexample` (no later registration or binding
 account, in any reachable state).
 Fix: clear `record.alias` in `retire`, or ignore retired manifests in `ensure_alias_unique`.
 
+Reliability selection: the name check reads the current bindings and the pending requests only, so a
+retired manifest no longer holds a name. Rust test:
+`sorafs_reliability_retirement_frees_a_name_and_a_pending_request_holds_it`.
+
 ## 4. Same-second re-approval rewrites an alias binding without authority (medium)
 
 `ApprovePinManifest` consults no permission. For a manifest approved in the current second with a
@@ -62,6 +70,9 @@ as expiry. Any account can overwrite, in the same block, a shorter binding that 
 Proved: `Pin.Approve.reapproval_counterexample`, `Pin.Approve.overrides_binding_counterexample`.
 Fix: make a re-approval with an unchanged digest a pure no-op, as the replay of a retirement is.
 
+Reliability selection: only the approval that ends the pending state publishes the alias. Rust test:
+`sorafs_reliability_repeating_an_approval_leaves_the_alias_binding_alone`.
+
 ## 5. Anyone can exhaust a manifest's successor budget (medium)
 
 `successor_of` is not tied to the predecessor's submitter. Each successor charges the predecessor's
@@ -71,6 +82,9 @@ that pays 32 small pin fees stops the real owner from registering a successor.
 Proved: `Pin.Register.successor_counterexample` with `Pin.lineageFor_ignores_owner`.
 Fix: require the predecessor's submitter (or a delegated permission), and release the charge when a
 successor retires.
+
+Reliability selection: a successor needs the predecessor's submitter, and retirement releases the
+count. Rust test: `sorafs_reliability_only_the_owner_adds_a_successor`.
 
 ## 6. Owner-reported capacity windows may extend into the future (medium)
 

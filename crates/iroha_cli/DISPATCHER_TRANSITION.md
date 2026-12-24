@@ -209,6 +209,12 @@ selector or substitute inventory artifacts from an earlier deployment. Unknown
 schemas and fields fail. The retained inventory is hash-bound as opaque history;
 it is not decoded through an older schema or re-admitted as a current candidate.
 
+The predecessor can also be a deployment that was rolled back after it touched all
+four validators. The stopped validators must then have exactly the releases,
+artifacts and state directories that its signed inventory names, whether that
+inventory signed them as running or as stopped. Failed attempts that the terminal
+journal retains from a resumed rollback do not refuse the transition.
+
 The trusted reset owner signs the edge candidate separately. Its commit, tree,
 Cargo.lock and source closure must match the authenticated imported source.
 Its target is exactly `x86_64-unknown-linux-gnu`. The retained public CLI copy
@@ -249,6 +255,12 @@ absence barrier. It refuses after a new deployment starts or protected runtime
 changes. Interrupted rollback resumes with that same action. Completed repeats
 verify custody without republishing. Retained backups and control history are
 never removed by either action. A rolled-back operation cannot be reapplied.
+
+A completed transition leaves the validators stopped. Start all four units again
+and capture the host pair and the native edge capability again before you
+[replace the network](../../docs/source/taira_release.md): both contain the hashes of the
+dispatcher and guards that the transition replaced. A rollback of the transition
+also needs all four units stopped.
 
 Include both dispatcher copies and the 2 GiB deployment reserve in the
 [capacity check](../../docs/source/taira_disk_capacity.md). Count each allocation

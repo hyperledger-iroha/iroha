@@ -47,7 +47,7 @@ pub fn genuine_generic_omega_is_rejected_by_receive_payment_cap(fixture: load_ou
         iroha_kagemusha_proof::a_relation::native::receive::check_payment_original_sizes(
             omega, sigma
         ),
-        Err(iroha_kagemusha_proof::a_relation::native::receive::Error::Input)
+        Err(iroha_kagemusha_proof::a_relation::native::Error::Input)
     );
 }
 

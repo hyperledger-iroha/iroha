@@ -307,7 +307,7 @@ pub enum ProofBundleValidationError {
     FreshnessWindow,
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use expect_test::expect;
     use norito::{Compression, deserialize_from, serialize_into};
@@ -319,7 +319,7 @@ mod tests {
         }
         hash
     }
-    fn sample_bundle() -> ProofBundleV1 {
+    pub(crate) fn sample_bundle() -> ProofBundleV1 {
         ProofBundleV1 {
             namehash: make_hash(0x01),
             zone_version: 1,

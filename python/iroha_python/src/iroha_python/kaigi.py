@@ -82,6 +82,12 @@ _INNER_TYPE_NAME_BY_WIRE_ID: Final[Mapping[str, str]] = MappingProxyType(
         REPORT_KAIGI_RELAY_HEALTH_WIRE_ID_V1: (
             "iroha_data_model::isi::kaigi::ReportKaigiRelayHealth"
         ),
+        "iroha.kaigi.media_key.set.v1": "iroha_data_model::isi::kaigi_session::SetKaigiMediaKeyV1",
+        "iroha.kaigi.tariff.set.v1": "iroha_data_model::isi::kaigi_session::SetKaigiTariffV1",
+        "iroha.kaigi.usage.fund.v1": "iroha_data_model::isi::kaigi_session::FundKaigiUsageV1",
+        "iroha.kaigi.usage.claim.v1": "iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1",
+        "iroha.kaigi.usage.refund.v1": "iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1",
+        "iroha.kaigi.prune.v1": "iroha_data_model::isi::kaigi_session::PruneKaigiV1",
     }
 )
 
@@ -454,7 +460,7 @@ class KaigiIdV1:
         """Parse one exact ``domain.dataspace:call`` literal."""
 
         literal = _text(value, "KaigiIdV1", allow_empty=False)
-        if literal.count(":") != 1:
+        if ":" not in literal:
             raise ValueError("KaigiIdV1 must use exact domain.dataspace:call form")
         domain_id, call_name = literal.split(":", 1)
         return cls(domain_id, call_name)

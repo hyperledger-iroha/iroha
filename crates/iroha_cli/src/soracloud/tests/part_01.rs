@@ -1178,7 +1178,7 @@ fn app_infra_mutation_preflight_binds_exact_authoritative_state() {
     }
 }
 #[test]
-fn service_mutation_preflight_binds_state_and_rejects_identity_drift() {
+fn service_mutation_precondition_binds_the_exact_current_revision() {
     let bundle = canonical_taira_inrou_bundle_fixture();
     let service_name = bundle.service.service_name.to_string();
     let candidate_version = bundle.service.service_version.clone();
@@ -1261,30 +1261,6 @@ fn service_mutation_preflight_binds_state_and_rejects_identity_drift() {
             assert!(error.to_string().contains("invalid"), "{error:#}");
         }
     }
-    preflight_service_upgrade_identity(
-        &status,
-        &bundle.service,
-        bundle.container.runtime,
-        MutationMode::Upgrade,
-        "service test",
-    )
-    .expect("unchanged service identity must pass");
-
-    let mut drifted = bundle.service;
-    drifted.route.as_mut().expect("canonical Taira route").host =
-        "replacement.taira.sora.org".to_owned();
-    assert!(
-        preflight_service_upgrade_identity(
-            &status,
-            &drifted,
-            bundle.container.runtime,
-            MutationMode::Upgrade,
-            "service test",
-        )
-        .expect_err("route drift must fail before publication")
-        .to_string()
-        .contains("cannot change route identity")
-    );
 }
 #[test]
 fn generated_inrou_terms_cover_all_replicas_without_raising_operator_quota() {
@@ -1542,24 +1518,9 @@ fn install_taira_validator_fixture_runtime(root: &mut toml::Table, signer_seed: 
         "signer".to_owned(),
         toml::Value::Table(taira_validator_fixture_signer(signer_seed)),
     );
-    let mut egress = toml::Table::new();
-    egress.insert("default_allow".to_owned(), toml::Value::Boolean(false));
-    egress.insert("allowed_hosts".to_owned(), toml::Value::Array(Vec::new()));
-    egress.insert(
-        "rate_per_minute".to_owned(),
-        toml::Value::Integer(i64::from(defaults::taira::INROU_EGRESS_RATE_PER_MINUTE)),
-    );
-    egress.insert(
-        "max_bytes_per_minute".to_owned(),
-        toml::Value::Integer(
-            i64::try_from(defaults::taira::INROU_EGRESS_MAX_BYTES_PER_MINUTE)
-                .expect("Taira egress byte budget fits TOML integer"),
-        ),
-    );
     let mut runtime = toml::Table::new();
     runtime.insert("production_mode".to_owned(), toml::Value::Boolean(true));
     runtime.insert("submission".to_owned(), toml::Value::Table(submission));
-    runtime.insert("egress".to_owned(), toml::Value::Table(egress));
     root.insert("soracloud_runtime".to_owned(), toml::Value::Table(runtime));
 }
 #[cfg(unix)]
@@ -2278,16 +2239,13 @@ fn taira_stage_creation_rejects_symlinked_intermediate_parent() {
     );
     assert!(!real_parent.join("stage").exists());
 }
-const STATIC_ASSETS_V1: [&str; 21] = [
+const STATIC_ASSETS_V1: [&str; 18] = [
     include_str!("../assets/v1/tests/http_local.sh"),
     include_str!("../assets/v1/tests/exit_130.sh"),
     include_str!("../assets/v1/tests/http_build_sync.sh"),
-    include_str!("../assets/v1/tests/http_deploy.sh"),
-    include_str!("../assets/v1/tests/http_upgrade.sh"),
     include_str!("../assets/v1/tests/app_local.sh"),
     include_str!("../assets/v1/tests/exit_130.sh"),
     include_str!("../assets/v1/tests/app_build_sync.sh"),
-    include_str!("../assets/v1/tests/app_release.sh"),
     include_str!("../assets/v1/tests/split_release_build.sh"),
     include_str!("../assets/v1/tests/inrou_reuse_build.sh"),
     concat!(
@@ -2464,6 +2422,7 @@ fn qualify_test_inrou_service(
     bundle_file: &Path,
     key_pair: &KeyPair,
     label: &str,
+    network: Option<&str>,
 ) -> PathBuf {
     let receipt_out = test_inrou_preseed_receipt_output(root, label);
     let (inrou_preseed_helper, inrou_preseed_helper_sha256) = test_inrou_preseed_helper(root);
@@ -2478,6 +2437,10 @@ fn qualify_test_inrou_service(
         inrou_preseed_helper,
         inrou_preseed_helper_sha256,
         receipt_out: receipt_out.clone(),
+        network: PreseedNetworkArgs {
+            torii_url: network.map(str::to_owned),
+            api_token_file: None,
+        },
         timeout_secs: 5,
     }
     .run(key_pair)
@@ -2487,14 +2450,19 @@ fn qualify_test_inrou_service(
 fn sync_test_app_manifests(root: &Path) {
     SyncManifestsArgs {
         app_manifest: Some(root.join("app_manifest.json")),
-        container: root.join("container_manifest.json"),
-        service: root.join("service_manifest.json"),
+        container: None,
+        service: None,
         bundle_file: None,
     }
     .run()
     .expect("synchronize fixture manifests with exact app bundle bytes");
 }
-fn qualify_test_inrou_app(root: &Path, key_pair: &KeyPair, label: &str) -> PathBuf {
+fn qualify_test_inrou_app(
+    root: &Path,
+    key_pair: &KeyPair,
+    label: &str,
+    network: Option<&str>,
+) -> PathBuf {
     // Fixture scripts emit repeatable bytes without invoking a separately built CLI.
     // Bind those bytes here; preseed's next build must match these exact hashes.
     AppBuildAndSyncArgs {
@@ -2515,6 +2483,10 @@ fn qualify_test_inrou_app(root: &Path, key_pair: &KeyPair, label: &str) -> PathB
         inrou_preseed_helper,
         inrou_preseed_helper_sha256,
         receipt_out: receipt_out.clone(),
+        network: PreseedNetworkArgs {
+            torii_url: network.map(str::to_owned),
+            api_token_file: None,
+        },
         timeout_secs: 5,
     }
     .run(key_pair)

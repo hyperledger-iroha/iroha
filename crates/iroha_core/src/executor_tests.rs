@@ -2682,12 +2682,22 @@ fn initial_executor_genesis_rejects_unclassified_oracle_instruction() {
 #[test]
 fn initial_executor_admits_the_complete_kaigi_surface() {
     use iroha_data_model::{
-        isi::kaigi::{
-            CreateKaigi, EndKaigi, JoinKaigi, LeaveKaigi, RecordKaigiUsage, RegisterKaigiRelay,
-            ReportKaigiRelayHealth, SetKaigiRelayManifest, UnregisterKaigiRelay,
+        isi::{
+            kaigi::{
+                CreateKaigi, EndKaigi, JoinKaigi, LeaveKaigi, RecordKaigiUsage, RegisterKaigiRelay,
+                ReportKaigiRelayHealth, SetKaigiRelayManifest, UnregisterKaigiRelay,
+            },
+            kaigi_session::{
+                ClaimKaigiUsageV1, FundKaigiUsageV1, PruneKaigiV1, RefundKaigiUsageV1,
+                SetKaigiMediaKeyV1, SetKaigiTariffV1,
+            },
         },
-        kaigi::{KaigiId, KaigiRelayHealthStatus, KaigiRelayRegistration, NewKaigi},
+        kaigi::{
+            KaigiId, KaigiRelayHealthStatus, KaigiRelayRegistration, NewKaigi,
+            session::{KaigiTariffV1, KaigiUsageVoucherBodyV1, KaigiUsageVoucherV1},
+        },
     };
+    use iroha_primitives::numeric::Quantity;
 
     let host = checked_account_id();
     let participant = checked_account_id();
@@ -2697,6 +2707,27 @@ fn initial_executor_admits_the_complete_kaigi_surface() {
         domain_id.clone(),
         Name::from_str("initial-admission").expect("call name"),
     );
+    let media_key = KeyPair::try_random().expect("media key");
+    let tariff = KaigiTariffV1 {
+        asset: iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            domain_id,
+            Name::from_str("credit").expect("asset name"),
+        ),
+        price_per_minute: Quantity::one(),
+        claim_window_ms: 0,
+    };
+    let voucher = KaigiUsageVoucherV1 {
+        body: KaigiUsageVoucherBodyV1 {
+            network: iroha_data_model::NetworkId::from_genesis_hash(
+                HashOf::from_untyped_unchecked(Hash::prehashed([1; 32])),
+            ),
+            instance: Hash::prehashed([2; 32]),
+            payer: participant.clone(),
+            serial: 0,
+            cumulative_ms: nonzero!(1_u64),
+        },
+        signature: [0; 64],
+    };
     let instructions: Vec<InstructionBox> = vec![
         CreateKaigi {
             call: NewKaigi::with_defaults(call_id.clone(), host.clone()),
@@ -2759,13 +2790,38 @@ fn initial_executor_admits_the_complete_kaigi_surface() {
         }
         .into(),
         ReportKaigiRelayHealth {
-            call_id,
+            call_id: call_id.clone(),
             relay_id: relay,
             status: KaigiRelayHealthStatus::Healthy,
             reported_at_ms: 0,
             notes: None,
         }
         .into(),
+        SetKaigiMediaKeyV1::install(call_id.clone(), media_key.public_key()).into(),
+        SetKaigiTariffV1 {
+            call_id: call_id.clone(),
+            tariff: tariff.clone(),
+        }
+        .into(),
+        FundKaigiUsageV1 {
+            call_id: call_id.clone(),
+            instance: voucher.body.instance,
+            tariff,
+            voucher_key: [7; 32],
+            amount: Quantity::one(),
+        }
+        .into(),
+        ClaimKaigiUsageV1 {
+            call_id: call_id.clone(),
+            voucher,
+        }
+        .into(),
+        RefundKaigiUsageV1 {
+            call_id: call_id.clone(),
+            payer: host,
+        }
+        .into(),
+        PruneKaigiV1 { call_id }.into(),
     ];
 
     for instruction in instructions {

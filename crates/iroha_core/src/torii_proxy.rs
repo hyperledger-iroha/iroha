@@ -692,7 +692,8 @@ pub struct ToriiHostedHttpProxyRequestV1 {
     pub headers: Vec<ToriiProxyHeaderV1>,
     /// Raw request body bytes.
     pub body: Vec<u8>,
-    /// Original client IP address when known, used for deterministic canary selection.
+    /// Client address that the ingress node determined. The application receives it in
+    /// `x-forwarded-for`.
     pub remote_ip: Option<String>,
 }
 /// Canonical first-release Torii request body forwarded over the P2P control plane.

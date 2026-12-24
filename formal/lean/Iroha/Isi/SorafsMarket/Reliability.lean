@@ -13,7 +13,7 @@ transitions on the existing records. It does not give a new authority to a relay
 namespace Iroha.Isi.SorafsMarket.Reliability
 
 open Replication
-open Iroha.Isi.SorafsPin.Reliability (Candidate independent Placement)
+open Iroha.Isi.SorafsPin.Reliability (Candidate admitted independent Placement)
 
 def stored (r : Rec) (c : Completion) : Prop :=
   0 < c.revision ∧ c.revision ≤ r.revision ∧
@@ -37,6 +37,8 @@ structure Replacement (r : Rec) (expected now retention : Nat) (newSlots : List 
   retained : ∀ c ∈ r.done, ∃ a ∈ newSlots, a.provider = c.provider
   placed : Placement retention candidates
   exactProviders : (newSlots.map Assign.provider).Perm (candidates.map Candidate.provider)
+  current : ∀ c ∈ candidates, (∀ a ∈ r.order.assigns, a.provider ≠ c.provider) →
+    admitted c.admission c.owner now = true
 
 theorem retained_receipts {r e now term slots providers authorised}
     (h : Replacement r e now term slots providers authorised) (mark) :
@@ -54,6 +56,16 @@ theorem stale_cas_rejected {r e now term slots providers authorised}
     (h : Replacement r e now term slots providers authorised) (mark) :
     (revised r slots mark).revision ≠ e := by
   simp [revised, h.compare]
+
+/-- A provider without a current admission can only keep a slot that it already had. -/
+theorem unadmitted_gets_no_slot {r e now term slots providers authorised}
+    (h : Replacement r e now term slots providers authorised) {c : Candidate}
+    (member : c ∈ providers) (ended : admitted c.admission c.owner now = false) :
+    ∃ a ∈ r.order.assigns, a.provider = c.provider := by
+  apply Classical.byContradiction
+  intro absent
+  have := h.current c member fun a mem same => absent ⟨a, mem, same⟩
+  simp [ended] at this
 
 inductive Outcome where
   | repaired | failed | escalated
@@ -80,6 +92,7 @@ structure Recovery (t : Ticket) (original fresh : Rec) (spare : Candidate)
   separate : ∀ x ∈ occupied, independent x spare
   window : t.finalized ≤ fresh.issued ∧ fresh.issued ≤ now ∧ now < fresh.deadline
   horizon : term ≤ spare.validUntil
+  current : admitted spare.admission spare.owner now = true
 
 /-- Issuing the replacement leaves the original completed record and all its signatures intact. -/
 theorem original_preserved {t original fresh spare used term now granted}

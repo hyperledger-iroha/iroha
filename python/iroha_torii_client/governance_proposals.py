@@ -658,6 +658,8 @@ def _sccp_light_client(value: Any, name: str, context: str) -> None:
         )
         if derived and integer != 0:
             raise TypeError(f"{context}.{field} must be zero for TON")
+    if params["set_retention_ms"] < params["ws_bound_ms"]:
+        raise TypeError(f"{context}.set_retention_ms must be at least ws_bound_ms")
     for field in u32_fields:
         _uint(params[field], f"{context}.{field}", 0xFFFF_FFFF, positive=True)
 

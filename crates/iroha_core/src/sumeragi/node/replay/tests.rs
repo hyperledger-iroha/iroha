@@ -429,7 +429,7 @@ fn isolated_pq_replay_reads_only_public_evidence_across_the_boundary() {
         for provider in [false, true] {
             let deadline = Instant::now() + Duration::from_secs(120);
             let mut replay = if provider {
-                restored.begin_provider_archive(&target, deadline).unwrap()
+                restored.begin_provider_archive(&target).unwrap()
             } else {
                 seed.begin(&target, deadline).unwrap()
             };
@@ -498,7 +498,7 @@ fn replay_preserves_original_target_and_expired_deadline() {
             replay.extend_provider_archive(&newer).is_err(),
             "FASTPQ targets stay immutable"
         );
-        let mut catch_up = seed.begin_provider_archive(&target, deadline).unwrap();
+        let mut catch_up = seed.begin_provider_archive(&target).unwrap();
         assert!(catch_up.extend_provider_archive(&target).is_err());
         catch_up.extend_provider_archive(&newer).unwrap();
         assert!(catch_up.extend_provider_archive(&target).is_err());
@@ -520,6 +520,30 @@ fn replay_preserves_original_target_and_expired_deadline() {
             completed.into_for(&newer),
             Err(IsolatedReplayError::Identity(_))
         ));
+    });
+}
+
+/// A caller restarts an unfinished start from signed genesis. A start begun inside its budget
+/// must therefore be returned even when it outlasts that budget, or it could never finish.
+#[test]
+fn replay_start_begun_inside_its_budget_is_kept_after_the_budget_lapses() {
+    run(|| {
+        let (chain, seed, _) = fixture();
+        let target = native(&chain, 2);
+        let mut replay = (0..32)
+            // Far less than one reconstruction takes. A busy host can lose even this before
+            // the start is admitted, which says nothing about a start that has begun.
+            .find_map(
+                |_| match seed.begin(&target, Instant::now() + Duration::from_millis(1)) {
+                    Ok(replay) => Some(replay),
+                    Err(IsolatedReplayError::Deadline) => None,
+                    Err(error) => panic!("{error}"),
+                },
+            )
+            .expect("a start begun inside its budget is kept");
+        assert_eq!(replay.next, 2);
+        let ample = Instant::now() + Duration::from_secs(3_600);
+        assert!(replay.advance(&target, ample, 1).unwrap().is_some());
     });
 }
 

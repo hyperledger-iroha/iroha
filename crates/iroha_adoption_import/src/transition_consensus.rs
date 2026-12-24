@@ -161,7 +161,8 @@ impl Progress {
                 .next
                 .validate_preparation(frozen)
                 .map_err(|_| TransitionError::Election)?;
-            if frozen.selection_height != commitment.height
+            let certified_height = commitment.height;
+            if frozen.selection_height != certified_height
                 || frozen.selection_anchor != boundary.selection_anchor
                 || self
                     .preparations

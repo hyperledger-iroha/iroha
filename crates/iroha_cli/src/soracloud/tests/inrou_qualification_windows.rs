@@ -6,7 +6,14 @@ fn qualify_test_inrou_service(
     bundle_file: &Path,
     key_pair: &KeyPair,
     label: &str,
+    network: Option<&str>,
 ) -> PathBuf {
+    let network = PreseedNetworkArgs {
+        torii_url: network.map(str::to_owned),
+        api_token_file: None,
+    }
+    .read(5)
+    .expect("read modelled network status");
     let container_path = root.join("container_manifest.json");
     let service_path = root.join("service_manifest.json");
     let mut bundle = UnpublishedDeploymentBundleV1 {
@@ -35,7 +42,13 @@ fn qualify_test_inrou_service(
     let mut prepared = prepare_service_artifacts(
         bundle_file,
         workspace.as_deref(),
-        bundle,
+        bundle.clone(),
+        network
+            .as_ref()
+            .map(|network| network.check_revision(&bundle))
+            .transpose()
+            .expect("modelled upgrade keeps the deployed identity")
+            .flatten(),
         key_pair,
         release_identity,
     )

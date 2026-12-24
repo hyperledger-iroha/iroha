@@ -82,8 +82,8 @@ class PrivacyNativeBridge private constructor() {
             require(seed.isNotEmpty() && seed.size <= 4_096) {
                 "confidential diversifier seed must contain 1..4096 bytes"
             }
-            return confidentialDigest("diversifier") {
-                nativeDeriveConfidentialDiversifierV3(seed.copyOf())
+            return withClearedCopy(seed) { seedBytes ->
+                confidentialDigest("diversifier") { nativeDeriveConfidentialDiversifierV3(seedBytes) }
             }
         }
 
@@ -93,11 +93,11 @@ class PrivacyNativeBridge private constructor() {
             diversifier: ByteArray,
         ): ByteArray {
             require(spendKey.size == 32 && diversifier.size == 32) { "owner words must contain 32 bytes" }
-            val keyBytes = spendKey.copyOf()
-            val diversifierBytes = diversifier.copyOf()
-            return try {
-                confidentialDigest("owner tag") { nativeDeriveConfidentialOwnerTagV3(keyBytes, diversifierBytes) }
-            } finally { keyBytes.fill(0); diversifierBytes.fill(0) }
+            return withClearedCopy(spendKey) { keyBytes ->
+                withClearedCopy(diversifier) { diversifierBytes ->
+                    confidentialDigest("owner tag") { nativeDeriveConfidentialOwnerTagV3(keyBytes, diversifierBytes) }
+                }
+            }
         }
 
         /** Derive a canonical Rust-owned V3 asset tag. */
@@ -123,13 +123,15 @@ class PrivacyNativeBridge private constructor() {
             require(rho.size == 32 && ownerTag.size == 32) { "note words must contain 32 bytes" }
             val assetBytes = confidentialText(asset, "asset")
             val amountBytes = confidentialPositiveU128(amount)
-            val rhoBytes = rho.copyOf()
-            val ownerBytes = ownerTag.copyOf()
             return try {
-                confidentialDigest("note commitment") {
-                    nativeDeriveConfidentialNoteCommitmentV3(assetBytes, amountBytes, rhoBytes, ownerBytes)
+                withClearedCopy(rho) { rhoBytes ->
+                    withClearedCopy(ownerTag) { ownerBytes ->
+                        confidentialDigest("note commitment") {
+                            nativeDeriveConfidentialNoteCommitmentV3(assetBytes, amountBytes, rhoBytes, ownerBytes)
+                        }
+                    }
                 }
-            } finally { amountBytes.fill(0); rhoBytes.fill(0); ownerBytes.fill(0) }
+            } finally { amountBytes.fill(0) }
         }
 
         /** Derive a canonical Rust-owned V3 exact-network nullifier. */
@@ -141,13 +143,13 @@ class PrivacyNativeBridge private constructor() {
         ): ByteArray {
             require(spendKey.size == 32 && rho.size == 32) { "nullifier words must contain 32 bytes" }
             val assetBytes = confidentialText(asset, "asset")
-            val keyBytes = spendKey.copyOf()
-            val rhoBytes = rho.copyOf()
-            return try {
-                confidentialDigest("nullifier") {
-                    nativeDeriveConfidentialNullifierV3(networkId.bytes(), assetBytes, keyBytes, rhoBytes)
+            return withClearedCopy(spendKey) { keyBytes ->
+                withClearedCopy(rho) { rhoBytes ->
+                    confidentialDigest("nullifier") {
+                        nativeDeriveConfidentialNullifierV3(networkId.bytes(), assetBytes, keyBytes, rhoBytes)
+                    }
                 }
-            } finally { keyBytes.fill(0); rhoBytes.fill(0) }
+            }
         }
 
         /** Derive one canonical fixed-tree V3 authentication path in native Rust. */

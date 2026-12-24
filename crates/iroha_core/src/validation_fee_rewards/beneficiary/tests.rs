@@ -99,6 +99,7 @@ fn recovery_preserves_reserved_and_delayed_rewards_through_repeated_rekeys() {
                 sbd_minor: 100,
                 min_xor_minor: 100,
                 sequence: 0,
+                reference_observations: Vec::new(),
             },
             100,
         )
@@ -182,6 +183,7 @@ fn recovery_preserves_reserved_and_delayed_rewards_through_repeated_rekeys() {
                 sbd_minor: 100,
                 min_xor_minor: 100,
                 sequence: 1,
+                reference_observations: Vec::new(),
             },
             100,
         )

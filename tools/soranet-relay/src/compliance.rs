@@ -3,8 +3,14 @@
 //! Logs are emitted in JSON Lines format, one event per line. Potential identifiers are hashed with
 //! a mandatory private BLAKE3 key so operators can correlate events without exposing raw values or
 //! an enumerable unsalted digest.
-#[cfg(unix)]
-use crate::config::{O_NOFOLLOW_FLAG, effective_uid};
+//!
+//! An accepted handshake, an opened exit route and an accepted bandwidth proof happen only after
+//! their record is durable. The relay refuses them when the log cannot record them in time.
+//!
+//! The record therefore states that the relay was about to act, and it can stand alone. A circuit
+//! may end while its handshake or its route still waits for the record, and a record may reach the
+//! disk after the wait for it has ended. Do not count `handshake_accepted` against
+//! `circuit_closed`, or `exit_route_opened` against `exit_route_closed`.
 use crate::{
     capability::NegotiatedCapabilities,
     config::{ComplianceConfig, RelayMode},
@@ -12,30 +18,28 @@ use crate::{
 use blake3::Hasher as Blake3Hasher;
 use iroha_crypto::soranet::handshake::HandshakeSuite;
 use norito::json::{self, Map, Value};
-#[cfg(unix)]
-use std::fs::OpenOptions;
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
-    fs::{self, File},
-    io::Write,
     net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU64},
+    time::Duration,
 };
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 #[cfg(unix)]
-const COMPLIANCE_FILE_MODE: u32 = 0o600;
+mod log_file;
+#[cfg_attr(not(unix), allow(dead_code, reason = "TODO: Windows log custody"))]
+mod writer;
+pub use writer::RecordError;
+use writer::RecordWriter;
+
 const HASH_DOMAIN_REMOTE: &[u8] = b"iroha.soranet.compliance.remote.v1";
 const HASH_DOMAIN_DESCRIPTOR: &[u8] = b"iroha.soranet.compliance.descriptor.v1";
 const HASH_DOMAIN_CIRCUIT: &[u8] = b"iroha.soranet.compliance.circuit.v1";
 const HASH_DOMAIN_CHANNEL: &[u8] = b"iroha.soranet.compliance.channel.v1";
 const HASH_DOMAIN_ROUTE: &[u8] = b"iroha.soranet.compliance.route.v1";
 const HASH_DOMAIN_STREAM: &[u8] = b"iroha.soranet.compliance.stream.v1";
-const HASH_DOMAIN_ROOM: &[u8] = b"iroha.soranet.compliance.room.v1";
 const HASH_DOMAIN_EXIT_MULTIADDR: &[u8] = b"iroha.soranet.compliance.exit-multiaddr.v1";
 const HASH_DOMAIN_ADAPTER_TARGET: &[u8] = b"iroha.soranet.compliance.adapter-target.v1";
 const HASH_DOMAIN_MEASUREMENT: &[u8] = b"iroha.soranet.compliance.measurement.v1";
@@ -44,12 +48,9 @@ const HASH_DOMAIN_VERIFIER: &[u8] = b"iroha.soranet.compliance.verifier.v1";
 
 /// Logger that writes compliance events to a JSON Lines file.
 pub struct ComplianceLogger {
-    path: PathBuf,
     hash_key: [u8; 32],
     max_bytes: u64,
-    max_backups: u8,
-    pipeline_spool_dir: Option<PathBuf>,
-    writer: Mutex<File>,
+    writer: RecordWriter,
 }
 /// Structured metadata describing a throttling decision for compliance logs.
 #[derive(Debug, Clone, Copy)]
@@ -68,32 +69,18 @@ pub struct ThrottleAudit {
     pub observed_gap: Option<Duration>,
 }
 impl ComplianceLogger {
-    /// Construct a logger from the validated configuration.
+    /// Construct a logger from the validated configuration. It adds every record that is not in
+    /// the log to `lost`, except those of actions that it refused.
     ///
     /// # Errors
-    /// Returns an error if the log file cannot be opened or the parent directory cannot be created.
-    pub fn from_config(config: &ComplianceConfig) -> Result<Option<Self>, ComplianceError> {
+    /// Returns an error if the log file cannot be opened or its directory is not private.
+    pub fn from_config(
+        config: &ComplianceConfig,
+        lost: Arc<AtomicU64>,
+    ) -> Result<Option<Self>, ComplianceError> {
         if !config.enable {
             return Ok(None);
         }
-        let configured_path = config
-            .log_path()
-            .ok_or_else(|| {
-                ComplianceError::Config(
-                    "compliance logging requires an absolute log path".to_owned(),
-                )
-            })?
-            .to_path_buf();
-        if config.max_log_bytes == 0 || config.max_backup_files == 0 {
-            return Err(ComplianceError::Config(
-                "compliance rotation size and backup count must be non-zero".to_owned(),
-            ));
-        }
-        let path = secure_compliance_log_path(&configured_path)?;
-        let pipeline_spool_dir = config
-            .pipeline_spool_dir()
-            .map(|path| secure_compliance_directory(path, "compliance spool"))
-            .transpose()?;
         let mut hash_key = config
             .hash_salt_bytes()
             .map_err(|err| ComplianceError::Config(err.to_string()))?
@@ -102,21 +89,20 @@ impl ComplianceLogger {
                     "compliance logging requires a private anonymisation key".to_owned(),
                 )
             })?;
-        let file = open_log_file(&path)?;
-        let logger = Self {
-            path,
+        let logger = open_writer(config, lost).map(|writer| Self {
             hash_key,
             max_bytes: config.max_log_bytes,
-            max_backups: config.max_backup_files,
-            pipeline_spool_dir,
-            writer: Mutex::new(file),
-        };
+            writer,
+        });
         zeroize::Zeroize::zeroize(&mut hash_key);
-        Ok(Some(logger))
+        logger.map(Some)
     }
-    /// Record a successful handshake.
+    /// Record a successful handshake before the circuit does anything else.
+    ///
+    /// # Errors
+    /// Reports a record that is not durable. The relay must refuse the circuit.
     #[allow(clippy::too_many_arguments)]
-    pub fn log_handshake_success(
+    pub async fn log_handshake_success(
         &self,
         remote: SocketAddr,
         mode: RelayMode,
@@ -173,7 +159,7 @@ impl ComplianceLogger {
         if let Some(micros) = puzzle_verify_micros {
             entry.insert("puzzle_verify_micros".to_owned(), Value::from(micros));
         }
-        self.append(Value::Object(entry))
+        self.permit(entry).await
     }
     /// Record a rejected handshake with `reason`.
     #[allow(clippy::too_many_arguments)]
@@ -246,7 +232,7 @@ impl ComplianceLogger {
                 Value::Array(warnings.iter().cloned().map(Value::String).collect()),
             );
         }
-        self.append(Value::Object(entry))
+        self.note(entry)
     }
     /// Record the closure of a circuit along with selected telemetry.
     #[allow(clippy::too_many_arguments)]
@@ -308,11 +294,14 @@ impl ComplianceLogger {
         );
         entry.insert("active_circuits".to_owned(), Value::from(active_circuits));
         entry.insert("reason".to_owned(), Value::String(reason.to_owned()));
-        self.append(Value::Object(entry))
+        self.keep(entry)
     }
-    /// Record successful exit route resolution.
+    /// Record an exit route before it opens.
+    ///
+    /// # Errors
+    /// Reports a record that is not durable. The relay must refuse the route.
     #[allow(clippy::too_many_arguments)]
-    pub fn log_exit_route_open(
+    pub async fn permit_exit_route(
         &self,
         remote: SocketAddr,
         mode: RelayMode,
@@ -321,10 +310,9 @@ impl ComplianceLogger {
         channel_id: &[u8; 32],
         route_id: &[u8; 32],
         stream_id: &[u8; 32],
-        room_id: Option<&[u8; 32]>,
         access_kind: &str,
         padding_budget_ms: Option<u16>,
-        exit_multiaddr: &str,
+        exit_multiaddr: Option<&str>,
         adapter_target: &str,
     ) -> Result<(), ComplianceError> {
         let timestamp = timestamp_string();
@@ -354,12 +342,6 @@ impl ComplianceLogger {
             Value::String(self.keyed_hash_hex(HASH_DOMAIN_STREAM, stream_id)),
         );
         entry.insert(
-            "room_hash".to_owned(),
-            room_id
-                .map(|room| Value::String(self.keyed_hash_hex(HASH_DOMAIN_ROOM, room)))
-                .unwrap_or(Value::Null),
-        );
-        entry.insert(
             "access_kind".to_owned(),
             Value::String(access_kind.to_owned()),
         );
@@ -369,9 +351,13 @@ impl ComplianceLogger {
         );
         entry.insert(
             "exit_multiaddr_hash".to_owned(),
-            Value::String(
-                self.keyed_hash_hex(HASH_DOMAIN_EXIT_MULTIADDR, exit_multiaddr.as_bytes()),
-            ),
+            exit_multiaddr
+                .map(|address| {
+                    Value::String(
+                        self.keyed_hash_hex(HASH_DOMAIN_EXIT_MULTIADDR, address.as_bytes()),
+                    )
+                })
+                .unwrap_or(Value::Null),
         );
         entry.insert(
             "adapter_target_hash".to_owned(),
@@ -379,7 +365,7 @@ impl ComplianceLogger {
                 self.keyed_hash_hex(HASH_DOMAIN_ADAPTER_TARGET, adapter_target.as_bytes()),
             ),
         );
-        self.append(Value::Object(entry))
+        self.permit(entry).await
     }
     /// Record a rejected exit route attempt.
     pub fn log_exit_route_reject(
@@ -387,7 +373,7 @@ impl ComplianceLogger {
         remote: SocketAddr,
         mode: RelayMode,
         stream: Option<&str>,
-        channel: Option<&str>,
+        channel_id: Option<&[u8; 32]>,
         reason: &str,
     ) -> Result<(), ComplianceError> {
         let timestamp = timestamp_string();
@@ -410,18 +396,56 @@ impl ComplianceLogger {
         );
         entry.insert(
             "channel_hash".to_owned(),
-            channel
-                .map(|value| {
-                    Value::String(self.keyed_hash_hex(HASH_DOMAIN_CHANNEL, value.as_bytes()))
+            channel_id
+                .map(|channel_id| {
+                    Value::String(self.keyed_hash_hex(HASH_DOMAIN_CHANNEL, channel_id))
                 })
                 .unwrap_or(Value::Null),
         );
         entry.insert("reason".to_owned(), Value::String(reason.to_owned()));
-        self.append(Value::Object(entry))
+        self.note(entry)
+    }
+    /// Record why an opened exit route ended.
+    pub fn log_exit_route_closed(
+        &self,
+        remote: SocketAddr,
+        mode: RelayMode,
+        stream: &'static str,
+        channel_id: &[u8; 32],
+        reason: &str,
+        lifetime: Duration,
+    ) -> Result<(), ComplianceError> {
+        let timestamp = timestamp_string();
+        let mut entry = Map::new();
+        entry.insert("timestamp".to_owned(), Value::String(timestamp));
+        entry.insert(
+            "event".to_owned(),
+            Value::String("exit_route_closed".to_owned()),
+        );
+        entry.insert("mode".to_owned(), Value::String(mode.as_label().to_owned()));
+        entry.insert(
+            "remote_hash".to_owned(),
+            Value::String(self.remote_digest(remote)),
+        );
+        entry.insert("stream".to_owned(), Value::String(stream.to_owned()));
+        entry.insert(
+            "channel_hash".to_owned(),
+            Value::String(self.keyed_hash_hex(HASH_DOMAIN_CHANNEL, channel_id)),
+        );
+        entry.insert(
+            "lifetime_millis".to_owned(),
+            Value::from(u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX)),
+        );
+        entry.insert("reason".to_owned(), Value::String(reason.to_owned()));
+        self.keep(entry)
     }
     /// Record the ingestion result of a blinded bandwidth proof.
+    ///
+    /// # Errors
+    /// Reports the record of an accepted proof that is not durable. The relay must not count
+    /// that proof.
     #[allow(clippy::too_many_arguments)]
-    pub fn log_bandwidth_proof(
+    pub async fn log_bandwidth_proof(
         &self,
         remote: SocketAddr,
         mode: RelayMode,
@@ -488,39 +512,50 @@ impl ComplianceLogger {
                 .map(|text| Value::String(text.to_owned()))
                 .unwrap_or(Value::Null),
         );
-        self.append(Value::Object(entry))
+        if accepted {
+            self.permit(entry).await
+        } else {
+            self.note(entry)
+        }
     }
-    fn append(&self, value: Value) -> Result<(), ComplianceError> {
-        let rendered = json::to_string(&value)?;
-        {
-            let next_len = rendered
-                .len()
-                .checked_add(1)
-                .ok_or(ComplianceError::EntryTooLarge {
-                    bytes: usize::MAX,
-                    limit: self.max_bytes,
-                })?;
-            if u64::try_from(next_len).map_or(true, |next_len| next_len > self.max_bytes) {
-                return Err(ComplianceError::EntryTooLarge {
-                    bytes: next_len,
-                    limit: self.max_bytes,
-                });
-            }
-            let mut writer_guard = self.writer.lock().map_err(|_| ComplianceError::Poisoned)?;
-            let needs_rotate = self.should_rotate(&writer_guard, next_len)?;
-            if needs_rotate {
-                self.rotate_logs()?;
-                *writer_guard = open_log_file(&self.path)?;
-            }
-            self.write_entry(&mut writer_guard, &rendered)?;
-        }
-        if let Some(dir) = &self.pipeline_spool_dir {
-            self.write_spool(dir, &rendered)?;
-        }
+    /// Wait at most `limit` until the disk has taken or refused every record so far.
+    ///
+    /// The result is the number of records that it still has to answer for. Those that it refused
+    /// are in the count of lost records.
+    pub async fn flush(&self, limit: Duration) -> u64 {
+        let _ = tokio::time::timeout(limit, self.writer.flush()).await;
+        self.writer.open()
+    }
+    async fn permit(&self, entry: Map) -> Result<(), ComplianceError> {
+        let line = self.render(entry)?;
+        Ok(self.writer.permit(line).await?)
+    }
+    fn keep(&self, entry: Map) -> Result<(), ComplianceError> {
+        let line = self.render(entry).inspect_err(|_| self.writer.lose(1))?;
+        self.writer.keep(line);
         Ok(())
     }
+    fn note(&self, entry: Map) -> Result<(), ComplianceError> {
+        let line = self.render(entry).inspect_err(|_| self.writer.lose(1))?;
+        self.writer.note(line);
+        Ok(())
+    }
+    /// Render one line. It must fit into an empty log file.
+    fn render(&self, entry: Map) -> Result<String, ComplianceError> {
+        let line = json::to_string(&Value::Object(entry))?;
+        let bytes = line.len().saturating_add(1);
+        if u64::try_from(bytes).map_or(true, |bytes| bytes > self.max_bytes) {
+            return Err(ComplianceError::EntryTooLarge {
+                bytes,
+                limit: self.max_bytes,
+            });
+        }
+        Ok(line)
+    }
+    /// Identify the network that the quotas count, so that connections of one client match.
     fn remote_digest(&self, remote: SocketAddr) -> String {
-        self.keyed_hash_hex(HASH_DOMAIN_REMOTE, remote.to_string().as_bytes())
+        let network = crate::client_network(remote.ip()).to_string();
+        self.keyed_hash_hex(HASH_DOMAIN_REMOTE, network.as_bytes())
     }
     fn keyed_hash_hex(&self, domain: &[u8], bytes: &[u8]) -> String {
         let mut hasher = Blake3Hasher::new_keyed(&self.hash_key);
@@ -533,188 +568,14 @@ impl ComplianceLogger {
         zeroize::Zeroize::zeroize(&mut hasher);
         encoded
     }
-    fn write_entry(&self, writer: &mut File, rendered: &str) -> Result<(), ComplianceError> {
-        writer
-            .write_all(rendered.as_bytes())
-            .map_err(|source| ComplianceError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        writer
-            .write_all(b"\n")
-            .map_err(|source| ComplianceError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        writer.flush().map_err(|source| ComplianceError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-        writer.sync_data().map_err(|source| ComplianceError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-        Ok(())
-    }
-    fn should_rotate(&self, writer: &File, next_len: usize) -> Result<bool, ComplianceError> {
-        if self.max_bytes == 0 {
-            return Ok(false);
-        }
-        let size = writer
-            .metadata()
-            .map_err(|source| ComplianceError::Io {
-                path: self.path.clone(),
-                source,
-            })?
-            .len();
-        Ok(size
-            .checked_add(u64::try_from(next_len).unwrap_or(u64::MAX))
-            .is_none_or(|size| size > self.max_bytes))
-    }
-    fn rotate_logs(&self) -> Result<(), ComplianceError> {
-        if self.max_backups == 0 {
-            return Ok(());
-        }
-        let oldest = self.backup_path(self.max_backups);
-        if secure_existing_compliance_file(&oldest)? {
-            fs::remove_file(&oldest).map_err(|source| ComplianceError::Io {
-                path: oldest.clone(),
-                source,
-            })?;
-        }
-        for idx in (1..self.max_backups).rev() {
-            let src = self.backup_path(idx);
-            if secure_existing_compliance_file(&src)? {
-                let dst = self.backup_path(idx + 1);
-                if secure_existing_compliance_file(&dst)? {
-                    return Err(ComplianceError::Config(format!(
-                        "refusing to overwrite unexpected compliance backup `{}`",
-                        dst.display()
-                    )));
-                }
-                if let Err(source) = fs::rename(&src, &dst) {
-                    return Err(ComplianceError::Io { path: dst, source });
-                }
-            }
-        }
-        let first_backup = self.backup_path(1);
-        if secure_existing_compliance_file(&first_backup)? {
-            return Err(ComplianceError::Config(format!(
-                "refusing to overwrite unexpected compliance backup `{}`",
-                first_backup.display()
-            )));
-        }
-        if secure_existing_compliance_file(&self.path)?
-            && let Err(source) = fs::rename(&self.path, &first_backup)
-        {
-            return Err(ComplianceError::Io {
-                path: first_backup,
-                source,
-            });
-        }
-        if let Some(parent) = self.path.parent() {
-            sync_compliance_directory(parent)?;
-        }
-        Ok(())
-    }
-    fn backup_path(&self, index: u8) -> PathBuf {
-        let mut rotated = self
-            .path
-            .file_name()
-            .expect("validated compliance path has a file name")
-            .to_os_string();
-        rotated.push(format!(".{index}"));
-        self.path.with_file_name(rotated)
-    }
-    fn write_spool(&self, dir: &Path, payload: &str) -> Result<(), ComplianceError> {
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".compliance-spool-")
-            .tempfile_in(dir)
-            .map_err(|source| ComplianceError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-        temporary
-            .write_all(payload.as_bytes())
-            .map_err(|source| ComplianceError::Io {
-                path: temporary.path().to_path_buf(),
-                source,
-            })?;
-        temporary
-            .flush()
-            .and_then(|()| temporary.as_file().sync_all())
-            .map_err(|source| ComplianceError::Io {
-                path: temporary.path().to_path_buf(),
-                source,
-            })?;
-        #[cfg(unix)]
-        validate_compliance_file_metadata(
-            temporary.path(),
-            &temporary
-                .as_file()
-                .metadata()
-                .map_err(|source| ComplianceError::Io {
-                    path: temporary.path().to_path_buf(),
-                    source,
-                })?,
-            compliance_effective_uid()?,
-        )?;
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| {
-                ComplianceError::Config(
-                    "system clock precedes the Unix epoch; refusing ambiguous spool name"
-                        .to_owned(),
-                )
-            })?
-            .as_nanos();
-        const MAX_CREATE_ATTEMPTS: u32 = 1_024;
-        for attempt in 0..MAX_CREATE_ATTEMPTS {
-            let candidate = if attempt == 0 {
-                dir.join(format!("compliance-{timestamp}.json"))
-            } else {
-                dir.join(format!("compliance-{timestamp}-{attempt}.json"))
-            };
-            match temporary.persist_noclobber(&candidate) {
-                Ok(file) => {
-                    #[cfg(unix)]
-                    validate_compliance_file_metadata(
-                        &candidate,
-                        &file.metadata().map_err(|source| ComplianceError::Io {
-                            path: candidate.clone(),
-                            source,
-                        })?,
-                        compliance_effective_uid()?,
-                    )?;
-                    sync_compliance_directory(dir)?;
-                    return Ok(());
-                }
-                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    temporary = error.file;
-                }
-                Err(error) => {
-                    return Err(ComplianceError::Io {
-                        path: candidate,
-                        source: error.error,
-                    });
-                }
-            }
-        }
-        Err(ComplianceError::Config(format!(
-            "failed to allocate a unique compliance spool name after {MAX_CREATE_ATTEMPTS} attempts"
-        )))
-    }
 }
 
 impl std::fmt::Debug for ComplianceLogger {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ComplianceLogger")
-            .field("path", &self.path)
             .field("hash_key", &"<redacted>")
             .field("max_bytes", &self.max_bytes)
-            .field("max_backups", &self.max_backups)
-            .field("pipeline_spool_dir", &self.pipeline_spool_dir)
             .finish_non_exhaustive()
     }
 }
@@ -724,223 +585,50 @@ impl Drop for ComplianceLogger {
         zeroize::Zeroize::zeroize(&mut self.hash_key);
     }
 }
-fn open_log_file(path: &Path) -> Result<File, ComplianceError> {
-    #[cfg(not(unix))]
-    return Err(ComplianceError::Config(
-        "compliance persistence requires Unix filesystem custody guarantees".to_owned(),
-    ));
-
-    #[cfg(unix)]
-    let effective_uid = compliance_effective_uid()?;
-    #[cfg(unix)]
-    let before = match fs::symlink_metadata(path) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(ComplianceError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    #[cfg(unix)]
-    if let Some(metadata) = &before {
-        validate_compliance_file_metadata(path, metadata, effective_uid)?;
-    }
-    #[cfg(unix)]
-    let file = {
-        let mut options = OpenOptions::new();
-        options
-            .create(true)
-            .append(true)
-            .mode(COMPLIANCE_FILE_MODE)
-            .custom_flags(O_NOFOLLOW_FLAG);
-        options.open(path).map_err(|err| ComplianceError::Io {
-            path: path.to_path_buf(),
-            source: err,
-        })?
-    };
-    #[cfg(unix)]
-    {
-        let opened = file.metadata().map_err(|source| ComplianceError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        validate_compliance_file_metadata(path, &opened, effective_uid)?;
-        let named = fs::symlink_metadata(path).map_err(|source| ComplianceError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        validate_compliance_file_metadata(path, &named, effective_uid)?;
-        if opened.dev() != named.dev() || opened.ino() != named.ino() {
-            return Err(ComplianceError::Config(format!(
-                "compliance file `{}` changed while it was opened",
-                path.display()
-            )));
-        }
-        if let Some(before) = &before
-            && (before.dev() != opened.dev() || before.ino() != opened.ino())
-        {
-            return Err(ComplianceError::Config(format!(
-                "compliance file `{}` changed while it was opened",
-                path.display()
-            )));
-        }
-        if before.is_none()
-            && let Some(parent) = path.parent()
-        {
-            sync_compliance_directory(parent)?;
-        }
-        Ok(file)
-    }
-}
-
 #[cfg(unix)]
-fn compliance_effective_uid() -> Result<u32, ComplianceError> {
-    effective_uid().map_err(|error| {
-        ComplianceError::Config(format!("failed to determine effective user: {error}"))
+fn open_writer(
+    config: &ComplianceConfig,
+    lost: Arc<AtomicU64>,
+) -> Result<RecordWriter, ComplianceError> {
+    let log = log_file::LogFile::open(config)?;
+    RecordWriter::spawn(log, lost).map_err(|error| {
+        ComplianceError::Config(format!(
+            "failed to start the compliance log writer: {error}"
+        ))
     })
 }
-
-#[cfg(unix)]
-fn secure_compliance_log_path(path: &Path) -> Result<PathBuf, ComplianceError> {
-    if !path.is_absolute() {
-        return Err(ComplianceError::Config(format!(
-            "compliance log path `{}` must be absolute",
-            path.display()
-        )));
-    }
-    let file_name = path.file_name().ok_or_else(|| {
-        ComplianceError::Config(format!(
-            "compliance log path `{}` has no file name",
-            path.display()
-        ))
-    })?;
-    let parent = path.parent().ok_or_else(|| {
-        ComplianceError::Config(format!(
-            "compliance log path `{}` has no parent",
-            path.display()
-        ))
-    })?;
-    Ok(secure_compliance_directory(parent, "compliance log")?.join(file_name))
-}
-
+/// TODO: Windows log custody.
 #[cfg(not(unix))]
-fn secure_compliance_log_path(_path: &Path) -> Result<PathBuf, ComplianceError> {
+fn open_writer(
+    _config: &ComplianceConfig,
+    _lost: Arc<AtomicU64>,
+) -> Result<RecordWriter, ComplianceError> {
     Err(ComplianceError::Config(
         "compliance persistence requires Unix filesystem custody guarantees".to_owned(),
     ))
-}
-
-#[cfg(unix)]
-fn secure_compliance_directory(path: &Path, purpose: &str) -> Result<PathBuf, ComplianceError> {
-    if !path.is_absolute() {
-        return Err(ComplianceError::Config(format!(
-            "{purpose} directory `{}` must be absolute",
-            path.display()
-        )));
-    }
-    let canonical = fs::canonicalize(path).map_err(|source| ComplianceError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let effective_uid = compliance_effective_uid()?;
-    let mut current = Some(canonical.as_path());
-    while let Some(component) = current {
-        let metadata = fs::symlink_metadata(component).map_err(|source| ComplianceError::Io {
-            path: component.to_path_buf(),
-            source,
-        })?;
-        if !metadata.is_dir() {
-            return Err(ComplianceError::Config(format!(
-                "{purpose} ancestor `{}` is not a directory",
-                component.display()
-            )));
-        }
-        let mode = metadata.permissions().mode();
-        let trusted_owner = metadata.uid() == 0 || metadata.uid() == effective_uid;
-        let root_sticky = metadata.uid() == 0 && mode & 0o1000 != 0;
-        if !trusted_owner || (mode & 0o022 != 0 && !root_sticky) {
-            return Err(ComplianceError::Config(format!(
-                "{purpose} ancestor `{}` is replaceable by another principal",
-                component.display()
-            )));
-        }
-        current = component.parent();
-    }
-    let leaf = fs::metadata(&canonical).map_err(|source| ComplianceError::Io {
-        path: canonical.clone(),
-        source,
-    })?;
-    if leaf.permissions().mode() & 0o777 != 0o700 {
-        return Err(ComplianceError::Config(format!(
-            "{purpose} directory `{}` must have mode 0700",
-            canonical.display()
-        )));
-    }
-    Ok(canonical)
-}
-
-#[cfg(not(unix))]
-fn secure_compliance_directory(_path: &Path, _purpose: &str) -> Result<PathBuf, ComplianceError> {
-    Err(ComplianceError::Config(
-        "compliance persistence requires Unix filesystem custody guarantees".to_owned(),
-    ))
-}
-
-#[cfg(unix)]
-fn validate_compliance_file_metadata(
-    path: &Path,
-    metadata: &fs::Metadata,
-    effective_uid: u32,
-) -> Result<(), ComplianceError> {
-    if !metadata.is_file()
-        || metadata.uid() != effective_uid
-        || metadata.nlink() != 1
-        || metadata.permissions().mode() & 0o777 != COMPLIANCE_FILE_MODE
-    {
-        return Err(ComplianceError::Config(format!(
-            "compliance file `{}` must be an owner-owned, single-link regular file with mode 0600",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn secure_existing_compliance_file(path: &Path) -> Result<bool, ComplianceError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            validate_compliance_file_metadata(path, &metadata, compliance_effective_uid()?)?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(ComplianceError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-#[cfg(not(unix))]
-fn secure_existing_compliance_file(_path: &Path) -> Result<bool, ComplianceError> {
-    Err(ComplianceError::Config(
-        "compliance persistence requires Unix filesystem custody guarantees".to_owned(),
-    ))
-}
-
-fn sync_compliance_directory(path: &Path) -> Result<(), ComplianceError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| ComplianceError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
 }
 fn timestamp_string() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+#[cfg(test)]
+impl ComplianceLogger {
+    /// A log whose disk refuses every record.
+    pub(crate) fn on_a_broken_disk() -> Self {
+        struct BrokenDisk;
+        impl writer::RecordSink for BrokenDisk {
+            type Error = std::io::Error;
+            fn append(&mut self, _: &[String], _: u64) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("injected disk failure"))
+            }
+        }
+        Self {
+            hash_key: [0x55; 32],
+            max_bytes: u64::MAX,
+            writer: RecordWriter::spawn(BrokenDisk, Arc::default()).expect("start the writer"),
+        }
+    }
 }
 #[cfg(all(test, unix))]
 mod tests {
@@ -951,12 +639,16 @@ mod tests {
     };
     use norito::json::{self, Value as JsonValue};
     use std::{
-        fs::{self, DirBuilder},
+        fs::{self, DirBuilder, OpenOptions},
+        io::Write as _,
         net::{IpAddr, Ipv4Addr, SocketAddr},
-        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
-        sync::Arc,
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
+        path::Path,
+        sync::atomic::Ordering,
     };
     use tempfile::tempdir;
+    /// Longer than any test should take, so only a hang reaches it.
+    const HANG: Duration = Duration::from_secs(600);
     const TEST_HASH_KEY: [u8; 32] = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
         0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E,
@@ -996,6 +688,10 @@ mod tests {
         file.sync_all().expect("sync hash key");
         path
     }
+    /// Open the log. It may not lose a record unless the test asks for `lost`.
+    fn open(config: &ComplianceConfig) -> Result<Option<ComplianceLogger>, ComplianceError> {
+        ComplianceLogger::from_config(config, Arc::default())
+    }
     fn build_logger() -> (ComplianceLogger, std::path::PathBuf, tempfile::TempDir) {
         let temp = private_tempdir();
         let log_path = temp.path().join("compliance.jsonl");
@@ -1009,9 +705,7 @@ mod tests {
             pipeline_spool_dir: None,
         };
         config.apply_defaults().expect("defaults");
-        let logger = ComplianceLogger::from_config(&config)
-            .expect("logger result")
-            .expect("logger");
+        let logger = open(&config).expect("logger result").expect("logger");
         (logger, log_path, temp)
     }
     fn sample_negotiated() -> NegotiatedCapabilities {
@@ -1033,8 +727,8 @@ mod tests {
             constant_rate: None,
         }
     }
-    #[test]
-    fn circuit_closed_event_logged() {
+    #[tokio::test]
+    async fn circuit_closed_event_logged() {
         let (logger, log_path, _temp) = build_logger();
         let debug = format!("{logger:?}");
         assert!(debug.contains("<redacted>"));
@@ -1054,10 +748,12 @@ mod tests {
                 "application_closed",
             )
             .expect("log circuit closed");
+        assert_eq!(logger.flush(HANG).await, 0);
         let contents = std::fs::read_to_string(log_path).expect("read log");
         let line = contents.lines().next().expect("line");
         let value: JsonValue = norito::json::from_str(line).expect("json value");
-        let expected_remote_hash = expected_hash(HASH_DOMAIN_REMOTE, remote.to_string().as_bytes());
+        let expected_remote_hash =
+            expected_hash(HASH_DOMAIN_REMOTE, remote.ip().to_string().as_bytes());
         assert_eq!(value["event"].as_str().unwrap(), "circuit_closed");
         assert_eq!(value["mode"].as_str().unwrap(), "entry");
         assert_eq!(value["remote_hash"].as_str().unwrap(), expected_remote_hash);
@@ -1078,16 +774,27 @@ mod tests {
         assert_eq!(signature["id"].as_str().unwrap(), "dilithium3");
         assert!(signature["required"].as_bool().expect("required bool"));
     }
-    #[test]
-    fn exit_route_events_logged() {
+    #[tokio::test]
+    async fn connections_of_one_client_have_the_same_hash() {
+        let (logger, _log_path, _temp) = build_logger();
+        let digest = |remote: &str| logger.remote_digest(remote.parse().expect("address"));
+        let client = digest("192.0.2.1:4000");
+        assert_eq!(client, digest("192.0.2.1:4001"));
+        assert_eq!(client, digest("[::ffff:192.0.2.1]:4000"));
+        assert_ne!(client, digest("192.0.2.2:4000"));
+        let client = digest("[2001:db8:0:1::1]:4000");
+        assert_eq!(client, digest("[2001:db8:0:1:ffff::2]:5000"));
+        assert_ne!(client, digest("[2001:db8:0:2::1]:4000"));
+    }
+    #[tokio::test]
+    async fn exit_route_events_logged() {
         let (logger, log_path, _temp) = build_logger();
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
         let channel = [0x11u8; 32];
         let route = [0x22u8; 32];
         let stream = [0x33u8; 32];
-        let room = [0x44u8; 32];
         logger
-            .log_exit_route_open(
+            .permit_exit_route(
                 remote,
                 RelayMode::Exit,
                 "kaigi-stream",
@@ -1095,26 +802,38 @@ mod tests {
                 &channel,
                 &route,
                 &stream,
-                Some(&room),
                 "Authenticated",
                 Some(50),
-                "/dns/example.com/tcp/443",
+                Some("/dns/example.com/tcp/443"),
                 "wss://example.com/socket",
             )
+            .await
             .expect("log exit open");
         logger
             .log_exit_route_reject(
                 remote,
                 RelayMode::Exit,
                 Some("kaigi-stream"),
-                Some("deadbeef"),
+                Some(&channel),
                 "route missing",
             )
             .expect("log exit reject");
+        logger
+            .log_exit_route_closed(
+                remote,
+                RelayMode::Exit,
+                "kaigi-stream",
+                &channel,
+                "lease_expired",
+                Duration::from_millis(1_250),
+            )
+            .expect("log exit close");
+        assert_eq!(logger.flush(HANG).await, 0);
         let contents = std::fs::read_to_string(&log_path).expect("read log");
         let mut lines = contents.lines();
         let open: JsonValue = norito::json::from_str(lines.next().unwrap()).unwrap();
         let reject: JsonValue = norito::json::from_str(lines.next().unwrap()).unwrap();
+        let closed: JsonValue = norito::json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(open["event"].as_str().unwrap(), "exit_route_opened");
         assert_eq!(open["mode"].as_str().unwrap(), "exit");
         assert_eq!(open["stream"].as_str().unwrap(), "kaigi-stream");
@@ -1130,10 +849,6 @@ mod tests {
         assert_eq!(
             open["stream_hash"].as_str().unwrap(),
             expected_hash(HASH_DOMAIN_STREAM, &stream)
-        );
-        assert_eq!(
-            open["room_hash"].as_str().unwrap(),
-            expected_hash(HASH_DOMAIN_ROOM, &room)
         );
         assert_eq!(open["access_kind"].as_str().unwrap(), "Authenticated");
         assert_eq!(open["padding_budget_ms"].as_u64().unwrap(), 50);
@@ -1151,14 +866,19 @@ mod tests {
         );
         assert_eq!(reject["event"].as_str().unwrap(), "exit_route_rejected");
         assert_eq!(reject["stream"].as_str().unwrap(), "kaigi-stream");
-        assert_eq!(
-            reject["channel_hash"].as_str().unwrap(),
-            expected_hash(HASH_DOMAIN_CHANNEL, b"deadbeef")
-        );
+        assert_eq!(reject["channel_hash"], open["channel_hash"]);
         assert_eq!(reject["reason"].as_str().unwrap(), "route missing");
+        assert_eq!(closed["event"].as_str().unwrap(), "exit_route_closed");
+        assert_eq!(closed["mode"].as_str().unwrap(), "exit");
+        assert_eq!(closed["stream"].as_str().unwrap(), "kaigi-stream");
+        assert_eq!(closed["remote_hash"], open["remote_hash"]);
+        assert_eq!(closed["channel_hash"], open["channel_hash"]);
+        assert_eq!(closed["lifetime_millis"].as_u64().unwrap(), 1_250);
+        assert_eq!(closed["reason"].as_str().unwrap(), "lease_expired");
+        assert!(!contents.contains(&hex::encode(channel)));
     }
-    #[test]
-    fn spool_writes_handshake_payload() {
+    #[tokio::test]
+    async fn spool_writes_handshake_payload() {
         let temp = private_tempdir();
         let log_path = temp.path().join("compliance.jsonl");
         let spool_dir = temp.path().join("spool");
@@ -1172,9 +892,7 @@ mod tests {
             pipeline_spool_dir: Some(spool_dir.clone()),
         };
         config.apply_defaults().expect("defaults");
-        let logger = ComplianceLogger::from_config(&config)
-            .expect("logger result")
-            .expect("logger");
+        let logger = open(&config).expect("logger result").expect("logger");
         let negotiated = sample_negotiated();
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001);
         logger
@@ -1189,6 +907,7 @@ mod tests {
                 512,
                 None,
             )
+            .await
             .expect("write handshake spool entry");
         let entries: Vec<_> = fs::read_dir(&spool_dir)
             .expect("read spool dir")
@@ -1198,7 +917,7 @@ mod tests {
         let payload = fs::read_to_string(entries[0].path()).expect("read spool payload");
         let value: JsonValue = norito::json::from_str(&payload).expect("parse spool json");
         assert_eq!(value["event"].as_str().unwrap(), "handshake_accepted");
-        let expected_hash = expected_hash(HASH_DOMAIN_REMOTE, remote.to_string().as_bytes());
+        let expected_hash = expected_hash(HASH_DOMAIN_REMOTE, remote.ip().to_string().as_bytes());
         assert_eq!(value["remote_hash"].as_str().unwrap(), expected_hash);
         let metadata = fs::metadata(entries[0].path()).expect("spool metadata");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
@@ -1222,7 +941,7 @@ mod tests {
             pipeline_spool_dir: None,
         };
         config.apply_defaults().expect("defaults");
-        assert!(ComplianceLogger::from_config(&config).is_err());
+        assert!(open(&config).is_err());
         assert_eq!(fs::read(&target).expect("read target"), b"do not modify");
 
         let permissive = temp.path().join("permissive");
@@ -1230,10 +949,10 @@ mod tests {
         fs::set_permissions(&permissive, fs::Permissions::from_mode(0o750))
             .expect("make directory permissive");
         config.log_path = Some(permissive.join("compliance.jsonl"));
-        assert!(ComplianceLogger::from_config(&config).is_err());
+        assert!(open(&config).is_err());
 
         config.log_path = Some(PathBuf::from("relative-compliance.jsonl"));
-        assert!(ComplianceLogger::from_config(&config).is_err());
+        assert!(open(&config).is_err());
     }
 
     #[test]
@@ -1248,84 +967,146 @@ mod tests {
             max_backup_files: 1,
             pipeline_spool_dir: None,
         };
-        assert!(matches!(
-            ComplianceLogger::from_config(&config),
-            Err(ComplianceError::Config(_))
-        ));
+        assert!(matches!(open(&config), Err(ComplianceError::Config(_))));
         assert!(!log_path.exists());
     }
 
-    #[test]
-    fn compliance_rotation_is_serialized_and_refuses_backup_symlinks() {
-        let temp = private_tempdir();
-        let log_path = temp.path().join("compliance.jsonl");
-        let target = temp.path().join("target");
-        fs::write(&target, b"operator data").expect("write target");
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("protect target");
-        let mut config = ComplianceConfig {
-            enable: true,
-            log_path: Some(log_path.clone()),
-            hash_salt_path: Some(write_hash_key(temp.path())),
-            max_log_bytes: 80,
-            max_backup_files: 2,
-            pipeline_spool_dir: None,
-        };
-        config.apply_defaults().expect("defaults");
-        let logger = Arc::new(
-            ComplianceLogger::from_config(&config)
-                .expect("logger result")
-                .expect("logger"),
-        );
-        logger
-            .append(Value::String("a".repeat(48)))
-            .expect("first entry");
-        symlink(&target, log_path.with_file_name("compliance.jsonl.1"))
-            .expect("create backup symlink");
-        assert!(logger.append(Value::String("b".repeat(48))).is_err());
-        assert_eq!(fs::read(&target).expect("read target"), b"operator data");
-    }
-
-    #[test]
-    fn concurrent_compliance_appends_preserve_complete_json_lines() {
-        let temp = private_tempdir();
-        let log_path = temp.path().join("compliance.jsonl");
-        let mut config = ComplianceConfig {
-            enable: true,
-            log_path: Some(log_path.clone()),
-            hash_salt_path: Some(write_hash_key(temp.path())),
-            max_log_bytes: 1_048_576,
-            max_backup_files: 2,
-            pipeline_spool_dir: None,
-        };
-        config.apply_defaults().expect("defaults");
-        let logger = Arc::new(
-            ComplianceLogger::from_config(&config)
-                .expect("logger result")
-                .expect("logger"),
-        );
-        let threads = (0..8)
-            .map(|worker| {
-                let logger = Arc::clone(&logger);
-                std::thread::spawn(move || {
-                    for sequence in 0..32 {
-                        logger
-                            .append(norito::json!({"worker": worker, "sequence": sequence}))
-                            .expect("append record");
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        for thread in threads {
-            thread.join().expect("join writer");
+    #[tokio::test]
+    async fn concurrent_records_are_complete_json_lines() {
+        let (logger, log_path, _temp) = build_logger();
+        let logger = Arc::new(logger);
+        let mut tasks = tokio::task::JoinSet::new();
+        for worker in 0..8 {
+            let logger = Arc::clone(&logger);
+            tasks.spawn(async move {
+                for sequence in 0..32 {
+                    let mut entry = Map::new();
+                    entry.insert("worker".to_owned(), Value::from(worker));
+                    entry.insert("sequence".to_owned(), Value::from(sequence));
+                    logger.permit(entry).await.expect("durable record");
+                }
+            });
+        }
+        while let Some(task) = tasks.join_next().await {
+            task.expect("worker");
         }
         let contents = fs::read_to_string(log_path).expect("read log");
-        assert_eq!(contents.lines().count(), 8 * 32);
+        let mut next = [0; 8];
         for line in contents.lines() {
-            let _: JsonValue = json::from_str(line).expect("complete JSON line");
+            let entry: JsonValue = json::from_str(line).expect("complete JSON line");
+            let worker =
+                usize::try_from(entry["worker"].as_u64().expect("worker")).expect("worker index");
+            assert_eq!(entry["sequence"].as_u64(), Some(next[worker]));
+            next[worker] += 1;
+        }
+        assert_eq!(next, [32; 8]);
+    }
+    fn private_config(directory: &Path) -> ComplianceConfig {
+        ComplianceConfig {
+            enable: true,
+            log_path: Some(directory.join("compliance.jsonl")),
+            hash_salt_path: Some(write_hash_key(directory)),
+            ..ComplianceConfig::default()
         }
     }
-    #[test]
-    fn success_log_includes_handshake_metrics() {
+    #[tokio::test]
+    async fn a_failing_disk_refuses_actions_and_counts_everything_else() {
+        let temp = private_tempdir();
+        let spool = temp.path().join("spool");
+        create_private_dir(&spool);
+        let config = ComplianceConfig {
+            pipeline_spool_dir: Some(spool.clone()),
+            ..private_config(temp.path())
+        };
+        let lost = Arc::<AtomicU64>::default();
+        let logger = ComplianceLogger::from_config(&config, Arc::clone(&lost))
+            .expect("logger result")
+            .expect("logger");
+        // Without its spool directory, the log takes no record.
+        fs::remove_dir(&spool).expect("remove spool");
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9_002);
+        let accepted = logger
+            .log_handshake_success(
+                remote,
+                RelayMode::Entry,
+                None,
+                &sample_negotiated(),
+                &[],
+                HandshakeSuite::Nk2Hybrid,
+                1,
+                1,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            accepted,
+            Err(ComplianceError::Record(RecordError::NotDurable))
+        ));
+        assert_eq!(lost.load(Ordering::Relaxed), 0, "the caller knows");
+        logger
+            .log_exit_route_reject(remote, RelayMode::Entry, None, None, "refused")
+            .expect("queued");
+        assert_eq!(logger.flush(HANG).await, 0);
+        assert_eq!(lost.load(Ordering::Relaxed), 1);
+    }
+    #[tokio::test]
+    async fn a_bounded_flush_reports_what_the_disk_has_not_answered_for() {
+        /// A disk that hangs until the test lets it go.
+        struct Stuck(std::sync::mpsc::Receiver<()>);
+        impl writer::RecordSink for Stuck {
+            type Error = std::io::Error;
+            fn append(&mut self, _: &[String], _: u64) -> std::io::Result<()> {
+                let _ = self.0.recv();
+                Ok(())
+            }
+        }
+        let (release, stuck) = std::sync::mpsc::channel();
+        let logger = ComplianceLogger {
+            hash_key: TEST_HASH_KEY,
+            max_bytes: 1_024,
+            writer: RecordWriter::spawn(Stuck(stuck), Arc::default()).expect("writer"),
+        };
+        for _ in 0..3 {
+            logger.keep(Map::new()).expect("queued");
+        }
+        assert_eq!(logger.flush(Duration::from_millis(20)).await, 3);
+        drop(release);
+        assert_eq!(logger.flush(HANG).await, 0);
+    }
+    #[tokio::test]
+    async fn an_oversized_record_is_counted_and_never_written() {
+        let temp = private_tempdir();
+        let config = ComplianceConfig {
+            max_log_bytes: 128,
+            ..private_config(temp.path())
+        };
+        let lost = Arc::<AtomicU64>::default();
+        let logger = ComplianceLogger::from_config(&config, Arc::clone(&lost))
+            .expect("logger result")
+            .expect("logger");
+        let entry = || {
+            let mut entry = Map::new();
+            entry.insert("reason".to_owned(), Value::String("x".repeat(128)));
+            entry
+        };
+        let too_large = |result| {
+            matches!(
+                result,
+                Err(ComplianceError::EntryTooLarge { limit: 128, .. })
+            )
+        };
+        assert!(too_large(logger.permit(entry()).await));
+        assert_eq!(lost.load(Ordering::Relaxed), 0, "the caller knows");
+        assert!(too_large(logger.keep(entry())));
+        assert!(too_large(logger.note(entry())));
+        assert_eq!(lost.load(Ordering::Relaxed), 2);
+        assert_eq!(logger.flush(HANG).await, 0);
+        let log = fs::read_to_string(temp.path().join("compliance.jsonl")).expect("log");
+        assert_eq!(log.lines().count(), 1, "the log states the loss: {log}");
+        assert!(log.contains("records_lost") && !log.contains("xxx"));
+    }
+    #[tokio::test]
+    async fn success_log_includes_handshake_metrics() {
         let (logger, log_path, _temp) = build_logger();
         let negotiated = sample_negotiated();
         let warnings = vec!["client preferred NK3 but negotiated NK2".to_string()];
@@ -1341,6 +1122,7 @@ mod tests {
                 2_048,
                 Some(42),
             )
+            .await
             .expect("write log");
         let contents = fs::read_to_string(&log_path).expect("read log");
         let line = contents.lines().next().expect("line");
@@ -1351,8 +1133,8 @@ mod tests {
         let warnings_value = value["warnings"].as_array().expect("warnings array");
         assert_eq!(warnings_value.len(), 1);
     }
-    #[test]
-    fn reject_log_surfaces_warnings_and_latency() {
+    #[tokio::test]
+    async fn reject_log_surfaces_warnings_and_latency() {
         let (logger, log_path, _temp) = build_logger();
         let warnings = vec!["relay omitted suite_list capability".to_string()];
         logger
@@ -1366,6 +1148,7 @@ mod tests {
                 &warnings,
             )
             .expect("write log");
+        assert_eq!(logger.flush(HANG).await, 0);
         let contents = fs::read_to_string(&log_path).expect("read log");
         let line = contents.lines().next().expect("line");
         let value: JsonValue = json::from_str(line).expect("json value");
@@ -1377,8 +1160,8 @@ mod tests {
             Some("relay omitted suite_list capability")
         );
     }
-    #[test]
-    fn bandwidth_proof_events_include_status() {
+    #[tokio::test]
+    async fn bandwidth_proof_events_include_status() {
         let (logger, log_path, _temp) = build_logger();
         let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
         let measurement = [0xAB; 32];
@@ -1400,6 +1183,7 @@ mod tests {
                 true,
                 None,
             )
+            .await
             .expect("log proof");
         logger
             .log_bandwidth_proof(
@@ -1417,12 +1201,15 @@ mod tests {
                 false,
                 Some("duplicate_measurement"),
             )
+            .await
             .expect("log duplicate");
+        assert_eq!(logger.flush(HANG).await, 0);
         let contents = fs::read_to_string(&log_path).expect("read log");
         let mut lines = contents.lines();
         let accepted: JsonValue = json::from_str(lines.next().unwrap()).unwrap();
         let rejected: JsonValue = json::from_str(lines.next().unwrap()).unwrap();
-        let expected_remote_hash = expected_hash(HASH_DOMAIN_REMOTE, remote.to_string().as_bytes());
+        let expected_remote_hash =
+            expected_hash(HASH_DOMAIN_REMOTE, remote.ip().to_string().as_bytes());
         assert_eq!(accepted["event"].as_str(), Some("bandwidth_proof"));
         assert_eq!(accepted["mode"].as_str(), Some("entry"));
         assert_eq!(
@@ -1463,8 +1250,8 @@ pub enum ComplianceError {
     Json(#[from] json::Error),
     #[error("compliance log entry is {bytes} bytes; configured limit is {limit} bytes")]
     EntryTooLarge { bytes: usize, limit: u64 },
-    #[error("compliance log writer lock is poisoned")]
-    Poisoned,
+    #[error(transparent)]
+    Record(#[from] RecordError),
     #[error("invalid compliance configuration: {0}")]
     Config(String),
 }

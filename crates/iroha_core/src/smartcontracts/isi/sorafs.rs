@@ -82,6 +82,7 @@ use norito::{
     json::{self, Value},
 };
 pub use reliability::{
+    lost_copy_is_covered,
     recovery::{plan_automatic_replication_recovery, plan_replication_recovery},
     routing_loss,
 };
@@ -499,6 +500,14 @@ fn prepare_pin_admission_accounting(
                 manifest_hex(digest)
             ))
         })?;
+        // A successor uses one of the predecessor's bounded slots and keeps its record from
+        // being reclaimed, so a stranger could block the owner's next version.
+        if &parent_record.submitted_by != authority && reliability::enabled(world)? {
+            return Err(invalid_parameter(format!(
+                "predecessor manifest {} belongs to another account",
+                manifest_hex(parent_digest),
+            )));
+        }
         if !matches!(parent_record.status, PinStatus::Approved(_)) {
             return Err(invalid_parameter(format!(
                 "predecessor manifest {} must be approved and live before registering successor {}",
@@ -659,11 +668,7 @@ fn parse_pin_expiry_key(
     })?;
     Ok((retention_epoch, ManifestDigest::new(digest)))
 }
-/// Retire every pin whose prepaid retention window has elapsed at this block's consensus timestamp.
-///
-/// The expiry index is part of authenticated world state. All due retirements
-/// are staged in one state transaction so a corrupt marker or accounting
-/// summary rejects the complete block effect without a partial release.
+/// Why the pin and replication-order maintenance of a block start failed.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PinExpiryMaintenanceError {
     /// A local World owner or finite pool refused the original transaction.
@@ -676,6 +681,50 @@ pub(crate) enum PinExpiryMaintenanceError {
     #[error(transparent)]
     Instruction(#[from] InstructionExecutionError),
 }
+/// Expired pins, and separately overdue orders, that one block closes under the
+/// reliability rules.
+const RELIABILITY_EXPIRIES_PER_BLOCK: usize = 64;
+/// Read the pins whose paid retention ended, oldest first and at most `limit`.
+/// Without a limit, a count above the configured manifest ceiling is corrupt.
+fn due_pin_expiries(
+    tx: &StateTransaction<'_, '_>,
+    now: u64,
+    limit: Option<usize>,
+) -> Result<Vec<(u64, ManifestDigest)>, InstructionExecutionError> {
+    let prefix = StatePath::from_str(PIN_EXPIRY_STATE_KEY_PREFIX_V1)
+        .expect("static pin expiry prefix is valid");
+    let maximum =
+        usize::try_from(tx.gov.sorafs_pin_policy.max_global_manifests).unwrap_or(usize::MAX);
+    let mut due = Vec::new();
+    for (key, marker) in tx.world.smart_contract_state.range(prefix..) {
+        if !key.as_ref().starts_with(PIN_EXPIRY_STATE_KEY_PREFIX_V1) {
+            break;
+        }
+        if !marker.is_empty() {
+            return Err(pin_accounting_corruption(format!(
+                "expiry marker `{key}` must have an empty value"
+            )));
+        }
+        let (retention_epoch, digest) = parse_pin_expiry_key(key)?;
+        if retention_epoch > now || limit == Some(due.len()) {
+            break;
+        }
+        if limit.is_none() && due.len() >= maximum {
+            return Err(pin_accounting_corruption(format!(
+                "due expiry marker count exceeds configured global manifest ceiling {maximum}"
+            )));
+        }
+        due.push((retention_epoch, digest));
+    }
+    Ok(due)
+}
+
+/// Retire every pin whose prepaid retention window has elapsed at this block's consensus timestamp.
+///
+/// The expiry index is part of authenticated world state. All due retirements
+/// are staged in one state transaction so a corrupt marker or accounting
+/// summary rejects the complete block effect without a partial release.
+/// The reliability rules bound this work and drain a longer backlog over later blocks.
 pub(crate) fn expire_pin_manifests_at_consensus_time(
     state_block: &mut StateBlock<'_>,
 ) -> Result<usize, PinExpiryMaintenanceError> {
@@ -684,33 +733,16 @@ pub(crate) fn expire_pin_manifests_at_consensus_time(
     // Reclaim only leaves retired in earlier blocks. A new retirement must
     // first appear in a certified cut before its automatic order can disappear.
     let recycled = pin_history::recycle(&mut state_transaction, consensus_epoch)?;
-    let prefix = StatePath::from_str(PIN_EXPIRY_STATE_KEY_PREFIX_V1)
-        .expect("static pin expiry prefix is valid");
-    let maximum = usize::try_from(state_transaction.gov.sorafs_pin_policy.max_global_manifests)
-        .unwrap_or(usize::MAX);
-    let mut due = Vec::new();
-    for (key, marker) in state_transaction.world.smart_contract_state.range(prefix..) {
-        if !key.as_ref().starts_with(PIN_EXPIRY_STATE_KEY_PREFIX_V1) {
-            break;
-        }
-        if !marker.is_empty() {
-            return Err(pin_accounting_corruption(format!(
-                "expiry marker `{key}` must have an empty value"
-            ))
-            .into());
-        }
-        let (retention_epoch, digest) = parse_pin_expiry_key(key)?;
-        if retention_epoch > consensus_epoch {
-            break;
-        }
-        if due.len() >= maximum {
-            return Err(pin_accounting_corruption(format!(
-                "due expiry marker count exceeds configured global manifest ceiling {maximum}"
-            ))
-            .into());
-        }
-        due.push((retention_epoch, digest));
-    }
+    // Reads, routing, ingest, repair and recovery compare the paid deadline
+    // themselves. Successor and Soracloud references read only the pin status, so
+    // a backlog delays their refusal until the pin's turn comes.
+    let limit =
+        reliability::enabled(state_transaction.world())?.then_some(RELIABILITY_EXPIRIES_PER_BLOCK);
+    let closed = match limit {
+        Some(limit) => reliability::expire_overdue(&mut state_transaction, consensus_epoch, limit)?,
+        None => false,
+    };
+    let due = due_pin_expiries(&state_transaction, consensus_epoch, limit)?;
     for (retention_epoch, digest) in &due {
         let record = state_transaction
             .world
@@ -742,7 +774,7 @@ pub(crate) fn expire_pin_manifests_at_consensus_time(
         result?;
     }
     let expired = due.len();
-    if expired != 0 || recycled {
+    if expired != 0 || recycled || closed {
         state_transaction.apply();
     }
     Ok(expired)
@@ -1421,12 +1453,7 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
                 Some((submitted_epoch, policy.retention_epoch)),
             )?;
             binding.proof = canonical_proof;
-            ensure_alias_unique(
-                binding,
-                &state_transaction.world.pin_manifests,
-                &state_transaction.world.manifest_aliases,
-                None,
-            )?;
+            ensure_alias_unique(state_transaction.world(), binding, None)?;
         }
         if let Some(successor_of) = &successor_of
             && successor_of.as_bytes().iter().all(|byte| *byte == 0)
@@ -1505,12 +1532,7 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest {
         )?;
         record.record_pin_fee_payment(pin_fee_payment);
         if !requires_council_approval && let Some(alias) = &record.alias {
-            ensure_alias_unique(
-                alias,
-                &state_transaction.world.pin_manifests,
-                &state_transaction.world.manifest_aliases,
-                Some(&digest),
-            )?;
+            ensure_alias_unique(state_transaction.world(), alias, Some(&digest))?;
             bind_alias_record(
                 state_transaction,
                 alias,
@@ -1646,13 +1668,11 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
             }
         };
         record.approve(approved_epoch, Some(digest_to_store));
-        if let Some(alias) = &record.alias {
-            ensure_alias_unique(
-                alias,
-                &state_transaction.world.pin_manifests,
-                &state_transaction.world.manifest_aliases,
-                Some(&self.digest),
-            )?;
+        // Repeating an approval needs no permission, so it must not replace the binder and
+        // term that an alias holder has set since the first one.
+        let publishes_alias = was_pending || !reliability::enabled(state_transaction.world())?;
+        if publishes_alias && let Some(alias) = &record.alias {
+            ensure_alias_unique(state_transaction.world(), alias, Some(&self.digest))?;
         }
         let auto_order = if was_pending {
             ensure_automatic_replication_order_slot_vacant(state_transaction, &record.digest)?;
@@ -1674,7 +1694,7 @@ impl Execute for iroha_data_model::isi::sorafs::ApprovePinManifest {
         // Do not publish an alias until every fallible approval step has
         // completed. This keeps a failed automatic-order build from exposing a
         // binding for a manifest that remains pending.
-        if let Some(alias) = &record.alias {
+        if publishes_alias && let Some(alias) = &record.alias {
             bind_alias_record(
                 state_transaction,
                 alias,
@@ -2405,7 +2425,7 @@ fn select_auto_replication_providers(
     issued_epoch: u64,
 ) -> Result<Vec<ProviderId>, InstructionExecutionError> {
     if reliability::enabled(state_transaction.world())? {
-        return reliability::select(state_transaction.world(), pin, issued_epoch);
+        return reliability::select(state_transaction, pin, issued_epoch);
     }
     let required_replicas = usize::from(pin.policy.min_replicas);
     if required_replicas == 0 {
@@ -2484,10 +2504,12 @@ fn select_auto_replication_providers(
     }
     Ok(providers)
 }
-/// Install canonical capacity and completion-authority fixtures for automatic replication tests.
+/// Install canonical capacity, completion-authority and admission fixtures for automatic
+/// replication tests.
 ///
 /// This fixture supplies the prerequisites of pin selection. It does not exercise
-/// governed provider admission, bond custody, or finalized network execution.
+/// governed provider admission, bond custody, or finalized network execution. A provider that
+/// already has an admission history keeps it.
 ///
 /// # Errors
 /// Returns an error for invalid capacity, overflowing validity, or a malformed declaration.
@@ -2620,6 +2642,18 @@ pub fn seed_eligible_auto_replication_providers_for_test(
                     },
                 ),
             );
+        let history = crate::query::provider_admission::read_head(
+            state_transaction.world(),
+            Some(provider_id),
+        );
+        if matches!(history, Ok(None)) {
+            super::sorafs_provider_admission::test_fixture::seed_admission_for_test(
+                state_transaction,
+                provider_id,
+                owner,
+                consensus_epoch..u64::MAX,
+            );
+        }
         state_transaction
             .world
             .capacity_declarations
@@ -2941,15 +2975,19 @@ fn validate_alias_segment(value: &str, field: &str) -> Result<(), InstructionExe
 fn alias_label(alias: &ManifestAliasBinding) -> String {
     format!("{}/{}", alias.namespace, alias.name)
 }
+/// Refuse a name another manifest holds or has requested.
+///
+/// The original rules read every retained manifest, so a retired one keeps its name for as long
+/// as its record exists. Under the reliability rules retirement frees the name. The alias table
+/// holds the name of every approved manifest, so only the pending requests are read.
 fn ensure_alias_unique(
+    world: &impl WorldReadOnly,
     alias: &ManifestAliasBinding,
-    manifests: &impl StorageReadOnly<ManifestDigest, PinManifestRecord>,
-    alias_records: &impl StorageReadOnly<ManifestAliasId, ManifestAliasRecord>,
     current_manifest: Option<&ManifestDigest>,
 ) -> Result<(), InstructionExecutionError> {
     let requested = alias_label(alias);
     let alias_id = ManifestAliasId::from(alias);
-    for (digest, record) in manifests.iter() {
+    let ensure_free = |digest: &ManifestDigest, record: &PinManifestRecord| {
         if record.alias.as_ref().is_some_and(|existing| {
             existing.namespace == alias.namespace && existing.name == alias.name
         }) && (current_manifest != Some(digest))
@@ -2959,8 +2997,28 @@ fn ensure_alias_unique(
                 manifest_hex(digest)
             )));
         }
+        Ok(())
+    };
+    if reliability::enabled(world)? {
+        let prefix = pin_status_index_prefix("pending")?;
+        for (key, _) in world.smart_contract_state().range(prefix.clone()..) {
+            if !key.as_ref().starts_with(prefix.as_ref()) {
+                break;
+            }
+            let digest = parse_pin_status_index_digest(key, PinStatusKindV1::Pending)
+                .map_err(|error| pin_accounting_corruption(error.to_string()))?;
+            let record = world
+                .pin_manifests()
+                .get(&digest)
+                .ok_or_else(|| pin_accounting_corruption("pending pin marker has no manifest"))?;
+            ensure_free(&digest, record)?;
+        }
+    } else {
+        for (digest, record) in world.pin_manifests().iter() {
+            ensure_free(digest, record)?;
+        }
     }
-    if let Some(existing) = alias_records.get(&alias_id)
+    if let Some(existing) = world.manifest_aliases().get(&alias_id)
         && current_manifest.is_none_or(|current| !existing.targets_manifest(current))
     {
         return Err(invalid_parameter(format!(
@@ -3345,12 +3403,7 @@ impl Execute for iroha_data_model::isi::sorafs::BindManifestAlias {
                 retention_epoch = record.policy.retention_epoch,
             )));
         }
-        ensure_alias_unique(
-            &binding,
-            &state_transaction.world.pin_manifests,
-            &state_transaction.world.manifest_aliases,
-            Some(&digest),
-        )?;
+        ensure_alias_unique(state_transaction.world(), &binding, Some(&digest))?;
         if let Some(existing) = &record.alias
             && ManifestAliasId::from(existing) != ManifestAliasId::from(&binding)
         {
@@ -3443,27 +3496,19 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
             &declaration.metadata,
         )?;
         validate_stored_capacity_declaration(&record, &provider_hex)?;
+        // The scan below reads every active assignment for a flat fee. Under the
+        // reliability rules only the owner can start it.
+        let reliability_rules = reliability::enabled(state_transaction.world())?;
+        if reliability_rules {
+            declaring_owner(state_transaction, provider_id, authority)?;
+        }
         ensure_capacity_covers_active_automatic_allocations(
             state_transaction,
             provider_id,
             &record,
             &declaration,
         )?;
-        let registered_owner = state_transaction
-            .world
-            .provider_owners
-            .get(&provider_id)
-            .cloned()
-            .ok_or_else(|| {
-                invalid_parameter(format!(
-                    "provider {provider_hex} has no governance-established owner"
-                ))
-            })?;
-        if &registered_owner != authority {
-            return Err(invalid_parameter(format!(
-                "provider {provider_hex} is owned by {registered_owner}; capacity declarations require the exact registered owner authority {authority}"
-            )));
-        }
+        let registered_owner = declaring_owner(state_transaction, provider_id, authority)?;
         enforce_provider_owner(&registered_owner, &record.metadata, &provider_hex)?;
         let verified_bond = super::sorafs_reserve::verified_provider_bond(
             state_transaction.world(),
@@ -3528,7 +3573,11 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
                 ..Default::default()
             });
         ledger.provider_id = provider_id;
-        ledger.total_declared_gib = u128::from(declaration.committed_capacity_gib);
+        // The totals add up metered windows. Replacing the declared one after the first
+        // window would leave less declared than used, and every later report would fail.
+        if !reliability_rules || ledger.last_window_end_epoch == 0 {
+            ledger.total_declared_gib = u128::from(declaration.committed_capacity_gib);
+        }
         ledger.last_updated_epoch = record.registered_epoch;
         state_transaction
             .world
@@ -3536,6 +3585,30 @@ impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration {
             .insert(provider_id, ledger);
         Ok(())
     }
+}
+/// The governance-established owner, who alone may declare capacity for the provider.
+fn declaring_owner(
+    state_transaction: &StateTransaction<'_, '_>,
+    provider_id: ProviderId,
+    authority: &AccountId,
+) -> Result<AccountId, InstructionExecutionError> {
+    let provider_hex = hex::encode(provider_id.as_bytes());
+    let owner = state_transaction
+        .world
+        .provider_owners
+        .get(&provider_id)
+        .cloned()
+        .ok_or_else(|| {
+            invalid_parameter(format!(
+                "provider {provider_hex} has no governance-established owner"
+            ))
+        })?;
+    if &owner != authority {
+        return Err(invalid_parameter(format!(
+            "provider {provider_hex} is owned by {owner}; capacity declarations require the exact registered owner authority {authority}"
+        )));
+    }
+    Ok(owner)
 }
 impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
     #[allow(clippy::too_many_lines)]
@@ -3681,10 +3754,15 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
             if record.window_end_epoch <= ledger.last_window_end_epoch {
                 return reject("stale_window");
             }
-            let Some(gap) = record
-                .window_start_epoch
-                .checked_sub(ledger.last_window_end_epoch)
-            else {
+            // Nothing could be metered between a lapsed declaration and its renewal.
+            let metered_until = if independently_metered {
+                ledger
+                    .last_window_end_epoch
+                    .max(declaration_record.valid_from_epoch)
+            } else {
+                ledger.last_window_end_epoch
+            };
+            let Some(gap) = record.window_start_epoch.checked_sub(metered_until) else {
                 return reject("overlapping_window");
             };
             if gap > policy.max_window_gap.as_secs() {
@@ -3716,6 +3794,10 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
         let expected_settlement = expected_storage
             .checked_add(&egress_fee)
             .map_err(|error| quantity_arithmetic_error("expected settlement", error))?;
+        if independently_metered {
+            // A renewal under the original rules may have lowered this total below the used one.
+            ledger.total_declared_gib = ledger.total_declared_gib.max(ledger.total_utilised_gib);
+        }
         ledger
             .accrue(&CapacityAccrual {
                 declared_delta_gib: u128::from(record.declared_gib),
@@ -3739,9 +3821,14 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
             .get(&provider_id)
             .cloned()
         {
-            let debit = storage_fee
+            let mut debit = storage_fee
                 .checked_add(&egress_fee)
                 .map_err(|error| quantity_arithmetic_error("credit debit", error))?;
+            // Exhausted credit must not cancel the strikes and slash below. The fee ledger
+            // above keeps the full charge, so the unpaid part stays on record.
+            if independently_metered && debit > credit_record.available_credit {
+                debit = credit_record.available_credit.clone();
+            }
             credit_record
                 .apply_charge(&debit, record.window_end_epoch)
                 .map_err(|error| {
@@ -4933,6 +5020,16 @@ impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder {
             return Err(invalid_parameter(format!(
                 "current consensus epoch {current_epoch} is later than deadline_epoch {} for replication order {order_label}",
                 record.deadline_epoch
+            )));
+        }
+        // No peer or gateway may read from an unadmitted provider, so its copy cannot count
+        // toward the redundancy the payer bought.
+        if reliability::enabled(state_transaction.world())?
+            && !reliability::executed_admission(state_transaction)(self.provider_id)?
+        {
+            return Err(invalid_parameter(format!(
+                "replication order {order_label} provider {} has no current native admission",
+                hex::encode(self.provider_id.as_bytes())
             )));
         }
         if record

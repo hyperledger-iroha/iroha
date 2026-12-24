@@ -8,16 +8,25 @@ freshness and bundle provenance.
 
 ## Data Sources
 
-- **Resolver transparency log** – emitted by `tools/soradns-resolver` when the
-  `event_log_path` configuration is set. Each line is a Norito JSON object that
-  now includes:
+- **Resolver metrics** – the resolver's authenticated `/metrics` gives the age of its
+  oldest proof (`soradns_resolver_bundle_proof_age_max_seconds`), the smallest
+  remaining lifetime (`soradns_resolver_bundle_proof_ttl_min_seconds`) and the time
+  of the last complete sync (`soradns_resolver_last_sync_unix_seconds`). They need
+  no log.
+- **Resolver transparency log** – the input of the two CLIs below. **No program in
+  this repository writes it.** The resolver refuses `event_log_path` in v1; it sends
+  its events on the authenticated `/events` stream. An operator who wants the
+  reports needs a collector that writes each event as one line
+  `{"timestamp": <Unix seconds>, "resolver_id": "<id>", "event": <event>}`. The
+  stream drops events when its reader is slow, so such a log can have gaps. An
+  event carries:
   - Signed Tree Head proxy (`policy_hash_hex`)
   - CAR root CID
   - Freshness window (`issued_at`, `expires_at`, signer, signature)
   - Bundle deltas (`added`, `updated`, `reorged`, `removed`)
   - Resolver advertisement changes
-- **Prometheus metrics** – the transparency tailer publishes key metrics
-  after ingestion:
+- **Tailer metrics** – the transparency tailer derives these from the log, so they
+  exist only where such a collector runs:
   - `soradns_bundle_proof_age_seconds{resolver_id,namehash}` – latest proof age
   - `soradns_bundle_proof_ttl_seconds{resolver_id,namehash}` – freshness TTL
   - `soradns_bundle_cid_drift_total{resolver_id,namehash}` – counter of CID
@@ -59,11 +68,19 @@ Run the tailer directly from the workspace using:
 
 `dashboards/alerts/soradns_transparency_rules.yml` defines the first guardrails:
 
-- `SoradnsProofAgeExceeded` (warning) – proof age > 3600 s for five minutes.
-- `SoradnsCidDriftDetected` (critical) – CID drift observed within ten minutes.
+- `SoradnsProofAgeExceeded` (warning) – the resolver's oldest proof is older than
+  3600 s for five minutes.
+- `SoradnsCidDriftDetected` (critical) – CID drift observed within ten minutes. It
+  uses a tailer metric and **cannot fire without the collector** described above.
+  The same holds for `SoraDnsCidDriftDetected` in `soradns_gateway_rules.yml`.
+
+The other alerts of `dashboards/alerts/soradns_gateway_rules.yml` use the resolver's
+own metrics: `SoraDnsResolverSyncStale` (a source keeps failing),
+`SoraDnsBundleProofStale`, `SoraDnsBundleProofExpiryRisk` and
+`SoraDnsBundleCoverageMissing`.
 
 The accompanying promtool unit test
-`dashboards/alerts/tests/soradns_transparency_rules.test.yml` validates both
+`dashboards/alerts/tests/soradns_transparency_rules.test.yml` validates the
 rules. Run `promtool test rules dashboards/alerts/tests/soradns_transparency_rules.test.yml`
 locally before updating alert logic.
 
@@ -73,8 +90,9 @@ Publish the transparency update every Monday using the following template:
 
 1. **Summary** – list resolvers, bundle counts, and any CID drifts captured by
    the tailer since the previous report.
-2. **Freshness chart** – plot median and P95 proof age per resolver using
-   `soradns_bundle_proof_age_seconds`.
+2. **Freshness chart** – plot `soradns_resolver_bundle_proof_age_max_seconds` per
+   resolver, or the median and P95 of `soradns_bundle_proof_age_seconds` where the
+   log is collected.
 3. **CID drift review** – enumerate entries where the counter increased; include
    GAR approval references and remediation status.
 4. **STH digest sample** – either embed the "Signed Tree Heads" table emitted by the

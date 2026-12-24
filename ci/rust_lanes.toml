@@ -44,6 +44,7 @@ packages = [
   "mv",
   "norito",
   "norito_derive",
+  "norito_derive_syntax",
 ]
 
 [lanes.execution]
@@ -95,7 +96,9 @@ packages = [
   "iroha_deploy",
   "iroha_futures",
   "iroha_genesis",
+  "iroha_inrou_owner",
   "iroha_kagami",
+  "iroha_kaigi_route",
   "iroha_logger",
   "iroha_managed_ipc",
   "iroha_monitor",

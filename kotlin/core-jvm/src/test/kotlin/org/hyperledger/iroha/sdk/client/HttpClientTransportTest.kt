@@ -876,8 +876,17 @@ class HttpClientTransportTest {
     fun identifierOwnerFactoriesRefuseRetiredBfvPolicies() {
         val policy = sampleBfvPolicy(sampleBfvParameters())
         for (input in listOf("", "private@example.org", "x".repeat(1_000))) {
-            assertFailsWith<IllegalArgumentException> { policy.prepareRequest(input, "12".repeat(32)) }
-            assertFailsWith<IllegalArgumentException> { policy.claimRequest(input, "12".repeat(32), sampleOpening()) }
+            val refusals = listOf(
+                assertFailsWith<IllegalArgumentException> { policy.prepareRequest(input, "12".repeat(32)) },
+                assertFailsWith<IllegalArgumentException> { policy.claimRequest(input, "12".repeat(32), sampleOpening()) },
+            )
+            if (input.isEmpty()) continue
+            for (refusal in refusals) {
+                assertTrue(
+                    generateSequence<Throwable>(refusal) { it.cause }.none { input in it.toString() },
+                    "a refusal must not echo the private input",
+                )
+            }
         }
     }
 
@@ -3625,7 +3634,7 @@ class HttpClientTransportTest {
         assertEquals(sessionId, session.sessionId)
         assertEquals("55".repeat(1_952), session.relayMldsa65PublicKeyHex)
         assertEquals(vpnHelperTicketHex(), session.helperTicketHex)
-        assertEquals(1_576, session.helperTicketHex.length)
+        assertEquals(1_578, session.helperTicketHex.length)
         assertTrue(fetched.isPresent)
         assertEquals(quoteId, fetched.get().quoteId)
         assertEquals("settlement_pending", submitted.status)
@@ -5275,7 +5284,7 @@ class HttpClientTransportTest {
             }
         """.trimIndent()
 
-    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(780)
+    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(781)
 
     private fun vpnSessionJson(sessionId: String, quoteId: String, paymentTxHash: String): String =
         """

@@ -9,7 +9,7 @@ use iroha_data_model::{
     proof::{ProofAttachment, ProofBox, VerifyingKeyId},
 };
 use iroha_test_samples::ALICE_ID;
-use ivm::{IVM, IVMHost, PointerType, ProgramMetadata, encoding, instruction, syscalls};
+use ivm::{IVM, IVMHost, PointerType, ProgramMetadata, encoding, syscalls};
 use ivm_abi::error::VmTrap;
 
 fn attachment() -> ProofAttachment {

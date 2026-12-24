@@ -17,9 +17,18 @@ Purpose
     A mutation is
       killed_by_test           at least one of its named tests failed (the §13.4 requirement);
       killed_by_scenario_only  its named tests passed, a listed scenario failed;
+      not_proven               the mutant failed, but no control that could kill it passed in the
+                               unmutated baseline. A control that is already broken fails with
+                               every mutation, so only tests that passed unmutated can kill;
       survived                 nothing failed;
       error                    build/execution failed, timed out, or a filter matched no
                                declared control. A process failure is not a mutation kill.
+
+    The baseline runs beside the mutants, so kills are checked against it after both end. A
+    mutation with declared causes needs every named control to pass unmutated; otherwise one
+    failed control that passes unmutated is enough. Each such row lists its failed controls
+    without a passing baseline result in `not_passing_unmutated`. --skip-baseline leaves kills
+    unchecked, and the summary then reports the baseline as skipped.
 
     Deadlines classify execution as an error. After a deadline the runner waits for
     its owned child to exit naturally and retains the output without sending
@@ -92,7 +101,8 @@ Outputs
                                before/after checks and command/deadline for each phase
 
 Exit status
-    0 when the baseline passes and no mutation survived or errored; 1 otherwise. With --strict
+    0 when the baseline passes and no mutation survived, errored or stayed not_proven; 1
+    otherwise. With --strict
     (the literal §13.4 CI rule) a mutation killed only by its scenario also fails the gate.
     Strict runs require the unmutated baseline; --skip-baseline is a diagnostic option.
 
@@ -259,6 +269,10 @@ MUTATIONS = [
     m("ML42", "Reserve a proposal after the original application publication changed",
       ["machine::tests::signing::superseded_authoring_rebuilds_before_reserving_the_view"],
       causes=(ExpectedFailure("superseded authoring must leave the view unreserved",
+          "crates/iroha_sumeragi/src/machine/tests/signing.rs"),)),
+    m("ML43", "Idle a deferred nonempty build for the entire empty-payload interval",
+      ["machine::tests::signing::superseded_authoring_rebuilds_before_reserving_the_view"],
+      causes=(ExpectedFailure("deferred nonempty authoring must retry by the shorter build or payload interval",
           "crates/iroha_sumeragi/src/machine/tests/signing.rs"),)),
     m("MS79", "replace a live original-body proposal admission request on cadence ticks",
       ["machine::tests::signing::det_ct3_unsigned_proposal_restart_recovers_original_admission_before_signing"],
@@ -985,6 +999,14 @@ CORE_MUTATIONS = [
       ["sumeragi::penalties::tests::penalty_demand_excludes_unrelated_registrations_of_the_same_peer"],
       causes=(ExpectedFailure("HC1041 unrelated registrations must not consume slash capacity",
           "crates/iroha_core/src/sumeragi/penalties.rs"),)),
+    m("HC1046", "S8 penalty actions: hold a root registration liable at its exclusive deactivation height",
+      ["sumeragi::penalties::tests::root_liability_includes_activation_and_excludes_the_deactivation_height"],
+      causes=(ExpectedFailure("HC1046 root liability must use the half-open original tenure",
+          "crates/iroha_core/src/sumeragi/penalties.rs"),)),
+    m("HC1047", "S8 penalty actions: reserve a slash for a later activation on the original owner lane",
+      ["sumeragi::penalties::tests::lane_liability_excludes_a_later_registration_of_the_peer_on_the_same_owner_lane"],
+      causes=(ExpectedFailure("HC1047 a later activation on the owner lane must not consume slash capacity",
+          "crates/iroha_core/src/sumeragi/penalties.rs"),)),
     m("HC918", "S8 evidence: proposal custody copies original evidence into an uncharged vector",
       ["sumeragi::evidence::tests::proposal_preserves_original_evidence_backing_and_refunds_after_last_clone"],
       causes=(ExpectedFailure("HC918 the proposal must retain its original evidence charges",
@@ -1415,6 +1437,18 @@ CORE_MUTATIONS = [
       ["sumeragi::lanes::merge::tests::lane_sweep::saturated_lane_prefix_keeps_ready_global_inputs_in_the_same_block"],
       causes=(ExpectedFailure("fresh lanes must leave a fair share for ready Global inputs",
           "crates/iroha_core/src/sumeragi/lanes/merge_tests/lane_sweep.rs"),)),
+    m("HC1065", "Let a fresh lane proposal outrun the committed merge frontier",
+      ["sumeragi::lanes::merge::tests::lane_sweep::recovered_lane_waits_for_its_own_merge_before_certifying_more_work"],
+      causes=(ExpectedFailure("a fresh lane frame must wait for its original merge frontier",
+          "crates/iroha_core/src/sumeragi/lanes/merge_tests/lane_sweep.rs"),)),
+    m("HC1066", "Leave an idle live lane asleep when its proposal window reopens",
+      ["sumeragi::driver::tests::threaded::retirement_tests::shorter_merge_rotation_wakes_the_original_waiting_lane"],
+      causes=(ExpectedFailure("reopened merge capacity must wake the original waiting lane",
+          "crates/iroha_core/src/sumeragi/driver/tests/threaded_retirement.rs"),)),
+    m("HC1045", "Reserve while the original Queue mutation fence is busy",
+      ["sumeragi::lanes::executor::queue_lease_tests::busy_queue_defers_lane_reservation_and_reuses_the_paid_selection"],
+      causes=(ExpectedFailure("a busy queue must defer the unreserved lane proposal",
+          "crates/iroha_core/src/sumeragi/lanes/executor/queue_lease_tests.rs"),)),
     m("HC1040", "Global proposer: reuse demand after an empty offer",
       ["sumeragi::executor::payload_owner::tests::empty_offer_resamples_direct_demand_in_the_same_view"],
       causes=(ExpectedFailure("an empty response must release its sampled demand",
@@ -1659,7 +1693,8 @@ CORE_MUTATIONS = [
        'sumeragi::node::tests::dataspace_roots::scope_refusal_tests::signed_private_account_permission_read_defers_without_constructing_a_json_token',
        'validation_fee::tests::registry_refusal_tests::signed_fee_runtime_read_does_not_turn_scope_refusal_into_a_nonmatching_origin',
        'validation_fee::tests::registry_refusal_tests::original_retained_fee_registry_does_not_publish_local_decode_refusal_as_malformed',
-       'smartcontracts::isi::world::isi::tests::signed_payout_scope_refusal_cannot_publish_a_parliament_terminal_outcome']),
+       'smartcontracts::isi::world::isi::tests::signed_payout_scope_refusal_cannot_publish_a_parliament_terminal_outcome',
+       'executor::permission_payload_deferral_tests::payload_constraints_defer_a_local_refusal']),
     m("HC32", "original decode refusals: erase reward-credit, native worker, Kaigi and SCCP policy retryability",
       ["validation_fee_rewards::tests::original_fee_credit_alias_decode_refusal_preserves_balance_and_retries",
        "validation_fee_rewards::tests::original_fee_credit_owner_decode_refusal_preserves_exact_binding_and_retries",
@@ -1763,6 +1798,22 @@ CORE_MUTATIONS = [
       ['state::validator_committee::tests::generation::committee_bootstrap_rejects_genuine_dkg_from_another_generation', 'state::validator_committee::tests::generation::committee_restore_rejects_genuine_dkg_from_another_generation']),
     m("HC95", "native AMX participant: let a certified Begin authorize a different signed debit source",
       ["sumeragi::amx::native::tests::native_amx_paid_commit_survives_certified_restart_and_rejects_bypass"]),
+    m("HC1061", "native AMX participant: admit a full receiver at Prepare",
+      ["sumeragi::amx::native::tests::native_amx_full_receiver_votes_no_and_certified_abort_reserves_refund_capacity"],
+      causes=(ExpectedFailure("a full receiver must refuse the leg before escrow",
+          "crates/iroha_core/src/sumeragi/amx/native/tests.rs"),)),
+    m("HC1062", "native AMX participant: let unrelated credits consume pending delivery or refund capacity",
+      ["sumeragi::amx::native::tests::native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit"],
+      causes=(ExpectedFailure("pending Yes must reserve delivery and refund capacity",
+          "crates/iroha_core/src/sumeragi/amx/native/tests.rs"),)),
+    m("HC1063", "native AMX participant: reapply mutable credit controls to certified settlement",
+      ["sumeragi::amx::native::tests::native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit"],
+      causes=(ExpectedFailure("a tighter holding limit cannot veto an original certified settlement",
+          "crates/iroha_core/src/sumeragi/amx/native/tests.rs"),)),
+    m("HC1064", "native AMX participant: retain closed records after their prepared votes expire",
+      ["sumeragi::amx::native::tests::native_amx_pruning_retires_only_closed_records_and_preserves_late_delivery"],
+      causes=(ExpectedFailure("authenticated pruning must reclaim a closed monetary record with its vote",
+          "crates/iroha_core/src/sumeragi/amx/native/tests.rs"),)),
     m("HC55", "fee reward claims: ignore signed custody, entitlement and beneficiary preconditions",
       ['validation_fee_rewards::tests::signed_fee_reward_claim_rejects_every_changed_binding_before_mutation']),
     m("HC56", "shared custody: omit fee obligations from the combined staking and reward reserve floor",
@@ -2954,7 +3005,7 @@ CORE_MUTATIONS = [
 
     m("HC879", "AMX approval scope: accept a non-owner under an installed executor",
       ["executor::root_scope::tests::amx_approvals::permissive_executor_and_native_dispatch_cannot_issue_or_revoke_another_owners_amx_consent"],
-      causes=(ExpectedFailure("a permissive executor cannot stand in for the debit owner",
+      causes=(ExpectedFailure("a permissive executor cannot stand in for the debit owner: Ok(())",
           "crates/iroha_core/src/executor/root_scope/tests/amx_approvals.rs"),)),
     m("HC341", "AMX approval scope: omit the exact direct private-root consent classifier",
       ["sumeragi::amx::native::tests::paid_borrowed_custody::authorization::native_amx_exact_owner_grant_revocation_and_separate_relay_preserve_settlement",
@@ -3224,6 +3275,11 @@ CORE_MUTATIONS = [
       ["smartcontracts::isi::sccp::settle::tests::reconciliation_pending_credit_retry_recomputes_rounding_without_spending_face"],
       causes=(ExpectedFailure("refused reconciled credit must not advance settled face",
           "crates/iroha_core/src/smartcontracts/isi/sccp/settle/tests.rs"),)),
+
+    m("HC1060", "SCCP reconciliation: keep a cut that the governed replacement client contradicts",
+      ["smartcontracts::isi::sccp::reconciliation::tests::freeze_and_reinitialization_restart_grace_without_extending_the_source_cut"],
+      causes=(ExpectedFailure("a contradicting replacement supplies the cut",
+          "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation/tests.rs"),)),
 
     m("HC276", "SCCP EVM registration: omit the exact locked CREATE2 destination-address check",
       ["smartcontracts::isi::sccp::governance::registration::tests::evm_address_binds_original_identity_network_pin_revision_and_cap"],
@@ -4675,6 +4731,43 @@ def evaluate_baseline(args, target_dir, mutations):
     return result
 
 
+def passing_unmutated(baseline, phase, selectors):
+    """Tests that completed and passed in the baseline step of this exact selector tuple."""
+    steps = ((baseline or {}).get(phase) or {}).get("steps", [])
+    return {name for step in steps
+            if step["filters"] == list(selectors) and step["status"] in ("pass", "fail")
+            for name in step["ran"] if name not in step["failed"]}
+
+
+def require_passing_baseline(result, mu, baseline):
+    """Withdraw a kill whose controls have no passing unmutated result; return whether it was.
+
+    The mutant's verdict sees only the mutant run, where a control that is broken anyway looks
+    like a kill. A baseline that passed as a whole ran and passed every selected control, also
+    when a later source observation error replaced its verdict; that error fails the gate itself.
+    """
+    verdict = result["verdict"]
+    if (verdict not in ("killed_by_test", "killed_by_scenario_only")
+            or (baseline or {}).get("execution_verdict", (baseline or {}).get("verdict")) == "pass"):
+        return False
+    if verdict == "killed_by_test":
+        failed = result.get("named", {}).get("required_failed", [])
+        passing = passing_unmutated(baseline, "named", mu.tests)
+    else:
+        failed = result.get("scenario", {}).get("required_failed", [])
+        passing = set().union(*(passing_unmutated(baseline, "scenario", (SCENARIOS[s],))
+                                for s in mu.scenarios))
+    broken = sorted(set(failed) - passing)
+    result["not_passing_unmutated"] = broken
+    # Every declared causal control is part of the kill; without causes one control suffices.
+    if failed and (not broken if mu.causes else len(broken) < len(set(failed))):
+        return False
+    result.update(verdict="not_proven", execution_verdict=verdict,
+                  reason="no passing unmutated result for "
+                         + (", ".join(broken) or "any failed control"))
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Sumeragi §13.4 mutation gate: every mutation must be killed by its named "
@@ -4844,7 +4937,11 @@ def main():
                 done[0] += 1
                 extra = res.get("reason", "")
                 failed = res.get("named", {}).get("failed", [])
-                print(f"[{done[0]}/{total}] {res['id']}: {res['verdict']} {extra} "
+                verdict = res["verdict"]
+                if (verdict.startswith("killed") and not args.skip_baseline
+                        and results.get("baseline", {}).get("verdict") != "pass"):
+                    verdict += " (pending the baseline)"
+                print(f"[{done[0]}/{total}] {res['id']}: {verdict} {extra} "
                       f"{' '.join(t.split('::')[-1] for t in failed)}", flush=True)
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True)
@@ -4867,6 +4964,11 @@ def main():
     source["boundaries_match"] = source["before"] is not None and source["before"] == source["after"]
     source["unchanged"] = source["boundaries_match"] and not source["errors"]
 
+    if not args.skip_baseline:
+        for mu in selected:
+            if require_passing_baseline(results[mu.id], mu, results.get("baseline")):
+                print(f"{mu.id}: not_proven {results[mu.id]['reason']}", flush=True)
+
     verdicts = {}
     for mu in selected:
         verdicts.setdefault(results[mu.id]["verdict"], []).append(mu.id)
@@ -4877,6 +4979,7 @@ def main():
         "mutations": len(selected),
         "killed_by_test": verdicts.get("killed_by_test", []),
         "killed_by_scenario_only": verdicts.get("killed_by_scenario_only", []),
+        "not_proven": verdicts.get("not_proven", []),
         "survived": verdicts.get("survived", []),
         "error": verdicts.get("error", []),
         "scenario_missed": [mu.id for mu in selected
@@ -4901,7 +5004,7 @@ def main():
     print(f"report: {report_path}")
     failed = (summary["source"] != "pass"
               or summary["baseline"] not in ("pass", "skipped")
-              or summary["survived"] or summary["error"]
+              or summary["survived"] or summary["error"] or summary["not_proven"]
               or (args.strict and summary["killed_by_scenario_only"]))
     return 1 if failed else 0
 

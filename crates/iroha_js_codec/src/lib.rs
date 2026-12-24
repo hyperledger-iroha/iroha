@@ -11,6 +11,7 @@ mod escrow_instructions;
 mod game_instructions;
 mod json_u64;
 mod kaigi;
+mod kaigi_session_instructions;
 mod lifecycle_instructions;
 mod log_instruction;
 mod manifest;
@@ -1399,6 +1400,9 @@ pub fn value_to_instruction(value: json::Value) -> CodecResult<InstructionBox> {
         return instruction;
     }
     if let Some(instruction) = staking_instructions::from_json(&value) {
+        return instruction;
+    }
+    if let Some(instruction) = kaigi_session_instructions::from_json(&value) {
         return instruction;
     }
     if let Some(instruction) = activation_instructions::from_json(&value) {
@@ -3741,6 +3745,9 @@ pub fn instruction_to_json_value(instruction: &InstructionBox) -> CodecResult<js
         return value;
     }
     if let Some(value) = staking_instructions::to_json(instruction) {
+        return value;
+    }
+    if let Some(value) = kaigi_session_instructions::to_json(instruction) {
         return value;
     }
     if let Some(value) = activation_instructions::to_json(instruction) {

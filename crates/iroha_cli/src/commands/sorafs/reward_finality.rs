@@ -106,30 +106,76 @@ impl AuthorizedSubmission {
     }
 }
 
+/// Open the independently pinned Global checkpoint for the configured network.
+pub(super) fn pinned_verifier(
+    checkpoint: Option<&Path>,
+    checkpoint_blake3: Option<&str>,
+    config: &iroha::config::Config,
+) -> Result<FinalityVerifier> {
+    let bytes = read_proof(
+        checkpoint,
+        MAX_FINALITY_CHECKPOINT_BYTES,
+        "--trusted-checkpoint",
+    )?;
+    ensure!(
+        checkpoint_blake3 == Some(blake3::hash(&bytes).to_hex().as_str()),
+        "reward checkpoint differs from the independent --checkpoint-blake3 pin"
+    );
+    let checkpoint = SumeragiFinalityCheckpoint::decode_canonical(&bytes)?;
+    let verifier =
+        FinalityVerifier::from_checkpoint(checkpoint, config.network_id, config.chain.as_str())?;
+    ensure!(
+        verifier.root_scope()? == SumeragiRootScope::Global,
+        "reward authority requires the Global root"
+    );
+    Ok(verifier)
+}
+
+/// Read clients for the `BLS_KEY=URL` endpoints. Every response still has to verify.
+pub(super) fn peer_source(
+    finality_peer: &[String],
+    config: &iroha::config::Config,
+    verifier: &FinalityVerifier,
+    deadline: Instant,
+) -> Result<HttpFinalitySource> {
+    // Do not retarget treasury credentials or transaction signing keys to read endpoints.
+    let reader = iroha_crypto::KeyPair::try_random()?;
+    let mut peers = Vec::with_capacity(finality_peer.len());
+    for peer in finality_peer {
+        let (key, url) = peer
+            .split_once('=')
+            .ok_or_else(|| eyre!("expected --finality-peer BLS_KEY=URL"))?;
+        let id = PeerId::new(key.parse()?);
+        let read_config = crate::client_config_with_defaults(
+            config.chain.clone(),
+            config.network_id,
+            reader.clone(),
+            config.account_chain_discriminant,
+            url.parse()?,
+        );
+        peers.push((id, Client::builder(read_config).build()?));
+    }
+    Ok(HttpFinalitySource::new(
+        config.network_id,
+        NonZeroU64::new(verifier.checkpoint().height())
+            .ok_or_else(|| eyre!("zero checkpoint height"))?,
+        peers.iter().map(|(_, client)| client.clone()).collect(),
+        peers,
+        deadline,
+        verifier.root_scope()?,
+    )?)
+}
+
 impl RewardFinalityArgs {
     fn verifier(&self, config: &iroha::config::Config) -> Result<FinalityVerifier> {
-        let bytes = read_proof(
+        pinned_verifier(
             self.trusted_checkpoint.as_deref(),
-            MAX_FINALITY_CHECKPOINT_BYTES,
-            "--trusted-checkpoint",
-        )?;
-        ensure!(
-            self.checkpoint_blake3.as_deref() == Some(blake3::hash(&bytes).to_hex().as_str()),
-            "reward checkpoint differs from the independent --checkpoint-blake3 pin"
-        );
-        let checkpoint = SumeragiFinalityCheckpoint::decode_canonical(&bytes)?;
-        let verifier = FinalityVerifier::from_checkpoint(
-            checkpoint,
-            config.network_id,
-            config.chain.as_str(),
-        )?;
-        ensure!(
-            verifier.root_scope()? == SumeragiRootScope::Global,
-            "reward authority requires the Global root"
-        );
-        Ok(verifier)
+            self.checkpoint_blake3.as_deref(),
+            config,
+        )
     }
 
+    /// A live payment needs a fresh quorum of attestations, not only proof retrieval.
     fn source(
         &self,
         config: &iroha::config::Config,
@@ -141,32 +187,7 @@ impl RewardFinalityArgs {
                 .contains(&self.finality_peer.len()),
             "supply a bounded quorum of --finality-peer endpoints"
         );
-        // Do not retarget treasury credentials or transaction signing keys to read endpoints.
-        let reader = iroha_crypto::KeyPair::try_random()?;
-        let mut peers = Vec::with_capacity(self.finality_peer.len());
-        for peer in &self.finality_peer {
-            let (key, url) = peer
-                .split_once('=')
-                .ok_or_else(|| eyre!("expected --finality-peer BLS_KEY=URL"))?;
-            let id = PeerId::new(key.parse()?);
-            let read_config = crate::client_config_with_defaults(
-                config.chain.clone(),
-                config.network_id,
-                reader.clone(),
-                config.account_chain_discriminant,
-                url.parse()?,
-            );
-            peers.push((id, Client::builder(read_config).build()?));
-        }
-        Ok(HttpFinalitySource::new(
-            config.network_id,
-            NonZeroU64::new(verifier.checkpoint().height())
-                .ok_or_else(|| eyre!("zero checkpoint height"))?,
-            peers.iter().map(|(_, client)| client.clone()).collect(),
-            peers,
-            deadline,
-            verifier.root_scope()?,
-        )?)
+        peer_source(&self.finality_peer, config, verifier, deadline)
     }
 
     pub(super) fn authorize<C: RunContext>(
@@ -253,10 +274,10 @@ mod tests {
     fn incentives_submission_requires_treasury_and_explicit_fees_before_preparation() {
         use crate::commands::sorafs::tests::{TestContext, incentives_submission_fixture};
         let context = TestContext::new();
-        let mut state = incentives_submission_fixture();
+        let state = incentives_submission_fixture();
         let service =
-            build_clean_payout_service(&state, state.payouts[0].budget_approval_id.unwrap())
-                .unwrap();
+            build_payout_service(&state, state.payouts[0].budget_approval_id.unwrap()).unwrap();
+        let mut budget = service.reward_engine().config().clone();
         let transfer = service
             .payout_ledger()
             .to_transfer(&state.payouts[0])
@@ -267,15 +288,15 @@ mod tests {
             certified_height: 2,
             ledger_time_ms: 1,
         };
-        assert!(reward_submission::prepare(&context, &state, grant(Vec::new())).is_err());
-        state.treasury_account = context.config().account.clone();
+        assert!(reward_submission::prepare(&context, &state, &budget, grant(Vec::new())).is_err());
+        budget.treasury_account = context.config().account.clone();
         assert!(
-            reward_submission::prepare(&context, &state, grant(Vec::new()))
+            reward_submission::prepare(&context, &state, &budget, grant(Vec::new()))
                 .unwrap()
                 .is_none()
         );
         // TestContext has no fee payment and must stop before opening a client.
-        let error = reward_submission::prepare(&context, &state, grant(vec![transfer]))
+        let error = reward_submission::prepare(&context, &state, &budget, grant(vec![transfer]))
             .err()
             .unwrap();
         assert!(error.to_string().contains("fee payment"));

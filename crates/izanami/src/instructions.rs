@@ -2314,6 +2314,11 @@ impl ChaosState {
             expect_success: true,
         })
     }
+    /// A workload user that genesis registers, with a fee balance when the profile charges fees.
+    #[cfg(test)]
+    pub fn first_user(&self) -> &AccountRecord {
+        self.users.first().expect("the prepared state has users")
+    }
     fn random_user(&self, rng: &mut StdRng) -> Result<&AccountRecord> {
         self.users
             .choose(rng)

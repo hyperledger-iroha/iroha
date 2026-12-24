@@ -27,6 +27,265 @@ fn entitlement(records: &mut [FeeEvidenceRecordV1]) -> &mut ValidationFeeRewardE
         .unwrap()
 }
 
+/// Verify consecutive windows and return the heights whose accounting they established.
+fn verify_chain(
+    windows: &[FeeEvidenceWindowProofV1],
+    anchor: &FeeEvidenceTrustAnchorV1,
+) -> Result<Vec<u64>, String> {
+    let mut chain = FeeEvidenceChainVerifierV1::new(anchor)?;
+    let mut observed = Vec::new();
+    for window in windows {
+        chain.verify_window(window, |block, decision| {
+            assert_eq!(block.finality.height(), decision.height());
+            observed.push(decision.height());
+            Ok(())
+        })?;
+        assert_eq!(
+            chain.authenticated_height(),
+            window.blocks.last().unwrap().finality.height()
+        );
+    }
+    chain.finish()?;
+    Ok(observed)
+}
+
+/// Every way to cut one window at its inner blocks, including the uncut window.
+fn every_split(proof: &FeeEvidenceWindowProofV1) -> Vec<Vec<FeeEvidenceWindowProofV1>> {
+    let inner = proof.blocks.len() - 2;
+    (0..1_u32 << inner)
+        .map(|cuts| {
+            let boundaries = (0..inner)
+                .filter(|index| (cuts >> index) & 1 == 1)
+                .map(|index| index + 1)
+                .collect::<Vec<_>>();
+            split(proof, &boundaries)
+        })
+        .collect()
+}
+
+/// Require the same refusal from the single window and from every chain that joins it.
+fn refusal(proof: &FeeEvidenceWindowProofV1, anchor: &FeeEvidenceTrustAnchorV1) -> String {
+    let error = proof.verify(anchor).unwrap_err();
+    for windows in every_split(proof) {
+        assert_eq!(
+            verify_chain(&windows, anchor).unwrap_err(),
+            error,
+            "{} windows",
+            windows.len()
+        );
+    }
+    error
+}
+
+#[test]
+fn consecutive_windows_reach_the_conclusion_of_the_single_window() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    // The conversion, both exposure pages and the claims each fall into separate windows.
+    for records in [vectors(&binding), two_page_vectors(&binding)] {
+        let (proof, anchor) = prove(prefix.clone(), records);
+        proof.verify(&anchor).unwrap();
+        let chains = every_split(&proof);
+        assert_eq!(
+            chains.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, 2, 2, 3]
+        );
+        for windows in chains {
+            assert_eq!(verify_chain(&windows, &anchor).unwrap(), [17, 18, 19]);
+        }
+    }
+}
+
+#[test]
+fn consecutive_windows_refuse_a_gap_an_overlap_and_a_changed_order() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let (proof, anchor) = prove(prefix, vectors(&binding));
+    let window = |blocks: std::ops::RangeInclusive<usize>| FeeEvidenceWindowProofV1 {
+        version: 1,
+        blocks: proof.blocks[blocks].to_vec(),
+    };
+    for (windows, expected) in [
+        (
+            vec![window(0..=1), window(2..=3)],
+            "opens at block 18 and leaves a gap after block 17",
+        ),
+        (
+            vec![window(0..=2), window(1..=3)],
+            "opens at block 17 and overlaps blocks up to 18",
+        ),
+        (
+            vec![window(0..=1), window(0..=1), window(1..=3)],
+            "opens at block 16 and overlaps blocks up to 17",
+        ),
+        (
+            vec![window(1..=3), window(0..=1)],
+            "opens at block 17 and leaves a gap after block 16",
+        ),
+        (
+            vec![window(0..=1), window(1..=1), window(1..=3)],
+            "incomplete or unbounded",
+        ),
+        (
+            vec![window(0..=1), window(1..=2)],
+            "ends at block 18 before its independently pinned closing",
+        ),
+        (vec![], "ends at block 16 before its independently pinned"),
+    ] {
+        let error = verify_chain(&windows, &anchor).unwrap_err();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+    // Blocks inside one window cannot be reordered or omitted either.
+    let mut swapped = split(&proof, &[1]);
+    swapped[1].blocks.swap(1, 2);
+    let mut omitted = split(&proof, &[1]);
+    omitted[1].blocks.remove(1);
+    for windows in [swapped, omitted] {
+        let error = verify_chain(&windows, &anchor).unwrap_err();
+        assert!(error.contains("native finality certificate"), "{error}");
+    }
+}
+
+#[test]
+fn consecutive_windows_refuse_a_foreign_network() {
+    let prefix = prefix();
+    let foreign = network_prefix("foreign-reward-evidence", 15);
+    assert_ne!(prefix.network_id(), foreign.network_id());
+    let records = |network: &iroha_data_model::NetworkId| vectors(&binding(network));
+    let (proof, anchor) = prove(prefix.clone(), records(&prefix.network_id()));
+    let (other, other_anchor) = prove(foreign.clone(), records(&foreign.network_id()));
+    let ours = split(&proof, &[1]);
+    let theirs = split(&other, &[1]);
+    verify_chain(&theirs, &other_anchor).unwrap();
+    for (windows, boundary) in [(vec![ours[0].clone(), theirs[1].clone()], 17), (theirs, 16)] {
+        let error = verify_chain(&windows, &anchor).unwrap_err();
+        assert!(
+            error.contains(&format!("opens on a different block {boundary}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn consecutive_windows_refuse_a_substituted_anchor() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let (proof, anchor) = prove(prefix, vectors(&binding));
+    let windows = split(&proof, &[1]);
+    let (_, later) = advance_opening(&proof, &anchor);
+    let foreign = network_prefix("foreign-reward-evidence", 15);
+    let foreign_records = vectors(&fixture::binding(&foreign.network_id()));
+    let (_, foreign) = prove(foreign, foreign_records);
+    // Another network's checkpoint cannot be relabelled with the expected network.
+    let mut relabelled = foreign.clone();
+    relabelled.network_id = anchor.network_id;
+    assert!(verify_chain(&windows, &relabelled).is_err());
+    let mut other_closing = anchor.clone();
+    other_closing.closing_block_hash = proof.blocks[2].header().hash();
+    let mut early_closing = anchor.clone();
+    early_closing.closing_height = 18;
+    early_closing.closing_block_hash = proof.blocks[2].header().hash();
+    let mut late_closing = anchor.clone();
+    late_closing.closing_height = 20;
+    for (substituted, expected) in [
+        (foreign, "opens on a different block 16"),
+        (later, "opens at block 16 and overlaps blocks up to 17"),
+        (other_closing, "differ from independent trust"),
+        (early_closing, "extends past its independently pinned"),
+        (late_closing, "ends at block 19 before its independently"),
+    ] {
+        let error = verify_chain(&windows, &substituted).unwrap_err();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}
+
+#[test]
+fn consecutive_windows_refuse_a_changed_accounting_state_at_their_boundary() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let original = vectors(&binding);
+    // The same block 17 with another genuinely certified result: one more unit in the pool.
+    let mut donated = original.clone();
+    for record in donated[1..].iter_mut().flatten() {
+        if let FeeEvidencePayloadV1::RewardCustody(custody) = &mut record.payload {
+            custody.reward_pool_xor_minor += 1;
+        }
+    }
+    let (proof, anchor) = prove(prefix.clone(), original);
+    let (other, other_anchor) = prove(prefix, donated);
+    let ours = split(&proof, &[1]);
+    let theirs = split(&other, &[1]);
+    verify_chain(&ours, &anchor).unwrap();
+    verify_chain(&theirs, &other_anchor).unwrap();
+    assert_eq!(
+        proof.blocks[1].header().hash(),
+        other.blocks[1].header().hash()
+    );
+    assert_ne!(proof.blocks[1].evidence, other.blocks[1].evidence);
+    let (first, last) = (&ours[0], &theirs[1]);
+    for pins in [&anchor, &other_anchor] {
+        let error = verify_chain(&[first.clone(), last.clone()], pins).unwrap_err();
+        assert!(error.contains("differs from its opening state"), "{error}");
+    }
+
+    // The original certificate does not carry another corpus, registry or policy opening.
+    let mut corpus = ours[1].clone();
+    corpus.blocks[0].evidence = other.blocks[1].evidence.clone();
+    let mut registry = ours[1].clone();
+    registry.blocks[0].registry = None;
+    let mut policy = ours[1].clone();
+    policy.blocks[0].policy_witness = proof.blocks[2].policy_witness.clone();
+    for changed in [corpus, registry, policy] {
+        assert_eq!(
+            verify_chain(&[first.clone(), changed], &anchor).unwrap_err(),
+            "native fee receipt or Parliament registry proof mismatch"
+        );
+    }
+}
+
+#[test]
+fn a_refused_window_or_observation_ends_the_chain() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let (proof, anchor) = prove(prefix, vectors(&binding));
+    let windows = split(&proof, &[1]);
+    let already = "native fee evidence chain has already refused a window";
+
+    let mut chain = FeeEvidenceChainVerifierV1::new(&anchor).unwrap();
+    assert_eq!(chain.authenticated_height(), 16);
+    assert!(!chain.reached_closing());
+    chain.verify_window(&windows[0], |_, _| Ok(())).unwrap();
+    assert!(!chain.reached_closing());
+    chain.verify_window(&windows[1], |_, _| Ok(())).unwrap();
+    assert!(chain.reached_closing());
+    chain.finish().unwrap();
+
+    let mut chain = FeeEvidenceChainVerifierV1::new(&anchor).unwrap();
+    let mut unsupported = windows[0].clone();
+    unsupported.version = 2;
+    assert!(chain.verify_window(&unsupported, |_, _| Ok(())).is_err());
+    assert_eq!(
+        chain.verify_window(&windows[0], |_, _| Ok(())).unwrap_err(),
+        already
+    );
+    assert_eq!(chain.finish().unwrap_err(), already);
+
+    let mut chain = FeeEvidenceChainVerifierV1::new(&anchor).unwrap();
+    assert_eq!(
+        chain
+            .verify_window(&proof, |block, _| {
+                if block.finality.height() == 19 {
+                    return Err("refused observation".into());
+                }
+                Ok(())
+            })
+            .unwrap_err(),
+        "refused observation"
+    );
+    assert!(!chain.reached_closing());
+    assert_eq!(chain.finish().unwrap_err(), already);
+}
+
 #[test]
 fn fee_evidence_checked_verification_preserves_decode_refusal_and_exact_retry() {
     let fixture = prefix();
@@ -251,12 +510,7 @@ fn certified_reward_pages_follow_archive_predecessors_across_checkpoints() {
         }
     }
     let (invalid, anchor) = prove(prefix, reversed);
-    assert!(
-        invalid
-            .verify(&anchor)
-            .unwrap_err()
-            .contains("exposure page gap")
-    );
+    assert!(refusal(&invalid, &anchor).contains("exposure page gap"));
 }
 
 #[test]
@@ -337,7 +591,7 @@ fn certified_automatic_rewards_reject_reassigned_missing_or_replayed_sources() {
     let original = vectors(&binding);
     let reject = |records, expected: &str| {
         let (proof, anchor) = prove(prefix.clone(), records);
-        let error = proof.verify(&anchor).unwrap_err();
+        let error = refusal(&proof, &anchor);
         assert!(
             error.contains(expected),
             "expected {expected:?}, got {error:?}"

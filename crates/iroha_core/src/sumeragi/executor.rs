@@ -4230,6 +4230,9 @@ impl<'s> Worker<'s> {
             view,
             transactions = selected.len(),
             lane_merges = merges.merges.len(),
+            pending = pending_before,
+            input_limit,
+            exec_budget_ms,
             "sumeragi: payload selection completed"
         );
         // Only real work may activate the pulse signer. A pulse cannot create a block.

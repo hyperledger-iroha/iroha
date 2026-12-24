@@ -4,6 +4,8 @@
 //! public mainnet endpoints (`fixtures/sccp/rpc/transport`) and synthetic
 //! failures. Nothing here touches the network.
 
+#[path = "transport/block_proof.rs"]
+mod block_proof;
 #[path = "transport/destination_receipts.rs"]
 mod destination_receipts;
 #[path = "transport/large_receipts.rs"]
@@ -63,9 +65,10 @@ enum Reply {
     },
     /// Read the request, then stay silent for the duration and close.
     Stall(Duration),
-    /// Answer 200 with the headers at once (`Content-Length` included), then
+    /// Answer with the headers at once (`Content-Length` included), then
     /// write one chunk per interval.
     Drip {
+        status: u16,
         body: Vec<u8>,
         interval: Duration,
         chunk_size: usize,
@@ -97,6 +100,7 @@ impl Reply {
     fn split_result(id: usize, result: &str, interval: Duration) -> Self {
         let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#).into_bytes();
         Self::Drip {
+            status: 200,
             chunk_size: body.len().div_ceil(2),
             body,
             interval,
@@ -190,9 +194,14 @@ impl Recorded {
     }
 }
 
+/// Computes the reply to a request.
+type Answer = dyn Fn(&Recorded) -> Reply + Send + Sync;
+
 #[derive(Default)]
 struct State {
     replies: VecDeque<Reply>,
+    /// Used once the scripted replies are spent.
+    answer: Option<Arc<Answer>>,
     requests: Vec<Recorded>,
 }
 
@@ -204,13 +213,26 @@ struct MockServer {
 }
 
 impl MockServer {
+    /// Serves `replies` in order.
     fn start(replies: Vec<Reply>) -> Self {
+        Self::run(State {
+            replies: replies.into(),
+            ..State::default()
+        })
+    }
+
+    /// Serves whatever `answer` makes of each request.
+    fn answering(answer: impl Fn(&Recorded) -> Reply + Send + Sync + 'static) -> Self {
+        Self::run(State {
+            answer: Some(Arc::new(answer)),
+            ..State::default()
+        })
+    }
+
+    fn run(state: State) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let address = listener.local_addr().expect("mock address");
-        let state = Arc::new(Mutex::new(State {
-            replies: replies.into(),
-            requests: Vec::new(),
-        }));
+        let state = Arc::new(Mutex::new(state));
         let stop = Arc::new(AtomicBool::new(false));
         let accept = {
             let state = Arc::clone(&state);
@@ -296,14 +318,14 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
     let Some(request) = read_request(&stream) else {
         return;
     };
-    let reply = {
+    let (scripted, answer) = {
         let mut state = state.lock().expect("mock state");
         state.requests.push(request.clone());
-        state
-            .replies
-            .pop_front()
-            .unwrap_or_else(|| Reply::status(500, "text/plain", b"unscripted request"))
+        (state.replies.pop_front(), state.answer.clone())
     };
+    let reply = scripted
+        .or_else(|| answer.map(|answer| answer(&request)))
+        .unwrap_or_else(|| Reply::status(500, "text/plain", b"unscripted request"));
     match reply {
         Reply::Stall(duration) => thread::sleep(duration),
         Reply::ZeroRun {
@@ -335,12 +357,13 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
             let _ = stream.write_all(suffix.as_bytes());
         }
         Reply::Drip {
+            status,
             body,
             interval,
             chunk_size,
         } => {
             let head = format!(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 {status} Scripted\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             );
             if stream.write_all(head.as_bytes()).is_err() {
@@ -1044,6 +1067,7 @@ fn slow_drip_bodies_hit_the_total_deadline() {
     // Every read returns within 50 ms, but the whole body would take 10 s:
     // the attempt ends at its 500 ms total deadline and fails over.
     let drip = || Reply::Drip {
+        status: 200,
         chunk_size: 1,
         body: format!(
             r#"{{"jsonrpc":"2.0","id":1,"result":"0x1","pad":"{}"}}"#,
@@ -1654,66 +1678,61 @@ fn evm_blocks_carry_every_header_field_through_prague() {
     assert_eq!(block.transactions.len(), 320);
     assert!(block.uncles.is_empty());
     assert_eq!(block.size, Some(0x23d52));
-    assert!(block.raw.get("withdrawals").is_some());
 }
 
 #[test]
-fn evm_block_receipts_match_block_hashes() {
+fn evm_receipts_yield_their_position_and_selected_logs() {
+    let hash = hex32("0xe5bb91ca521805fde8fb1165b49fd18eb741779b34fe53b18614ee0e63605dc6");
+    let receipt = fixture_json("evm/eth_getTransactionReceipt")["result"].clone();
+    let logs = receipt["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 21);
+    let first = &logs[0];
+    let topic = hex32(first["topics"][0].as_str().unwrap());
     let server = MockServer::start(vec![
-        recorded("evm/eth_getBlockByNumber_hashes"),
-        recorded("evm/eth_getBlockReceipts"),
         recorded("evm/eth_getTransactionReceipt"),
+        recorded("evm/eth_getTransactionReceipt"),
+        recorded("evm/eth_getTransactionReceipt_null"),
         recorded("evm/eth_getTransactionReceipt_null"),
         recorded("evm/eth_getBlockByNumber_null"),
     ]);
     let client = evm(&server);
-    let block = client
-        .block_by_number(BlockTag::Number(0x18d_af08))
-        .expect("block")
-        .expect("known block");
-
-    let receipts = client
-        .block_receipts(BlockId::from(0x18d_af08))
-        .expect("receipts")
-        .expect("known block");
-    assert_eq!(receipts.len(), 4);
-    assert_eq!(
-        receipts
-            .iter()
-            .map(|receipt| receipt.tx_type)
-            .collect::<Vec<_>>(),
-        vec![0, 3, 4, 2]
-    );
-    assert_eq!(receipts[0].transaction_index, 32);
-    for receipt in &receipts {
-        let index = usize::try_from(receipt.transaction_index).expect("index");
-        assert_eq!(receipt.transaction_hash, block.transactions[index]);
-        assert_eq!(receipt.block_hash, block.header.hash);
-        assert!(!receipt.logs.is_empty());
+    let position = client.receipt_position(&hash).unwrap().unwrap();
+    assert_eq!(position.transaction_hash, hash);
+    assert_eq!(position.status, 1);
+    assert_eq!(position.block_number, 0x18d_af08);
+    let (same, selected) = client.transaction_logs(&hash, topic).unwrap().unwrap();
+    assert_eq!(same, position);
+    let expected: Vec<_> = (0..)
+        .zip(logs)
+        .filter(|(_, log)| log["topics"][0] == first["topics"][0])
+        .collect();
+    assert!(expected.len() < logs.len());
+    assert_eq!(selected.len(), expected.len());
+    for ((index, log), (at, wire)) in selected.iter().zip(expected) {
+        assert_eq!(*index, at);
+        assert_eq!(log.address, hex20(wire["address"].as_str().unwrap()));
+        assert_eq!(
+            iroha_sccp_rpc::evm::format_data(&log.data),
+            wire["data"].as_str().unwrap()
+        );
     }
-    assert_eq!(receipts[1].blob_gas_used.map(|used| used > 0), Some(true));
-
-    let hash = hex32("0xe5bb91ca521805fde8fb1165b49fd18eb741779b34fe53b18614ee0e63605dc6");
-    let receipt = client
-        .transaction_receipt(&hash)
-        .expect("receipt")
-        .expect("known receipt");
-    assert_eq!(receipt.transaction_hash, hash);
-    assert_eq!(receipt.status, Some(1));
-    assert_eq!(receipt.logs.len(), 21);
+    assert_eq!(client.receipt_position(&[0; 32]).expect("unknown"), None);
     assert_eq!(
-        receipt.logs[0].address,
-        hex20("0x9008d19f58aabd9ed0d60971565aa8510560ab41")
+        client.transaction_logs(&[0; 32], topic).expect("unknown"),
+        None
     );
-    assert_eq!(client.transaction_receipt(&[0; 32]).expect("unknown"), None);
     assert_eq!(
         client
             .block_by_number(BlockTag::Number(0xffff_ffff))
             .expect("unknown block"),
         None
     );
-    let (_, params) = rpc_call(&server.requests()[1]);
-    assert_eq!(params, vec![Value::from("0x18daf08")]);
+    let (method, params) = rpc_call(&server.requests()[0]);
+    assert_eq!(method, "eth_getTransactionReceipt");
+    assert_eq!(
+        params,
+        vec![Value::from(iroha_sccp_rpc::evm::format_data(&hash))]
+    );
 }
 
 #[test]
@@ -1878,7 +1897,7 @@ fn evm_block_batches_parse_every_block() {
 }
 
 #[test]
-fn bsc_blocks_parse_with_chain_specific_fields_kept_raw() {
+fn bsc_blocks_parse_with_chain_specific_fields() {
     let server = MockServer::start(vec![recorded("bsc/eth_getBlockByNumber_finalized")]);
     let block = evm(&server)
         .block_by_number(BlockTag::Finalized)
@@ -1890,10 +1909,6 @@ fn bsc_blocks_parse_with_chain_specific_fields_kept_raw() {
     assert_eq!(block.header.parent_beacon_block_root, Some([0; 32]));
     assert!(block.header.requests_hash.is_some());
     assert!(block.header.extra_data.len() > 32);
-    assert_eq!(
-        block.raw.get("milliTimestamp").and_then(Value::as_str),
-        Some("0x1a0de72724a")
-    );
     let (_, params) = rpc_call(&server.requests()[0]);
     assert_eq!(params[0], Value::from("finalized"));
 }
@@ -1979,149 +1994,49 @@ fn receipt_visit_fixture() -> (Value, Vec<Value>) {
     (block, receipts)
 }
 
-#[test]
-fn per_transaction_receipt_visit_does_not_require_the_aggregate_json_to_fit() {
-    let (block, receipts) = receipt_visit_fixture();
-    let encoded: Vec<_> = receipts
-        .iter()
-        .map(|receipt| norito::json::to_json(receipt).unwrap())
-        .collect();
-    let block_json = norito::json::to_json(&block).unwrap();
-    let cap = encoded
-        .iter()
-        .map(String::len)
-        .chain([block_json.len()])
-        .max()
-        .unwrap()
-        + 100;
-    assert!(norito::json::to_vec(&receipts).unwrap().len() > cap);
-    let server = MockServer::start(
-        std::iter::once(Reply::rpc_result(&block_json))
-            .chain(encoded.iter().map(|body| Reply::rpc_result(body)))
-            .collect(),
-    );
-    let endpoints = EndpointSet::parse(&[server.url().as_str()], &[]).unwrap();
-    let client = EvmClient::new(
-        transport_with(
-            endpoints,
-            config(Duration::from_secs(5)).with_max_response_bytes(cap),
-            1,
-        )
-        .0,
-    );
-    let block = client
-        .block_by_number(BlockTag::Number(0x18d_af08))
-        .unwrap()
-        .unwrap();
-    let mut entries = Vec::new();
-    client
-        .visit_block_receipts(&block, |receipt| {
-            entries.push(iroha_sccp_rpc::builders::ethereum::receipt_rlp(receipt));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(entries.len(), 2);
-    assert!(entries.iter().all(|entry| !entry.is_empty()));
-    let requests = server.requests();
-    assert_eq!(requests.len(), 3);
-    for request in &requests[1..] {
-        let request = norito::json::from_slice::<Value>(&request.body).unwrap();
-        assert_eq!(
-            request.get("method").and_then(Value::as_str),
-            Some("eth_getTransactionReceipt")
-        );
-    }
+/// The canonical value of a receipt under the receipts root, encoded by the
+/// verifier's own codec from the JSON tree. No streaming code is involved.
+fn receipt_value(receipt: &Value) -> Vec<u8> {
+    use iroha_sccp::ethereum_source::{EthereumLogV1, EthereumReceiptV1, encode_receipt};
+    use iroha_sccp_rpc::evm::{parse_data, parse_data_array, parse_quantity_u64};
+
+    let text = |value: &Value, key: &str| value[key].as_str().unwrap().to_owned();
+    encode_receipt(
+        &EthereumReceiptV1 {
+            tx_type: u8::try_from(parse_quantity_u64(&text(receipt, "type")).unwrap()).unwrap(),
+            success: text(receipt, "status") == "0x1",
+            cumulative_gas_used: parse_quantity_u64(&text(receipt, "cumulativeGasUsed")).unwrap(),
+            logs: receipt["logs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|log| EthereumLogV1 {
+                    address: hex20(&text(log, "address")),
+                    topics: log["topics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|topic| hex32(topic.as_str().unwrap()))
+                        .collect(),
+                    data: parse_data(&text(log, "data")).unwrap(),
+                })
+                .collect(),
+        },
+        &parse_data_array(&text(receipt, "logsBloom")).unwrap(),
+    )
 }
 
-#[test]
-fn receipt_visit_refuses_missing_reordered_foreign_and_incomplete_block_answers() {
-    for case in 0..5 {
-        let (mut block, mut receipts) = receipt_visit_fixture();
-        match case {
-            0 => receipts[1] = Value::Null,
-            1 => {
-                receipts[1]
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("transactionIndex".into(), Value::from("0x0"));
-            }
-            2 => {
-                receipts[1].as_object_mut().unwrap().insert(
-                    "blockHash".into(),
-                    Value::from(format!("0x{}", "11".repeat(32))),
-                );
-            }
-            3 => {
-                receipts[1]
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("cumulativeGasUsed".into(), Value::from("0xa411"));
-            }
-            _ => {
-                block
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("gasUsed".into(), Value::from("0xa411"));
-            }
-        }
-        let replies = std::iter::once(Reply::rpc_result(&norito::json::to_json(&block).unwrap()))
-            .chain(
-                receipts
-                    .iter()
-                    .map(|receipt| Reply::rpc_result(&norito::json::to_json(receipt).unwrap())),
-            )
-            .collect();
-        let server = MockServer::start(replies);
-        let client = evm(&server);
-        let block = client
-            .block_by_number(BlockTag::Number(0x18d_af08))
-            .unwrap()
-            .unwrap();
-        assert!(
-            client.visit_block_receipts(&block, |_| Ok(())).is_err(),
-            "case {case}"
-        );
-    }
+/// Trie entries of `values` in block order.
+fn trie_entries(values: impl IntoIterator<Item = Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    (0..)
+        .map(iroha_sccp::ethereum_source::rlp_encode_u64)
+        .zip(values)
+        .collect()
 }
 
-#[test]
-fn receipt_visit_stops_before_the_next_request_on_visitor_refusal() {
-    let (block, receipts) = receipt_visit_fixture();
-    let server = MockServer::start(vec![
-        Reply::rpc_result(&norito::json::to_json(&block).unwrap()),
-        Reply::rpc_result(&norito::json::to_json(&receipts[0]).unwrap()),
-    ]);
-    let client = evm(&server);
-    let block = client
-        .block_by_number(BlockTag::Number(0x18d_af08))
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(client.visit_block_receipts(&block, |_| Err(RpcError::InvalidRequest("original visitor refusal".into()))),Err(RpcError::InvalidRequest(message)) if message=="original visitor refusal")
-    );
-    assert_eq!(server.requests().len(), 2);
-}
-
+/// `block` with the receipts root of `receipts`.
 fn receipt_proof_block(mut block: Value, receipts: &[Value]) -> Value {
-    let server = MockServer::start(
-        receipts
-            .iter()
-            .map(|receipt| Reply::rpc_result(&norito::json::to_json(receipt).unwrap()))
-            .collect(),
-    );
-    let client = evm(&server);
-    let entries: Vec<_> = receipts
-        .iter()
-        .enumerate()
-        .map(|(index, receipt)| {
-            let hash = hex32(receipt.get("transactionHash").unwrap().as_str().unwrap());
-            let receipt = client.transaction_receipt(&hash).unwrap().unwrap();
-            (
-                iroha_sccp::ethereum_source::rlp_encode_u64(index as u64),
-                iroha_sccp_rpc::builders::ethereum::receipt_rlp(&receipt),
-            )
-        })
-        .collect();
+    let entries = trie_entries(receipts.iter().map(receipt_value));
     let root = iroha_sccp::ethereum_source::mpt_root(&entries).unwrap();
     block.as_object_mut().unwrap().insert(
         "receiptsRoot".into(),
@@ -2230,6 +2145,7 @@ fn streamed_receipt_slow_body_preserves_the_total_attempt_deadline() {
     let server = MockServer::start(vec![
         Reply::rpc_result(&norito::json::to_json(&block).unwrap()),
         Reply::Drip {
+            status: 200,
             chunk_size: 1,
             body,
             interval: Duration::from_millis(20),
@@ -2255,8 +2171,8 @@ fn streamed_receipt_slow_body_preserves_the_total_attempt_deadline() {
 }
 
 #[test]
-fn unrelated_receipt_above_the_old_route_cap_retains_only_its_leaf_hash() {
-    let (mut block, mut receipts) = receipt_visit_fixture();
+fn an_unrelated_receipt_beyond_the_spool_is_hashed_in_a_second_read() {
+    let (block, mut receipts) = receipt_visit_fixture();
     let data_bytes = 9 * 1024 * 1024;
     let fields = receipts[1].as_object_mut().unwrap();
     let mut log = fields.get("logs").unwrap().as_array().unwrap()[0].clone();
@@ -2271,83 +2187,13 @@ fn unrelated_receipt_above_the_old_route_cap_retains_only_its_leaf_hash() {
         "cumulativeGasUsed".into(),
         Value::from(format!("0x{:x}", gas + 21_000)),
     );
-    block.as_object_mut().unwrap().insert(
-        "gasUsed".into(),
-        Value::from(format!("0x{:x}", gas + 21_000)),
-    );
-    block.as_object_mut().unwrap().insert(
-        "gasLimit".into(),
-        Value::from(format!("0x{:x}", gas + 21_000)),
-    );
-    // Independent consensus receipt codec supplies the oracle; no streaming parser is
-    // used to manufacture its own expected root.
-    let entries: Vec<_> = receipts
-        .iter()
-        .enumerate()
-        .map(|(index, receipt)| {
-            let status = receipt.get("status").and_then(Value::as_str).unwrap() == "0x1";
-            let cumulative = iroha_sccp_rpc::evm::parse_quantity_u64(
-                receipt.get("cumulativeGasUsed").unwrap().as_str().unwrap(),
-            )
-            .unwrap();
-            let logs = receipt
-                .get("logs")
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|log| iroha_sccp::ethereum_source::EthereumLogV1 {
-                    address: hex20(log.get("address").unwrap().as_str().unwrap()),
-                    topics: log
-                        .get("topics")
-                        .unwrap()
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|topic| hex32(topic.as_str().unwrap()))
-                        .collect(),
-                    data: iroha_sccp_rpc::evm::parse_data(
-                        log.get("data").unwrap().as_str().unwrap(),
-                    )
-                    .unwrap(),
-                })
-                .collect();
-            let bloom = iroha_sccp_rpc::evm::parse_data_array::<256>(
-                receipt.get("logsBloom").unwrap().as_str().unwrap(),
-            )
-            .unwrap();
-            let tx_type = u8::try_from(
-                iroha_sccp_rpc::evm::parse_quantity_u64(
-                    receipt.get("type").unwrap().as_str().unwrap(),
-                )
-                .unwrap(),
-            )
-            .expect("fixture receipt type fits one byte");
-            let bytes = iroha_sccp::ethereum_source::encode_receipt(
-                &iroha_sccp::ethereum_source::EthereumReceiptV1 {
-                    tx_type,
-                    success: status,
-                    cumulative_gas_used: cumulative,
-                    logs,
-                },
-                &bloom,
-            );
-            (
-                iroha_sccp::ethereum_source::rlp_encode_u64(index as u64),
-                bytes,
-            )
-        })
-        .collect();
-    let root = iroha_sccp::ethereum_source::mpt_root(&entries).unwrap();
-    block.as_object_mut().unwrap().insert(
-        "receiptsRoot".into(),
-        Value::from(iroha_sccp_rpc::evm::format_data(&root)),
-    );
+    let entries = trie_entries(receipts.iter().map(receipt_value));
+    let block = receipt_proof_block(block, &receipts);
     let large = norito::json::to_json(&receipts[1]).unwrap();
-    assert!(large.len() > iroha_sccp_rpc::limits::EVM_RECEIPT_RESPONSE_BYTES);
     let server = MockServer::start(vec![
         Reply::rpc_result(&norito::json::to_json(&block).unwrap()),
         Reply::rpc_result(&norito::json::to_json(&receipts[0]).unwrap()),
+        Reply::rpc_result(&large),
         Reply::rpc_result(&large),
     ]);
     let client = evm(&server);

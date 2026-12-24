@@ -206,6 +206,19 @@ jobs:
           if ((Get-Acl -LiteralPath $folder).GetOwner($sidType).Value -ne $user.Value) {
             throw 'The local data folder owner differs from the current user'
           }
+      - name: Keep other accounts from changing the hosted Windows checkout
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          # The release custody checks refuse a source tree that another account can change.
+          # Folders below the hosted data drive inherit such a grant. Replace it on the
+          # checkout; its files inherit the new list. Other accounts keep read access.
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls.exe $env:GITHUB_WORKSPACE /inheritance:r /grant:r `
+            "*${user}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+          if ($LASTEXITCODE -ne 0) { throw 'The checkout access list could not be replaced' }
+          icacls.exe (Join-Path $env:GITHUB_WORKSPACE 'scripts/check_sorafs_release_automation.py')
+          if ($LASTEXITCODE -ne 0) { throw 'The access list of a checked-out file could not be read' }
       - name: Exercise native filesystem custody and documentation contracts
         run: |
           set -euo pipefail

@@ -102,6 +102,19 @@ A partial selection or a return to the predecessor is refused.
   not change the stake pool or declared domain while a paid copy remains.
   The signer needs the matching provider permission. Operator labels
   are declarations, so this rule cannot establish physical independence.
+- **Admission.** A provider needs a current native admission to receive a copy
+  that it does not hold yet and to complete an assigned one. The ledger checks
+  this for automatic placement, for a replaced slot, for a supplemental order
+  and for `CompleteReplicationOrder`, at the time of the executing block. A
+  missing or revoked record, a block time outside the admission's window, an
+  owner other than the recorded one, or a council rotation that changed the
+  admission authority makes the provider ineligible. A pause changes nothing.
+  A damaged record fails the instruction, and a node that cannot finish reading
+  one defers its own attempt. Peers, gateways and routing refuse an unadmitted
+  provider, so a slot given to one would be paid for and never served. Orders
+  that the ledger already charged keep their rows when an admission ends. The
+  open slot can move to another provider, or the order expires at its deadline.
+  See [provider admission](provider_admission_policy.md#ledger-use).
 - **Unfinished ingestion.** A holder of `CanIssueSorafsReplicationOrder` can
   revise outstanding automatic slots during the original ingest window using
   exact revision compare-and-set. Keep all completed providers and their
@@ -109,26 +122,45 @@ A partial selection or a return to the predecessor is refused.
   exactly one `sorafs.replacement_revision` entry containing the decimal
   revision. A fresh completion requires the current revision. A publisher
   observing a revision change must restage against the new finalized order.
+- **Standing.** Do not assign a new copy to a provider whose bonded reserve is
+  below its required bond or whose reserve is in default. The copies that it
+  already completed stay valid, and it can still act as a source.
 - **Loss after completion.** A failed or escalated ledger ticket for a completed
-  original provider permits a separate `IssueReplicationOrder` for one
-  independent spare. Use `ReplicationOrderV1::recovery_id` with the manifest
+  copy permits a separate `IssueReplicationOrder` for one independent spare.
+  The lost copy can be an original replica or a completed replacement. Use `ReplicationOrderV1::recovery_id` with the manifest
   and ticket ID, exactly one `sorafs.repair_ticket` metadata entry, one
   lane-free assignment, and no Musubi binding. The issuer needs the same
   order permission. The one-copy target must be below the pin minimum.
   A single-copy pin has no surviving peer and uses an ordinary full-size
   manual order with fresh publisher staging, regardless of metadata.
-  One live replacement may cover each lost original. Even a manually prepared
+  One live replacement may cover each lost copy. If that order expires without
+  a completion, a new failed ticket permits another one. A pin can hold at most
+  16 pending or completed replacement orders for each paid replica. Its copies
+  share this total, and an expired order does not count. A pin at the limit
+  accepts no further replacement, so register the content under a fresh pin.
+  Even a manually prepared
   replacement must preserve the original availability and proof success floors.
   Its order window must equal its ingest limit and cannot exceed the original
   ingest limit.
   A supplemental order debits its own bytes and requires fresh provider
-  completion before routing. Its issuance records the lost original in a
-  per-pin index bounded by the original replica count. Routing and peer
+  completion before routing. Its issuance records the failed provider in a
+  per-pin index bounded by the replacement limit. Routing and peer
   source selection immediately exclude that provider for this pin. Expiry
   releases the spare without reinstating the failed copy. An independent pin
   for the same CID retains its own grants. The original completion and its
   reservation remain auditable. A ticket alone changes no route.
-- **Expiry.** Voluntary early retirement preserves Musubi quorum checks.
+- **Other manual orders.** A full-size manual order reserves no provider bytes,
+  and later placement does not count them. Its issuer chooses the providers and
+  must check their free declared capacity first. Every pin registered under these
+  rules is placed automatically, so this applies to a single-copy loss and to a
+  pin whose automatic order expired.
+- **Expiry.** Block maintenance expires at most 64 overdue orders per block, in
+  deadline order, and releases every reservation of an expired order. Only a
+  completed order is routed. No operator transaction is needed, except for a
+  Musubi-bound order. That one has no deadline marker and keeps its explicit,
+  quorum-checked expiry. An idle chain creates no blocks,
+  so the release waits for the next one. Voluntary early retirement preserves
+  Musubi quorum checks.
   At the paid deadline the ordinary block sweep can mark a protected location
   degraded and refresh the resolver even when no healthy alternative remains.
   The per-manifest pending index avoids scanning unrelated orders. Snapshot
@@ -138,9 +170,19 @@ A partial selection or a return to the predecessor is refused.
 - **Metering.** An independent holder of `CanSubmitSorafsTelemetry` must
   attest a bounded window within the declared term with an increasing nonce.
   The provider owner and its completion signer cannot meter that provider.
-  The existing submitter policy also applies. Idle capacity no longer incurs
+  The existing submitter policy also applies. Renewing a declaration keeps its
+  metering history, so the time since the last window still counts as a gap.
+  The gap starts no earlier than the current term. An exhausted credit balance
+  caps the charge at what is left. The strike and the slash still apply, and the
+  unpaid part stays visible in the fee ledger. Idle capacity no longer incurs
   an under-delivery strike. Uptime, proof performance and egress still require
   trusted measurement by the appointed meter.
+- **Names and successors.** A retired manifest no longer holds its alias. A
+  request that waits for approval does, and so does a live manifest. Repeating
+  an approval changes nothing, so it cannot undo a later alias binding. Only the
+  account that submitted a manifest can register its successor. A stranger can
+  therefore neither use up its limited successor places nor keep its retired
+  record from being reclaimed.
 
 The code and regression tests live in `sorafs/reliability.rs`,
 `sorafs/reliability/recovery.rs` and `sorafs/reliability_tests.rs` under
@@ -154,7 +196,8 @@ to use its original price, placement and authorization rules until activation.
 requires the account controller or witness. On one certified ledger view,
 Torii checks the issuer's permission, ticket and original receipts. The Core
 planner checks for a surviving eligible source, ranks independent spares and
-checks capacity for the chosen spare. It shortens the original ingest window
+checks capacity for the chosen spare. The source and the spare both need a
+current native admission. It shortens the original ingest window
 to finish strictly before retention. The response is one unsigned Norito
 `IssueReplicationOrder` (64 KiB maximum). A refusal to plan leaves the ledger
 and provider reservations unchanged.
@@ -192,10 +235,11 @@ transaction fee. Enabling the worker changes no consensus rules and creates
 no new provider payout. Issuance reserves capacity. The spare still needs
 verified ingest and finalized completion before it can serve the pin.
 
-An expired replacement needs fresh manual assessment. The original ticket's
-order ID stays occupied, and a new ticket cannot reset the issuer's automatic
-dispatch limit. Loss of a completed spare also requires operator intervention
-because the planner only replaces original assignments.
+The order ID comes from the ticket, so each ticket permits one order. An
+expired replacement therefore needs a new failed ticket for the same copy. The
+issuer then prepares another attempt within its own limits. A completed spare
+that is lost can be replaced in the same way. The issuer does this only if the
+operator has authorized that spare's `(manifest, provider)` pair.
 
 ## Contract Implementation
 

@@ -15,22 +15,8 @@ fn main() {
     // Headered adaptive compression path
     let big_text = "a".repeat(12 * 1024);
     let _hb = norito::core::to_bytes_auto(&big_text).expect("to_bytes_auto");
-    // Print JSON snapshots (available under default features)
-    #[cfg(feature = "json")]
-    {
-        println!(
-            "columnar_telemetry_json: {}",
-            norito::columnar::adaptive_metrics_json_string()
-        );
-        println!(
-            "compression_telemetry_json: {}",
-            norito::core::compression_metrics_json_string()
-        );
-    }
-    // Aggregated snapshot
-    #[cfg(feature = "json")]
     println!(
-        "aggregated_telemetry_json: {}",
+        "telemetry_json: {}",
         norito::telemetry::snapshot_json_string()
     );
 }

@@ -1,6 +1,7 @@
 """Native source containment failure controls; no mocked build qualifies an artifact."""
 import io
 import json
+import re
 import tarfile
 from pathlib import Path
 import subprocess
@@ -11,25 +12,24 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import audit_native_source_inputs as audit
+import run_mobile_hermetic_command as hermetic
 
 
-@pytest.mark.parametrize('authority', [
-    'BoiTairaV1', 'CbsiReleaseV1', 'ApplicationReleaseV1', 'BpngTairaV7',
-])
-def test_generated_runtime_trust_matches_supported_build_authorities(tmp_path, monkeypatch, authority):
+def runtime_trust_build(tmp_path, monkeypatch, selection, directory='debug'):
+    """One successful bridge build whose generator wrote the selection under target/<directory>."""
     monkeypatch.setattr(audit, 'ROOT', tmp_path)
     root = tmp_path / 'crates' / 'connect_norito_bridge'
     root.mkdir(parents=True)
     census = {root / 'Cargo.toml', root / 'build.rs'}
     for path in census:
         path.touch()
-    out = tmp_path / 'target/debug/build/connect_norito_bridge-aabbccdd/out'
+    out = tmp_path / 'target' / directory / 'build/connect_norito_bridge-aabbccdd/out'
     out.mkdir(parents=True)
     output = out / 'kagemusha_wallet_runtime_trust.rs'
     output.write_text(
         '// Immutable public authority and key selected by the native artifact build owner.\n'
         'const INSTALLED_RUNTIME_TRUST: Option<(RuntimeAuthority, [u8; 32])> = '
-        f'Some((RuntimeAuthority::{authority}, {[3] * 32}));\n'
+        f'{selection};\n'
     )
     package_id = f'path+file://{root}#connect_norito_bridge@1'
     events = [
@@ -37,14 +37,153 @@ def test_generated_runtime_trust_matches_supported_build_authorities(tmp_path, m
         dict(reason='compiler-artifact', package_id=package_id, manifest_path=str(root / 'Cargo.toml'),
              target=dict(kind=['custom-build'], src_path=str(root / 'build.rs')), features=[], filenames=[]),
     ]
-    if authority == 'BpngTairaV7':
-        with pytest.raises(ValueError, match='Unknown canonical runtime trust selection'):
+    return events, census, output
+
+
+BUILD_SCRIPT = Path(__file__).resolve().parents[2] / 'crates/connect_norito_bridge/build.rs'
+MATCH_START = 'let (authority, value) = match (authority, value) {'
+
+
+def split_arms(match_body):
+    """The (pattern, expression) of every arm, with each run of white space as one space."""
+    tokens = re.findall(r'"(?:[^"\\]|\\.)*"|//[^\n]*|=>|[A-Za-z0-9_]+|\s+|.', match_body)
+    arms, depth, parts, side = [], 0, ['', ''], 0
+    def finish():
+        if side:
+            arms.append(tuple(' '.join(part.split()) for part in parts))
+    for token in tokens:
+        if token.startswith('//'):
+            continue
+        if token == '=>' and depth == 0:
+            assert side == 0, f'two arrows in one arm: {parts}'
+            side = 1
+            continue
+        block = side and depth == 0 and parts[1].strip().endswith('}')
+        if depth == 0 and side and (token == ',' or block and token.strip()):
+            finish()
+            parts, side = ['', ''], 0
+            if token == ',':
+                continue
+        depth += (token in '([{') - (token in ')]}') if len(token) == 1 else 0
+        parts[side] += token
+    finish()
+    assert depth == 0 and (side or not parts[0].strip()), f'unfinished arm: {parts}'
+    return arms
+
+
+def build_script_authorities(source=None):
+    """The authority name and variant of every arm of the bridge build script's selection.
+
+    An arm, or any other way to select an authority, that is not understood here is an error.
+    """
+    source = BUILD_SCRIPT.read_text() if source is None else source
+    body = source[source.index('fn parse_wallet_runtime_trust('):source.index('fn wallet_runtime_trust()')]
+    before, match_body = body.split(MATCH_START)
+    assert before.rstrip().endswith("&'static str> {"), 'a selection before the match'
+    match_body, after = match_body.split('\n    };\n', 1)
+    assert re.findall(r'\bOk\(.*', after) == ['Ok(Some((authority, key)))'], 'a selection after the match'
+    assert not re.search(r'\b(let|if|match) [^=]*\bauthority\b', after), 'the selected authority is changed'
+    arms, (last, refusal) = split_arms(match_body), ('_', r'return Err\(".*"\)')
+    assert arms[0] == ('(None, None)', 'return Ok(None)')
+    assert arms[-1][0] == last and re.fullmatch(refusal, arms[-1][1]), arms[-1]
+    authorities = {}
+    for pattern, expression in arms[1:-1]:
+        names = re.fullmatch(r'\( ?Some\(((?:"[^"]+"(?: \| )?)+)\), Some\(value\),? ?\)', pattern)
+        variant = re.fullmatch(r'(?:\{ )?\( ?"([A-Za-z0-9]+)", value,? ?\)(?: \})?', expression)
+        assert names and variant, f'unknown arm form: {pattern} => {expression}'
+        for name in re.findall(r'"([^"]+)"', names[1]):
+            assert name not in authorities, f'{name} is selected twice'
+            authorities[name] = variant[1]
+    assert authorities
+    return authorities
+
+
+def with_arm(arm, before='        _ => return Err('):
+    source = BUILD_SCRIPT.read_text()
+    assert source.count(before) == 1
+    return source.replace(before, arm + before)
+
+
+@pytest.mark.parametrize('arm', [
+    '        (Some("new-v1"), Some(value)) => ("NewV1", value),\n',
+    '        (Some("new-v1"), Some(value)) => {\n            ("NewV1", value)\n        }\n',
+    '        (Some("new-v1"), Some(value)) => { ("NewV1", value) },\n',
+    '        (\n            Some("new-v1"),\n            Some(value),\n        ) => (\n'
+    '            "NewV1",\n            value,\n        ), // => ("Other", value)\n',
+])
+def test_an_added_authority_is_seen_in_every_arm_form(arm):
+    authorities = build_script_authorities(with_arm(arm))
+    assert authorities == {**build_script_authorities(), 'new-v1': 'NewV1'}
+    # This is the comparison that the drift test makes.
+    assert set(authorities.values()) != audit.ANDROID_WALLET_RUNTIME_SELECTIONS
+
+
+def test_an_added_name_of_a_known_authority_is_seen():
+    changed = BUILD_SCRIPT.read_text().replace('Some("boi-taira-v1"), Some(value)',
+                                               'Some("boi-taira-v1" | "boi"), Some(value)', 1)
+    assert build_script_authorities(changed) == {**build_script_authorities(), 'boi': 'BoiTairaV1'}
+
+
+@pytest.mark.parametrize('source', [
+    with_arm('        (Some(NEW), Some(value)) => ("NewV1", value),\n'),
+    with_arm('        (Some(name), Some(value)) if name == "new-v1" => ("NewV1", value),\n'),
+    with_arm('        (Some("new-v1"), Some(value)) => new_authority(value),\n'),
+    with_arm('        (Some("new-v1"), Some(value)) => {\n            log();\n            ("NewV1", value)\n        }\n'),
+    with_arm('        (Some("new-v1"), Some(value)) => return select("NewV1", value),\n'),
+    with_arm('        (Some("boi-taira-v1"), Some(value)) => ("NewV1", value),\n'),
+    with_arm('    if authority == Some("new-v1") {\n        return Ok(None);\n    }\n', '    ' + MATCH_START),
+    with_arm('    let authority = rename(authority);\n', '    let mut key = [0_u8; 32];\n'),
+    with_arm('    if value == "1" {\n        return Ok(Some(("NewV1", [1; 32])));\n    }\n', '    let mut key = [0_u8; 32];\n'),
+], ids=['constant', 'guard', 'call', 'statements', 'early-return', 'twice', 'before', 'renamed', 'after'])
+def test_a_selection_in_an_unknown_form_is_an_error(source):
+    with pytest.raises(AssertionError):
+        build_script_authorities(source)
+
+
+def test_runtime_trust_selections_are_exactly_those_the_build_owners_can_make():
+    authorities = build_script_authorities()
+    assert set(authorities.values()) == audit.ANDROID_WALLET_RUNTIME_SELECTIONS
+    for profile, selections in [('android-cargo', audit.ANDROID_WALLET_RUNTIME_SELECTIONS),
+                                ('android-armv7-diagnostic-cargo', audit.ANDROID_WALLET_RUNTIME_SELECTIONS),
+                                ('apple-ios-device', audit.WALLET_RUNTIME_SELECTIONS),
+                                ('apple-ios-simulator', audit.WALLET_RUNTIME_SELECTIONS),
+                                ('apple-macos', audit.WALLET_RUNTIME_SELECTIONS)]:
+        accepted = set()
+        for authority, variant in authorities.items():
+            try:
+                hermetic.wallet_runtime_authority(authority, profile=profile)
+            except RuntimeError:
+                continue
+            accepted.add(variant)
+        assert accepted == selections, profile
+
+
+@pytest.mark.parametrize('authority', sorted(audit.ANDROID_WALLET_RUNTIME_SELECTIONS))
+@pytest.mark.parametrize('directory', [
+    'debug', 'aarch64-apple-ios/release', 'aarch64-apple-ios-sim/release', 'aarch64-apple-darwin/release',
+    'x86_64-unknown-linux-gnu/release', 'aarch64-linux-android/release',
+    'armv7-linux-androideabi/release', 'x86_64-linux-android/release', 'lane/aarch64-linux-android/release',
+])
+def test_generated_runtime_trust_matches_supported_build_authorities(tmp_path, monkeypatch, authority, directory):
+    events, census, output = runtime_trust_build(
+        tmp_path, monkeypatch, f'Some((RuntimeAuthority::{authority}, {[3] * 32}))', directory)
+    if authority == 'BoiTairaV2' and 'android' not in directory:
+        with pytest.raises(ValueError, match='BoiTairaV2 is built for Android only'):
             audit.canonical_generated_inputs(events, census)
     else:
         recorded = audit.canonical_generated_inputs(events, census)[output]
         assert recorded['publicInputSelectionFromGeneratedOutput'] == {
             'authority': authority, 'publicKeyHex': '03' * 32,
         }
+
+
+@pytest.mark.parametrize('directory', ['debug', 'aarch64-linux-android/release'])
+@pytest.mark.parametrize('authority', ['BpngTairaV7', 'BoiTairaV3', 'boi-taira-v2', 'BoiTairaV2 '])
+def test_generated_runtime_trust_refuses_unknown_authorities(tmp_path, monkeypatch, authority, directory):
+    events, census, _ = runtime_trust_build(
+        tmp_path, monkeypatch, f'Some((RuntimeAuthority::{authority}, {[3] * 32}))', directory)
+    with pytest.raises(ValueError, match='Unknown canonical runtime trust selection'):
+        audit.canonical_generated_inputs(events, census)
 
 
 @pytest.mark.parametrize('stem', ['build', 'main'])

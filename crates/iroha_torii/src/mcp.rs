@@ -9759,7 +9759,7 @@ fn iroha_gov_protected_namespaces_list_tool() -> ToolSpec {
 fn iroha_gov_protected_namespaces_update_tool() -> ToolSpec {
     iroha_gov_post_tool(
         "iroha.gov.protected_namespaces.update",
-        "Update protected governance namespaces (`/v1/gov/protected-namespaces`); the request payload is the required `body` object.",
+        "Draft, without submitting, the transaction that replaces the protected governance namespaces (`/v1/gov/protected-namespaces`); the request payload is the required `body` object.",
         "/v1/gov/protected-namespaces",
     )
 }

@@ -27,7 +27,7 @@ inductive Stage where
   | canary | promoted | rolledBack
   deriving DecidableEq, Repr
 inductive LeaseStatus where
-  | active | exhausted | expired | suspended
+  | active | exhausted | expired
   deriving DecidableEq, Repr
 
 /-- `require_fhe_support` only waives the FHE availability error on Taira.
@@ -72,13 +72,21 @@ structure Economics where
   duration : Nat
   deriving DecidableEq, Repr
 
+/-- `SoraRouteTargetV1`. `target` identifies the exact `(host, path_prefix)` pair and `rest` the
+remaining fields. -/
+structure Route where
+  isPublic : Bool
+  target : Nat
+  rest : Nat
+  deriving DecidableEq, Repr
+
 /-- `SoraDeploymentBundleV1` (container and service manifest). -/
 structure Bundle where
   service : Nat
   version : Nat
   plane : Plane
   runtime : Runtime
-  route : Nat
+  route : Option Route
   volumes : List Volume
   bindings : List Binding
   replicas : Nat
@@ -93,9 +101,13 @@ structure Bundle where
   capabilitiesId : Nat
   maxUnavailable : Nat
   canary : Nat
+  /-- `health_window_secs`. -/
+  healthWindow : Nat
   maxFailures : Nat
   requiredConfigs : List Nat
   requiredSecrets : List Nat
+  /-- Some config export writes a file into the workload. -/
+  fileExports : Bool
   training : Bool
   inference : Bool
   handlers : List Handler
@@ -111,6 +123,9 @@ structure Bundle where
   structOk : Bool
   deriving DecidableEq, Repr
 
+/-- The public `(host, prefix)` pair that this revision claims. -/
+def Bundle.publicRoute (b : Bundle) : Option Nat := (b.route.filter (·.isPublic)).map (·.target)
+
 /-- Minimum for the whole term, with storage rounded once across all replicas. -/
 def Bundle.funded (b : Bundle) : Bool :=
   let bytes := (b.volumes.map (·.maxBytes)).sum * b.replicas
@@ -120,14 +135,17 @@ def Bundle.funded (b : Bundle) : Bool :=
   decide (bytes ≤ maxU128 ∧ units * e.duration ≤ maxU128 ∧
     fixed + e.egressPrice ≤ e.prepaid)
 
-/-- `validate_for_admission`: plane/runtime agreement and the single-revision rule are explicit. -/
+/-- `validate_for_admission`: plane/runtime agreement and the single-revision rule are explicit.
+No host delivers secrets or exported files to an Inrou guest, so a hosted revision declares neither. -/
 def Bundle.admissible (b : Bundle) : Bool :=
-  b.structOk && decide (b.canary ≤ 100) && decide (0 < b.maxFailures) && decide (0 < b.replicas) &&
+  b.structOk && decide (b.canary ≤ 100) && decide (0 < b.healthWindow) &&
+  decide (0 < b.maxFailures) && decide (0 < b.replicas) &&
   decide (0 < b.economics.duration) &&
     match b.plane with
     | .deterministic => b.runtime == .ivm && b.targets.isEmpty
     | .http => b.funded && b.runtime == .inrou && !(decide (0 < b.canary) && decide (b.canary < 100)) &&
-        !b.targets.isEmpty && decide (b.replicas ≤ b.targets.length)
+        !b.targets.isEmpty && decide (b.replicas ≤ b.targets.length) &&
+        b.requiredSecrets.isEmpty && !b.fileExports
 
 /-- `SoraDeploymentBundleV1::require_production_support`. -/
 def Bundle.supported (b : Bundle) (taira : Bool) : Bool :=
@@ -187,6 +205,8 @@ structure Rollout where
   canary : Nat
   traffic : Nat
   stage : Stage
+  /-- `health_window_secs`. -/
+  window : Nat
   failures : Nat
   maxFailures : Nat
   updated : Nat

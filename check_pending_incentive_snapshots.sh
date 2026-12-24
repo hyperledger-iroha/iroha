@@ -7,8 +7,13 @@ Usage: check_pending_incentive_snapshots.sh [--dir DIR] [--relay HEX] [--details
 
 Validate incentive snapshot artefacts emitted by the SoraNet relay runtime.
 
+Exits with 2 when a closed epoch has no uptime snapshot, or when a snapshot names no known
+reason. The epoch that still runs is never reported. A closed epoch without a measurement is
+listed under "unmeasured" and is no failure: the relay can only write what a verifier has sent.
+
 Options:
-  --dir DIR     Directory to scan (defaults to artifacts/incentives).
+  --dir DIR     Directory to scan: incentives.spool_dir of the relay (defaults to
+                artifacts/incentives).
   --relay HEX   Restrict the report to a specific relay id (hex without 0x).
   --details     Print the per-file summary after the aggregated report.
 USAGE
@@ -78,6 +83,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,6 +97,12 @@ pattern = re.compile(
     r"relay-(?P<relay>[0-9a-fA-F]+)-epoch-(?P<epoch>\d+)-(?P<stamp>\d+)(?:-(?P<dup>\d+))?\.to$"
 )
 
+# An epoch is one hour of Unix time. The relay writes its uptime snapshot right after the end, and
+# tries again every minute after a failure.
+EPOCH_SECS = 60 * 60
+WRITE_GRACE_SECS = 5 * 60
+first_open_epoch = (int(time.time()) - WRITE_GRACE_SECS) // EPOCH_SECS
+
 
 @dataclass
 class Snapshot:
@@ -103,12 +115,12 @@ class Snapshot:
 
 
 def classify_reason(payload: bytes) -> str:
-    text = payload.decode("utf-8", errors="ignore")
-    if "measurement" in text:
-        return "measurement"
-    if "uptime" in text:
-        return "uptime"
-    return "unknown"
+    # The reason is the only quoted label in the metadata. Every snapshot also has a
+    # `measurement_count` key, so a bare substring match cannot tell the kinds apart.
+    labels = set(re.findall(rb'"(uptime|measurement)"', payload))
+    if b"snapshot_reason" not in payload or len(labels) != 1:
+        return "unknown"
+    return labels.pop().decode("ascii")
 
 
 snapshots: List[Snapshot] = []
@@ -150,12 +162,18 @@ for snap in snapshots:
     summary[snap.relay][snap.epoch][snap.reason].append(snap)
 
 missing = []
-for relay, epochs in summary.items():
-    for epoch, reasons in epochs.items():
+unmeasured = []
+unknown = []
+for relay, epochs in sorted(summary.items()):
+    for epoch, reasons in sorted(epochs.items()):
+        if "unknown" in reasons:
+            unknown.append({"relay": relay, "epoch": epoch})
+        if epoch >= first_open_epoch:
+            continue
         if "uptime" not in reasons:
-            missing.append((relay, epoch, "uptime"))
+            missing.append({"relay": relay, "epoch": epoch, "expected": "uptime"})
         if "measurement" not in reasons:
-            missing.append((relay, epoch, "measurement"))
+            unmeasured.append({"relay": relay, "epoch": epoch})
 
 print(json.dumps({
     "spool_dir": str(spool_dir),
@@ -166,10 +184,10 @@ print(json.dumps({
         }
         for relay, epochs in sorted(summary.items())
     },
-    "missing": [
-        {"relay": relay, "epoch": epoch, "expected": expected}
-        for relay, epoch, expected in missing
-    ],
+    "first_open_epoch": first_open_epoch,
+    "missing": missing,
+    "unknown": unknown,
+    "unmeasured": unmeasured,
 }, indent=2))
 
 if print_details:
@@ -181,7 +199,7 @@ if print_details:
             f"timestamp={snap.timestamp}{dup} path={snap.path}"
         )
 
-if missing:
+if missing or unknown:
     sys.exit(2)
 PYTHON
 

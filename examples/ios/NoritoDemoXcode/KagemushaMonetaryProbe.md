@@ -145,7 +145,7 @@ Receipt/anchor/certificate bounds are512 bytes; fee schedule/quote1024;
 payer companion2048;
 canonical account/beneficiary4096; peer originals/envelopes/certificate bundle10034;
 signed transaction/claim65536; epoch boundary256KiB. Finality intake is capped at
-36MiB overall; `load` itself has the SDK's stricter256KiB finality bound. E6 uses the
+36MiB overall; `load` itself has the SDK's stricter1064960-byte finality bound. E6 uses the
 SDK's exact `RESULT_MAX_BYTES`. Native retains every canonicality and protocol
 bound check. An external file's hash or a signed transaction's existence proves
 neither admission nor ledger execution.

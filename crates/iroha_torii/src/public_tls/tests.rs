@@ -151,6 +151,8 @@ impl Server {
             Some(https),
             router(),
             ValidatedToriiHttpTransport::new(http).unwrap(),
+            std::sync::Arc::default(),
+            crate::routing::MaybeTelemetry::disabled(),
             task_shutdown,
         ));
         Self {

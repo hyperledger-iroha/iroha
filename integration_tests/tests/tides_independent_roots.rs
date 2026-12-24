@@ -24,7 +24,7 @@ use iroha_data_model::{
     },
 };
 use iroha_model_base::metadata::Metadata;
-use iroha_test_network::{Network, NetworkBuilder, read_on_dedicated_thread};
+use iroha_test_network::{Network, NetworkBuilder, NetworkPeer, read_on_dedicated_thread};
 use std::{
     num::NonZeroU64,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -160,6 +160,12 @@ async fn anchors(client: &Client) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((first.block_wire, second.block_wire))
 }
 
+async fn applied_height(peer: &NetworkPeer) -> Result<u64> {
+    let timeout = peer.client().client().torii_request_timeout();
+    let status = crate::status_poll::read_once(timeout, || peer.status()).await?;
+    Ok(status.blocks)
+}
+
 async fn verify_all(network: &Network) -> Result<()> {
     let genesis = network.genesis().0;
     let validators = iroha_genesis::signed_genesis_validator_pops(&genesis)?
@@ -171,13 +177,7 @@ async fn verify_all(network: &Network) -> Result<()> {
         .collect();
     let verifier =
         SumeragiFinalityVerifier::new(&genesis, network.chain_id().as_ref(), validators)?;
-    let height = network.peers()[0]
-        .client()
-        .client()
-        .status()
-        .get()
-        .await?
-        .blocks;
+    let height = applied_height(&network.peers()[0]).await?;
     network.ensure_blocks(height).await?;
     let mut context = None;
     for peer in network.peers() {
@@ -306,13 +306,7 @@ async fn run() -> Result<()> {
             );
         }
         submit(&network.peers()[0].client(), funding).await?;
-        let funding_height = network.peers()[0]
-            .client()
-            .client()
-            .status()
-            .get()
-            .await?
-            .blocks;
+        let funding_height = applied_height(&network.peers()[0]).await?;
         network.ensure_blocks(funding_height).await?;
         let buckets = network
             .peers()

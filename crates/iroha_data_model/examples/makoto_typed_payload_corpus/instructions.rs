@@ -50,6 +50,12 @@ macro_rules! makoto_typed_payload_instructions {
     $cb!(iroha_data_model::isi::game_partition::CancelGameUnitExportRequestV1, "iroha.game_partition.cancel_export_request.v1", true, "crate::isi::game_partition::CancelGameUnitExportRequestV1");
     $cb!(iroha_data_model::isi::game_partition::CancelReservedGameUnitImportV1, "iroha.game_partition.cancel_import_reservation.v1", true, "crate::isi::game_partition::CancelReservedGameUnitImportV1");
     $cb!(iroha_data_model::isi::account_signing_key::SetAccountSigningKeyV1, "iroha.account.signing_key.set.v1", true, "crate::isi::account_signing_key::SetAccountSigningKeyV1");
+    $cb!(iroha_data_model::isi::kaigi_session::SetKaigiMediaKeyV1, "iroha.kaigi.media_key.set.v1", true, "crate::isi::kaigi_session::SetKaigiMediaKeyV1");
+    $cb!(iroha_data_model::isi::kaigi_session::SetKaigiTariffV1, "iroha.kaigi.tariff.set.v1", true, "crate::isi::kaigi_session::SetKaigiTariffV1");
+    $cb!(iroha_data_model::isi::kaigi_session::FundKaigiUsageV1, "iroha.kaigi.usage.fund.v1", true, "crate::isi::kaigi_session::FundKaigiUsageV1");
+    $cb!(iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1, "iroha.kaigi.usage.claim.v1", true, "crate::isi::kaigi_session::ClaimKaigiUsageV1");
+    $cb!(iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1, "iroha.kaigi.usage.refund.v1", true, "crate::isi::kaigi_session::RefundKaigiUsageV1");
+    $cb!(iroha_data_model::isi::kaigi_session::PruneKaigiV1, "iroha.kaigi.prune.v1", true, "crate::isi::kaigi_session::PruneKaigiV1");
     $cb!(iroha_data_model::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1, "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1", true, "crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1");
     $cb!(iroha_data_model::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1, "iroha.governance.parliament.anonymous.attempt.create.v1", true, "crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1");
     $cb!(iroha_data_model::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1, "iroha.governance.parliament.anonymous.transition.submit.v1", true, "crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1");
@@ -204,7 +210,6 @@ macro_rules! makoto_typed_payload_instructions {
     $cb!(iroha_data_model::isi::soracloud::RegisterSoracloudUploadedModelBundle, "soracloud::RegisterSoracloudUploadedModelBundle", false, "soracloud::RegisterSoracloudUploadedModelBundle");
     $cb!(iroha_data_model::isi::soracloud::FinalizeSoracloudUploadedModelBundle, "soracloud::FinalizeSoracloudUploadedModelBundle", false, "soracloud::FinalizeSoracloudUploadedModelBundle");
     $cb!(iroha_data_model::isi::soracloud::AdvanceSoracloudRollout, "soracloud::AdvanceSoracloudRollout", false, "soracloud::AdvanceSoracloudRollout");
-    $cb!(iroha_data_model::isi::soracloud::SetSoracloudRuntimeState, "soracloud::SetSoracloudRuntimeState", false, "soracloud::SetSoracloudRuntimeState");
     $cb!(iroha_data_model::isi::soracloud::SetSoracloudInrouReplicaRuntimeState, "soracloud::SetSoracloudInrouReplicaRuntimeState", false, "soracloud::SetSoracloudInrouReplicaRuntimeState");
     $cb!(iroha_data_model::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState, "soracloud::ClearSoracloudInrouReplicaRuntimeState", false, "soracloud::ClearSoracloudInrouReplicaRuntimeState");
     $cb!(iroha_data_model::isi::soracloud::ReportSoracloudServiceLeaseUsage, "soracloud::ReportSoracloudServiceLeaseUsage", false, "soracloud::ReportSoracloudServiceLeaseUsage");

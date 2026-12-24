@@ -236,46 +236,11 @@ impl RegisterTriggerC10V1 {
 
 // Canonical field decoding with no trailing bytes, exactly as the baseline
 // `RegisterSmartContractCode` and `Register<Trigger>` decode inside an instruction frame.
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterSmartContractCodeC10V1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let artifact_id = crate::isi::decode_aos_canonical_field::<ContractArtifactId>(
-            crate::isi::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let manifest = crate::isi::decode_aos_canonical_field::<ContractManifestC10V1>(
-            crate::isi::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                artifact_id,
-                manifest,
-            },
-            offset,
-        ))
-    }
-}
+crate::isi::impl_aos_decode_from_slice!(RegisterSmartContractCodeC10V1 {
+    artifact_id: ContractArtifactId,
+    manifest: ContractManifestC10V1,
+});
 
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterTriggerC10V1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let object = crate::isi::decode_aos_canonical_field::<TriggerC10V1>(
-            crate::isi::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { object }, offset))
-    }
-}
+crate::isi::impl_aos_decode_from_slice!(RegisterTriggerC10V1 {
+    object: TriggerC10V1,
+});

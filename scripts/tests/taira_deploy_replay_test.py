@@ -104,6 +104,8 @@ class PrestopReplayTests(unittest.TestCase):
 
     def test_canonical_id_and_four_private_copies(self):
         self.assertEqual(self.g.ORIGINAL_TAIRA, constants.NETWORK_ID)
+        self.assertEqual((self.g.RESET_ORIGIN, self.g.RESET_VALIDATOR_ORIGINS),
+                         (constants.RESET_ORIGIN, constants.RESET_VALIDATOR_ORIGINS))
         self.assertEqual(self.preflight(), [{'role': role, 'kura_tip': TIP} for role in self.g.ROLES])
         self.assertEqual(self.run_native.call_count, 4)
         self.assertEqual(self.prefix.call_count, 16)

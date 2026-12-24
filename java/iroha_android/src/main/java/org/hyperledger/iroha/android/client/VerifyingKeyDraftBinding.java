@@ -10,7 +10,6 @@ import org.hyperledger.iroha.android.model.Executable;
 import org.hyperledger.iroha.android.model.InstructionBox;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.model.TransactionPayload;
-import org.hyperledger.iroha.android.model.zk.VerifyingKeyBackendTag;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.norito.NoritoAdapters;
 import org.hyperledger.iroha.norito.NoritoCodec;
@@ -18,6 +17,7 @@ import org.hyperledger.iroha.norito.NoritoDecoder;
 import org.hyperledger.iroha.norito.NoritoEncoder;
 import org.hyperledger.iroha.norito.NoritoHeader;
 import org.hyperledger.iroha.norito.TypeAdapter;
+import org.hyperledger.iroha.sdk.core.model.zk.VerifyingKeyBackendTag;
 
 /** Exact transaction and instruction binding for unsigned verifying-key mutation drafts. */
 final class VerifyingKeyDraftBinding {
@@ -184,7 +184,7 @@ final class VerifyingKeyDraftBinding {
             "verifying-key draft request uses an unsupported backend");
       }
       final long backendTag =
-          resolved == VerifyingKeyBackendTag.HALO2_IPA_PASTA ? 0L : 1L;
+          resolved == VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA ? 0L : 1L;
       final byte[] keyBytes = optionalCanonicalBase64(request, "vk_bytes");
       final byte[] commitment =
           keyBytes != null

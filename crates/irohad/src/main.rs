@@ -24,7 +24,6 @@ mod i18n;
 /// Deployment-injected factory for the supervised private Musubi publication service.
 pub mod musubi_publication_service;
 mod network_relay;
-/// Fixed-name runtime secrets of a `data_dir` node.
 #[cfg(feature = "daemon")]
 pub mod node_secrets;
 /// Asynchronous Nexus DPN fee settlement relay.
@@ -77,6 +76,8 @@ pub mod sorafs_reputation_finalized_query;
 pub mod sorafs_reputation_runtime;
 /// Supervised finalized reserve-event transparency ingestion.
 pub mod sorafs_reserve_transparency_runtime;
+/// What an optional `SoraFS` service does when it cannot go on.
+mod sorafs_service_supervision;
 /// Qualified stream-token gateway admission and durable callback reconciliation.
 mod sorafs_stream_token_gateway_runtime;
 /// Bounded local readers for startup trust-root artifacts.
@@ -3401,11 +3402,13 @@ impl Iroha {
         let state: Arc<State> = state;
         #[cfg(any(unix, windows))]
         if let Some(native) = native_provider_ingest.as_ref() {
-            native.bind_state(Arc::clone(&state)).map_err(|error| {
-                Report::new(StartError::StartTorii).attach(format!(
-                    "native provider ingest State binding rejected: {error}"
-                ))
-            })?;
+            native
+                .bind_state(Arc::clone(&state), supervisor.shutdown_signal())
+                .map_err(|error| {
+                    Report::new(StartError::StartTorii).attach(format!(
+                        "native provider ingest State binding rejected: {error}"
+                    ))
+                })?;
         }
         #[cfg(feature = "telemetry")]
         if let Some((queue_task, telemetry_task, registry_cfg_task)) =
@@ -3719,8 +3722,9 @@ impl Iroha {
                 |signer| signer.authority(),
             );
         let soracloud_local_peer_id = config.common.trusted_peers.value().myself.id().to_string();
-        // Unproven worker custody must fail before consensus can emit WAL.
-        // A safely fenced host can still validate and submit its withdrawal.
+        // An invalid configuration must fail before consensus can emit WAL. A host whose hosting
+        // is fenced, also because an earlier guest may still run, validates like any other and
+        // submits its withdrawal.
         let prepared_soracloud_runtime = if emergency_fast {
             None
         } else {
@@ -6313,7 +6317,7 @@ fn sora_features_requiring_flag(config: &Config) -> Vec<&'static str> {
 }
 /// Read the configuration and then a genesis block if specified.
 ///
-/// The returned configuration is **not** validated; call [`validate_config`] after
+/// The returned configuration is **not** validated; call `validate_config` after
 /// setting up logging to check for potential issues.
 ///
 /// # Errors

@@ -111,6 +111,14 @@ wallet_jni_symbols=()
 for method in revision register registrationFrame disclosure vote finish cancel close; do
   wallet_jni_symbols+=("Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_${method}")
 done
+for method in proof_revision blinding_generate verifying_key_hashes derive prove verify \
+  media_key_id voucher_key voucher_digest voucher_sign voucher_verify; do
+  wallet_symbols+=("connect_norito_kaigi_${method}_v1")
+done
+for method in revision generateBlinding verifyingKeyHashes derive prove verify \
+  mediaKeyId voucherPublicKey voucherDigest signVoucher verifyVoucher; do
+  wallet_jni_symbols+=("Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_${method}")
+done
 for method in install installBlacklist creditStatus epoch activationSettlement unloadSettlement issueOpenRequest beginAccountWithAccountKey__J_3B_3B_3B_3B_3B authorizeAccountWithAccountKey__J_3B_3B prepare preparePq time confirm execute output verifyPayment verifyPqPayment discard; do
   wallet_jni_symbols+=("Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_${method}")
 done

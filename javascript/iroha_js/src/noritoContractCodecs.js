@@ -602,7 +602,7 @@ export function createNoritoContractCodecs(
     const signatureLiteral = assertNonEmptyString(value.signature, `${context}.signature`);
     if (
       signatureLiteral.length % 2 !== 0 ||
-      !/^[0-9A-Fa-f]+$/u.test(signatureLiteral)
+      !/^[0-9A-Fa-f]+$/.test(signatureLiteral)
     ) {
       rejectError(`${context}.signature must be an even-length hexadecimal string`);
     }

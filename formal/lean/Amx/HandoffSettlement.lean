@@ -4,6 +4,9 @@ import Amx.DecisionContext
 /-! Settlement of the original transparent Yes escrow after the participant observes
 Global heights and epoch handoffs. All amounts below use the ledger after fee collection. -/
 
+-- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn retained(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle_prepared<E: AmxEscrow>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn observe(
@@ -15,7 +18,8 @@ open Iroha Iroha.Isi.Amx Amx.DecisionContext
 
 variable {A : Type}
 
-/-- Handoffs and observations preserve the complete escrow book and root identity. -/
+/-- Handoffs and observations preserve logical escrow history and root identity.
+`Resident.observed_iff` determines which of those rows remain in native State. -/
 theorem history_frame {p q : Participant} (hist : History p q) :
     q.escrows = p.escrows ∧ q.custody = p.custody ∧ q.dataspace = p.dataspace ∧
       q.parent = p.parent := by
@@ -86,17 +90,17 @@ private theorem find_closed {tx : Nat} {o : Outcome} (xs : List Escrow) {s : Esc
     · simp [eq] at he
       simpa [eq] using ih he
 
-/-- Settlement runs the priced fee events before checking the asset policy, transcript
-and custody movement against the charged ledger. -/
-structure ReleasePolicy (ctx : PCtx A) (w : World (PState A)) (m : Move) (charged : Ledger) : Prop where
+/-- The settlement transcript and the exact posting must be possible after fees.
+The original Yes already admitted the payment. -/
+structure ReleaseReady (ctx : PCtx A) (w : World (PState A)) (m : Move) (charged : Ledger) : Prop where
   fees : replay ((ctx.kernel.charges w.fam.asset w.ledger m).1.map moveEvent) w.ledger = .ok charged
   nonzero : m.2.2 ≠ 0
-  admit : ctx.kernel.admit false (ctx.kernel.charges w.fam.asset w.ledger m).2 charged m = true
   transcript : ctx.kernel.transcript false (ctx.kernel.charges w.fam.asset w.ledger m).2 m = true
   funds : Funded charged m
 
 /-- The authenticated Decision transfers the amount from original custody once, after
 fees. Commit credits the approved destination; Abort credits the original source.
+The closed record below belongs to logical history even if publication reclaims it.
 Post-handoff entry, original escrow lookup, receipt checks and all five protocol guards
 are consequences of the opening, history, root identity and certified block. -/
 theorem certified_release {ctx : PCtx A} {p q : Participant} {x : PEntry} {s : Escrow} {e : Epoch}
@@ -118,7 +122,7 @@ theorem certified_release {ctx : PCtx A} {p q : Participant} {x : PEntry} {s : E
     (space : p.dataspace = a.dataspace) (controller : p.custody = ctx.custody)
     (owned : ctx.owned = true) (captures : CapturesValid ctx w.fam q)
     (graph : ctx.graphOk (settledNext q d a.proof.block.height) = true)
-    (charged : Ledger) (policy : ReleasePolicy ctx w (releaseMove s d.outcome) charged) :
+    (charged : Ledger) (ready : ReleaseReady ctx w (releaseMove s d.outcome) charged) :
     let m := releaseMove s d.outcome
     ∃ v, (settle ctx a).run w = .ok ((), v) ∧
       v.fam.participant = some (settledNext q d a.proof.block.height) ∧
@@ -127,7 +131,7 @@ theorem certified_release {ctx : PCtx A} {p q : Participant} {x : PEntry} {s : E
       v.ledger.amount m.2.1 = charged.amount m.2.1 + s.leg.amount ∧
       v.ledger.supply = w.ledger.supply := by
   dsimp only
-  obtain ⟨fees, nonzero, admit, transcript, funds⟩ := policy
+  obtain ⟨fees, nonzero, transcript, funds⟩ := ready
   have openYes : x.open = true := by simp [PEntry.open, unresolved, yes]
   have interval : inObligation x d.outcome a.proof.block = true := by
     cases eq : d.outcome <;> simp_all [inObligation] <;> omega
@@ -150,7 +154,7 @@ theorem certified_release {ctx : PCtx A} {p q : Participant} {x : PEntry} {s : E
   obtain ⟨posted, posting⟩ := post funds
   have rel : ∃ mid, Released ctx q d w mid ∧ mid.ledger = posted := by
     exact ⟨_, .inr ⟨closing, s, escrow, matched, charged, posted, fees, nonzero,
-      admit, transcript, posting, rfl⟩, rfl⟩
+      rfl, transcript, posting, rfl⟩, rfl⟩
   obtain ⟨mid, released, resultLedger⟩ := rel
   have ok := (settle_ok (u := ())).2 ⟨q, d, mid, checks, released, rfl⟩
   have quantities := (Ledger.move_ok posting).2.2.2.2.2.2.2.2
@@ -163,7 +167,7 @@ theorem certified_release {ctx : PCtx A} {p q : Participant} {x : PEntry} {s : E
 
 /-- A later retry about the same transaction cannot debit the closed escrow, even
 if the row has already been pruned and the native handler accepts a held decision.
-The retry may see different proof, fee and policy inputs. -/
+The retry may see different proof and fee inputs. -/
 theorem retry_preserves_ledger {ctx : PCtx A} {a : SettleArgs} {d : Decision} {s : Escrow}
     {p q : Participant} {w : World (PState A)} {o : Outcome}
     (hist : History p q) (here : w.fam.participant = some q)

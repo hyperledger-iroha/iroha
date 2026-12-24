@@ -2,7 +2,7 @@
 //! [`startup::apply_genesis`], blocks built by the leader's payload builder, executed, prepared,
 //! stored and applied through the node's executor and block store, and every block certified by a
 //! `CommitQC` of the exact authenticated four-validator committee with real validator signatures. The
-//! [`certified_chain`](super::certified_chain) reader accepts its blocks as it accepts a running
+//! [`certified_chain`] reader accepts its blocks as it accepts a running
 //! node's.
 //!
 //! The only shortcut is who produces the certificate: the fixture signs the Commit votes itself
@@ -11,6 +11,8 @@
 //! fixture's cadence is one millisecond, and [`CertifiedTestChain::commit_at`] reaches an exact
 //! block time with a `Log` transaction of its own clock account when the block's transactions do
 //! not.
+//!
+//! [`CertifiedTestChain::commit_at`]: crate::sumeragi::test_chain::CertifiedTestChain::commit_at
 
 mod native_fixture;
 /// Genuine native signatures over synthetic execution results for integration tests.

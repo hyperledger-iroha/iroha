@@ -114,7 +114,7 @@ pub mod quic {
     pub const P2P_BIDI_STREAMS_PER_CONNECTION: u32 = 2;
     /// Smallest per-direction flow-control allocation used by the budget split.
     pub const FLOW_CONTROL_GRANULE_BYTES: usize = 64 * 1024;
-    const QUIC_DEPENDENCY_BLOCK_REASON: &str = "QUIC transport is unavailable pending transport requalification of locked quinn-proto 0.11.18; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
+    const QUIC_DEPENDENCY_BLOCK_REASON: &str = "QUIC transport is unavailable pending transport requalification of locked quinn-proto; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
     const FLOW_CONTROL_DIRECTIONS_PER_CONNECTION: usize = 4;
     // Quinn's endpoint configuration expresses the maximum UDP payload as a
     // `u16`, and its receive path additionally caps one datagram at 64 KiB.
@@ -186,7 +186,7 @@ pub mod quic {
     /// buffers are separately configured, but their per-connection sum and aggregate multiplication
     /// are still checked explicitly. Locked Quinn separately charges payload bytes
     /// and fixed per-entry overhead in its DATAGRAM buffers. Shipping constructors still reject QUIC pending
-    /// transport requalification with locked quinn-proto 0.11.18. Pending-`Incoming` object metadata is
+    /// transport requalification with locked quinn-proto. Pending-`Incoming` object metadata is
     /// count-bounded by `max_incoming`, but is not part of this payload/flow-credit byte geometry.
     pub fn endpoint_buffer_geometry(
         flow_control: FlowControlConfig,
@@ -528,7 +528,7 @@ pub mod quic {
                     .expect_err("unqualified Quinn must fail before the UDP bind");
                 assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
                 let reason = error.to_string();
-                assert!(reason.contains("quinn-proto 0.11.18"));
+                assert!(reason.contains("locked quinn-proto;"));
                 assert!(reason.contains("transport requalification"));
                 assert!(reason.contains("requalification"));
             }

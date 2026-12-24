@@ -339,10 +339,11 @@ pub(super) fn validate_rolled_back_records(
                 .get("failure_summary")
                 .and_then(Value::as_str)
                 .is_some_and(|summary| !summary.is_empty() && summary.len() <= 512)
-            && terminal
-                .get("rollback_failures")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty),
+            && rollback_failure_history_matches(
+                terminal,
+                &SLUGS[..4].iter().copied().collect(),
+                edge_touched,
+            ),
         "native terminal rollback is incomplete",
     )?;
     for (name, expected) in [

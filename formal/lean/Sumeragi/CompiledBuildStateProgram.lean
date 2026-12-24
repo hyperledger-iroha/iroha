@@ -83,7 +83,7 @@ def waitForWork (req : UInt64) (ready tooLarge : Bool) (r : RequestIn) (wake : U
 structure TickIn where
   now : UInt64
   request : RequestIn
-  /-- `wait_for_work`'s `until`: `now.saturating_add(cfg.chain.idle_wait)`. -/
+  /-- `wait_for_work`'s `until`: `now.saturating_add(cfg.params.payload_retry_interval)`. -/
   wake : UInt64
 
 /-- `build_tick`: a due `Scheduled` or `IdleWait` requests a build; a due finite
@@ -198,7 +198,7 @@ def reproposeEffect (i : ReproposeIn) (b : Option Me) (s : St) : St :=
   | some _ => blockEffect b s
   | none => s
 
-/-- An exact but superseded authoring returns to the bounded build wait before
+/-- An exact but deferred authoring returns to the bounded build wait before
 reservation. A different request or a late completion leaves the build alone. -/
 def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
   match s.build with
@@ -207,7 +207,7 @@ def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
     match authoredCandidate { i with requested := some req.toNat } with
     | none => s
     | some _ =>
-      if i.superseded then { s with build := .idleWait req i.retryWake, fresh := false }
+      if i.deferReservation then { s with build := .idleWait req i.retryWake, fresh := false }
       else blockEffect b s
   | _ => s
 
@@ -318,6 +318,10 @@ def writers : List String := [
   "propose.rs::request_authoring | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
+  "propose.rs::on_payload_authored | drop(Core.fresh_build);",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.build = move _;",
   "propose.rs::propose_block | Core.build = move _;",
   "propose.rs::propose_block | drop(Core.fresh_build);",
   "propose.rs::propose_block | Core.fresh_build = move _;",
@@ -368,7 +372,7 @@ def modelCalls : List (String × List String) := [
   ("commit_height", ["enter_height"]),
   ("enter_height", ["propose", "reset_view", "restore_round"]),
   ("on_control_witness_built", ["request_authoring"]),
-  ("on_payload_authored", ["propose_block", "wait_for_work"]),
+  ("on_payload_authored", ["propose_block"]),
   ("on_payload_built", ["wait_for_work"]),
   ("on_payload_ready", ["request_build"]),
   ("on_verified_tc", ["advance_to", "commit_height"]),
@@ -387,6 +391,6 @@ def inlined : List (String × List String) := [
   ("request_build", ["build_tick", "build_tick", "on_payload_ready", "propose", "wait_for_work"]),
   ("reset_view", ["advance_to", "enter_height"]),
   ("restore_round", ["enter_height"]),
-  ("wait_for_work", ["build_tick", "on_payload_authored", "on_payload_built", "on_payload_built"])]
+  ("wait_for_work", ["build_tick", "on_payload_built", "on_payload_built"])]
 
 end Sumeragi.CompiledBuildStateProgram

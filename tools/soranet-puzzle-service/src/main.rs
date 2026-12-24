@@ -26,9 +26,9 @@ use rand::{CryptoRng, Rng, SeedableRng, rngs::StdRng};
 use soranet_pq::MlDsaSuite;
 use soranet_relay::config::{
     ConfigError as RelayConfigError, HandshakePolicy, PowConfig, PrivateFileBytes, RelayConfig,
-    read_bounded_direct_regular_file, read_bounded_private_regular_file,
+    read_bounded_private_regular_file,
 };
-use soranet_relay::token_tool::REVOCATION_LIST_MAX_ENTRIES_V1;
+use soranet_relay::token_tool::RevocationFile;
 use std::{
     collections::HashSet,
     fmt,
@@ -43,27 +43,19 @@ use thiserror::Error;
 use tokio::{
     net::TcpListener,
     signal,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
 };
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt::SubscriberBuilder};
-const REVOCATION_FILE_MAX_BYTES_V1: usize = 4 * 1024 * 1024;
 const MINT_AUTH_TOKEN_FILE_MAX_BYTES_V1: usize = 258;
 const MINT_REQUEST_MAX_BYTES_V1: usize = 4 * 1024;
 const MAX_CONCURRENT_MINT_REQUESTS_V1: usize = 4;
+/// Time for open requests after a stop signal. systemd kills after 90 s, Kubernetes after 30 s.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 fn clear_sensitive_vec(value: &mut Vec<u8>) {
     value.resize(value.capacity(), 0);
     zeroize::Zeroize::zeroize(value.as_mut_slice());
     value.clear();
-}
-fn read_bounded_utf8_file(path: &Path, maximum: usize, artifact: &str) -> std::io::Result<String> {
-    let bytes = read_bounded_direct_regular_file(path, maximum, artifact)?;
-    String::from_utf8(bytes).map_err(|error| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{artifact} is not valid UTF-8: {error}"),
-        )
-    })
 }
 fn read_bounded_private_file(
     path: &Path,
@@ -208,7 +200,7 @@ struct Args {
     /// Path to file containing hex-encoded ML-DSA issuer secret key.
     #[arg(long)]
     token_secret_path: Option<PathBuf>,
-    /// Path to external revocation list (newline-separated hex token IDs).
+    /// Path to the JSON array of revoked token identifiers that the relay also reads.
     #[arg(long)]
     token_revocation_file: Option<PathBuf>,
     /// Refresh interval (seconds) for the revocation file when supplied.
@@ -245,12 +237,41 @@ async fn main() -> Result<()> {
         .await
         .wrap_err_with(|| format!("failed to bind {addr}", addr = args.listen))?;
     info!(listen = %args.listen, "starting puzzle service");
-    axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(shutdown_signal())
+    let (stopping, stopped) = oneshot::channel();
+    let server = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async {
+        shutdown_signal().await;
+        let _ = stopping.send(());
+    });
+    if serve_until_drained(server.into_future(), stopped, SHUTDOWN_GRACE)
         .await
-        .wrap_err("server error")?;
-    info!("puzzle service shutdown complete");
+        .wrap_err("server error")?
+    {
+        info!("puzzle service shutdown complete");
+    } else {
+        warn!("puzzle service stopped before every connection had ended");
+    }
     Ok(())
+}
+/// Run the server, and give its connections `grace` to end once it is told to stop.
+///
+/// A client that keeps its connection open must not hold up the stop: the supervisor would kill
+/// the service instead. Returns whether every connection has ended.
+async fn serve_until_drained<E>(
+    server: impl Future<Output = Result<(), E>>,
+    stopped: oneshot::Receiver<()>,
+    grace: Duration,
+) -> Result<bool, E> {
+    let deadline = async {
+        if stopped.await.is_err() {
+            // The server itself has ended or failed, and reports it.
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        result = server => result.map(|()| true),
+        () = deadline => Ok(false),
+    }
 }
 fn validate_listen_address(listen: SocketAddr) -> Result<()> {
     if !listen.ip().is_loopback() {
@@ -269,10 +290,25 @@ fn init_tracing(level: &str) -> Result<()> {
         .init();
     Ok(())
 }
+/// Wait for the operator, or for the supervisor of the process, to stop the service.
 async fn shutdown_signal() {
-    if let Err(error) = signal::ctrl_c().await {
-        warn!(%error, "failed waiting for ctrl-c");
+    if let Err(error) = stop_requested().await {
+        // Without a handler the default action of these signals ends the process.
+        warn!(%error, "cannot wait for a stop signal");
+        std::future::pending::<()>().await;
     }
+}
+#[cfg(unix)]
+async fn stop_requested() -> std::io::Result<()> {
+    let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+#[cfg(not(unix))]
+async fn stop_requested() -> std::io::Result<()> {
+    signal::ctrl_c().await
 }
 struct MintAuthorization {
     token_hash: [u8; 32],
@@ -633,7 +669,7 @@ impl PuzzleService {
         let Some(issuer_mutex) = &self.token else {
             return Ok(TokenConfigResponse::disabled());
         };
-        let mut issuer = issuer_mutex
+        let issuer = issuer_mutex
             .lock()
             .map_err(|_| TokenIssuerError::StateUnavailable)?;
         issuer.refresh_revocations()?;
@@ -738,62 +774,6 @@ enum TokenIssuerError {
     #[error("token issuer state is unavailable")]
     StateUnavailable,
 }
-struct RevocationFile {
-    path: PathBuf,
-    refresh_interval: Duration,
-    last_loaded: Instant,
-    entries: HashSet<[u8; 32]>,
-}
-impl RevocationFile {
-    fn new(path: PathBuf, refresh_interval: Duration) -> Result<Self, TokenInitError> {
-        let contents = read_bounded_utf8_file(
-            &path,
-            REVOCATION_FILE_MAX_BYTES_V1,
-            "SoraNet puzzle-service revocation file",
-        )
-        .map_err(|error| TokenInitError::RevocationFile {
-            path: path.clone(),
-            error: error.to_string(),
-        })?;
-        let entries = parse_revocation_contents(&contents).map_err(|reason| {
-            TokenInitError::RevocationFile {
-                path: path.clone(),
-                error: reason,
-            }
-        })?;
-        Ok(Self {
-            path,
-            refresh_interval,
-            last_loaded: Instant::now(),
-            entries,
-        })
-    }
-    fn refresh_if_due(&mut self) -> Result<(), TokenIssuerError> {
-        if self.refresh_interval.is_zero() {
-            return Ok(());
-        }
-        if self.last_loaded.elapsed() < self.refresh_interval {
-            return Ok(());
-        }
-        let contents = read_bounded_utf8_file(
-            &self.path,
-            REVOCATION_FILE_MAX_BYTES_V1,
-            "SoraNet puzzle-service revocation file",
-        )
-        .map_err(|error| {
-            TokenIssuerError::Revocation(format!("failed to read {}: {error}", self.path.display()))
-        })?;
-        let entries = parse_revocation_contents(&contents).map_err(|reason| {
-            TokenIssuerError::Revocation(format!(
-                "failed to parse {}: {reason}",
-                self.path.display()
-            ))
-        })?;
-        self.entries = entries;
-        self.last_loaded = Instant::now();
-        Ok(())
-    }
-}
 struct TokenIssuer {
     suite: MlDsaSuite,
     secret_key: SensitiveBytes,
@@ -846,11 +826,13 @@ impl TokenIssuer {
     fn clear_secret_key(&mut self) {
         self.secret_key.clear();
     }
-    fn refresh_revocations(&mut self) -> Result<(), TokenIssuerError> {
-        if let Some(file) = &mut self.revocation_file {
-            file.refresh_if_due()?;
-        }
-        Ok(())
+    fn refresh_revocations(&self) -> Result<(), TokenIssuerError> {
+        let Some(file) = &self.revocation_file else {
+            return Ok(());
+        };
+        file.refresh(Instant::now()).map_err(|error| {
+            TokenIssuerError::Revocation(format!("{}: {error}", file.path().display()))
+        })
     }
     fn clamp_ttl(&self, override_ttl: Option<Duration>) -> Result<Duration, TokenIssuerError> {
         let desired = override_ttl.unwrap_or(self.default_ttl);
@@ -901,7 +883,7 @@ impl TokenIssuer {
             || self
                 .revocation_file
                 .as_ref()
-                .is_some_and(|file| file.entries.contains(token_id))
+                .is_some_and(|file| file.contains(token_id))
     }
     fn max_ttl(&self) -> Duration {
         self.max_ttl
@@ -929,14 +911,14 @@ impl TokenIssuer {
         }
     }
     fn revocation_ids_hex(&self) -> Result<Vec<String>, TokenIssuerError> {
+        let listed = self
+            .revocation_file
+            .as_ref()
+            .map_or_else(Vec::new, RevocationFile::token_ids);
         let maximum = self
             .static_revocations
             .len()
-            .checked_add(
-                self.revocation_file
-                    .as_ref()
-                    .map_or(0, |file| file.entries.len()),
-            )
+            .checked_add(listed.len())
             .ok_or_else(|| {
                 TokenIssuerError::Capacity(
                     "revocation summary entry count overflowed the platform address space"
@@ -950,9 +932,7 @@ impl TokenIssuer {
             )
         })?;
         ids.extend(self.static_revocations.iter().copied());
-        if let Some(file) = &self.revocation_file {
-            ids.extend(file.entries.iter().copied());
-        }
+        ids.extend(listed);
         ids.sort_unstable();
         ids.dedup();
         let mut encoded = Vec::new();
@@ -1543,14 +1523,16 @@ fn token_issuer_from_config(
         .as_ref()
         .cloned()
         .or_else(|| token_cfg.revocation_list_path.clone());
-    let revocation_file = if let Some(path) = revocation_file_path {
-        Some(RevocationFile::new(
-            path,
-            Duration::from_secs(refresh_secs),
-        )?)
-    } else {
-        None
-    };
+    let revocation_file = revocation_file_path
+        .map(|path| {
+            RevocationFile::open(path.clone(), Duration::from_secs(refresh_secs)).map_err(|error| {
+                TokenInitError::RevocationFile {
+                    path,
+                    error: error.to_string(),
+                }
+            })
+        })
+        .transpose()?;
     let max_ttl = Duration::from_secs(token_cfg.max_ttl_secs.max(1))
         .min(max_future_skew.max(Duration::from_secs(1)));
     let min_ttl = min_ticket_ttl.max(Duration::from_secs(1));
@@ -1619,28 +1601,6 @@ fn hex_to_fixed<const N: usize>(value: &str) -> Result<[u8; N], String> {
     hex::decode_to_slice(value, &mut out).map_err(|error| error.to_string())?;
     Ok(out)
 }
-fn parse_revocation_contents(contents: &str) -> Result<HashSet<[u8; 32]>, String> {
-    let mut set = HashSet::new();
-    for (idx, line) in contents.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let entry =
-            hex_to_fixed::<32>(trimmed).map_err(|reason| format!("line {}: {reason}", idx + 1))?;
-        if !set.contains(&entry) {
-            if set.len() >= REVOCATION_LIST_MAX_ENTRIES_V1 {
-                return Err(format!(
-                    "revocation list exceeds the first-release limit of {REVOCATION_LIST_MAX_ENTRIES_V1} unique entries"
-                ));
-            }
-            set.try_reserve(1)
-                .map_err(|_| "failed to reserve the bounded revocation set".to_owned())?;
-            set.insert(entry);
-        }
-    }
-    Ok(set)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1651,7 +1611,7 @@ mod tests {
         },
     };
     use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
-    use std::{fmt::Write as _, fs, num::NonZeroU32};
+    use std::{fs, num::NonZeroU32};
     fn temporary_file_path(label: &str) -> PathBuf {
         std::env::current_dir()
             .expect("current directory")
@@ -1664,6 +1624,33 @@ mod tests {
                     .as_nanos()
             ))
     }
+    #[tokio::test]
+    async fn an_open_connection_cannot_hold_up_the_stop() {
+        const GRACE: Duration = Duration::from_millis(20);
+        let (stop, stopped) = oneshot::channel();
+        stop.send(()).expect("receiver");
+        let hanging = std::future::pending::<Result<(), &str>>();
+        assert_eq!(
+            serve_until_drained(hanging, stopped, GRACE).await,
+            Ok(false)
+        );
+
+        let (_running, stopped) = oneshot::channel();
+        let ended = std::future::ready(Ok::<(), &str>(()));
+        assert_eq!(serve_until_drained(ended, stopped, GRACE).await, Ok(true));
+
+        // A server that fails drops the sender. That is no request to stop.
+        let (stopping, stopped) = oneshot::channel::<()>();
+        drop(stopping);
+        let failing = async {
+            tokio::time::sleep(GRACE * 5).await;
+            Err("bind")
+        };
+        assert_eq!(
+            serve_until_drained(failing, stopped, GRACE).await,
+            Err("bind")
+        );
+    }
     #[test]
     fn listen_address_must_be_loopback() {
         validate_listen_address("127.0.0.1:8088".parse().expect("IPv4 loopback"))
@@ -1673,18 +1660,6 @@ mod tests {
         let error = validate_listen_address("0.0.0.0:8088".parse().expect("wildcard address"))
             .expect_err("wildcard binding must fail closed");
         assert!(error.to_string().contains("loopback"));
-    }
-    #[test]
-    fn bounded_utf8_reader_accepts_exact_limit_and_rejects_plus_one() {
-        let path = temporary_file_path("bounded_utf8");
-        fs::write(&path, b"12345678").expect("write exact fixture");
-        assert_eq!(
-            read_bounded_utf8_file(&path, 8, "fixture").expect("read exact fixture"),
-            "12345678"
-        );
-        fs::write(&path, b"123456789").expect("write oversized fixture");
-        assert!(read_bounded_utf8_file(&path, 8, "fixture").is_err());
-        let _ = fs::remove_file(path);
     }
     #[cfg(unix)]
     #[test]
@@ -1885,18 +1860,6 @@ mod tests {
         assert!(
             decode_mldsa_public_key_hex(&inert, MlDsaSuite::MlDsa44, "fixture public key").is_err()
         );
-    }
-    #[test]
-    fn revocation_parser_caps_unique_retained_entries() {
-        let mut exact = String::new();
-        for index in 0..REVOCATION_LIST_MAX_ENTRIES_V1 {
-            writeln!(&mut exact, "{index:064x}").expect("write revocation fixture");
-        }
-        let entries = parse_revocation_contents(&exact).expect("exact revocation set");
-        assert_eq!(entries.len(), REVOCATION_LIST_MAX_ENTRIES_V1);
-        writeln!(&mut exact, "{:064x}", REVOCATION_LIST_MAX_ENTRIES_V1)
-            .expect("write overflow entry");
-        assert!(parse_revocation_contents(&exact).is_err());
     }
     #[test]
     fn signed_ticket_secret_file_uses_source_derived_limit() {
@@ -2444,22 +2407,18 @@ mod tests {
     #[test]
     fn public_token_summary_never_refreshes_revocation_file() {
         let (service, _) = token_service();
-        let missing_path = temporary_file_path("missing_public_revocations");
-        let _ = fs::remove_file(&missing_path);
+        // The same format as the list of the relay, which `soranet_admission_token` writes.
+        let path = temporary_file_path("lost_revocations");
+        fs::write(&path, format!("[\"{}\"]\n", "ab".repeat(32))).expect("write list");
+        let file = RevocationFile::open(path.clone(), Duration::ZERO).expect("open list");
+        fs::remove_file(&path).expect("lose the list");
         service
             .token
             .as_ref()
             .expect("token issuer")
             .lock()
             .expect("token issuer lock")
-            .revocation_file = Some(RevocationFile {
-            path: missing_path,
-            refresh_interval: Duration::from_nanos(1),
-            last_loaded: Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .expect("representable prior instant"),
-            entries: HashSet::new(),
-        });
+            .revocation_file = Some(file);
 
         service
             .public_token_summary()

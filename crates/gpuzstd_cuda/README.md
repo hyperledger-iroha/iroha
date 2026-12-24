@@ -16,19 +16,20 @@ Build both packages in one Cargo invocation to exercise workspace feature
 unification with Metal's default `c-abi` feature enabled.
 
 ```sh
-cargo iroha-fast -- test --locked -p gpuzstd_codec -p gpuzstd_metal -p gpuzstd_cuda
-cargo iroha-fast -- build --locked -p gpuzstd_metal -p gpuzstd_cuda --message-format=json > /tmp/gpuzstd-artifacts.json
+scripts/cargo_fast.sh -- test --locked -p gpuzstd_codec -p gpuzstd_metal -p gpuzstd_cuda
+scripts/cargo_fast.sh -- build --locked -p gpuzstd_metal -p gpuzstd_cuda --message-format=json > /tmp/gpuzstd-artifacts.json
 python3 crates/gpuzstd_cuda/tests/verify_workspace_artifacts.py /tmp/gpuzstd-artifacts.json
 ```
 
 On a host built without CUDA kernels, append `--cuda-unavailable` to the Python
-command. The checker uses the exact artifacts reported by Cargo, verifies both
-plugins' exports and raw and compressed frame decoding, checks that failures
-leave the output buffer and its length intact, and rejects Metal symbols or
-framework imports in the CUDA artifact. Its archive check catches a dependency
-on Metal even when the linker discards a duplicate definition. Symbol inspection
-currently supports macOS and Linux and requires their native `nm` (plus `otool`
-on macOS). Load the plugins separately because they export the same C symbols.
+command. The checker skips the script's `[cargo-fast]` lines, uses the exact
+artifacts reported by Cargo, verifies both plugins' exports and raw and
+compressed frame decoding, checks that failures leave the output buffer and its
+length intact, and rejects Metal symbols or framework imports in the CUDA
+artifact. Its archive check catches a dependency on Metal even when the linker
+discards a duplicate definition. Symbol inspection currently supports macOS and
+Linux and requires their native `nm` (plus `otool` on macOS). Load the plugins
+separately because they export the same C symbols.
 
 Existing portable codec tests now run under `gpuzstd_codec`. Metal's hardware
 parity tests consume that crate's `test-fixtures` CPU references. Real-device

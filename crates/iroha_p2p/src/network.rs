@@ -1855,14 +1855,11 @@ impl ReliableProgressTopology {
     }
     /// Publish one accepted topology transition and cancel only memberships
     /// removed by that transition. Unchanged peers retain their exact token.
-    fn reconcile<T>(
+    fn reconcile<'a>(
         &mut self,
-        topology: &T,
+        topology: impl IntoIterator<Item = &'a PeerId>,
         self_id: &PeerId,
-    ) -> Vec<Arc<ReliableProgressMembership>>
-    where
-        for<'a> &'a T: IntoIterator<Item = &'a PeerId>,
-    {
+    ) -> Vec<Arc<ReliableProgressMembership>> {
         let mut expected: Vec<_> = topology
             .into_iter()
             .filter(|peer_id| *peer_id != self_id)
@@ -6580,9 +6577,9 @@ fn resolve_low_byte_burst(
     Ok(maximum.max(rate.map_or(1, core::num::NonZeroU32::get)))
 }
 
-const QUIC_DATAGRAM_DEPENDENCY_BLOCK_REASON: &str = "network.quic_datagrams_enabled=true is unavailable pending DATAGRAM transport requalification of locked quinn-proto 0.11.18; fixed per-entry accounting bounds zero-length frames but does not qualify the complete transport";
+const QUIC_DATAGRAM_DEPENDENCY_BLOCK_REASON: &str = "network.quic_datagrams_enabled=true is unavailable pending DATAGRAM transport requalification of locked quinn-proto; fixed per-entry accounting bounds zero-length frames but does not qualify the complete transport";
 
-const QUIC_DEPENDENCY_BLOCK_REASON: &str = "network.quic_enabled=true is unavailable pending transport requalification of locked quinn-proto 0.11.18; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
+const QUIC_DEPENDENCY_BLOCK_REASON: &str = "network.quic_enabled=true is unavailable pending transport requalification of locked quinn-proto; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
 
 fn validate_shipping_quic_policy(configured: bool) -> Result<bool, Error> {
     if configured {
@@ -6613,7 +6610,7 @@ fn validate_quic_configuration(
         ));
     }
     if quic_datagrams_enabled {
-        // The locked quinn-proto 0.11.18 requalification path charges
+        // The locked quinn-proto requalification path charges
         // `size_of::<Datagram>()`; that private frame contains exactly one
         // `Bytes`, so mirror the fixed entry charge without depending on a
         // private Quinn type.
@@ -9812,7 +9809,7 @@ mod accept_stream_tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         let reason = error.to_string();
-        assert!(reason.contains("quinn-proto 0.11.18"));
+        assert!(reason.contains("locked quinn-proto;"));
         assert!(reason.contains("zero-length frames"));
         assert!(reason.contains("requalification"));
     }
@@ -9825,7 +9822,7 @@ mod accept_stream_tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         let reason = error.to_string();
-        assert!(reason.contains("quinn-proto 0.11.18"));
+        assert!(reason.contains("locked quinn-proto;"));
         assert!(reason.contains("transport requalification"));
         assert!(reason.contains("requalification"));
         assert!(!validate_shipping_quic_policy(false).unwrap());
@@ -11068,12 +11065,16 @@ mod accept_stream_tests {
                 "raw TLS listener must reject missing or wrong ALPN"
             );
         }
-        if connect_with_alpn(addr, vec![crate::transport::P2P_ALPN.to_vec()])
-            .await
-            .is_err()
-        {
-            return;
+        // The listener allows one second per handshake, which a loaded host can miss.
+        let mut connected = Err(std::io::Error::other("not attempted"));
+        for _ in 0..20 {
+            connected = connect_with_alpn(addr, vec![crate::transport::P2P_ALPN.to_vec()]).await;
+            if connected.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        connected.expect("the TLS listener must accept the exact P2P ALPN");
         let mut observed = false;
         for _ in 0..20 {
             if snapshot()

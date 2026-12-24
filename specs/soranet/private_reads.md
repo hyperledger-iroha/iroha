@@ -1,281 +1,287 @@
 # SoraNet private reads
 
-The Rust orchestrator can retrieve public, immutable SoraFS objects through
-three separately authenticated relays. The caller supplies a trusted manifest
-digest, a validated CAR plan and a connector for the entry. The optional
-`private-read-quic` feature supplies an outbound connector for ordered streams.
-The relay executable still refuses production QUIC startup. No CLI, SDK,
-gateway, VPN or streaming endpoint inherits this capability by advertising
-a relay or selecting a route.
+A private read fetches one public, immutable SoraFS object through three relays. No
+relay learns both who reads and what is read. The client needs a trusted manifest digest,
+the canonical manifest with its chunk plan, and a relay directory that the chain has
+approved.
+
+The library, the relay service, the publisher commands and the client commands exist. The
+service and the client refuse to open a socket until the QUIC transport passes its
+[qualification](transport_qualification.md). There is no direct mode: a private read
+succeeds through three relays or fails.
 
 ## Who learns what
 
-| Participant | Observable information in this protocol |
-| --- | --- |
-| Client | Guard, middle, exit, pinned manifest, plan and verified bytes |
-| Entry | Client network address and next relay |
-| Middle | Entry and exit addresses |
-| Exit | Middle address, manifest and chunk digests, public object bytes |
-| Observer on a link | Timing, connection endpoints, direction, approximate volume |
+| Party | Learns | Does not learn |
+| --- | --- | --- |
+| Entry relay (guard) | Client address and port, the next relay, time, number of circuits, volume in 16 KiB steps | Exit, request, content |
+| Middle relay | Addresses of the entry and exit relays, time, volume | Client address, request, content |
+| Exit relay | Address of the middle relay, manifest digest, byte ranges, content | Client address, entry relay |
+| Observer on a link | Both addresses, TLS server name, ALPN `soranet-read/1`, time, volume, number of connections | Other hops, request |
+| Name resolver of the client | Nothing. With a DNS name in the certificate: the guard and the time | Other hops, request |
+| Name resolver of the guard | Nothing. With a DNS name: the middle relay and the time | Client, request, content |
+| Name resolver of the middle relay | Nothing. With a DNS name: the exit and the time | Client, request, content |
+| Torii and gateways | Nothing about a read. `private-read update` shows them that a host follows the directory | |
 
-The confidentiality goal assumes uncompromised client trust inputs and
-non-colluding relay operators. The same exit can link repeated content.
-An observer of both ends can correlate traffic. Routing through distinct
-operators, hosting groups and autonomous systems reduces common control
-only to the extent that governance verifies the evidence. No claim covers
-network-wide observation, a malicious directory authority, hidden ownership
-or an identifiable application protocol. Paid VPN leases and authenticated
-gateway sessions have a separate [identity boundary](../soranet_vpn.md).
+Each relay also learns which directory version its peer used. This table is the whole
+claim. It does not extend to these cases:
 
-## Publication and route selection
+- **Traffic correlation.** Whoever observes the client and the exit can match time and
+  volume. There is no cover traffic and no added delay. The [constant-rate
+  profile](constant_rate_profiles.md) belongs to another transport.
+- **Guessing from size.** The objects are public. A guard or a link observer can compare
+  the volume and the number of circuits with the sizes of known objects.
+- **Cooperating relays.** An entry and an exit under one hidden control can correlate their
+  traffic. Independence is only as good as the approved evidence.
+- **Common resolvers.** `directory issue` refuses a DNS name at a `private-read` endpoint, so
+  a circuit needs no lookup. A client still accepts a name from another tool. Every circuit
+  then causes up to three lookups within about a second. One operator that resolves names for
+  the client, the guard and the middle relay can link the client's address with the exit, but
+  not with the content.
+- **The directory authority.** It chooses the relays of every client.
+- **The client's host and application.** Another request of the same application may
+  identify the user.
 
-1. Governance reviews a bounded, identity-sorted topology with a nonzero
-   minimum exit bond. It commits the whole `DirectoryHead` under the
-   `soranet_directory_v1` custom parameter. Its JSON value is the lowercase
-   hex BLAKE3 digest of `iroha.soranet.directory.head.v1` followed by the
-   canonical Norito head. The head includes the genesis-derived network ID,
-   epoch, predecessor, snapshot digest, private-read puzzle policy, bond
-   policy and one row per relay. `ReadPuzzle` commits the Argon2 memory
-   cost, iterations, lanes, difficulty and minimum and maximum remaining
-   lifetimes. The standard SoraNet puzzle parameter checks apply.
-2. `DirectoryProof` requires a verified global Sumeragi block and a verified
-   World snapshot at the same height and context. The client checks its
-   independently trusted chain, network, schema, checkpoint floor and exact
-   `world.parameters` preimage. The caller selects a fresh tip independently.
-   Publisher-supplied pins alone can support local diagnostics only.
-3. `DirectoryChain` validates snapshot bytes, issuer keys, signed SRCv2
-   certificates and topology. Both snapshot and certificates must be active
-   at the certified block time and at use. A proof from before activation
-   cannot become usable through local clock advancement. The client demotes
-   exits whose matching bond was inactive or insufficient at publication
-   or at the certified block. Ownership and the bond ledger require independent
-   checks at publication. A new head must advance the certified height and
-   publication time, reference the previous head, and advance the epoch by
-   one. A failed verification leaves the last accepted head unchanged. Its
-   original expiry still applies.
-4. A persistent client uses `DirectoryStore::create` once, then `resume`
-   after restart and `update` for new proofs. An exclusive lock protects a
-   bounded canonical Norito checkpoint in an owner-private directory. The
-   checkpoint records the network, chain digest, schema, block height and
-   context, epoch, head digest and publication time. Its local Norito envelope
-   binds the native filesystem identities of the directory and lock under
-   `iroha.soranet.directory.profile.v1`. No local identity enters the signed
-   head. The checkpoint contains no selected guards or content identifiers.
-   A missing lock cannot be recreated by enrolling over a surviving checkpoint.
-   Copies to new filesystem objects require fresh enrollment in a separate
-   private directory with an independently verified current tip.
-   The same head can advance the height floor.
-   At equal height the exact block context must match. A successor can replace
-   an expired snapshot. After several rotations, `resume_with_history` checks
-   each missed publication at its certified block time and requires the
-   final snapshot to be valid now. It never exposes historical routes or
-   persists a partial chain. Skipped epochs, conflicting evidence and missing
-   or corrupted state fail closed. The store syncs the checkpoint before exposing
-   the new directory. After an uncertain write the caller must reopen it.
-   The in-memory API requires caller-managed continuity. Both APIs rely on
-   independent freshness and trusted local custody. Rolling back the whole
-   client profile and its independent trust inputs is outside this guarantee.
-5. Client-local random sampling preserves eligible guard pins and samples
-   without replacement within the best eligible class. Weights saturate at
-   1,024 with floor one. A governed route requires three distinct operators,
-   hosting groups and ASNs. Hops sharing an ML-DSA key, TLS SPKI pin or
-   signed QUIC address are ineligible together regardless of the topology
-   labels. A generic DNS endpoint overlaps IPv4 and IPv6 DNS endpoints for
-   the same host and port. An IPv4 address and its IPv4-mapped IPv6 form
-   also overlap at the same port. Comparison uses signed addresses without
-   resolving names. The client rechecks the plan before connecting.
-   A `RoutePlan` and its latency samples carry no transport authority.
-6. Explicit route refresh admits at most 16 distinct pinned guards. A failed
-   refresh retires existing paths and exposes no partial selection.
-   Immediate lifecycle events contain the detailed route for the caller.
-   The manager retains only the last 64 retirement reasons and optional
-   aggregate latency snapshots, without route identifiers, addresses or
-   timestamps. Debug output redacts pins and paths. The authenticated guard
-   cache is plaintext. Protect the cache and detailed events as private data.
+[Paid VPN](../soranet_vpn.md) and authenticated gateway sessions identify their user to
+the service.
 
-## Read protocol
+## Directory authority
 
-`DirectoryChain::fetch_private` checks transport, compliance, plan geometry,
-resource limits and integrity settings before the first connection. The
-ordinary gateway and callback paths refuse mandatory SoraNet requests before
-their own discovery or fetch I/O. A direct-only conflict fails the request.
-Provider PQ preferences influence scheduling only. The private read protocol
-always requires hybrid authentication and has no direct retry.
+The World holds one custom parameter, `soranet_directory_v1`. Its value is the lowercase
+hexadecimal BLAKE3 digest of `iroha.soranet.directory.head.v1` followed by the canonical
+Norito `DirectoryHead`. The head names the network, publication number (epoch),
+predecessor, snapshot digest, puzzle policy, bond policy, and one row per relay with its
+operator, hosting group, autonomous system and bond.
 
-Ordinary fetches ignore private guard pins when ranking, weighting and
-limiting providers. Public directory weights apply only to matching
-provider IDs. Profile aliases cannot claim another relay's rank. Capacity
-and reputation bonuses come from that directory. The base score counts
-once, even when the directory has no matching entry. The
-strongest eligible candidates are selected before the provider limit is
-applied. A configured guard set still requires a current directory.
-Direct polling of advertised HTTPS privacy feeds is opt-in.
-Omitting `privacy_events` or setting it to `null` disables polling. An object
-enables it, exposing the client's address and timing to feed operators.
-Private reads never start this collector.
+**Every account with `CanSetParameters` can replace the directory and so decides which
+relays all clients use.** The network must hold this permission in a governed or
+multi-signature account. The chain checks neither the format nor the order of the value.
+Clients and relays do. With a malformed or foreign value they keep the last directory until
+it expires, and then private reads stop.
 
-Each `serve_hop` call accepts one ordered stream after transport admission.
-The transport owner authenticates the endpoint, rejects early data and
-enforces connection limits, peer quotas and timeouts. This API opens no
-listener. Connectors receive only the next relay identity and the
-exact signed endpoint selected for its role. A TLS connector verifies the
-certificate chain and selected server name, then uses
-`RelayTarget::verify_tls_peer` to check ALPN and the leaf SPKI pin before
-opening a stream.
+A committed publication is corrected by its successor. A second head with the same
+predecessor would strand every client that accepted the first. `directory head` therefore
+demands the committed value and refuses any other predecessor.
 
-### Outbound ordered QUIC
+One exception exists. Only if no client can have accepted the committed value may the
+authority commit the last accepted value again and then publish its successor. That is the
+case for a malformed or foreign value, and for a head that was approved after its snapshot
+had expired. If some client did accept the value, this step strands it: that client must
+enroll again. The command cannot detect this. It sees only that the committed value and the
+predecessor agree.
 
-With `sorafs_orchestrator/private-read-quic`, the caller can pass
-`soranet::circuit::quic::ReadConnector::connect` through the dial callback on
-the client, entry or middle. Manifest validation and chunk profiles are
-available even with the CLI features disabled. Construct each connector with a dedicated
-client-only Quinn endpoint, independent TLS roots, a live operation limit
-and an open connection limit. Use only clones of that connector to dial
-through its endpoint. One live permit covers resolution through stream drop.
-The open limit also counts connections draining after close and needs headroom
-for consecutive chunks. At capacity the connector returns `WouldBlock`
-before resolution. It checks capacity again when registering the connection.
+## Publication
 
-Literal addresses bypass DNS. For DNS endpoints the caller supplies a
-resolver that returns the complete set of up to 32 addresses in preference
-order for the exact signed name. Any disallowed address, IPv4-mapped IPv6
-address or family mismatch rejects the set. The first address and signed
-UDP port are used once. The connector makes no ambient DNS queries. A
-resolver can learn the next hop and timing. Sharing a UDP endpoint exposes
-the same source port across reads. Isolate privacy contexts and restrict
-transport logs, including `quinn_udp` warnings and `quinn_proto` tracing,
-which may include network addresses.
+The [`directory` program](directory_publisher_plan.md) of the relay package prepares every
+artifact. A publication takes these steps:
 
-Each connection requires TLS 1.3 with the signed name, a trusted chain,
-the SoraNet ALPN and the signed leaf SPKI. It disables TLS resumption,
-early data, reusable QUIC tokens, spin bits, peer-initiated streams and
-DATAGRAM. The connector opens only client bidirectional stream zero. Both
-directions enforce the original deadline even when polled by separate tasks.
-Shutdown waits for acknowledgement of the request FIN. On drop the client
-sends an empty-reason application close with code zero only after that
-acknowledgement and response EOF. Once TLS completes, a rejected pin,
-cancelled stream opening or interrupted transfer closes with code one.
-A stream reset remains an error on every later read. Code zero describes
-transport completion only. Content verification still applies.
+1. `issue` and `build`, or `rotate`, make the snapshot. It must be active when the head is
+   approved.
+2. `head` applies every check of a client, including a usable three-relay path. It writes
+   the head and the input of `iroha ledger parameter set`.
+3. After approval, `iroha app sorafs private-read evidence` writes one portable file with
+   the certified World, the parameters, the head and the snapshot. The account needs
+   `CanReadCertifiedOriginals`. Any mirror may distribute the file.
+4. Relays record the file with `private-read update` before readers do. A reader uses the
+   newest directory at its next circuit, and a relay that has not followed refuses it.
 
-### Admission at each hop
+## Following the directory
 
-Before dialing the guard, the client builds three independent client
-hellos and solves the [SoraNet Argon2 puzzles](../soranet_handshake.md#argon2-puzzle-service-snnet-6a).
-The issued V1 ticket binds the descriptor commitment, the recipient relay
-ID and this service-specific transcript hash
+`private-read update` starts from a finality checkpoint that the operator pins by digest,
+and later from its own. It verifies every certificate up to the block of the evidence. The
+World snapshot must belong to that block and carry a reviewed schema, and
+`world.parameters` must hold the head. A mirror can withhold a new publication only until
+the current directory expires.
 
-```text
-BLAKE3.derive_key("iroha.soranet.private.read.admission.v1",
-                  pow::derive_admission_transcript(hello))
+The result goes to an owner-private **archive**, which keeps 32 publications. Each relay and
+reader has its own **checkpoint** with an exclusive lock. It holds the network, chain,
+height, block context, epoch, head digest and publication time, and nothing about routes or
+content. These rules apply to both:
+
+- A successor has the next epoch and names the accepted head. Its height and publication
+  time are later. The same head may be proven again at a greater height.
+- The snapshot was active at the certified block time. A proof from before activation never
+  becomes valid through the local clock.
+- A host that was offline checks each missed publication in order. After more than 32
+  it must enroll again, with a new archive and state.
+- Skipped epochs, forks, rollback and damaged state fail. The checkpoint is durable before
+  a new directory is used.
+- A checkpoint belongs to its directory and lock file. A copy, or a checkpoint of a build
+  that still recorded the World schema, must be enrolled again.
+- A checkpoint directory without its checkpoint is refused, because an interrupted first
+  start and a lost file look the same. To enroll again, stop the program and remove only
+  the `directory` folder inside its state directory. The spent tickets of a relay and the
+  guards of a reader stay. The next start trusts the archive, so check first that the
+  archive holds the newest publication.
+
+Rolling back the archive and the state together is outside this protection.
+
+## Route selection
+
+A client accepts at most 64 relays and 16 issuers. A relay with an inactive certificate, or
+an exit whose bond is missing, too small or later than the publication, loses its roles. The
+other relays remain usable.
+
+Three relays form a path only if their operators, hosting groups and autonomous systems
+differ. Signed certificates overrule these labels: two relays never share a path if any of
+their endpoints or keys have the same identity key, TLS key, TLS name, DNS host or network.
+A network is an IPv4 /24, also in IPv4-mapped form, or an IPv6 /48. Smaller networks are not
+normally routed between autonomous systems. Ports never separate two relays.
+
+Names are not resolved for this check. If a certificate from another tool has DNS names,
+only the approved labels separate two such relays, even if both names lead to one network.
+The client, and each relay for its next hop, repeats the check at use.
+
+A relay offers private reads at an endpoint with the tag `private-read`. `directory issue`
+demands an IP address there. The TLS name is a separate field and remains a DNS name, which
+nobody has to look up. A new address needs a new publication. Clients ignore endpoints with
+other tags. A malformed endpoint invalidates the directory.
+
+## The reader
+
+`PrivateReader` and `iroha app sorafs private-read fetch` keep an owner-private state: the
+checkpoint and the entry guards. A guard sees the client's address, so the reader keeps the
+same few for 30 days, across restarts and rotations. They are on disk before the first
+connection. Damaged state is an error and never leads to new guards. If the clock was set
+back, a guard from the future counts as new and stays.
+
+- One object uses one path. The middle and the exit are chosen again for the next object.
+- A failed connection to the guard is repeated for 10 seconds with the same unused
+  tickets. If the guard was silent all this time, the object starts again at the next guard.
+- After a connection or a refusal the object stays with its guard and fails with it. Otherwise
+  a guard could send the client on in the middle of an object. The price is availability: a
+  guard that answers every connection with an error stops all reads of this client until the
+  directory withdraws it.
+- A guard can still be silent from the start. The reader then shows its address to the next
+  of its few guards, but never to other relays.
+- A circuit is repeated only if the directory changed in the meantime.
+- Only complete, verified content is returned. The command writes it to a new file.
+
+```bash
+iroha app sorafs private-read fetch --manifest-id <digest> --manifest object.manifest \
+  --plan object.plan.json --archive <archive> --state <state> --tls-roots roots.pem --output object
 ```
 
-This keeps the private-read ledger separate from the general relay ledger.
-Even with the same hello and recipient, neither service can redeem the other
-service's ticket. The hello in turn binds the directory head and role.
-Each ticket is a 74-byte payload preceded by a big-endian 16-bit length,
-immediately followed by that hop's framed client hello. Only the recipient
-sees its ticket inside the preceding encrypted layers. No account, payment
-credential or storage ticket accompanies the proof.
+The digest must come from a trusted source, and the client needs the manifest and the plan
+before the read. Whoever supplies them for a single object can learn who wants it. Obtain
+them with the application or in a list that covers many objects.
 
-`ReadRelay::create` enrolls an exclusive, owner-private replay ledger per
-relay. `ReadRelay::resume` requires the original durable history. The ledger
-namespace follows the relay identity across directory rotations. A detected
-change to the named lock or its last published snapshot permanently disables
-writes through that handle. Publication also checks the predecessor under
-a short [snapshot lock](../soranet_handshake.md#pow-replay-guard).
-Each identity needs one authoritative ledger for this service. The operator
-must protect that directory against rollback and concurrent replicas. The relay
-checks the hello and the ledger before Argon2 verification and persists
-each spent ticket before sending its handshake response. A competing copy
-cannot verify concurrently on the same relay. Missing or corrupt history,
-invalid proofs, occupied stream slots and exhausted ledger capacity fail
-closed. The operator sets the stream and ledger limits. Before reading
-each flight the relay checks that its ledger TTL covers the current head's
-maximum future skew. A rotation that exceeds this limit suspends admission
-even for shorter tickets. Resume the same ledger with sufficient retention
-to preserve spent tickets across the change. Durable ledger custody currently
-requires Unix.
+An ordinary fetch with a mandatory SoraNet policy is refused before any network access.
+Ordinary fetches never use the reader's guards. Provider preferences for post-quantum
+transport influence scheduling only. The poll of public relay privacy feeds
+(`privacy_events`) is off by default. It shows the client's address and time to the feed
+operators, and private reads never start it.
 
-The process admits at most two simultaneous client searches and two
-relay jobs on blocking workers. Each relay job holds its slot through
-verification, durable ticket consumption and hybrid signing. A cancelled search stops
-after the current Argon2 evaluation. No worker slot is recycled until its
-work finishes. The earlier of the fetch deadline and 30-second circuit
-deadline bounds puzzle generation. The client rechecks all three ticket
-windows before the first dial and each ticket before extending the path.
-The guard dial, including DNS and waiting for stream credit, must finish
-before the earliest ticket reaches its minimum remaining lifetime. This
-setup limit does not shorten the lifetime of an admitted stream.
-Relays recheck the deadline before dialing the next hop and before
-reading local content. Each writer checks both clocks before and after
-writes, flushes and shutdown, including forwarding and the final encrypted
-record. A late completion fails the operation. A ticket spent before a
-timeout stays spent.
+## Circuit protocol
 
-### Content and stream completion
+Every circuit is new and carries one request. The client opens one QUIC stream to the guard
+and runs a [hybrid handshake](../soranet_handshake.md) with each relay inside the encrypted
+layer of the relay before it.
 
-The exit operator chooses public pins independently of requests.
-`PublicReadSource` admits a pin after checking its canonical manifest, plan,
-complete payload, CAR and PoR. Only the pinned manifest and its exact chunk
-ranges are available. The response type binds both digests to the original
-request, including when identical chunk bytes exist in multiple manifests.
-The operator controls which sources remain available and caps their total
-memory. Pins discard spare loading-buffer capacity. Each payload is limited
-to 64 MiB. The exit reserves one padded response buffer per request.
+**First flight.** The client sends one role byte (entry 1, middle 2, exit 4), a 74-byte
+Argon2 ticket and its hello. Ticket and hello follow a big-endian 16-bit length, and a hello
+is at most 16 KiB. The hello's 32-byte binding is BLAKE3 over
+`iroha.soranet.private.read.v1`, the head commitment, the relay ID and the role byte. A
+relay thus accepts only a role that its own certificate grants, under the exact directory.
+It signs its answer with its Ed25519 and ML-DSA-65 identity keys.
 
-* The client runs a fresh two-flight hybrid handshake with each hop through
-  the preceding encrypted layers. Each flight uses a big-endian 16-bit length
-  and at most 16 KiB. Ed25519 and ML-DSA-65 authentication binds the exact
-  certificate bundle digest, descriptor, role, suite vector, ALPN and server
-  name. The transcript's optional 32-byte binding is mandatory here. It is
-  BLAKE3 over `iroha.soranet.private.read.v1`, the head commitment, relay ID
-  and one role byte (entry 1, middle 2, exit 4).
-* Every fresh session consumes its own key for one client-initiated
-  bidirectional SNR1 stream at index zero. After authenticating each transit
-  relay the client sends only the next 32-byte relay ID inside that layer.
-  Only an encrypted `SCR1` from the authenticated exit establishes the path.
-* The single-use request is 1,024 bytes. A big-endian 16-bit length precedes
-  canonical Norito `ReadRequest` bytes and zero padding. The encrypted response
-  carries a big-endian 32-bit object length and the object padded with zeros
-  to a positive multiple of 16 KiB. Manifests are capped at 512 KiB and chunks
-  at 4 MiB. The client checks the object limit and padded buffer budget
-  before allocating or reading the body. A planned chunk must also declare
-  exactly the length in the CAR plan. Noncanonical
-  padding, trailing data or a digest mismatch fails the read. The client
-  closes its sending direction after one request. The exit requires EOF
-  before accessing content. Relays propagate each FIN independently and
-  the client requires EOF before returning bytes. Padding hides exact object
-  lengths within each bucket. Timing and bucket counts remain visible.
-* A path lasts at most 30 seconds and expires with its plan, directory or
-  first expiring hop. Transit forwarding is bounded at 128 KiB upstream and
-  8 MiB downstream. Each manifest or chunk uses fresh sessions. The client
-  checks the pinned canonical manifest, plan, chunk lengths and digests,
-  payload digest, CAR and PoR before returning any content. The eager limit
-  is 64 MiB. The session deadline starts before plan validation. Synchronous
-  verification may finish after that deadline, in which case the result is
-  discarded.
+**Tickets.** The client solves the three puzzles together before its first connection and
+within 120 seconds. A ticket binds the relay, its descriptor and
+`BLAKE3.derive_key("iroha.soranet.private.read.admission.v1", pow::derive_admission_transcript(hello))`,
+so the general relay service cannot redeem it, nor the reverse. The directory sets the
+cost. An approved policy allows at most 128 MiB filled per evaluation, 8 GiB per expected
+search and tickets of 900 seconds. It must leave time to solve three tickets and to read. A
+relay checks its ledger, verifies the ticket, stores it durably and only then answers. A
+client with a solved ticket waits for a busy verifier within the lifetime of its circuit.
+
+**Extension.** The client sends the 32-byte ID of the next relay together with its complete
+flight for that relay. A relay dials only when both have arrived and the next relay is
+certified for the role and independent of itself. A silent client therefore occupies its
+guard and no other relay. The exit confirms the path with an encrypted `SCR1`.
+
+**Request.** The request is 1,024 bytes: a 16-bit length, a canonical Norito `ReadRequest`
+and zeros. It names a manifest, or a manifest with a byte range of at most 4 MiB. The answer
+is a 32-bit length and the bytes, padded with zeros to a multiple of 16 KiB. Consecutive
+chunks share a range, so an object of 64 MiB, the maximum, takes at most 32 circuits.
+
+**Verification.** The client checks size, padding and end of stream, then the digest of
+every chunk. The manifest, plan, payload digest, CAR and proof-of-retrievability root are
+checked before any byte is returned.
+
+**Time.** A circuit lives at most 30 seconds and ends with its directory or its first
+expiring certificate. The default session of 15 minutes covers the largest object at the
+highest approved cost. Relays forward at most 128 KiB up and 8 MiB down.
+
+**Rotation.** A relay serves the newest directory it knows. It honors the directly preceding
+one for 30 seconds more, so that open circuits can finish. This ends at once if the new
+directory withdraws the relay, its keys or its issuer, or if a publication was skipped.
+
+### Outbound QUIC
+
+`ReadConnector` needs the feature `private-read-quic`. A connection uses TLS 1.3 with the
+signed name, a trusted chain, the ALPN `soranet-read/1` and the signed key of the leaf
+certificate. Resumption, early data, reusable tokens, spin bits and datagrams are off, and
+the listener refuses a change of the peer address. A resolver answer with a disallowed
+address is refused as a whole. The first address is used once.
+
+Connections share one local UDP port, which links the circuits of one process at the guard.
+Restrict transport logs, including `quinn_udp` and `quinn_proto`, because they may contain
+addresses.
+
+## Relay service
+
+The section `private_read` of the relay configuration enables the service. It has its own
+UDP socket, TLS key and ALPN. The general relay protocol cannot reach it, nor the reverse.
+Every path is absolute.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `listen` | required | UDP address behind the `private-read` endpoint |
+| `tls_certificate_path`, `tls_private_key_path` | required | PEM chain, leaf first, and its owner-private key |
+| `tls_roots_path` | required | PEM authorities for the TLS name of the next relay |
+| `network_id`, `chain_id` | required | Network whose World approves the directory |
+| `directory_path` | required | Archive that `private-read update` maintains |
+| `state_path` | required | Checkpoint and ticket ledger of this relay |
+| `pins_path` | none | Objects to serve as an exit. Without it, exit requests are refused |
+| `max_pin_mib` | 256 | Memory for pinned objects |
+| `max_circuits` | 64 | Circuits at once. An exit may hold 4 MiB for each |
+| `max_pending` | 32 | Of these, circuits without an accepted ticket |
+| `max_pending_per_source` | 8 | Pending circuits of one IPv4 address or IPv6 /64 |
+| `max_verifications` | 2 | Tickets verified at once, each with the approved puzzle memory |
+| `ticket_ledger_entries` | 8192 | Spent tickets kept until they expire |
+| `poll_secs` | 5 | Interval between checks for a new directory or pin |
+| `drain_secs` | 30 | Time for open circuits after a stop request. The end of the service takes up to 6 seconds more |
+
+An object is served from `<pins_path>/<manifest digest>/manifest.norito` and `payload.bin`.
+The relay loads it into memory after a complete check against the digest. Removing the
+directory withdraws the object. Requests never cause file access.
+
+The state directory must survive restarts. If the ledger is missing from a used state
+directory, the relay does not start, because spent tickets would be valid again. One
+identity needs one ledger, so two processes must not share an identity.
+
+A connection closes with code 0 after a complete exchange and with code 1 otherwise. The
+reason is always empty, so a peer cannot tell why it was refused. Logs and the three counters
+`soranet_private_read_{refused,completed,failed}_total` name no peer, neighbor relay, role or
+content. A log line names only a pin that the operator stored and that does not verify.
+
+A source counts after it has shown that it receives at its address. An entry connection
+stays pending until the complete flight for the next relay has arrived. An inner one stays
+pending until its ticket is accepted. These limits have known gaps:
+
+- A junk ticket costs its sender nothing and the relay one Argon2 evaluation. The limit per
+  source bounds one network, not a distributed attacker.
+- A valid ticket can hold one of the circuits for 30 seconds.
+- A middle or exit relay sees the clients of one guard under one address. A guard with many
+  honest clients can reach the limit.
 
 ## Qualification
 
-The component tests in
-[`private_fetch.rs`](../../crates/sorafs_orchestrator/src/soranet/tests/private_fetch.rs)
-use signed synthetic World preimages and separate loopback listeners.
-They cover checkpoint restart and rollback, [ticket replay, concurrency and rotation](../../crates/sorafs_orchestrator/src/soranet/tests/private_fetch/admission.rs),
-shared relay keys, endpoint selection, pin substitution and a
-[multi-chunk QUIC read](../../crates/sorafs_orchestrator/src/soranet/tests/private_fetch/quic.rs)
-through three TLS 1.3 connections per circuit. Rotation invalidates old
-plans and unspent proofs even if every key and puzzle cost stays the same.
-The [connector tests](../../crates/sorafs_orchestrator/src/soranet/circuit/quic/loopback.rs)
-use synthetic DNS answers and a UDP adapter that sends only to loopback.
-They exercise name, trust and ALPN failures, split stream deadlines,
-drain limits and cancellation. The three-hop tests check FIN acknowledgement,
-a reset during the first chunk and a fresh fetch with one stream slot per
-relay. The synthetic directory uses
-low-cost test puzzles. Live governance, production puzzle costs and production
-listeners remain unqualified.
-Production requires independently operated relays, admission and resource
-qualification, replay and rotation tests, failure injection and an assessment
-of correlation under realistic workloads. The [strict DATAGRAM
-scheduler](constant_rate_profiles.md) is separate from this ordered-stream
-profile.
+The tests cover the protocol in memory and over loopback QUIC, the listener, and a complete
+sequence with the shipped publisher program: four relays, a rotation during a read, a
+withdrawn guard, an orderly stop and a restart. They use a synthetic chain, cheap puzzles
+and one host. One ignored test measures the largest object at production cost.
+
+Before production, the network needs a qualified QUIC transport, independently operated
+relays, a review of the topology evidence, resource limits measured under load, and an
+assessment of correlation under real traffic.

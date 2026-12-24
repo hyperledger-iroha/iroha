@@ -43,6 +43,8 @@ structure State where
   live : AccountId × Nat → Option Proposal
   terminal : AccountId × Nat → Option Nat
   consents : AccountId × Nat → Option Consent
+  /-- Occupied `multisig/reservation/{id}` rows of the Taira checkpoint. No instruction writes them. -/
+  reserved : Nat → Bool
 
 structure Env where
   consentService : Nat → Option Bool
@@ -85,7 +87,7 @@ def specGuards (e : Env) (a : AccountId) (x : Args) (p : Spec) (w : World State)
   let s := w.fam
   [(p.single, .policy), (qualified e w a x.owner p, .unauthorized),
    (x.ttl.all (fun t => decide (t ≤ p.ttl)), .policy),
-   ((s.live (key e x s)).isNone && (s.terminal (key e x s)).isNone, .alreadyExists),
+   (!s.reserved (key e x s).2 && (s.live (key e x s)).isNone && (s.terminal (key e x s)).isNone, .alreadyExists),
    (decide (s.nowMs + duration p x ≤ u64Max), .arithmetic),
    (e.consentService s.canonical.services == some true && currentExecution s, .policy),
    (e.encodes (proposal e a x p s), .malformed)]
@@ -117,6 +119,7 @@ structure ProposeOk (e : Env) (a : AccountId) (x : Args) (p : Spec) (w : World S
   single : p.single = true
   qualified : qualified e w a x.owner p = true
   ttl : ∀ t, x.ttl = some t → t ≤ p.ttl
+  unreserved : w.fam.reserved (key e x w.fam).2 = false
   unused : w.fam.live (key e x w.fam) = none ∧ w.fam.terminal (key e x w.fam) = none
   deadline : w.fam.nowMs + duration p x ≤ u64Max
   encodes : e.encodes (proposal e a x p w.fam) = true
@@ -134,15 +137,15 @@ theorem propose_ok (e a x) (w w' : World State) :
   | some p =>
     simp only [specGuards, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
       and_true, Option.all_eq_true, decide_eq_true_eq, Bool.and_eq_true, beq_iff_eq,
-      Option.isNone_iff_eq_none, Option.isSome_some, true_and]
+      Bool.not_eq_true', Option.isNone_iff_eq_none, Option.isSome_some, true_and]
     constructor
-    · rintro ⟨h1, h2, h3, _, _, h4, h5, ⟨h6, h7, h8, h9, h10, _, h11⟩, rfl⟩
-      exact ⟨p, ⟨h1, h2, h3, h4, h5, hs, h6, h7, h8, h9, h10, h11⟩, rfl⟩
+    · rintro ⟨h1, h2, h3, _, _, h4, h5, ⟨h6, h7, h8, ⟨⟨h9, h10⟩, h11⟩, h12, _, h13⟩, rfl⟩
+      exact ⟨p, ⟨h1, h2, h3, h4, h5, hs, h6, h7, h8, h9, ⟨h10, h11⟩, h12, h13⟩, rfl⟩
     · rintro ⟨p', ok, rfl⟩
       have q : p' = p := by have := ok.spec; rw [hs] at this; cases this; rfl
       subst q
       exact ⟨ok.service, ok.context, ok.nonce, ok.service, ok.context, ok.ironwood, ok.account,
-        ⟨ok.single, ok.qualified, ok.ttl, ok.unused, ok.deadline, ⟨ok.service, ok.context⟩, ok.encodes⟩, rfl⟩
+        ⟨ok.single, ok.qualified, ok.ttl, ⟨⟨ok.unreserved, ok.unused.1⟩, ok.unused.2⟩, ok.deadline, ⟨ok.service, ok.context⟩, ok.encodes⟩, rfl⟩
 
 theorem propose_within (e a x) : (propose e a x).Within Effects.tables := update_within _ _
 
@@ -167,6 +170,12 @@ theorem propose_record {e a x} {w w' : World State} (h : (propose e a x).run w =
   cases ht : x.ttl with
   | none => simp
   | some t => have := ok.ttl t ht; simp only [Option.getD_some]; omega
+
+/-- A nonce whose occurrence the Taira checkpoint reserved cannot be proposed again. -/
+theorem propose_unreserved {e a x} {w w' : World State} (h : (propose e a x).run w = .ok ((), w')) :
+    w.fam.reserved (e.derive w.fam.network x.owner x.nonce) = false := by
+  obtain ⟨_, ok, _⟩ := (propose_ok ..).1 h
+  exact ok.unreserved
 
 /-- An occurrence key is used at most once while its live or terminal record is kept. -/
 theorem propose_once {e a x} {w w' : World State} (h : (propose e a x).run w = .ok ((), w'))
@@ -217,12 +226,13 @@ isi "iroha.runtime.consent.multisig.current.v1" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn execute_propose_with_consent(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::pub fn fee_proposal_key_is_unused",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_multisig("]
   model := propose
   characterization := [propose_ok]
   effects := [propose_within]
   authority := [propose_authority]
-  invariant := [propose_once, propose_used]
+  invariant := [propose_once, propose_used, propose_unreserved]
   property := [propose_record]
 
 end Iroha.Isi.Runtime.MultisigCurrent

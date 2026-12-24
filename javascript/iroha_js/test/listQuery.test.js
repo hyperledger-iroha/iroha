@@ -535,6 +535,25 @@ test("ListQuery encodes text filters as-is, aggregates and cursors", () => {
   assert.strictEqual(ListQuery.from(query), query);
 });
 
+test("a page with one very long string keeps its integers exact", () => {
+  // A 16-digit run sends the page through the string scan, which failed from 8,388,574 characters.
+  const data = "0123456789abcdef".repeat(600_000);
+  const page = decodePageText(`{"items":[{"data":"${data}","height":18446744073709551615}],"next_cursor":null}`);
+  assert.equal(page.items[0].data === data, true);
+  assert.equal(page.items[0].height, 18_446_744_073_709_551_615n);
+});
+
+test("only integers outside strings are read as long integers", () => {
+  const long = "1234567890123456789";
+  const note = (text) => decodePageText(`{"items":[${text}],"next_cursor":null}`).items;
+  for (const text of [long, `\\"${long}`, `${long}\\\\`, `\\\\\\"${long}\\"`, `\\n${long}\\u0022`]) {
+    const value = JSON.parse(`"${text}"`);
+    assert.deepEqual(note(`"${text}",1.5`), [value, 1.5]);
+    assert.deepEqual(note(`"${text}",${long}`), [value, BigInt(long)]);
+    assert.deepEqual(note(`${long},"${text}"`), [BigInt(long), value]);
+  }
+});
+
 test("page envelopes reject malformed members and keep unknown ones out", () => {
   assert.throws(() => decodePage([]), (error) => error instanceof ToriiError && error.code === "invalid_response");
   assert.throws(() => decodePage({ items: {} }), /`items` array/u);

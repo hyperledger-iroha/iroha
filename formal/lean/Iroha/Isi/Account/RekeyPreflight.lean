@@ -4,6 +4,7 @@ import Iroha.Isi.Account.RekeyDirectory
 import Iroha.Isi.Account.RekeyLeases
 import Iroha.Isi.Account.RekeyBalances
 import Iroha.Isi.Account.RekeyRoles
+import Iroha.Isi.Registry.AccountRemovalReferences
 
 /-! Read-only account-ID relocation stages through the asset collision scan.
 The Parliament component establishes the necessary consumer checks documented in
@@ -48,6 +49,10 @@ structure State where
   Values and presence are always re-read from the shared ledger. -/
   assetKeys : List AssetKey
   staking : References.PublicLane
+  /-- Root fee and staking policies of the executing and pending parameter cuts. -/
+  monetary : AccountRemoval.Monetary
+  /-- The root selects typed Kaigi calls. -/
+  typedCalls : Bool
 
 /-- An operator cannot move a retained signer identity. A participant-lane hold
 also pins the account owning its escrow. Nominator references still migrate. -/
@@ -95,10 +100,12 @@ def scan (c : Codec) (w : World State) (old new : AccountId) (home : Option Nat)
   let s := w.fam
   let ps := held s w.ledger old
   let first : Retention.First :=
-    ⟨s.sorafs,s.retail,s.custody,s.bonds,predecessors c s.bindings s.historyKeys⟩
+    ⟨s.sorafs,s.retail,s.custody,s.bonds,predecessors c s.bindings s.historyKeys,
+      s.typedCalls⟩
   Retention.beforeParliament first w.ledger w.authz old new (ps.map Partition.definition)
   check (Parliament.clear s.parliament old)
   check (stakingClear s.staking old)
+  check (s.monetary.rekeyClear old)
   check (Retention.receiptsClear s.receipts old)
   Retention.privacy s.privacy old
   if (Leases.labels s.bindings old).isEmpty then

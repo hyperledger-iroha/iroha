@@ -310,8 +310,8 @@ Validation rules:
 - `initial_stake` ≥ `min_self_stake` (governance parameter).
 - `peer_id` MUST resolve to a registered world-state peer. Lane `0` requires
   an unbounded `Validator` consensus key and current global topology membership
-  for the current tenure. Direct admission of a fresh global peer requires a
-  prepared, certified committee transition first. A non-zero participant lane
+  for the current tenure. A fresh global peer enters as a candidate through
+  `RegisterPublicLaneCandidate` instead. A non-zero participant lane
   requires an unbounded `Committee` key live at the scheduled
   `activation_height`; participant admission never confers global committee
   membership.
@@ -345,23 +345,21 @@ An instruction rejected for insufficient funds cannot leave an unbonded peer,
 even before its transaction overlay is discarded. Pre-registered peers retain
 their existing lifecycle and must provide the exact PoP of a live, unbounded key.
 
-A fresh lane-0 peer outside the current global committee is rejected **before
-peer, key, or custody writes**, with `prepared epoch key transition` in the
-error. Global committee expansion still requires the exact mint-key and beacon
-transition protocol. Independent nonzero stake-elected lanes can admit fresh
-committee peers through this instruction; this grants no global voting rights.
+On lane 0 this admits a fresh peer to the election pool only. It votes after an
+election has selected it, its committee has completed beacon preparation and
+the incumbent quorum has certified the activation. An identity that is already
+registered but outside the current committee is rejected before any custody
+write, with `prepared epoch key transition` in the error, so an operator that
+left the committee applies again with a fresh peer identity. Fresh committee peers
+of an independent nonzero stake-elected lane gain no global voting rights.
 
-With a nonempty global topology, registration, rebind, exit, bond, and unbond
-scheduling must also preserve the global election candidate pool. Core shares
-the election's candidate extractor and conservatively preserves the future
-eligibility unions for affected global peers and topology lanes. Existing-peer
-consent therefore permits only a redundant global binding whose election
-contribution is already covered. A global exit or self-stake minimum crossing
-requires a prepared epoch-key transition, including when its record belongs to
-another lane. Above-minimum self-withdrawals, delegator withdrawals, and custody
-withdrawals after an ended tenure remain available. Authenticated evidence and
-slashing remain unconditional; automatic roster recovery after a penalty still
-requires the outstanding epoch-transition protocol.
+An exit records the election from which the validator leaves the pool. It does
+not end a seat. While the peer holds a current or frozen committee seat, its
+binding, tenure and slashing liability stay in force until a certified boundary
+releases that seat. Scheduled withdrawals keep the principal liable for the
+same period, and authenticated slashing stays available throughout. If the
+remaining pool or an unready target cannot supply the next committee, the
+incumbent quorum certifies retention of the current one.
 
 ### 2.2 `RebindPublicLaneValidatorPeer`
 

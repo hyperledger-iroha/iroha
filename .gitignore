@@ -374,9 +374,6 @@ integration_tests/fixtures/sumeragi_da*
 # authenticated release input and must be committed with the source tree.
 **/Cargo.lock
 !/Cargo.lock
-# Ignore local JSON corpora and generated tapes used in tests
-crates/norito/tests/corpora/*.json
-crates/norito/tests/corpora/*.tape
 crates/iroha_test_network/.iroha_test_network_run.json
 crates/iroha_test_network/.iroha_test_network_run.json.lock
 

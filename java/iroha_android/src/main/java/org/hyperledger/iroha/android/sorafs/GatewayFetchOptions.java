@@ -78,6 +78,12 @@ public final class GatewayFetchOptions {
     return writeModeHint;
   }
 
+  /** Whether these options forbid every direct transport, including this SDK's HTTPS client. */
+  boolean requiresEstablishedRoute() {
+    return transportPolicy == TransportPolicy.SORANET_STRICT
+        || writeModeHint == WriteModeHint.UPLOAD_PQ_ONLY;
+  }
+
   /**
    * Serialise the options to a JSON-ready map. Only explicitly configured entries are
    * included.
@@ -112,7 +118,7 @@ public final class GatewayFetchOptions {
       root.put("anonymity_policy", anonymityPolicy.label());
     }
     if (writeModeHint != null && writeModeHint != WriteModeHint.READ_ONLY) {
-      root.put("write_mode_hint", writeModeHint.label());
+      root.put("write_mode", writeModeHint.label());
     }
     return root;
   }

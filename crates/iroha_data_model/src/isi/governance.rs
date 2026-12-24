@@ -448,100 +448,76 @@ pub struct RestituteGovernanceLock {
     pub reason: String,
 }
 impl crate::seal::Instruction for RestituteGovernanceLock {}
-fn governance_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_governance_decode_from_slice {
-    ($ty:ty { $($field:ident : $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = governance_decode_flags();
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_governance_decode_from_slice!(ProposeDeployContract {
+super::impl_aos_decode_from_slice!(ProposeDeployContract {
     contract_address: crate::smart_contract::ContractAddress,
     code_hash: ContractCodeHash,
     abi_hash: ContractAbiHash,
     abi_version: AbiVersion,
     manifest_provenance: Option<ManifestProvenance>,
 });
-impl_governance_decode_from_slice!(ProposeContractLifecycleGovernance {
+super::impl_aos_decode_from_slice!(ProposeContractLifecycleGovernance {
     proposal: ContractLifecycleGovernanceProposalV1,
 });
-impl_governance_decode_from_slice!(ProposeContractEmergencyHold {
+super::impl_aos_decode_from_slice!(ProposeContractEmergencyHold {
     proposal: ContractEmergencyHoldProposalV1,
 });
-impl_governance_decode_from_slice!(ProposeGlobalDataTriggerPermissionGovernance {
+super::impl_aos_decode_from_slice!(ProposeGlobalDataTriggerPermissionGovernance {
     proposal: GlobalDataTriggerPermissionGovernanceProposalV1,
 });
-impl_governance_decode_from_slice!(ProposeRuntimeUpgradeProposal {
+super::impl_aos_decode_from_slice!(ProposeRuntimeUpgradeProposal {
     action: RuntimeUpgradeActionV1,
 });
-impl_governance_decode_from_slice!(ProposeEndorsedRuntimeUpgradeProposal {
+super::impl_aos_decode_from_slice!(ProposeEndorsedRuntimeUpgradeProposal {
     action: RuntimeUpgradeActionV1,
     provenance: Vec<crate::runtime::lifecycle::ChangeSetEndorsementV1>,
 });
-impl_governance_decode_from_slice!(ProposeSccpRouteGovernance {
+super::impl_aos_decode_from_slice!(ProposeSccpRouteGovernance {
     proposal: crate::sccp::governance::SccpGovernanceProposalV1,
 });
-impl_governance_decode_from_slice!(ProposeSorafsProviderGovernance {
+super::impl_aos_decode_from_slice!(ProposeSorafsProviderGovernance {
     action: SorafsProviderGovernanceActionV1,
 });
-impl_governance_decode_from_slice!(ProposeValidationFeePolicy {
+super::impl_aos_decode_from_slice!(ProposeValidationFeePolicy {
     policy: ValidationFeePolicyV1,
 });
-impl_governance_decode_from_slice!(ProposeValidationFeePayoutLifecycle {
+super::impl_aos_decode_from_slice!(ProposeValidationFeePayoutLifecycle {
     payout_binding: ValidationFeeTreasuryPayoutBindingV1,
 });
-impl_governance_decode_from_slice!(CastZkBallot {
+super::impl_aos_decode_from_slice!(CastZkBallot {
     election_id: String,
     proof_b64: String,
     public_inputs_json: String,
 });
-impl_governance_decode_from_slice!(CastPlainBallot {
+super::impl_aos_decode_from_slice!(CastPlainBallot {
     referendum_id: String,
     owner: AccountId,
     amount: Quantity,
     duration_blocks: u64,
     direction: u8,
 });
-impl_governance_decode_from_slice!(UpdatePlainConviction {
+super::impl_aos_decode_from_slice!(UpdatePlainConviction {
     referendum_id: String,
     owner: AccountId,
     amount: Quantity,
     duration_blocks: u64,
 });
-impl_governance_decode_from_slice!(SlashGovernanceLock {
+super::impl_aos_decode_from_slice!(SlashGovernanceLock {
     referendum_id: String,
     owner: AccountId,
     amount: Quantity,
     reason: String,
 });
-impl_governance_decode_from_slice!(RestituteGovernanceLock {
+super::impl_aos_decode_from_slice!(RestituteGovernanceLock {
     referendum_id: String,
     owner: AccountId,
     amount: Quantity,
     reason: String,
 });
-impl_governance_decode_from_slice!(RegisterCitizen {
+super::impl_aos_decode_from_slice!(RegisterCitizen {
     owner: AccountId,
     amount: Quantity,
 });
-impl_governance_decode_from_slice!(UnregisterCitizen { owner: AccountId });
+super::impl_aos_decode_from_slice!(UnregisterCitizen { owner: AccountId });
 #[cfg(test)]
 mod tests {
     use super::*;

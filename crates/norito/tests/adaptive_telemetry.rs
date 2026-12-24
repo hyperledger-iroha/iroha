@@ -1,7 +1,10 @@
 //! Sanity-check adaptive AoS/NCB telemetry under a controlled small-N sample.
-use norito::columnar::{
-    ADAPTIVE_TAG_AOS, ADAPTIVE_TAG_NCB, adaptive_metrics_snapshot, encode_ncb_u64_str_bool,
-    encode_rows_u64_str_bool_adaptive,
+use norito::{
+    columnar::{
+        ADAPTIVE_TAG_AOS, ADAPTIVE_TAG_NCB, encode_ncb_u64_str_bool,
+        encode_rows_u64_str_bool_adaptive,
+    },
+    telemetry::columnar::snapshot,
 };
 
 #[test]
@@ -12,9 +15,9 @@ fn adaptive_two_pass_records_probe_and_bytes_saved() {
     let diff = aos_len.abs_diff(ncb_len) as u64;
 
     // Other tests can add to these process-wide counters between snapshots.
-    let before = adaptive_metrics_snapshot();
+    let before = snapshot();
     let bytes = encode_rows_u64_str_bool_adaptive(&rows);
-    let after = adaptive_metrics_snapshot();
+    let after = snapshot();
     assert!(after.probes > before.probes);
     assert!(after.bytes_saved_total >= before.bytes_saved_total + diff);
     if ncb_len < aos_len {

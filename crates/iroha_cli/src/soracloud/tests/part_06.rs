@@ -14,7 +14,8 @@ fn app_deploy_uses_app_level_infra_endpoint_when_available() {
     sync_test_app_manifests(&dir);
     let key_pair = soracloud_fixture_key_pair(0x45);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["travel-ops_api"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -34,6 +35,7 @@ fn app_deploy_uses_app_level_infra_endpoint_when_available() {
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -102,7 +104,8 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
         mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]);
     let key_pair = soracloud_fixture_key_pair(0x46);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         Some(&key_pair),
@@ -113,7 +116,7 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
         "encode deploy draft response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let inrou_preseed_receipt = qualify_test_inrou_app(&dir, &key_pair, "deploy");
+    let inrou_preseed_receipt = qualify_test_inrou_app(&dir, &key_pair, "deploy", None);
     let output = AppReleaseMutationArgs {
         manifest: dir.join("app_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
@@ -122,6 +125,7 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -280,7 +284,8 @@ fn app_upgrade_split_app_cid_only_keeps_route_projection() {
         mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]);
     let key_pair = soracloud_fixture_key_pair(0x47);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let draft_response =
+        mock_soracloud_draft_response("/v1/soracloud/apps/upgrade", &authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         Some(&key_pair),
@@ -291,7 +296,8 @@ fn app_upgrade_split_app_cid_only_keeps_route_projection() {
         "encode upgrade draft response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let inrou_preseed_receipt = qualify_test_inrou_app(&dir, &key_pair, "upgrade");
+    let inrou_preseed_receipt =
+        qualify_test_inrou_app(&dir, &key_pair, "upgrade", Some(&server.base_url));
     let output = AppReleaseMutationArgs {
         manifest: dir.join("app_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
@@ -300,6 +306,7 @@ fn app_upgrade_split_app_cid_only_keeps_route_projection() {
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Upgrade, &authority, &key_pair)
@@ -531,7 +538,7 @@ fn generated_pii_app_auth_core_normalizes_capabilities_and_parses_success_values
             "parsePositiveIntEnv",
             "parsePublicOrigin",
         ],
-        STATIC_ASSETS_V1[12],
+        STATIC_ASSETS_V1[9],
     );
 }
 #[test]
@@ -546,7 +553,7 @@ fn generated_pii_app_auth_core_persists_file_state_canonically() {
             "statePutIfAbsent",
             "stateEntries",
         ],
-        STATIC_ASSETS_V1[13],
+        STATIC_ASSETS_V1[10],
     );
 }
 #[test]
@@ -560,8 +567,8 @@ fn generated_pii_app_auth_core_uses_and_validates_shared_state_adapter() {
             "shared state adapter putIfAbsent(key, value) must return boolean",
             "shared state adapter entries(prefix) must return [key, value][]",
         ],
-        STATIC_ASSETS_V1[14],
-        STATIC_ASSETS_V1[15],
+        STATIC_ASSETS_V1[11],
+        STATIC_ASSETS_V1[12],
     );
 }
 #[test]
@@ -576,7 +583,7 @@ fn generated_pii_app_auth_core_handles_session_tokens_cookies_and_origins() {
             "buildSetCookieHeader",
             "getSessionFromRequest",
         ],
-        STATIC_ASSETS_V1[16],
+        STATIC_ASSETS_V1[13],
     );
 }
 #[test]
@@ -591,7 +598,7 @@ fn generated_pii_app_auth_core_cleans_expired_records_and_manages_consume_locks(
             "releaseChallengeConsumeLock",
             "challengeExpiredStateKey",
         ],
-        STATIC_ASSETS_V1[17],
+        STATIC_ASSETS_V1[14],
     );
 }
 #[test]
@@ -607,7 +614,7 @@ fn generated_pii_app_auth_core_handlers_reject_login_auth_failures() {
             "AUTH_ORIGIN_MISMATCH",
             "AUTH_SIGNATURE_INVALID",
         ],
-        STATIC_ASSETS_V1[18],
+        STATIC_ASSETS_V1[15],
     );
 }
 #[test]
@@ -622,7 +629,7 @@ fn generated_pii_app_auth_core_handlers_complete_login_me_and_logout() {
             "handleAuthMe",
             "handleAuthLogout",
         ],
-        STATIC_ASSETS_V1[19],
+        STATIC_ASSETS_V1[16],
     );
 }
 #[test]
@@ -632,7 +639,7 @@ fn generated_pii_app_auth_core_handlers_reject_bad_request_bodies() {
         "pii_auth_core_handlers_bad_requests.mjs",
         &[],
         &["readJson", "sendAuthError", "INVALID_REQUEST"],
-        STATIC_ASSETS_V1[20],
+        STATIC_ASSETS_V1[17],
     );
 }
 #[test]
@@ -649,7 +656,7 @@ fn static_asset_bytes_order_and_reconstruction_are_stable() {
     }
     assert_eq!(
         hex::encode(digest.finalize()),
-        "d5db715622acab28a02bdcc724c830a16ce8c4a2c3d204d7bf52d7254d5ae2e9"
+        "adc0c2faedc7cead0399b9e6cfe2f0691b3afc8fdb99f7887e7133a106fa0967"
     );
     assert_eq!(
         webapp_api_server_mjs().strip_prefix(soracloud_auth_core_mjs()),

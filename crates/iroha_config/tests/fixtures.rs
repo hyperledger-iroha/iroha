@@ -2530,25 +2530,10 @@ fn taira_config_enables_untrusted_cid_hosting() {
             "Taira must not retain retired Inrou selector `{retired}`"
         );
     }
-    let egress = runtime
-        .get("egress")
-        .and_then(TomlValue::as_table)
-        .expect("Taira must configure Soracloud egress budgets");
-    assert_eq!(
-        egress.get("default_allow").and_then(TomlValue::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        egress
-            .get("rate_per_minute")
-            .and_then(TomlValue::as_integer),
-        Some(600)
-    );
-    assert_eq!(
-        egress
-            .get("max_bytes_per_minute")
-            .and_then(TomlValue::as_integer),
-        Some(100 * 1024 * 1024)
+    // Guests have no outbound network, so a budget here would promise a limit that no code applies.
+    assert!(
+        !runtime.contains_key("egress"),
+        "Taira must not configure an unenforced Soracloud egress budget"
     );
     assert_eq!(
         runtime

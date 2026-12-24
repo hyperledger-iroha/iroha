@@ -69,6 +69,8 @@ If traffic exhausts the quota early, the hosts keep their reservations but
 stop serving. Only a higher cumulative quota that leaves spendable bytes can
 restore service. Reissuing the same terms leaves an exhausted lease exhausted.
 At expiry the host reservation ends and the old lease cannot be revived.
+Its public route becomes free for another service. An exhausted lease keeps
+both its reservations and its route until it expires.
 
 Inrou replaces a revision atomically. An upgrade must explicitly budget for
 all desired replicas in `max_unavailable_replicas`. Promotion records which
@@ -91,6 +93,21 @@ blocks. `advertised_at_ms` records the refresh observation. A client clock
 can trail that observation, so heartbeat validity ends at
 `heartbeat_expires_at_ms` without a local start-time check. Only aggregate
 reservations are cached by committed block hash.
+
+Core accepts an advert only if all of the following hold:
+
+- its `advertised_at_ms` is greater than that of the last accepted advert of
+  the same host, even if that advert expired or was withdrawn;
+- it has not expired at the block time;
+- it lasts at most one hour
+  (`SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1`) from `advertised_at_ms`, and
+  it expires at most one hour after the block time.
+
+A withdrawal names the `advertised_at_ms` that it ends and fails if the host
+has advertised again since. The ended row stays as the watermark for delayed
+adverts. Reconciliation removes it one hour after its `advertised_at_ms`,
+because every older advert has expired by then. If a host's clock steps back,
+Core refuses its adverts until the clock passes the last accepted value.
 
 ## Hosted-service reporting epochs
 
@@ -191,7 +208,7 @@ retains the exact validator account, peer ID, guest ISA, and
 or ISA during that lease. If the original advert becomes ineligible, the
 required `host_availability` value becomes `Unavailable` and the slot fails
 closed. Only the exact original host becoming eligible again may change it back
-to `Available`. Exhaustion or suspension also makes retained placements
+to `Available`. Exhaustion also makes retained placements
 unavailable. They keep their reservations without acquiring new hosts until
 expiry. A quota increase before expiry restores eligibility on the same host.
 Restore compares retained slots with all audited assignments under the lease.
@@ -212,8 +229,29 @@ between that start and the current committed time, inclusive. This excludes
 delayed observations when a rollback reuses the original revision and disks.
 The daemon republishes out-of-window rows, scopes duplicate suppression to
 the process generation and measures retry delays on its own clock, even if
-the ledger is idle. The host still attests to the observation. The Set and
-Clear instructions do not carry a process-generation precondition.
+the ledger is idle. The host still attests to the observation.
+
+Each observation names the `process_generation` it describes and the
+`config_generation` that the host has applied to the running guest. Core
+accepts it only if:
+
+- the process generation equals that of the deployment;
+- the config generation is not ahead of the deployment and does not go back;
+- `updated_at_ms` is later than the retained observation and not later than
+  the block time.
+
+A Clear names the placement incarnation, process generation and
+`updated_at_ms` of the observation it removes, and fails if a different one is
+retained. Clearing an absent row succeeds and changes nothing. An observation
+that was delayed past a Clear can still insert its row, but only for the
+current process and placement. The next observation or Clear replaces it.
+
+An environment export reaches a guest only when the guest starts, so the host
+restarts a guest whose exported environment changed. Until the host has applied
+a config mutation, the retained observation keeps the older config generation
+and Torii does not count the replica as ready. Routing is not affected. Secret
+mutations do not affect readiness, because an Inrou revision cannot require a
+secret.
 
 An upgrade within the same economic lease cannot change the replica count,
 placement-target allowlist, or guest-platform manifest. Both upgrade and
@@ -360,14 +398,30 @@ Validation rejects unsupported versions with
     most 600 seconds. Admission rejects larger values; the runtime never clamps
     a signed workload grace period. This ceiling does not apply to non-Inrou
     container manifests.
-  - `healthcheck_path` (if set) must start with `/`.
+  - `bundle_path` is at most 4,096 bytes
+    (`SORA_ARTIFACT_PATH_MAX_BYTES_V1`), the bound that hosts apply when they
+    plan artifact hydration.
+  - `healthcheck_path` (if set) is an HTTP path: it starts with `/`, is at most
+    512 bytes, and uses only unescaped ASCII URL path characters. Percent
+    escapes, queries, fragments and empty, `.` or `..` segments are refused, and
+    so is a trailing slash on any path other than `/`.
+  - Inrou containers must leave `required_secret_names` empty and must not
+    export a config to a file. No host delivers either to a guest. Environment
+    exports are supported.
   - `config_exports` may reference only configs declared in
     `required_config_names`.
   - config-export env targets must use canonical environment-variable names
     (`[A-Za-z_][A-Za-z0-9_]*`).
-  - config-export file targets must stay relative, use `/` separators, use
-    only `[A-Za-z0-9._-]` within each segment, and must not contain empty, `.`
-    or `..` segments. The runtime preserves each admitted segment exactly.
+  - Config names, secret names and config-export file targets follow one rule:
+    one to four `/`-separated segments of at most 128 bytes each, at most 256
+    bytes in total, no empty, `.` or `..` segment, no control character and no
+    surrounding whitespace. `a..b` is an ordinary segment.
+  - config-export file targets also use only `[A-Za-z0-9._-]` within each
+    segment. The runtime preserves each admitted segment exactly.
+  - In each of the config names, secret names and export file targets of one
+    service, no name may be a parent directory of another. `ui` and `ui/theme`
+    conflict because a host stores one as a file and the other below it.
+    Admission, each mutation and snapshot restore check the whole set.
   - config exports must not target the same env var or relative file path more
     than once.
 - Service manifest:
@@ -386,7 +440,17 @@ Validation rejects unsupported versions with
     `100`: host-local lease disks have no authenticated cross-revision state
     migration, and Torii fails closed if hosted deployment state nevertheless
     contains an active canary.
-  - `route.path_prefix` (if set) must start with `/`.
+  - `rollout.health_window_secs` limits how far apart unhealthy steps may lie to
+    count together. A step later than the window, measured in block time from
+    the previous rollout step, starts again at one failure. The window does not
+    promote a canary.
+  - `artifacts[].artifact_path` is at most 4,096 bytes.
+  - `route.path_prefix` and handler route paths follow the `healthcheck_path`
+    rule. A public prefix must also be `/api` or below it, where Torii mounts
+    the gateway.
+  - A deploy is refused while another service with an unexpired lease, or any
+    deterministic service, holds the same public host and prefix. Different
+    prefixes on one host are separate routes.
   - state binding names must be unique.
 - State binding:
   - `key_prefix` must be non-empty and start with `/`.

@@ -8,8 +8,10 @@ pub mod bfv_test_fixtures;
 mod bls_decode_cache;
 #[cfg(test)]
 mod captured_schema_tests;
+mod codec_refusal;
 mod confidential;
 mod consensus_signatures;
+pub use codec_refusal::LocalCodecRefusal;
 pub use consensus_signatures::{ConsensusContext, consensus_pop_prove, consensus_pop_verify};
 #[cfg(feature = "pqc")]
 pub use consensus_signatures::{consensus_sign_mldsa, consensus_verify_mldsa};
@@ -38,6 +40,7 @@ mod merkle_map;
 mod mldsa_batch;
 #[cfg(feature = "pqc")]
 mod mldsa_seed;
+pub use public_ip::is_public_ip;
 pub use soranet_pq::MlDsaSuite;
 /// CPU verification split by signer or, for one short message, by matrix rows.
 #[cfg(all(feature = "pqc", feature = "rayon"))]
@@ -52,6 +55,7 @@ mod multihash;
 pub mod native_commitment;
 /// Lane privacy commitment registry (NX-10).
 pub mod privacy;
+mod public_ip;
 mod public_key_text;
 /// RAM-LFE commitment and evaluation interfaces.
 pub mod ram_lfe;

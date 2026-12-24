@@ -953,6 +953,14 @@ impl PersistentTokenStore {
         store.load_from_disk(now)?;
         Ok(store)
     }
+    /// How far the latest time that this store has seen lies ahead of `now`.
+    ///
+    /// The store never goes back in time, because it may have forgotten what expired until then. It
+    /// therefore refuses every token that expires before that time.
+    #[must_use]
+    pub fn clock_lead(&self, now: SystemTime) -> Duration {
+        self.high_watermark.duration_since(now).unwrap_or_default()
+    }
     fn load_from_disk(&mut self, now: SystemTime) -> Result<(), TokenStoreError> {
         let bytes = match read_optional_bounded_regular_file(
             self.ledger_lock.custody(),

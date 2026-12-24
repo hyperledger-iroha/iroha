@@ -45,6 +45,26 @@ theorem certifiedHeight {h : Height} (service : Live h) : ∃ x, Installed h x :
   boundedFinality service.rules h.rotation service.execution service.observations
     service.entry service.load
 
+/-- Distance from the committed frontier allowed for fresh lane work. -/
+def freshLead (freshness width : Nat) : Nat :=
+  min 64 (max 1 (freshness / width))
+
+/-- One frame can always advance. A fresh selection cannot outrun the recovered window. -/
+theorem freshLeadBounds (freshness width : Nat) :
+    1 ≤ freshLead freshness width ∧ freshLead freshness width ≤ 64 := by
+  unfold freshLead
+  omega
+
+/-- When one rotation fits, the conditional frontier service bound for a new
+frame fits its anchor lifetime. This does not assume an unconditional merge. -/
+theorem freshLeadService {freshness width distance : Nat}
+    (positive : 0 < width) (fits : width ≤ freshness)
+    (allowed : distance ≤ freshLead freshness width) :
+    distance * width ≤ freshness := by
+  have one : 1 ≤ freshness / width := (Nat.le_div_iff_mul_le positive).mpr (by simpa using fits)
+  unfold freshLead at allowed
+  exact (Nat.le_div_iff_mul_le positive).mp (by omega)
+
 /-- The Global request samples ordinary direct demand and verified ballots once.
 A positive ballot partition keeps one more direct opportunity. The two hints
 share the same slots, so only their maximum reduces the optional prefix. -/

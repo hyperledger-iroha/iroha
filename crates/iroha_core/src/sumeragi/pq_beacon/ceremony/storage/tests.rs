@@ -5,6 +5,7 @@ use crate::sumeragi::pq_beacon::ceremony;
 use iroha_data_model::sumeragi_finality::{
     pq_beacon::fixture, test_fixtures::NativeFinalityFixture,
 };
+use norito::core::DecodeAllocationUsage;
 
 fn setup() -> (RoundV1, Vec<KeyPair>, tempfile::TempDir, PrivateDirectory) {
     let round = NativeFinalityFixture::start_pq_beacon("pq-beacon-storage").pq_beacon_round();
@@ -249,12 +250,34 @@ fn pq_beacon_storage_authenticates_vault_and_publication_before_reconciling_pins
             .is_none()
     );
 
+    // A canonical vault that is too long is refused by the read bound. The decoder repeats
+    // the bound on its own input and refuses before it charges any element.
     let oversized = PrivateDirectory::open_or_create(root.path().join("oversized")).unwrap();
+    let mut altered: DealerVault = norito::decode_canonical(&vault).unwrap();
+    while norito::canonical_frame_len(&altered).unwrap() <= MAX_VAULT_BYTES {
+        let envelope = altered.envelopes[0].clone();
+        altered.envelopes.push(envelope);
+    }
+    let changed = norito::encode_canonical(&altered).unwrap();
+    assert!(norito::decode_canonical::<DealerVault>(&changed).is_ok());
     oversized
-        .write_atomic(&leaf, &vec![0; MAX_VAULT_BYTES + 1], PublishMode::CreateNew)
+        .write_atomic(&leaf, &changed, PublishMode::CreateNew)
         .unwrap();
-    assert!(deal(&oversized, &round, signer, &custody, &recipients).is_err());
+    assert!(matches!(
+        deal(&oversized, &round, signer, &custody, &recipients),
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+            && error.to_string() == "file exceeds the read bound"
+    ));
     assert!(oversized.read_optional(&pin, PIN_BYTES).unwrap().is_none());
+    let recover = |bytes: &[u8]| {
+        ceremony::tests::measured(|| DealerVault::recover(bytes, &round, 1, &custody))
+    };
+    let (refused, charged) = recover(&changed);
+    assert!(matches!(refused, Err(StorageError::Invalid)));
+    assert_eq!(charged, DecodeAllocationUsage::default());
+    let (accepted, charged) = recover(&vault);
+    assert!(accepted.is_ok());
+    assert_ne!(charged, DecodeAllocationUsage::default());
 
     // Losing an already pinned seat cannot authorize another encapsulation.
     assert!(dir.remove_private(&sent_leaf).unwrap());

@@ -170,7 +170,7 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   delegated account signing keys under the selected authority services.
   [Authority governance](sorafs_authority_governance.md) describes the
   paired term approvals and the outstanding current-governance activation prerequisites.
-  The independent `iroha.sorafs.reliability.v1` successor rebinds the eleven
+  The independent `iroha.sorafs.reliability.v1` successor rebinds the seventeen
   SoraFS interfaces listed in `runtime/catalog/additions.rs` as a group.
   The [pin contract](sorafs/pin_registry_plan.md#governed-reliability-rules)
   specifies the activation inventory, derived indexes and retained evidence.
@@ -1334,10 +1334,13 @@ snapshot of this release above `H`, and `--check-replay` refuses to start below 
 
 ### Taking over a Taira store
 
-This release reads and replays a store that a660d601da wrote; no reset and no new checkpoint.
-That was verified on a disposable a660d601da network (replays matched from signed genesis and
-from snapshots; Strict start on stores holding a660d601da triggers and a
-`ProposeRuntimeUpgradeProposal` block). Only Taira's own store establishes Taira's exposure:
+This release does not take over a store that a660d601da wrote. An earlier build read and replayed
+one on a disposable network, but seven stored World values have changed since
+([inventory](runtime_pq_genesis_storage_layouts.md)), as have account identities. A stake share
+stored without liability lots does not decode, and no governed successor or migration of these
+values exists. The [recorded decision](account_id_commitment.md#92-owner-decision-and-taira)
+therefore keeps the installed release and its store in place. The steps below find a store's
+exposure on a private copy, and any refusal ends the procedure:
 
 1. Confirm the running build. Taira reports `git_commit_sha` `e7f7840ee2…`, which this repository
    does not hold. Its `wire_schema_hash`, which covers block, consensus and certified-result

@@ -106,7 +106,8 @@ counts are fields in that catalog.
 | Section | Fields | Census entry |
 | --- | --- | --- |
 | `chain` | 1 (`chain_id`) | `cfg.execution_policy.chain` |
-| `[gov]` | 88 (`governance.*`) | `cfg.governance` |
+| `[gov]` | 85 (`governance.*`) | `cfg.governance` |
+| none | 3 (`governance.parliament_tle_partial_release_signer_provider_*`), always absent | `cfg.execution_policy.frozen_parliament_tle_signer_v1` |
 | `[oracle]` | 29 (`oracle.*`) | `cfg.oracle` |
 | `[nexus.endorsement]` | `committee_keys`, `quorum` | `cfg.nexus.policy` |
 | `[nexus.governance]` | `default_module`, `modules` | `cfg.nexus.policy` |
@@ -122,12 +123,14 @@ committed privacy policy, and the quotas are `nexus_quota_policy_v1`.
 The signed execution policy binds the chain ID used in State and in the consensus
 instance. Native execution checks the configured label. A finality reader still
 needs the label independently because it cannot recover it from the digest.
-The policy includes both Parliament TLE session limits and the optional public
-signer-provider handle, revision and policy digest. No key material enters the
-preimage. Viral deny lists and SoraFS telemetry submitter lists preserve order
-and multiplicity because the governance cell does. The lane manifest cell uses
-the signed lane projection after checking its exact local catalog binding.
-Presentation notes and explicit default shard IDs cannot change the result.
+The policy includes both Parliament TLE session limits. It keeps the three slots of
+the removed Parliament signer-provider binding (handle, revision and policy digest),
+which are always absent: no setting feeds them and a node refuses to start if one of
+the old keys is present. No key material enters the preimage. Viral deny lists and
+SoraFS telemetry submitter lists preserve order and multiplicity because the
+governance cell does. The lane manifest cell uses the signed lane projection after
+checking its exact local catalog binding. Presentation notes and explicit default
+shard IDs cannot change the result.
 
 Fresh startup and Strict genesis replay refuse a different execution policy
 with `GenesisPolicyMismatch` before publishing H1. Generate and sign the fresh

@@ -208,7 +208,7 @@ pub fn authenticated_load(
         .into_retained();
     assert!(matches!(
         other.resume(detached),
-        Err(iroha_kagemusha_proof::a_relation::native::load::Error::Input)
+        Err(iroha_kagemusha_proof::a_relation::native::Error::Input)
     ));
     drop(other);
     let inputs = source.inputs;

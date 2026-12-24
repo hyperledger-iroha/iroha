@@ -4,10 +4,10 @@
 package org.hyperledger.iroha.sdk.offline.wallet
 
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import org.bouncycastle.crypto.params.MLDSAParameters
-import org.bouncycastle.crypto.params.MLDSAPrivateKeyParameters
-import org.bouncycastle.crypto.signers.MLDSASigner
+import kotlin.test.assertFalse
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.offline.IrohaPeerCanonicalPayload
 import org.hyperledger.iroha.sdk.offline.IrohaPeerPayloadKind
 import org.hyperledger.iroha.sdk.offline.IrohaPeerPayloadProfile
@@ -15,12 +15,15 @@ import org.hyperledger.iroha.sdk.offline.IrohaPeerSpartanPqAuthorityV1
 import org.hyperledger.iroha.sdk.offline.IrohaPeerSpartanPqMessageV1
 import org.hyperledger.iroha.sdk.offline.IrohaPeerSpartanPqPinV1
 import org.hyperledger.iroha.sdk.offline.IrohaPeerWireMessageV1
+import org.hyperledger.iroha.sdk.testing.MlDsa65TestVectors
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 
 /**
  * Pure ML-DSA-65 signatures on the transport vectors from core-jvm's IrohaPeerSpartanPqV1Test.
  * Public test seeds and framing inputs exercise authentication only. They cannot authorize a
  * native debit or credit. The JVM never substitutes a signer for an Android wallet key.
+ * Every accepted exchange needs the native verifier, so those cases run with the host JNI bridge.
  */
 class KagemushaSpartanPqWalletV1Test {
     private val parameters = ByteArray(32) { 0x11 }
@@ -30,8 +33,8 @@ class KagemushaSpartanPqWalletV1Test {
     private val authority = IrohaPeerSpartanPqAuthorityV1(parameters, ByteArray(32) { 0x55 }, issuer.publicKey)
     private val receiver = IrohaPeerSpartanPqPinV1(credential(3, 33, G), receiverKey.publicKey)
     private val payer = IrohaPeerSpartanPqPinV1(credential(5, 34, TWO_G), payerKey.publicKey)
-    private val receiverProof = sign(issuer, authority.authorizationDigest(receiver))
-    private val payerProof = sign(issuer, authority.authorizationDigest(payer))
+    private val receiverProof by lazy { sign(issuer, authority.authorizationDigest(receiver)) }
+    private val payerProof by lazy { sign(issuer, authority.authorizationDigest(payer)) }
 
     private fun exchange(
         local: ByteArray = receiver.publicKey(),
@@ -41,7 +44,16 @@ class KagemushaSpartanPqWalletV1Test {
         payerAuthorization: ByteArray = payerProof,
     ) = SpartanPqExchangeV1(installed, local, root, receiver, receiverAuthorization, payer, payerAuthorization)
 
-    @Test fun `only the enrolled local role can act`() {
+    @Test fun `an exchange fails closed without the native verifier`() {
+        assertFalse(NativeSignerBridge.isNativeAvailable(), "This case needs a JVM without the bridge")
+        val unverified = ByteArray(3_309) { 1 }
+        val failure = assertFailsWith<IllegalStateException> {
+            exchange(receiverAuthorization = unverified, payerAuthorization = unverified)
+        }
+        assertEquals("connect_norito_bridge is not available in this runtime", failure.message)
+    }
+
+    @Test @Tag("host-native") fun `only the enrolled local role can act`() {
         val receiving = exchange()
         receiving.requireReceiver()
         assertFailsWith<IllegalStateException> { receiving.requirePayer() }
@@ -52,7 +64,7 @@ class KagemushaSpartanPqWalletV1Test {
         assertFailsWith<IllegalArgumentException> { exchange(installed = ByteArray(32) { 0x12 }) }
     }
 
-    @Test fun `both issuer authorizations are mandatory under the current policy`() {
+    @Test @Tag("host-native") fun `both issuer authorizations are mandatory under the current policy`() {
         val rotated = IrohaPeerSpartanPqAuthorityV1(parameters, ByteArray(32) { 0x56 }, issuer.publicKey)
         assertFailsWith<IllegalArgumentException> { exchange(root = rotated) }
         assertFailsWith<IllegalArgumentException> { exchange(receiverAuthorization = payerProof) }
@@ -63,7 +75,7 @@ class KagemushaSpartanPqWalletV1Test {
         assertFailsWith<IllegalArgumentException> { exchange(payerAuthorization = selfSigned) }
     }
 
-    @Test fun `native handoff retains the exact verified authorization bytes`() {
+    @Test @Tag("host-native") fun `native handoff retains the exact verified authorization bytes`() {
         val incomingReceiver = receiverProof.copyOf()
         val incomingPayer = payerProof.copyOf()
         val verified = exchange(receiverAuthorization = incomingReceiver, payerAuthorization = incomingPayer)
@@ -75,7 +87,7 @@ class KagemushaSpartanPqWalletV1Test {
         assertContentEquals(payerProof, verified.payerAuthorization())
     }
 
-    @Test fun `pair verification authenticates each role and the exact preceding request`() {
+    @Test @Tag("host-native") fun `pair verification authenticates each role and the exact preceding request`() {
         val receiving = exchange()
         val paying = exchange(local = payer.publicKey())
         val first = request(receiver.credential())
@@ -109,13 +121,9 @@ class KagemushaSpartanPqWalletV1Test {
         const val TWO_G = "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978" +
             "07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"
 
-        fun key(seed: Int) = MLDSAPrivateKeyParameters(MLDSAParameters.ml_dsa_65, ByteArray(32) { seed.toByte() })
+        fun key(seed: Int) = MlDsa65TestVectors.key(seed)
 
-        fun sign(key: MLDSAPrivateKeyParameters, bytes: ByteArray): ByteArray = MLDSASigner().run {
-            init(true, key)
-            update(bytes, 0, bytes.size)
-            generateSignature()
-        }
+        fun sign(key: MlDsa65TestVectors.Key, bytes: ByteArray): ByteArray = key.sign(bytes)
 
         fun hex(value: String): ByteArray = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 

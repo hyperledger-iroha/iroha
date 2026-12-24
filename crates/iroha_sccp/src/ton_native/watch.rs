@@ -104,15 +104,35 @@ pub struct BurnObservation {
     pub payload_hash: H256,
 }
 
-fn skip_balance(reader: &mut TonBitReader<'_>) -> Option<()> {
+/// Read the split depth and balance that augment an account entry; returns the nanotons.
+fn read_balance(reader: &mut TonBitReader<'_>) -> Option<u128> {
     reader.skip_bits(5)?;
-    ton_skip_currency_collection(reader)
+    let nanotons = ton_read_canonical_coins(reader)?;
+    if reader.read_bit()? {
+        reader.read_ref()?; // extra currencies
+    }
+    Some(nanotons)
+}
+
+fn skip_balance(reader: &mut TonBitReader<'_>) -> Option<()> {
+    read_balance(reader).map(drop)
 }
 
 /// Read a discovery cursor from a liteserver's original account-state proof.
 /// The proof's shard-state account key must equal the requested basechain account.
 #[must_use]
 pub fn account_cursor(network: SccpNetworkV1, proof: &[u8], account: &H256) -> Option<Cursor> {
+    account_entry(network, proof, account).map(|(cursor, _)| cursor)
+}
+
+/// Read an account's balance (nanotons) from a liteserver's original account-state proof.
+/// Like the cursor it only guides a wallet: nothing here authenticates the shard state.
+#[must_use]
+pub fn account_balance(network: SccpNetworkV1, proof: &[u8], account: &H256) -> Option<u128> {
+    account_entry(network, proof, account).map(|(_, nanotons)| nanotons)
+}
+
+fn account_entry(network: SccpNetworkV1, proof: &[u8], account: &H256) -> Option<(Cursor, u128)> {
     let boc = parse_ton_boc_with_root_slots(proof, &Memory::detached(), &mut [0; 2])?;
     let mut found = None;
     for root in &boc.roots {
@@ -134,7 +154,7 @@ pub fn account_cursor(network: SccpNetworkV1, proof: &[u8], account: &H256) -> O
         let accounts = reader.read_ref()?;
         let root = ton_hashmap_aug_e_root(&boc, accounts, skip_balance)?;
         let mut leaf = ton_hashmap_aug_leaf_reader(&boc, root, account, 256, skip_balance)?;
-        skip_balance(&mut leaf)?;
+        let nanotons = read_balance(&mut leaf)?;
         leaf.read_ref()?;
         let cursor = Cursor {
             hash: leaf.read_h256()?,
@@ -143,7 +163,7 @@ pub fn account_cursor(network: SccpNetworkV1, proof: &[u8], account: &H256) -> O
         if !leaf.exhausted() || cursor.lt == 0 || !nonzero(&cursor.hash) || found.is_some() {
             return None;
         }
-        found = Some(cursor);
+        found = Some((cursor, nanotons));
     }
     found
 }
@@ -202,9 +222,6 @@ pub fn certificates_since(
     visit: impl FnMut(Certificate) -> bool,
     observe: impl FnMut(Progress),
 ) -> Result<Option<Cursor>, CertificatePageError> {
-    if saved.is_some_and(|tip| tip.lt == 0 || !nonzero(&tip.hash) || cursor.lt <= tip.lt) {
-        return Err(CertificatePageError::InvalidPage);
-    }
     visit_page(
         bytes,
         account,
@@ -214,10 +231,22 @@ pub fn certificates_since(
         |_| true,
         |_| true,
     )
+    .map(|page| page.next)
+}
+
+/// How far one page of an account's history reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryPage {
+    /// Next older transaction, or `None` at the saved position or the start of the account.
+    pub next: Option<Cursor>,
+    /// Block time (seconds) of the oldest transaction in the page. It is as reported by the
+    /// server, but bound by hash to the cursor that the page was read from.
+    pub oldest_s: u32,
 }
 
 /// Discover final mint/void effects in one bounded, hash-linked transaction page.
 /// No missing event proves failure; the resulting source position requires a finalized proof.
+/// With a `saved` position the page must link to it exactly, as in [`certificates_since`].
 ///
 /// # Errors
 /// Refuses malformed pages, unsuccessful event transactions and visitor refusal.
@@ -225,12 +254,13 @@ pub fn terminal_events(
     bytes: &[u8],
     account: &H256,
     cursor: Cursor,
+    saved: Option<Cursor>,
     visit: impl FnMut(TerminalObservation) -> bool,
-) -> Result<Option<Cursor>, CertificatePageError> {
+) -> Result<HistoryPage, CertificatePageError> {
     visit_page(
         bytes,
         account,
-        (cursor, None),
+        (cursor, saved),
         |_| true,
         |_| {},
         visit,
@@ -240,6 +270,7 @@ pub fn terminal_events(
 
 /// Discover successful burns causally bound to their original wallet notification.
 /// Every result still requires the shared finalized source proof.
+/// With a `saved` position the page must link to it exactly, as in [`certificates_since`].
 ///
 /// # Errors
 /// Refuses malformed pages and callback refusals.
@@ -247,12 +278,13 @@ pub fn burns(
     bytes: &[u8],
     account: &H256,
     cursor: Cursor,
+    saved: Option<Cursor>,
     visit: impl FnMut(BurnObservation) -> bool,
-) -> Result<Option<Cursor>, CertificatePageError> {
+) -> Result<HistoryPage, CertificatePageError> {
     visit_page(
         bytes,
         account,
-        (cursor, None),
+        (cursor, saved),
         |_| true,
         |_| {},
         |_| true,
@@ -298,12 +330,16 @@ fn visit_page(
     mut observe: impl FnMut(Progress),
     mut terminal: impl FnMut(TerminalObservation) -> bool,
     mut burn: impl FnMut(BurnObservation) -> bool,
-) -> Result<Option<Cursor>, CertificatePageError> {
+) -> Result<HistoryPage, CertificatePageError> {
+    if saved.is_some_and(|tip| tip.lt == 0 || !nonzero(&tip.hash) || cursor.lt <= tip.lt) {
+        return Err(CertificatePageError::InvalidPage);
+    }
     let boc = parse_ton_boc_with_root_slots(bytes, &Memory::detached(), &mut [0; 16])
         .ok_or(CertificatePageError::InvalidPage)?;
     let hashes = ton_boc_cell_hashes(&boc).ok_or(CertificatePageError::InvalidPage)?;
     let mut expected = cursor;
     let mut joined = false;
+    let mut oldest_s = None;
     for root in &boc.roots {
         let cell = boc
             .cells
@@ -338,6 +374,7 @@ fn visit_page(
             }
             joined = true;
         }
+        oldest_s = Some(record.transaction.now);
         if let Some(transaction) = record.for_event() {
             for index in 0..transaction.out_message_count {
                 let message = ton_transaction_out_message(&boc, transaction, index)
@@ -424,7 +461,10 @@ fn visit_page(
         }
         expected = previous;
     }
-    Ok((!joined && expected.lt != 0).then_some(expected))
+    Ok(HistoryPage {
+        next: (!joined && expected.lt != 0).then_some(expected),
+        oldest_s: oldest_s.ok_or(CertificatePageError::InvalidPage)?,
+    })
 }
 
 fn terminal_body(mut body: TonBitReader<'_>) -> Option<TerminalEvent> {
@@ -664,6 +704,36 @@ mod tests {
         let mut bad_tail = items[..16].to_vec();
         bad_tail.swap(8, 9);
         assert_eq!(catch_up(&bad_tail, tip, history[5].0), invalid);
+
+        // The effect readers join a saved position by the same rule.
+        let search = |items: &[&[u8]], cursor, saved| {
+            let page = discovery_boc(items);
+            let terminal = terminal_events(&page, &account, cursor, saved, |_| true);
+            assert_eq!(terminal, burns(&page, &account, cursor, saved, |_| true));
+            terminal
+        };
+        let page = |next| Ok(HistoryPage { next, oldest_s: 10 });
+        assert_eq!(search(&items[..8], tip, None), page(Some(history[8].0)));
+        assert_eq!(
+            search(&items[..8], tip, Some(saved)),
+            page(Some(history[8].0))
+        );
+        assert_eq!(search(&items[8..16], history[8].0, Some(saved)), page(None));
+        assert_eq!(search(&items[16..], saved, None), page(None));
+        let conflicting = Cursor {
+            hash: [9; 32],
+            ..saved
+        };
+        for wrong in [conflicting, tip] {
+            assert_eq!(
+                search(&items[..16], tip, Some(wrong)),
+                Err(CertificatePageError::InvalidPage)
+            );
+        }
+        assert_eq!(
+            search(&[], tip, None),
+            Err(CertificatePageError::InvalidPage)
+        );
     }
 
     #[test]
@@ -698,7 +768,7 @@ mod tests {
             );
             let cursor = Cursor { lt: 100, hash };
             let mut observed = None;
-            let result = burns(&bytes, &minter, cursor, |burn| {
+            let result = burns(&bytes, &minter, cursor, None, |burn| {
                 observed = Some(burn);
                 true
             });
@@ -719,7 +789,7 @@ mod tests {
                     })
                 );
                 assert_eq!(
-                    burns(&bytes, &minter, cursor, |_| false),
+                    burns(&bytes, &minter, cursor, None, |_| false),
                     Err(CertificatePageError::VisitorRefused)
                 );
             } else {
@@ -762,7 +832,7 @@ mod tests {
                     SyntheticTonChainV1::transaction_boc(&account, 100, &wire, succeeds);
                 let cursor = Cursor { lt: 100, hash };
                 let mut events = Vec::new();
-                let result = terminal_events(&bytes, &account, cursor, |event| {
+                let result = terminal_events(&bytes, &account, cursor, None, |event| {
                     events.push(event);
                     true
                 });
@@ -777,10 +847,10 @@ mod tests {
                         }]
                     );
                     assert_eq!(
-                        terminal_events(&bytes, &account, cursor, |_| false),
+                        terminal_events(&bytes, &account, cursor, None, |_| false),
                         Err(CertificatePageError::VisitorRefused)
                     );
-                    assert!(terminal_events(&bytes, &[9; 32], cursor, |_| true).is_err());
+                    assert!(terminal_events(&bytes, &[9; 32], cursor, None, |_| true).is_err());
                     assert!(
                         terminal_events(
                             &bytes,
@@ -789,6 +859,7 @@ mod tests {
                                 hash: [0; 32],
                                 ..cursor
                             },
+                            None,
                             |_| true
                         )
                         .is_err()
@@ -1053,14 +1124,16 @@ mod tests {
     }
 
     #[test]
-    fn account_cursor_selects_exact_shard_account_and_progress_has_exact_shape() {
+    fn account_entries_select_the_exact_shard_account_and_progress_has_exact_shape() {
         let mut arena = CellArenaV1::new();
         let account = [7; 32];
         let hash = [8; 32];
         let mut shard = |hash: [u8; 32]| {
             let empty = arena.cell(&BitsV1::new(), &[]);
             let mut data = BitsV1::new();
-            data.uint(0, 5).zero_currency().bytes(&hash).uint(123, 64);
+            // Split depth, then a balance of 0x012c = 300 nanotons in two bytes.
+            data.uint(0, 5).uint(2, 4).uint(300, 16).bit(false);
+            data.bytes(&hash).uint(123, 64);
             let leaf = LeafV1 {
                 bits: data,
                 refs: vec![empty],
@@ -1107,6 +1180,14 @@ mod tests {
         );
         assert_eq!(
             account_cursor(SccpNetworkV1::TonMainnet, &proof, &[9; 32]),
+            None
+        );
+        assert_eq!(
+            account_balance(SccpNetworkV1::TonMainnet, &proof, &account),
+            Some(300)
+        );
+        assert_eq!(
+            account_balance(SccpNetworkV1::TonTestnet, &proof, &account),
             None
         );
         assert_eq!(

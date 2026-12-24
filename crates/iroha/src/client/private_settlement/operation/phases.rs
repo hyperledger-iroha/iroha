@@ -197,7 +197,7 @@ fn continues_waiting_round(journal: &WorkflowJournalV1, phase: usize) -> bool {
 /// loses both sets, so the next pass promotes its whole committee again (see the Prepare branch
 /// of `collect_phase`). Beside them the entry holds the current call's upload counts: per leg,
 /// the whole-committee promotions and the members sent the single upload, and whether the
-/// call's first Prepare pass has run. [`Self::begin_call`] starts them afresh.
+/// call's first Prepare pass has run. `Self::begin_call` starts them afresh.
 ///
 /// Bounded: one entry for Prepare and one for Commit, each bound to that phase's durable round
 /// identity and start ordinal, the exact statement its certificates sign and the bundle's leg

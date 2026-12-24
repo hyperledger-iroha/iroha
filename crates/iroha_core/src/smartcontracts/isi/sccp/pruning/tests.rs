@@ -223,6 +223,32 @@ fn pruning_preserves_inclusive_liability_pending_gaps_and_ascending_eight_limit(
     );
 }
 
+/// The scan runs in every block over every retained generation, so it must not repeat the
+/// subgroup checks of construction and restore. Keys that fail them make a repeat visible.
+#[test]
+fn pruning_reads_no_committee_key() {
+    let records = (1..=3)
+        .map(|id| {
+            let mut record = ended(id, id * 10);
+            record.keys = (1..=4).map(|byte| [byte; 48]).collect();
+            assert!(!record.is_well_formed(), "keys outside the curve group");
+            record
+        })
+        .collect::<Vec<_>>();
+    // The liability of the second generation ends last.
+    let expired = records[1].liable_until_lc + records[1].progress_cap_ms + 1;
+    let state = seeded(&records, 3, expired, 0);
+    let mut block = state.block(header(2));
+    let mut stx = block.transaction();
+    prune(&mut stx).expect("the immutable keys are not validated again");
+    assert_eq!(
+        store::committee_generations::iter(&*stx.world)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        [3]
+    );
+}
+
 #[test]
 fn pruning_sparse_generations_and_anchor_roots_each_stop_after_eight() {
     let mut records = (1..=12)

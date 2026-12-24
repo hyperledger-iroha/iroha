@@ -189,6 +189,15 @@ fn signed_bond_and_overage_qualify_before_conversion_with_trusted_opening_pricin
     args.push("--require-staking-fees".into());
     let output = run(args.clone()).unwrap();
     assert!(output.contains(STAKING_FEES_CHECK));
+    assert!(output.contains("\"receipt_inclusion\""));
+    for absent in [
+        "conversion_inclusion",
+        "allocation_inclusion",
+        "claim_inclusion",
+        "original_signed_reference_reports",
+    ] {
+        assert!(!output.contains(&format!("\"{absent}\"")), "{absent}");
+    }
     assert!(!output.contains(STAKING_FUNDING_CHECK));
     assert!(!output.contains(STAKING_CLAIMS_CHECK));
     args.push("--require-staking-funding".into());

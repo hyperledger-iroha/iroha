@@ -126,14 +126,13 @@ pub fn prepare(
         .header()
         .confidential_features()
         .and_then(|digest| digest.zk_policy_hash)
+        && signed != release_policy
     {
-        if signed != release_policy {
-            eprintln!(
-                "signed genesis confidential policy {} differs from this transport release's handshake policy {}",
-                hex::encode(signed),
-                hex::encode(release_policy),
-            );
-        }
+        eprintln!(
+            "signed genesis confidential policy {} differs from this transport release's handshake policy {}",
+            hex::encode(signed),
+            hex::encode(release_policy),
+        );
     }
     let catalog = runtime::release_catalog()?;
     let profiles = HostProfileSet::new(

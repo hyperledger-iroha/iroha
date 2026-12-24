@@ -3,7 +3,7 @@
 use super::*;
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::sccp::light_client::{
-    SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLightClientParamsV1,
+    SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcHeadV1, SccpLightClientParamsV1,
 };
 use iroha_sccp::{
     light_client::{
@@ -21,24 +21,40 @@ use iroha_sccp::{
     },
     v1::evm_abi::TransferToTairaLogV1,
 };
+use iroha_sccp_rpc::SourceSelection;
 use std::cell::Cell;
 
 const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 const PERIOD: u64 = 1_868;
+/// How a source answers a request for an advance.
+#[derive(Clone, Copy)]
+enum Serves {
+    Whole,
+    /// It fails before the advance is whole.
+    Midway,
+    /// It has nothing newer.
+    Behind,
+}
 struct Source {
     advance: SccpLcAdvanceBytesV1,
     evidence: SourceEvidenceV1,
-    rotations: Cell<usize>,
+    selected: Cell<usize>,
+    serves: Cell<[Serves; 2]>,
+}
+impl SourceSelection for Source {
+    fn selections(&self) -> usize {
+        2
+    }
+    fn selection(&self) -> usize {
+        self.selected.get() % self.selections()
+    }
+    fn select(&self, index: usize) {
+        self.selected.set(index);
+    }
 }
 impl SourceChainBuilder for Source {
     fn network(&self) -> SccpNetworkV1 {
         NETWORK
-    }
-    fn source_attempts(&self) -> usize {
-        2
-    }
-    fn rotate_endpoints(&self) {
-        self.rotations.set(self.rotations.get() + 1);
     }
     fn bootstrap(&self) -> std::result::Result<SccpLcBootstrapV1, BuildError> {
         Err(BuildError::Unavailable(
@@ -47,13 +63,19 @@ impl SourceChainBuilder for Source {
     }
     fn advance(
         &self,
-        latest: u64,
+        head: &SccpLcHeadV1,
         budget: AdvanceBudgetV1,
     ) -> std::result::Result<SccpLcAdvanceBytesV1, BuildError> {
-        if latest != PERIOD || self.advance.as_bytes().len() > budget.max_bytes {
-            return Err(BuildError::Unavailable("outside this source range".into()));
+        if head.latest_set_id != PERIOD || self.advance.as_bytes().len() > budget.max_bytes {
+            return Err(BuildError::UpToDate("outside this source range".into()));
         }
-        Ok(self.advance.clone())
+        match self.serves.get()[self.selection()] {
+            Serves::Behind => Err(BuildError::UpToDate("an older head".into())),
+            Serves::Midway if !budget.partial => {
+                Err(BuildError::NotServed("the second step".into()))
+            }
+            Serves::Whole | Serves::Midway => Ok(self.advance.clone()),
+        }
     }
     fn evidence(
         &self,
@@ -62,9 +84,12 @@ impl SourceChainBuilder for Source {
         _: u64,
     ) -> std::result::Result<SourceEvidenceV1, BuildError> {
         if view.light_client()?.head.latest_set_id != PERIOD + 1 {
-            return Err(BuildError::Unavailable(
-                "the source signer is not stored".into(),
-            ));
+            // The last source asked fails for another reason than the light client's age.
+            return Err(if self.selection() == 0 {
+                BuildError::NotServed("a proof under a stored signer".into())
+            } else {
+                BuildError::Json("the block is pruned".into())
+            });
         }
         Ok(self.evidence.clone())
     }
@@ -144,7 +169,8 @@ fn fixture() -> (AccountId, Vec<u8>, LightClientReplayV1, Source, u64) {
                 backfills: Vec::new(),
                 proof,
             },
-            rotations: Cell::new(0),
+            selected: Cell::new(0),
+            serves: Cell::new([Serves::Whole; 2]),
         },
         now,
     )
@@ -174,6 +200,7 @@ fn recipient_bundle_verifies_dependent_proof_without_changing_original_state() {
         )
         .is_err()
     );
+    source.select(0);
     let evidence = build(
         &original,
         original.clone(),
@@ -247,6 +274,29 @@ fn recipient_bundle_verifies_dependent_proof_without_changing_original_state() {
 }
 
 #[test]
+fn a_whole_advance_is_preferred_to_one_that_a_source_cut_short() {
+    let (_, _, original, source, now) = fixture();
+    use Serves::{Behind, Midway, Whole};
+    for (serves, from) in [
+        ([Whole, Whole], Some(0)),
+        ([Midway, Whole], Some(1)),
+        ([Behind, Whole], Some(1)),
+        // With no source left that finishes, a partial one is taken.
+        ([Midway, Midway], None),
+        ([Midway, Behind], Some(0)),
+    ] {
+        source.select(0);
+        source.serves.set(serves);
+        let advance = verified_advance(&source, &original, now).unwrap();
+        assert_eq!(advance, source.advance);
+        assert!(from.is_none_or(|from| source.selection() == from));
+    }
+    source.serves.set([Behind; 2]);
+    let error = verified_advance(&source, &original, now).unwrap_err();
+    assert!(error.to_string().contains("an older head"), "{error}");
+}
+
+#[test]
 fn recipient_bundle_rejects_substituted_payload_and_keeps_source_retries_finite() {
     let (_, mut payload, original, source, now) = fixture();
     payload[0] ^= 1;
@@ -263,9 +313,9 @@ fn recipient_bundle_rejects_substituted_payload_and_keeps_source_retries_finite(
         .is_err()
     );
     assert_eq!(
-        source.rotations.get(),
-        1,
-        "two attempts exhaust the original endpoint list"
+        source.selected.get(),
+        2,
+        "the proof is built once from each source before and after the advance"
     );
     assert_eq!(original.light_client().unwrap().head.latest_set_id, PERIOD);
 }
@@ -282,17 +332,17 @@ fn recipient_recovery_intent_cannot_change_mode_registration_authority_or_bound(
             .public_key()
             .clone(),
     );
-    let original = claim_intent(NETWORK, "0x01", &authority, true, true, 4).unwrap();
+    let original = claim_intent(NETWORK, "0x01", None, &authority, true, true, 4).unwrap();
     assert_eq!(
         original,
-        claim_intent(NETWORK, "0x01", &authority, true, true, 4).unwrap()
+        claim_intent(NETWORK, "0x01", None, &authority, true, true, 4).unwrap()
     );
     for altered in [
-        claim_intent(NETWORK, "0x01", &authority, false, true, 4),
-        claim_intent(NETWORK, "0x01", &authority, true, false, 4),
-        claim_intent(NETWORK, "0x01", &authority, true, true, 5),
-        claim_intent(NETWORK, "0x01", &other, true, true, 4),
-        claim_intent(NETWORK, "0x02", &authority, true, true, 4),
+        claim_intent(NETWORK, "0x01", None, &authority, false, true, 4),
+        claim_intent(NETWORK, "0x01", None, &authority, true, false, 4),
+        claim_intent(NETWORK, "0x01", None, &authority, true, true, 5),
+        claim_intent(NETWORK, "0x01", None, &other, true, true, 4),
+        claim_intent(NETWORK, "0x02", None, &authority, true, true, 4),
     ] {
         assert_ne!(original, altered.unwrap());
     }

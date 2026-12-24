@@ -1,6 +1,6 @@
 //! Throughput of lowercase base32 encoding, including output allocation.
 //!
-//! Run with `cargo iroha-fast -- bench -p iroha_primitives --bench base32`.
+//! Run with `scripts/cargo_fast.sh -- bench -p iroha_primitives --bench base32`.
 //! The short inputs cover hash identifiers and DNS labels; larger inputs track
 //! throughput without adding an external encoder to the dependency graph.
 use std::hint::black_box;

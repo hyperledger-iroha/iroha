@@ -2664,41 +2664,6 @@ fn validate_gateway_acme_outcome(
     }
     Ok(())
 }
-fn gateway_address_is_public(address: std::net::IpAddr) -> bool {
-    match address {
-        std::net::IpAddr::V4(address) => {
-            let [a, b, c, _] = address.octets();
-            !(address.is_private()
-                || address.is_loopback()
-                || address.is_link_local()
-                || address.is_multicast()
-                || address.is_broadcast()
-                || address.is_documentation()
-                || address.is_unspecified()
-                || a == 0
-                || a >= 224
-                || a == 100 && (64..=127).contains(&b)
-                || a == 192 && b == 0 && c == 0
-                || a == 192 && b == 0 && c == 2
-                || a == 198 && (b == 18 || b == 19)
-                || a == 198 && b == 51 && c == 100
-                || a == 203 && b == 0 && c == 113)
-        }
-        std::net::IpAddr::V6(address) => {
-            let segments = address.segments();
-            !(address.is_unspecified()
-                || address.is_loopback()
-                || address.is_multicast()
-                || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80
-                || (segments[0] & 0xffc0) == 0xfec0
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-                || address
-                    .to_ipv4_mapped()
-                    .is_some_and(|ipv4| !gateway_address_is_public(std::net::IpAddr::V4(ipv4))))
-        }
-    }
-}
 fn gateway_addresses_from_wire(
     addresses: &[IpAddressWireV1],
     require_canonical_order: bool,
@@ -2712,7 +2677,7 @@ fn gateway_addresses_from_wire(
         .collect::<Result<Vec<_>, _>>()?;
     if addresses
         .iter()
-        .any(|address| !gateway_address_is_public(*address))
+        .any(|address| !iroha_crypto::is_public_ip(*address))
         || require_canonical_order && addresses.windows(2).any(|pair| pair[0] >= pair[1])
     {
         return Err(BrokerError::Rejected);
@@ -2849,7 +2814,7 @@ fn validate_gateway_compliance_fetch_outcome(
                     || location.chars().any(char::is_control)
             })
             || !pinned_addresses.contains(&connected_address)
-            || !gateway_address_is_public(connected_address)
+            || !iroha_crypto::is_public_ip(connected_address)
             || outcome.peer_spki_sha256 == [0; 32]
             || outcome.content_encoding > 2
             || outcome.body.len() > max_encoded_bytes

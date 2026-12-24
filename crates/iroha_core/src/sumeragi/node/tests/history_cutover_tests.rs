@@ -1196,7 +1196,7 @@ fn write_pinned_history(
     manifest.insert("validators".into(), number(chain.keys.len() as u64));
     let checkpoint = observer::checkpoint(
         &frames[0],
-        &chain.chain_id.to_string(),
+        chain.chain_id.as_ref(),
         &text(&blocks[0], "block_hash"),
     )
     .expect("derive the observer checkpoint from the captured genesis");

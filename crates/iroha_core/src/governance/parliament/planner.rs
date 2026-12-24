@@ -88,6 +88,28 @@ fn try_due<T>(
     true
 }
 
+/// First registration height at or after `earliest` whose ballot releases on a native pulse
+/// slot, with that release height.
+///
+/// Consensus produces pulses only at its native epoch boundaries and the ballot reducer fixes
+/// the release height from the registration height, so every other registration height yields
+/// a ballot that can never open. `None` when no complete schedule fits.
+pub(super) fn releasable_ballot_registration_v1(
+    earliest: u64,
+    policy: ParliamentTimedOvn,
+    epoch_length_blocks: u64,
+) -> Option<(u64, u64)> {
+    let (_, _, _, earliest_release, _) = timed_ballot_schedule(earliest, policy).ok()?;
+    let slot = aligned_sortition_pulse_height_v1(earliest_release, epoch_length_blocks)?;
+    let registration = earliest.checked_add(slot - earliest_release)?;
+    let (_, _, _, release, _) = timed_ballot_schedule(registration, policy).ok()?;
+    debug_assert_eq!(
+        release, slot,
+        "the schedule is a fixed offset from registration"
+    );
+    Some((registration, release))
+}
+
 impl ParliamentAttemptStateV1 {
     /// Plan this attempt for a transaction executing at `execution_height` over world state
     /// committed at `committed_height`.
@@ -369,10 +391,17 @@ impl ParliamentAttemptStateV1 {
         }
 
         // A hidden-ballot body at `Vote`, or one whose last ballot ended without a result,
-        // registers the next ballot. Its schedule starts at the execution height, so the
-        // registration is exact.
-        if let Some(key_session) = world.fresh_ballot_tle_key_session(height) {
-            let policy = governance.parliament_timed_ovn;
+        // registers the next ballot. The schedule starts at the registration height and a
+        // ballot opens only from the native pulse at its release height, so the registration
+        // is exact at the first height whose release falls on a native pulse slot. Earlier
+        // registrations execute, but end `ReleasePulseUnavailable` and spend a retry.
+        let policy = governance.parliament_timed_ovn;
+        if let Some((registration_height, release_height)) = releasable_ballot_registration_v1(
+            height,
+            policy,
+            state.sortition_pulse_epoch_length_blocks(),
+        ) && let Some(key_session) = world.fresh_ballot_tle_key_session(registration_height)
+        {
             for body_id in &bodies {
                 let body_id = *body_id;
                 let sequence = state
@@ -382,9 +411,6 @@ impl ParliamentAttemptStateV1 {
                     .map(|ballot| ballot.attempt.sequence.saturating_add(1))
                     .max()
                     .unwrap_or(0);
-                let Ok((_, _, _, release_height, _)) = timed_ballot_schedule(height, policy) else {
-                    break;
-                };
                 let ballot_id = BallotAttemptId::derive_v1(body_id, sequence);
                 let tle_session_id =
                     TleSessionId::derive_v1(ballot_id, key_session, logical_beacon, release_height);
@@ -398,7 +424,7 @@ impl ParliamentAttemptStateV1 {
                         tle_session_id,
                         key_session,
                         logical_beacon,
-                        height,
+                        registration_height,
                         policy,
                         release_height,
                     )
@@ -406,7 +432,7 @@ impl ParliamentAttemptStateV1 {
                     && trial.validate().is_ok()
                 {
                     plan.exact.push(ParliamentExactTransitionV1 {
-                        height,
+                        height: registration_height,
                         transition: ParliamentLifecycleTransitionV1::RegisterBallotAttempt(
                             ParliamentRegisterBallotAttemptV1 {
                                 body_instance_id: body_id,

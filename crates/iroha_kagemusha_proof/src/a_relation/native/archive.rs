@@ -9,29 +9,18 @@
 //! TODO: qualify both complete evidence chains and final Omega before installing
 //! terminal artifacts or admitting this producer to a monetary wallet provider.
 
-use core::fmt;
-
-mod circuit;
-pub use circuit::{PredicateInputs, StageCircuit};
-mod prepare;
-pub use prepare::Prepared;
-mod session;
-pub use session::{
-    ACheckpoint, CheckpointKind, CheckpointLayout, Prover, RetainedSession, Session, Terminal,
-    WCheckpoint,
-};
-
-use iroha_pasta::{Ep, EpAffine, Eq, EqAffine, Fp, Fq};
-use iroha_plonk::{VerifyingKey, cs::InstanceType, pcs::ipa::PinnedParams};
+use iroha_pasta::{Ep, EpAffine, Eq, EqAffine, Fp};
+use iroha_plonk::{VerifyingKey, pcs::ipa::PinnedParams};
 use iroha_plonk_recursion::{AccumulatorT, FoldInput, obligation::ledger::Variant};
 
+pub use super::staged::{PredecessorInput, QInput, TERMINAL_RANGE_BUSES, Terminal};
+use super::{Error, staged};
 use crate::{
     a_relation::{
         AProofPlan,
         archive::{
             MAX_RECEIVE_SIGMA_RAW_BYTES, MAX_STATUS_OMEGA_RAW_BYTES, stage::ArchiveStagePlan,
         },
-        context::ContextPlan,
         own::OwnPolicy,
         receive::{MAX_OMEGA_RAW_BYTES, MAX_SIGMA_RAW_BYTES, PAYMENT_RAW_PROOF_BUDGET},
         schedule::sigma_selector,
@@ -41,6 +30,11 @@ use crate::{
     tree::IndexedRemove,
 };
 
+mod circuit;
+pub use circuit::PredicateInputs;
+mod prepare;
+pub use prepare::Originals;
+
 /// `ArchiveReceive` original-source/Q stages, joined by eight authenticated
 /// continuations; one stage verifies the incoming-only `Q_sigma`.
 pub const RECEIVE_A_STAGE_COUNT: usize = 9;
@@ -48,90 +42,24 @@ pub const RECEIVE_A_STAGE_COUNT: usize = 9;
 pub const STATUS_A_STAGE_COUNT: usize = 8;
 /// Fixed internal source profile; each exact key is pinned by its W continuation.
 pub const INTERNAL_RANGE_BUSES: usize = 4;
-/// Fixed terminal source profile shared with the common Omega catalog.
-pub const TERMINAL_RANGE_BUSES: usize = 3;
 
-/// Native Archive intake/proof failure; no failure changes a monetary head.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// Original local checkpoint read refusal; no invalid-input or proof verdict completed.
-    DecodeResource(norito::core::DecodeLocalRefusal),
-    /// Explicit cancellation; no proof failure or burn verdict is produced.
-    Cancelled,
-    /// The installed schema, key, source profile or parameters differ.
-    Artifact,
-    /// An exact original shape, envelope bound or canonical claim differs.
-    Input,
-    /// A hard proof or selected obligation fails verification.
-    Proof,
-    /// A compiled source cannot be assigned or proved.
-    Prover,
-}
-impl From<super::proving::Error> for Error {
-    fn from(error: super::proving::Error) -> Self {
-        match error {
-            super::proving::Error::Cancelled => Self::Cancelled,
-            super::proving::Error::Artifact => Self::Artifact,
-            super::proving::Error::Prover => Self::Prover,
-        }
-    }
-}
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "native Archive: {self:?}")
-    }
-}
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::DecodeResource(original) => Some(original),
-            _ => None,
-        }
-    }
-}
-impl From<norito::core::DecodeAttemptError> for Error {
-    fn from(error: norito::core::DecodeAttemptError) -> Self {
-        error
-            .into_local_refusal()
-            .map_or(Self::Input, Self::DecodeResource)
-    }
-}
-impl Error {
-    /// Whether the operation was cancelled instead of proving an invalid input.
-    pub fn is_cancelled(&self) -> bool {
-        matches!(self, Self::Cancelled)
-    }
-}
-
-impl From<super::support::Error> for Error {
-    fn from(error: super::support::Error) -> Self {
-        match error {
-            super::support::Error::Cancelled => Self::Cancelled,
-            super::support::Error::Input => Self::Input,
-            super::support::Error::Proof => Self::Proof,
-        }
-    }
-}
-
-/// Actual local Q proof and its exact exported columns.
-#[derive(Clone, Debug)]
-pub struct QInput {
-    /// Descriptor-sized native proof bytes.
-    pub proof: Vec<u8>,
-    /// Original columns, including every soft verdict and obligation.
-    pub instances: Vec<Vec<Fq>>,
-}
-
-/// Exact hard predecessor proof and complete transported obligations.
-#[derive(Clone, Debug)]
-pub struct PredecessorInput {
-    /// Unframed proof under the installed common Omega key.
-    pub proof: Vec<u8>,
-    /// Original canonical Pallas claim.
-    pub pallas: [u8; 544],
-    /// Original canonical Vesta claim.
-    pub vesta: [u8; 544],
-}
+/// Fixed shared owner plan and common-key continuity for native Archive.
+pub type Plan = staged::Plan<Relation>;
+/// Verified hard originals with exact source proposals for the compiled Archive owners.
+/// Nothing on this type certifies the incoming evidence or authorizes a wallet commit.
+pub type Prepared = staged::Prepared<Relation>;
+/// Complete fixed-profile Archive A circuit; all semantics use shared owner relations.
+pub type StageCircuit = staged::Stage<Relation>;
+/// Installed Archive verifier metadata, without proving buffers.
+pub type Prover = staged::Prover<Relation>;
+/// Source-bound Archive session.
+pub type Session<'a> = staged::Session<'a, Relation>;
+/// Verified Archive preparation detached between fold calls.
+pub type RetainedSession = staged::RetainedSession<Relation>;
+/// Fully verified Archive A checkpoint.
+pub type ACheckpoint = staged::ACheckpoint<Relation>;
+/// Fully verified Archive W checkpoint.
+pub type WCheckpoint = staged::WCheckpoint<Relation>;
 
 /// The immutable Payment retained after irreversible Send.
 #[derive(Clone, Debug)]
@@ -227,15 +155,15 @@ pub struct Inputs {
     pub predecessor: PredecessorInput,
 }
 
-/// Fixed shared owner plan and common-key continuity for native Archive.
+/// Fixed owners of one installed Archive evidence form.
 #[derive(Clone, Debug)]
-pub struct Plan {
-    stage: ArchiveStagePlan,
+pub struct Relation {
+    /// Complete source plan used by both evidence forms.
+    stages: ArchiveStagePlan,
+    /// Fixed scheme/provider/root scope shared by every original-source owner.
     policy: OwnPolicy,
-    predecessor_key: VerifyingKey<Ep>,
-    pallas: PinnedParams<Ep>,
-    vesta: PinnedParams<Eq>,
 }
+
 impl Plan {
     /// Pin all source capacities, owners, the incoming sigma class and the common
     /// Omega key. The plan must prove the own step inline: no own sigma, and an
@@ -264,8 +192,6 @@ impl Plan {
         {
             return Err(Error::Artifact);
         }
-        pallas.require_k(16).map_err(|_| Error::Artifact)?;
-        vesta.require_k(16).map_err(|_| Error::Artifact)?;
         if receive {
             let incoming = operation
                 .sigma_class(QSigmaPlan::INCOMING)
@@ -279,64 +205,28 @@ impl Plan {
                 return Err(Error::Artifact);
             }
         }
-        let predecessor = operation.omega().ok_or(Error::Artifact)?;
-        let d = predecessor.binding().descriptor();
-        let transport = predecessor
+        if operation
+            .omega()
+            .ok_or(Error::Artifact)?
             .proof_length()
             .checked_add(2 * 544)
-            .ok_or(Error::Artifact)?;
-        if predecessor_key.descriptor_digest() != predecessor.binding().digest()
-            || d.k != 16
-            || d.instance_lengths != [1, 2, 16]
-            || d.instance_types.as_deref()
-                != Some(&[
-                    InstanceType::Bounded,
-                    InstanceType::Field,
-                    InstanceType::Bounded,
-                ])
-            || transport > MAX_STATUS_OMEGA_RAW_BYTES - 320
+            .is_none_or(|transport| transport > MAX_STATUS_OMEGA_RAW_BYTES - 320)
         {
             return Err(Error::Artifact);
         }
-        predecessor_key
-            .kagemusha_digest(predecessor.binding())
-            .map_err(|_| Error::Artifact)?;
-        let stage = ArchiveStagePlan::full(operation, policy).map_err(|_| Error::Artifact)?;
-        if stage.context().stage_count() != stages {
+        let plan = ArchiveStagePlan::full(operation, policy).map_err(|_| Error::Artifact)?;
+        if plan.context().stage_count() != stages {
             return Err(Error::Artifact);
         }
-        Ok(Self {
-            stage,
-            policy,
+        Self::installed(
+            Relation {
+                stages: plan,
+                policy,
+            },
             predecessor_key,
             pallas,
             vesta,
-        })
-    }
-
-    /// Complete immutable source plan used by both evidence variants.
-    pub const fn stage(&self) -> &ArchiveStagePlan {
-        &self.stage
-    }
-    /// Fixed scheme/provider/root scope shared by every original-source owner.
-    pub const fn policy(&self) -> OwnPolicy {
-        self.policy
-    }
-    /// Complete fixed context, owner schedule and Q assignment.
-    pub const fn context(&self) -> &ContextPlan {
-        self.stage.context()
-    }
-    /// Exact installed common Omega verifier, never selected by incoming evidence.
-    pub const fn predecessor_key(&self) -> &VerifyingKey<Ep> {
-        &self.predecessor_key
-    }
-    /// Pinned native Pallas parameters.
-    pub const fn pallas(&self) -> &PinnedParams<Ep> {
-        &self.pallas
-    }
-    /// Pinned native Vesta parameters.
-    pub const fn vesta(&self) -> &PinnedParams<Eq> {
-        &self.vesta
+        )
     }
 
     /// Check exact original shapes without judging soft evidence or admitting proofs.
@@ -400,6 +290,16 @@ impl Plan {
             _ => return Err(Error::Input),
         }
         Ok(())
+    }
+}
+
+impl Prover {
+    /// Propose Evidence and Signatures from the exact same fixed native predicates.
+    /// This grants no proof acceptance; every actual Q/A owner remains mandatory.
+    /// # Errors
+    /// Wrong originals, hard bindings, variant or bounded predicate assignment.
+    pub fn propose_nonproof(&self, input: PredicateInputs) -> Result<[bool; 2], Error> {
+        self.plan.propose_nonproof(input)
     }
 }
 

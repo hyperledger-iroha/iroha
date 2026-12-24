@@ -734,137 +734,113 @@ impl SchedulePrivacyIronwoodLimitsUpdateV1 {
     }
 }
 
-fn privacy_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_privacy_decode_from_slice {
-    ($ty:ident { $($field:ident : $field_ty:ty),+ $(,)? }) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = privacy_decode_flags();
-                let mut offset = 0usize;
-                $(
-                    let $field = super::decode_aos_canonical_field::<$field_ty>(
-                        super::read_aos_field(bytes, &mut offset, flags)?,
-                        flags,
-                    )?;
-                )+
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { $($field),+ }, offset))
-            }
-        }
-    };
-}
-impl_privacy_decode_from_slice!(SchedulePrivacyConsensusPolicyUpdateV1 {
+super::impl_aos_decode_from_slice!(SchedulePrivacyConsensusPolicyUpdateV1 {
     effective_at_height: u64,
     next_limits: PrivacyConsensusLimitsV1,
 });
-impl_privacy_decode_from_slice!(SchedulePrivacyProtocolLimitsUpdateV1 {
+super::impl_aos_decode_from_slice!(SchedulePrivacyProtocolLimitsUpdateV1 {
     protocol_id: PrivacyProtocolIdV1,
     effective_at_height: u64,
     next_limits: PrivacyProtocolLimitsV1,
 });
-impl_privacy_decode_from_slice!(PublishPrivacyRootV1 {
+super::impl_aos_decode_from_slice!(PublishPrivacyRootV1 {
     publication: PrivacyRootPublicationV1,
 });
-impl_privacy_decode_from_slice!(BootstrapPrivacyOrchardPoolV1 {
+super::impl_aos_decode_from_slice!(BootstrapPrivacyOrchardPoolV1 {
     bootstrap: PrivacyOrchardPoolBootstrapV1,
 });
-impl_privacy_decode_from_slice!(BootstrapPrivacyIronwoodPoolV1 {
+super::impl_aos_decode_from_slice!(BootstrapPrivacyIronwoodPoolV1 {
     bootstrap: PrivacyIronwoodPoolBootstrapV1,
 });
-impl_privacy_decode_from_slice!(BootstrapPrivacyProofManagedPoolV1 {
+super::impl_aos_decode_from_slice!(BootstrapPrivacyProofManagedPoolV1 {
     bootstrap: PrivacyProofManagedPoolBootstrapV1,
 });
-impl_privacy_decode_from_slice!(BootstrapPrivacyPgcAccountsV1 {
+super::impl_aos_decode_from_slice!(BootstrapPrivacyPgcAccountsV1 {
     bootstrap: PrivacyPgcAccountBootstrapV1,
     proof_ref: ActionAttachmentRefV1,
 });
-impl_privacy_decode_from_slice!(BootstrapPrivacyZkAmsRegistryV1 {
+super::impl_aos_decode_from_slice!(BootstrapPrivacyZkAmsRegistryV1 {
     bootstrap: PrivacyZkAmsRegistryBootstrapV1,
 });
-impl_privacy_decode_from_slice!(RegisterPrivacyZkAcePolicyV1 {
+super::impl_aos_decode_from_slice!(RegisterPrivacyZkAcePolicyV1 {
     policy: PrivacyZkAcePolicyRecordV1,
 });
-impl_privacy_decode_from_slice!(RotatePrivacyZkAcePolicyV1 {
+super::impl_aos_decode_from_slice!(RotatePrivacyZkAcePolicyV1 {
     expected_current_record_digest: PrivacyZkAcePolicyRecordDigestV1,
     successor: PrivacyZkAcePolicyRecordV1,
 });
-impl_privacy_decode_from_slice!(RevokePrivacyZkAcePolicyV1 {
+super::impl_aos_decode_from_slice!(RevokePrivacyZkAcePolicyV1 {
     expected_current_record_digest: PrivacyZkAcePolicyRecordDigestV1,
     successor: PrivacyZkAcePolicyRecordV1,
 });
-impl_privacy_decode_from_slice!(RegisterPrivacyBootleLanternIssuerPolicyV1 {
+super::impl_aos_decode_from_slice!(RegisterPrivacyBootleLanternIssuerPolicyV1 {
     policy: BootleLanternIssuerPolicyV1,
 });
-impl_privacy_decode_from_slice!(RotatePrivacyBootleLanternIssuerPolicyV1 {
+super::impl_aos_decode_from_slice!(RotatePrivacyBootleLanternIssuerPolicyV1 {
     expected_current_record_digest: PrivacyBootleLanternIssuerPolicyDigestV1,
     successor: BootleLanternIssuerPolicyV1,
 });
-impl_privacy_decode_from_slice!(RevokePrivacyBootleLanternIssuerPolicyV1 {
+super::impl_aos_decode_from_slice!(RevokePrivacyBootleLanternIssuerPolicyV1 {
     expected_current_record_digest: PrivacyBootleLanternIssuerPolicyDigestV1,
     successor: BootleLanternIssuerPolicyV1,
 });
-impl_privacy_decode_from_slice!(RegisterPrivacyVegaIssuerV1 {
+super::impl_aos_decode_from_slice!(RegisterPrivacyVegaIssuerV1 {
     record: PrivacyVegaIssuerRecordV1,
 });
-impl_privacy_decode_from_slice!(RotatePrivacyVegaIssuerV1 {
+super::impl_aos_decode_from_slice!(RotatePrivacyVegaIssuerV1 {
     expected_current_record_digest: PrivacyVegaIssuerRecordDigestV1,
     successor: PrivacyVegaIssuerRecordV1,
 });
-impl_privacy_decode_from_slice!(RevokePrivacyVegaIssuerV1 {
+super::impl_aos_decode_from_slice!(RevokePrivacyVegaIssuerV1 {
     expected_current_record_digest: PrivacyVegaIssuerRecordDigestV1,
     successor: PrivacyVegaIssuerRecordV1,
 });
-impl_privacy_decode_from_slice!(RegisterPrivacyZkX509TrustAnchorV1 {
+super::impl_aos_decode_from_slice!(RegisterPrivacyZkX509TrustAnchorV1 {
     record: PrivacyZkX509TrustAnchorRecordV1,
 });
-impl_privacy_decode_from_slice!(RotatePrivacyZkX509TrustAnchorV1 {
+super::impl_aos_decode_from_slice!(RotatePrivacyZkX509TrustAnchorV1 {
     expected_current_record_digest: PrivacyZkX509TrustAnchorRecordDigestV1,
     successor: PrivacyZkX509TrustAnchorRecordV1,
 });
-impl_privacy_decode_from_slice!(RevokePrivacyZkX509TrustAnchorV1 {
+super::impl_aos_decode_from_slice!(RevokePrivacyZkX509TrustAnchorV1 {
     expected_current_record_digest: PrivacyZkX509TrustAnchorRecordDigestV1,
     successor: PrivacyZkX509TrustAnchorRecordV1,
 });
-impl_privacy_decode_from_slice!(RegisterPrivacyZkX509CertificatePolicyV1 {
+super::impl_aos_decode_from_slice!(RegisterPrivacyZkX509CertificatePolicyV1 {
     record: PrivacyZkX509CertificatePolicyRecordV1,
 });
-impl_privacy_decode_from_slice!(RotatePrivacyZkX509CertificatePolicyV1 {
+super::impl_aos_decode_from_slice!(RotatePrivacyZkX509CertificatePolicyV1 {
     expected_current_record_digest: PrivacyZkX509CertificatePolicyRecordDigestV1,
     successor: PrivacyZkX509CertificatePolicyRecordV1,
 });
-impl_privacy_decode_from_slice!(RevokePrivacyZkX509CertificatePolicyV1 {
+super::impl_aos_decode_from_slice!(RevokePrivacyZkX509CertificatePolicyV1 {
     expected_current_record_digest: PrivacyZkX509CertificatePolicyRecordDigestV1,
     successor: PrivacyZkX509CertificatePolicyRecordV1,
 });
-impl_privacy_decode_from_slice!(RegisterPrivacyZkX509CrlV1 {
+super::impl_aos_decode_from_slice!(RegisterPrivacyZkX509CrlV1 {
     record: PrivacyZkX509CrlRecordV1,
 });
-impl_privacy_decode_from_slice!(RotatePrivacyZkX509CrlV1 {
+super::impl_aos_decode_from_slice!(RotatePrivacyZkX509CrlV1 {
     expected_current_record_digest: PrivacyZkX509CrlRecordDigestV1,
     successor: PrivacyZkX509CrlRecordV1,
 });
-impl_privacy_decode_from_slice!(RevokePrivacyZkX509CrlV1 {
+super::impl_aos_decode_from_slice!(RevokePrivacyZkX509CrlV1 {
     expected_current_record_digest: PrivacyZkX509CrlRecordDigestV1,
     successor: PrivacyZkX509CrlRecordV1,
 });
-impl_privacy_decode_from_slice!(SubmitPrivacyZkX509CertificateV1 {
+super::impl_aos_decode_from_slice!(SubmitPrivacyZkX509CertificateV1 {
     statement: crate::privacy::IrohaZkX509StarkP256StatementV1,
     proof_ref: ActionAttachmentRefV1,
 });
-impl_privacy_decode_from_slice!(SubmitPrivacyProofV1 {
+super::impl_aos_decode_from_slice!(SubmitPrivacyProofV1 {
     envelope: PrivacyProofEnvelopeV1,
 });
 // Reuse the proof-free X509 request fixture for its current typed record capture.
 
-impl_privacy_decode_from_slice!(SubmitPrivacyIronwoodProofV1 {
+super::impl_aos_decode_from_slice!(SubmitPrivacyIronwoodProofV1 {
     envelope: PrivacyIronwoodProofEnvelopeV1,
 });
-impl_privacy_decode_from_slice!(SchedulePrivacyIronwoodLimitsUpdateV1 {
+super::impl_aos_decode_from_slice!(SchedulePrivacyIronwoodLimitsUpdateV1 {
     effective_at_height: u64,
     next_limits: OrchardLimitsV1,
 });

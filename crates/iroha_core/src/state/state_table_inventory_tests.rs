@@ -2221,6 +2221,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         ),
     },
     ConstructionUse {
+        path: "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs",
+        uses: &[("MerkleTree", 1)],
+        owner: UseOwner::Other(
+            Use::Test,
+            "The native finality fixture commits caller-supplied events in one signed test result; the module exists only for tests and grants no State or finality authority",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_data_model/src/sumeragi_finality/world_state.rs",
         uses: &[("WORLD_STATE_ACCUMULATOR_LANES", 6)],
         owner: UseOwner::Roots(&["world_state_root"]),
@@ -10550,6 +10558,66 @@ fn fixture_and_slash_publication_domains_keep_exact_non_state_roles() {
             "fixture and local-artifact classifications cannot exempt new domains"
         );
     }
+}
+
+/// The consent to keep a deployment across a Taira opening names authenticated evidence.
+/// Its exact literal and single source are pinned, and the next version is reviewed again.
+#[test]
+fn taira_subject_consent_domain_keeps_its_exact_record_role() {
+    let path = "crates/iroha_core/src/snapshot/taira_genesis.rs";
+    let literal = r"iroha.taira.subject-consent.v1\0";
+    assert_eq!(
+        domain_owners().get(literal),
+        Some(&DomainOwner::Other(Use::Record))
+    );
+    let text = source(path);
+    let scan = scan_sources([(path, text.as_str())]);
+    assert!(scan.unlisted_domains.is_empty(), "{path}");
+    assert_eq!(
+        scan.literal_uses.get(literal),
+        Some(&BTreeMap::from([(path.to_owned(), 1)]))
+    );
+    let changed = format!("{text}\nconst NEXT: &[u8] = b\"iroha.taira.subject-consent.v2\\0\";\n");
+    assert_eq!(
+        scan_sources([(path, changed.as_str())])
+            .unlisted_domains
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [format!(r"iroha.taira.subject-consent.v2\0 in {path}")]
+    );
+}
+
+/// The finality fixture owns one test event tree. A second tree in the same source changes
+/// the pinned count and is reviewed again.
+#[test]
+fn finality_fixture_event_tree_keeps_its_exact_test_role() {
+    let path = "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs";
+    assert!(
+        !is_test_source(path),
+        "the existing scan must still inspect {path}"
+    );
+    let listed = CONSTRUCTION_USES
+        .iter()
+        .find(|listed| listed.path == path)
+        .expect("the finality fixture must be classified");
+    assert_eq!(listed.uses, &[("MerkleTree", 1)]);
+    assert!(matches!(listed.owner, UseOwner::Other(Use::Test, _)));
+    let text = source(path);
+    assert!(
+        scan_sources([(path, text.as_str())])
+            .unlisted_uses
+            .is_empty()
+    );
+    let changed = format!("{text}\nfn extra_event_tree() -> MerkleTree<[u8; 32]> {{ todo!() }}\n");
+    assert_eq!(
+        scan_sources([(path, changed.as_str())])
+            .unlisted_uses
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [format!(
+            "{path}: found [(\"MerkleTree\", 2)], listed [(\"MerkleTree\", 1)]"
+        )]
+    );
 }
 
 /// Expiry-proof schema names and the issuer statement preimage retain exact record roles.

@@ -79,21 +79,21 @@ impl Packet {
         let bytes = norito::encode_canonical(self).ok()?;
         (bytes.len() <= MAX_PACKET_BYTES).then(|| Arc::new(bytes))
     }
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_PACKET_BYTES {
-            return None;
-        }
-        let p: Self = norito::decode_canonical_with_limits(
-            bytes,
+    /// Bound the whole frame before the decoder reads it.
+    pub fn frame_limits(bytes: &[u8]) -> Option<norito::DecodeLimits> {
+        (!bytes.is_empty() && bytes.len() <= MAX_PACKET_BYTES).then(|| {
             norito::DecodeLimits::new(
                 CHUNK,
                 MAX_PACKET_BYTES,
                 2 * MAX_PACKET_BYTES,
                 4 * MAX_PACKET_BYTES,
                 8,
-            ),
-        )
-        .ok()?;
+            )
+        })
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let p: Self =
+            norito::decode_canonical_with_limits(bytes, Self::frame_limits(bytes)?).ok()?;
         let start = p.offset as usize;
         let total = p.total as usize;
         if p.boundary < 4

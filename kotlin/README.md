@@ -61,8 +61,9 @@ not prove, stamp or decode ballots.
 authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
-`fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, empty or all-zero signatures,
+`fixtures/validator_staking/norito_v1.tsv`, with generations and authorizations of
+BLS-normal and ML-DSA-65 committees; the consumer tests refuse its `refused_*` rows
+and also reject truncated records, malformed peer bindings, empty or all-zero signatures,
 invalid withdrawal hash widths or markers,
 retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
 and noncanonical quantity decimals. Monetary plans require a positive activation
@@ -255,6 +256,67 @@ wallet using operating-system randomness. Native JNI checks are
 missing exports fail. JVM host evidence does not qualify an Android device or
 replace the native AAR packaging/provenance checks below.
 
+## Private Kaigi calls
+
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native bridge derives the public outputs, proves the action and verifies the proof
+before the builder returns. Proving blocks, so run it on a background executor.
+
+```kotlin
+KaigiBlindingV1.generate().use { blinding ->
+    savePrivately(blinding.exportCopy()) // leaving needs the same opening
+    val participation = torii.getKaigiCallParticipation(callId, canonicalAuth).join()
+    val join = KaigiPrivateCallsV1.join(participation.callState(hostId), blinding)
+}
+```
+
+`torii` is an `HttpClientTransport`. Its read is signed by the account and returns only
+that account's standing. A missing call fails with `ToriiApiException` status 404 and a
+refused signature with 401 or 403. An account that was rekeyed also passes the identity
+it was created with. Without it the read is refused, and the exception carries the
+account that the answer named as `namedAccountId`: the call knows this member as that
+account; pass it as the original account if it is a former ID of yours.
+
+`create`, `leave`, `end` and `recordUsage` work the same way; only a first join needs the
+`hostId` from the invitation. When `KaigiStaleStateV1.fromRejection` recognizes a
+rejection, the call changed after the proof was made: read the participation again
+and build a new instruction. Every other refusal is a `KaigiProofExceptionV1` with a
+stable `KaigiProofErrorCodeV1`.
+
+## Typed Kaigi calls
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `setMediaKey`,
+`withdrawMediaKey`, `setTariff`, `fundUsage`, `topUpUsage`, `claimUsage`, `refundUsage`
+and `prune`. A member pays by opening a deposit and signing vouchers for the service it
+received; the host claims with the newest voucher. A closed call stays readable for its
+members for seven days; the ledger refuses `prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person, open a
+deposit with exactly that tariff and instance, then read the serial number that the vouchers
+name.
+
+```kotlin
+val view = torii.getKaigiCall(callId).join()
+val tariff = requireNotNull(view.tariff) // null until the host has set it
+confirmPrice(tariff) // the person agrees to exactly this tariff
+val call = view.callInstance()
+KaigiVoucherKeyV1.generate().use { key ->
+    savePrivately(key.exportCopy()) // every voucher of this deposit needs the same key
+    submit(KaigiSessionCallsV1.fundUsage(call, tariff, key, "12.5"))
+
+    val paying = torii.getKaigiCallParticipation(callId, canonicalAuth).join()
+    val serial = requireNotNull(paying.deposit).serial
+    val voucher = key.sign(KaigiUsageVoucherBodyV1(call, paying.originalAccountId, serial, servedMs))
+    sendToHost(voucher.frame())
+}
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or instance
+differs from the stored one. A voucher with a wrong serial or instance pays nothing.
+`callInstance()` refuses a call that is not typed. `setMediaKey(callId,
+KaigiMediaKeyIdV1.of(mediaPublicKey))` names a member's media key. This SDK does not carry
+encrypted media: it has no handshakes, rooms or certified roster reads.
+
 ## Artifacts
 
 Not published to Maven Central yet. Build locally and consume via `mavenLocal()`.
@@ -398,8 +460,11 @@ The wallet module has separate managed platform, payment-key and backup-rule tes
 and `:kagemusha-wallet-android:testDebugHostNative`, using the same explicit host
 library requirement. Its native checks cover malformed intake, closed handles,
 exact failure results and refusal to open without authenticated proof artifacts.
-They do not establish a working monetary provider, successful wallet operation,
-Android native artifact or physical-device qualification.
+They also verify ML-DSA-65 exchanges end to end: genuine issuer authorizations,
+requests and payments are accepted for the enrolled role, and a wrong signer,
+policy, role, length or preceding request is refused. They do not establish a
+working monetary provider, successful wallet operation, Android native artifact or
+physical-device qualification.
 
 Trusted embedding-app native startup calls the Rust bridge's `start_native_wallet`
 with independently provisioned installation pins, authenticated genesis, the signed
@@ -422,10 +487,14 @@ public inputs `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
 Android encodes the BOI v2 authority with tag 5 and retains the v1 manifest signature domain.
 Only the selected public key is used at installation. The key is the independently selected,
 nonzero lowercase Ed25519 public-key hex. Provenance retains
-`wallet_runtime_authority` and `wallet_runtime_trust_ed25519_hex`. Authenticated
-artifact builds require both and the embedding app verifies its exact product
-selection. Partial or unknown selections fail. With both absent, managed-only
-configuration remains possible and Native original installation is unavailable.
+`wallet_runtime_authority` and `wallet_runtime_trust_ed25519_hex`, and the embedding
+app verifies its exact product selection. Every task that compiles the Android native
+bridge requires both, for example `:client-android:buildNativeLibs` and
+`:client-android:assembleRelease`. Without them Gradle stops before compiling because
+`walletRuntimeAuthority` and `walletRuntimeTrustPublicKeyHex` have no configured value.
+Supplying one alone, or an empty or unknown value, fails at configuration. Managed unit tests need
+neither input. A host bridge built directly with Cargo may omit both; Native original
+installation is then unavailable in that library.
 This build selection supplies no runtime or monetary authority by itself;
 installation still verifies the product's genuine signed originals and complete
 proof inventory through the same wallet engine.
@@ -769,7 +838,10 @@ The experimental [Spartan ML-DSA exchange](../specs/kagemusha_spartan_pq.md)
 uses `KagemushaSpartanPqWalletV1` with an installed Spartan owner and
 hardware-backed Android endorsement key. Both endpoints must explicitly
 select its bounded Norito records. It does not change the ordinary wallet
-transport or the cryptographic assumptions of the monetary proof.
+transport or the cryptographic assumptions of the monetary proof. Every
+endorsement and issuer signature is verified by the native
+`connect_norito_bridge`, also in a pure JVM issuer service. Without that library
+verification throws `IllegalStateException`.
 
 `KagemushaWalletWorkerMetricsV1.snapshot()` exposes an immutable, oldest-first
 32-record diagnostic ring with cumulative completion and eviction counts. Its
@@ -1694,6 +1766,12 @@ cargo install cargo-ndk --version 4.1.2 --locked
 export ANDROID_NDK_HOME=/absolute/path/to/android-ndk/30.0.16248370
 export MOBILE_SDK_ANDROID_ARTIFACT_DIR=/absolute/non-symlink/path/to/android-artifacts
 mkdir -p "$MOBILE_SDK_ANDROID_ARTIFACT_DIR"
+
+# Select the product's wallet runtime authority and its public signer key. Both are
+# required: boi-taira-v1, boi-taira-v2, cbsi-release-v1 or application-release-v1, and
+# 64 lowercase hex digits of the nonzero Ed25519 public key.
+export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY=<authority>
+export MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX=<public-key-hex>
 ```
 
 **Build the .so files:**

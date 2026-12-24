@@ -7,6 +7,7 @@ import base64
 import binascii
 import json
 import re
+import runpy
 import signal
 import socketserver
 import sys
@@ -15,8 +16,16 @@ import time
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 from urllib.parse import parse_qs, unquote, urlparse
+
+if __package__:
+    from .norito_frame import set_protected_namespaces_frame
+else:  # started or loaded by path, without the SDK package
+    set_protected_namespaces_frame = runpy.run_path(
+        str(Path(__file__).with_name("norito_frame.py"))
+    )["set_protected_namespaces_frame"]
 
 __all__ = ["ToriiMockServer", "main"]
 
@@ -571,19 +580,35 @@ class _MockState:
             raise ValueError(f"invalid protected-namespaces payload: {err}") from err
         if not isinstance(payload, dict):
             raise ValueError("protected-namespaces payload must be an object")
+        unknown = set(payload) - {"namespaces", "authority"}
+        if unknown:
+            raise ValueError(f"protected-namespaces payload has unknown fields {sorted(unknown)}")
+        if payload.get("authority") is not None:
+            raise ValueError("the mock does not build signable transactions; omit authority")
         namespaces = payload.get("namespaces")
         if not isinstance(namespaces, list):
             raise ValueError("namespaces must be a list")
-        trimmed: List[str] = []
-        for entry in namespaces:
-            if not isinstance(entry, str):
-                raise ValueError("namespaces must contain strings")
-            name = entry.strip()
-            if name:
-                trimmed.append(name)
-        with self._lock:
-            self.gov_protected_namespaces = {"found": True, "namespaces": list(trimmed)}
-        return _json_response(HTTPStatus.OK, {"ok": True, "applied": len(trimmed)})
+        for index, name in enumerate(namespaces):
+            if not isinstance(name, str) or re.fullmatch(r"[!-~]+", name) is None:
+                raise ValueError(f"namespaces[{index}] must be a non-empty ASCII token")
+            if name in namespaces[:index]:
+                raise ValueError(f"namespaces contains duplicate namespace `{name}`")
+        # Like Torii, only draft: the stored policy changes through a committed transaction.
+        return _json_response(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "namespace_count": len(namespaces),
+                "submitted": False,
+                "tx_instructions": [
+                    {
+                        "wire_id": "iroha.set_parameter",
+                        "payload_hex": set_protected_namespaces_frame(namespaces).hex(),
+                    }
+                ],
+                "signable_transaction_b64": None,
+            },
+        )
 
     def _gov_protected_get(self) -> _Response:
         with self._lock:

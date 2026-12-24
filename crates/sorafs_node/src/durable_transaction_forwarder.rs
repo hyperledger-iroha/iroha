@@ -31,8 +31,10 @@ thread_local! {
     // Deterministic same-user interference after staging and before the final custody check.
     static CHECKPOINT_BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
+// The Linux `O_NOFOLLOW` bit depends on the processor architecture.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const SAFE_OPEN_FLAGS: std::os::raw::c_int = 0x0002_0000 | 0x0008_0000;
+const SAFE_OPEN_FLAGS: std::os::raw::c_int =
+    (rustix::fs::OFlags::NOFOLLOW.bits() | rustix::fs::OFlags::CLOEXEC.bits()).cast_signed();
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const SAFE_OPEN_FLAGS: std::os::raw::c_int = 0x0000_0100 | 0x0100_0000;
 #[cfg(windows)]
@@ -1575,6 +1577,40 @@ mod tests {
         ));
         assert_hardlinked_checkpoint_is_rejected();
         assert_hardlinked_lock_is_rejected();
+    }
+    // Without the metadata checks of the store, only the open flags refuse the link.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    #[test]
+    fn direct_opens_themselves_refuse_final_component_symlinks() {
+        use std::os::unix::fs::symlink;
+        let directory = state_tempdir().expect("temporary directory");
+        let file = directory.path().join("file");
+        let file_link = directory.path().join("file-link");
+        let child = directory.path().join("child");
+        let child_link = directory.path().join("child-link");
+        fs::write(&file, b"outside").expect("write symlink target");
+        fs::create_dir(&child).expect("create symlink target directory");
+        symlink(&file, &file_link).expect("file symlink");
+        symlink(&child, &child_link).expect("directory symlink");
+        let mut options = OpenOptions::new();
+        options.read(true);
+        configure_direct_file_open(&mut options).expect("file open flags");
+        options.open(&file).expect("open direct file");
+        options
+            .open(&file_link)
+            .expect_err("file open must not follow the symlink");
+        let mut options = OpenOptions::new();
+        options.read(true);
+        configure_direct_directory_open(&mut options).expect("directory open flags");
+        options.open(&child).expect("open direct directory");
+        options
+            .open(&child_link)
+            .expect_err("directory open must not follow the symlink");
     }
     #[cfg(unix)]
     #[test]

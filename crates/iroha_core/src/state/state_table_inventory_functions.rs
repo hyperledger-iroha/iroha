@@ -211,6 +211,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Roots(&["execution_witness_roots"]),
     ),
     function(
+        "crates/iroha_core/src/query/native_receipts/fee_windows.rs",
+        "read",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
         "crates/iroha_core/src/query/native_receipts/reward_history.rs",
         "committed_fee_evidence",
         1,
@@ -638,6 +644,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/smartcontracts/isi/sorafs.rs",
+        "due_pin_expiries",
+        1,
+        UseOwner::Other(Use::Record, RECORD_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs.rs",
         "read_repair_indexed_task",
         1,
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
@@ -686,6 +698,24 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "validated_sources",
         1,
         UseOwner::Other(Use::Record, RECOVERY_SOURCES),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs_orderbook/active.rs",
+        "expired_channels",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Returns the stored identifiers of a bounded number of open orderbook channels whose expiry has come",
+        ),
+    ),
+    function(
+        "crates/iroha_core/src/smartcontracts/isi/sorafs_orderbook/active.rs",
+        "orders",
+        1,
+        UseOwner::Other(
+            Use::Record,
+            "Returns the stored identifiers of the orderbook orders that can still trade",
+        ),
     ),
     function(
         "crates/iroha_core/src/smartcontracts/isi/triggers/invocation_identity.rs",

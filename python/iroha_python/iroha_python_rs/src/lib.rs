@@ -15,6 +15,7 @@ mod identifier;
 mod identity_codec_v1;
 mod ironwood_inspection;
 mod ironwood_payment;
+mod kaigi_proof;
 mod orchard_state_rows;
 mod privacy_capability_manifest;
 pub mod privacy_native_actions;
@@ -7432,26 +7433,49 @@ mod tests {
     fn sorafs_gateway_fetch_py_refuses_strict_transport_before_provider_setup() {
         ensure_python();
         Python::attach(|py| {
-            for (policy, requested, mode) in [
-                ("soranet-strict", "direct-only", "read-only"),
-                ("direct-only", "soranet-strict", "read-only"),
-                ("direct-only", "direct-only", "upload-pq-only"),
-            ] {
+            let fixture: norito::json::Value = norito::json::from_str(include_str!(
+                "../../../../fixtures/sdk/sorafs_transport_admission_v1.json"
+            ))
+            .expect("shared transport admission fixture");
+            let refusal = fixture["refusal"].as_str().expect("refusal text");
+            let fetch = |policy: Option<&str>, requested: Option<&str>, mode: Option<&str>| {
                 let options = PyGatewayFetchOptions {
-                    transport_policy: Some(policy.into()),
-                    policy_override: Some(HashMap::from([(
-                        "transport_policy".into(),
-                        requested.into(),
-                    )])),
-                    write_mode: Some(mode.into()),
+                    transport_policy: policy.map(str::to_owned),
+                    policy_override: requested.map(|requested| {
+                        HashMap::from([("transport_policy".into(), requested.into())])
+                    }),
+                    write_mode: mode.map(str::to_owned),
                     ..PyGatewayFetchOptions::default()
                 };
-                let err = sorafs_gateway_fetch_py(py, "", "", "", vec![], Some(options))
-                    .expect_err("direct gateway must refuse strict requests");
-                assert!(
-                    err.to_string()
-                        .contains("requires an established SoraNet route")
+                sorafs_gateway_fetch_py(py, "", "", "", vec![], Some(options))
+                    .expect_err("an empty provider list must fail")
+                    .to_string()
+            };
+            for case in fixture["cases"].as_array().expect("cases") {
+                let field = |name: &str| case.get(name).and_then(norito::json::Value::as_str);
+                let error = fetch(
+                    field("transport_policy"),
+                    field("transport_policy_override"),
+                    field("write_mode"),
                 );
+                assert_eq!(
+                    error.contains(refusal),
+                    !case["admitted"].as_bool().expect("admitted"),
+                    "{case:?}: {error}"
+                );
+            }
+            for label in fixture["invalid_transport_policies"]
+                .as_array()
+                .expect("labels")
+            {
+                let label = label.as_str().expect("label");
+                let error = fetch(Some(label), None, None);
+                assert!(error.contains("transport"), "{label:?}: {error}");
+            }
+            for label in fixture["invalid_write_modes"].as_array().expect("labels") {
+                let label = label.as_str().expect("label");
+                let error = fetch(None, None, Some(label));
+                assert!(error.contains("write"), "{label:?}: {error}");
             }
         });
     }
@@ -16530,6 +16554,7 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     public_finality_checkpoint::register(module)?;
     transaction_details::register(module)?;
     confidential_wallet::register(module)?;
+    kaigi_proof::register(module)?;
     identity_codec_v1::register(module)?;
     transaction_codec::register(module)?;
     module.add(

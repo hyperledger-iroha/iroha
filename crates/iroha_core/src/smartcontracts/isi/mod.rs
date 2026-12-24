@@ -479,6 +479,12 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::game_partition::CancelGameUnitExportRequestV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::game_partition::CancelReservedGameUnitImportV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::account_signing_key::SetAccountSigningKeyV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::SetKaigiMediaKeyV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::PruneKaigiV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::SetKaigiTariffV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::FundKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
     // The anonymous Parliament family records facts, intents and credentials; it moves no
     // asset. Core derives every authority its reducer needs (design §8.1).
     dispatch_instruction::<iroha_data_model::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
@@ -743,7 +749,6 @@ define_instruction_handlers! {
     dispatch_instruction::<iroha_data_model::isi::soracloud::RegisterSoracloudUploadedModelBundle> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::FinalizeSoracloudUploadedModelBundle> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::AdvanceSoracloudRollout> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::soracloud::SetSoracloudRuntimeState> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::SetSoracloudInrouReplicaRuntimeState> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState> => CoreAuthorized,
     dispatch_instruction::<iroha_data_model::isi::soracloud::ReportSoracloudServiceLeaseUsage> => CoreAuthorized,
@@ -1020,6 +1025,20 @@ fn dispatch_sorafs_reliability(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
+/// Keep new Kaigi calls in the typed tables. The typed handlers take a call that is stored there,
+/// and every new one; relay registration and calls in domain metadata stay with the first ones.
+fn dispatch_kaigi_sessions(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    kaigi::session::dispatch(instruction, authority, state_transaction).or_else(|| {
+        NATIVE_INSTRUCTIONS
+            .get(instruction)
+            .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+    })
+}
+
 /// Resolve the five rebound SCCP entry points together. Check the complete selection,
 /// including both storage owners, before dispatching any proof or monetary effect.
 fn dispatch_sccp_risk(
@@ -1080,6 +1099,7 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
     let reliability: InstructionHandler = dispatch_sorafs_reliability;
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
+    let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
     let unclassified_pool: InstructionHandler = private_settlement::refuse_unclassified_pool;
     let native_game_import: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ImportGameUnitV1>;
@@ -1098,6 +1118,14 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .rebinds
                 .iter()
                 .map(|wire| (*wire, sccp_risk))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::KAIGI_SESSIONS.module,
+            crate::runtime::catalog::additions::KAIGI_SESSIONS
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, kaigi_sessions))
                 .collect(),
         ),
         (
@@ -1457,6 +1485,24 @@ mod registry_dispatch_tests {
                 core::any::type_name::<
                     iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1,
                 >(),
+            ])),
+        );
+    }
+    #[test]
+    fn typed_kaigi_calls_have_reviewed_authority_and_numeric_effects() {
+        use iroha_data_model::isi::kaigi_session::{
+            ClaimKaigiUsageV1, FundKaigiUsageV1, RefundKaigiUsageV1,
+        };
+        let family = "iroha_data_model::isi::kaigi_session::";
+        assert_reviewed_initial_family(family, &BTreeSet::new());
+        // Only the three deposit steps move money.
+        assert_reviewed_asset_effect_family(
+            family,
+            6,
+            &(BTreeSet::from([
+                core::any::type_name::<FundKaigiUsageV1>(),
+                core::any::type_name::<ClaimKaigiUsageV1>(),
+                core::any::type_name::<RefundKaigiUsageV1>(),
             ])),
         );
     }

@@ -37,6 +37,7 @@ from norito_fixture_frame import (
 from norito_fixture_validation import (
     MANIFEST_ENTRY_FIELDS,
     MANIFEST_FIELDS,
+    parse_json_strict,
     require_exact_fields,
     validate_network_id,
 )
@@ -302,15 +303,17 @@ def load_manifest(path: Path) -> ManifestSnapshot:
     if not path.exists():
         raise SystemExit(f"[error] manifest not found: {path}")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:  # pragma: no cover - defensive guard
-        raise SystemExit(f"[error] failed to parse JSON from {path}: {exc}") from exc
+        payload = parse_json_strict(path.read_text(encoding="utf-8"), str(path))
+    except ValueError as exc:
+        raise SystemExit(f"[error] {exc}") from exc
     if not isinstance(payload, dict):
         raise SystemExit(f"[error] manifest {path} must contain a JSON object")
     _require_exact_fields(payload, MANIFEST_FIELDS, f"manifest {path}")
     fixtures_raw = payload.get("fixtures")
     if not isinstance(fixtures_raw, list):
         raise SystemExit(f"[error] manifest {path} missing fixtures array")
+    if not fixtures_raw:
+        raise SystemExit(f"[error] manifest {path} lists no fixtures to compare")
     fixtures: Dict[str, FixtureDigest] = {}
     encoded_files: Dict[str, str] = {}
     payload_hashes: Dict[str, str] = {}
@@ -580,6 +583,8 @@ def parse_target_overrides(raw_targets: Sequence[str]) -> Mapping[str, Path]:
         resolved = Path(path.strip())
         if not label:
             raise SystemExit("[error] target label may not be empty")
+        if label in targets:
+            raise SystemExit(f"[error] target label {label!r} was given twice")
         targets[label] = resolved
     return targets
 
@@ -637,6 +642,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     target_paths = build_targets(
         DEFAULT_TARGETS, override_targets, args.no_default_targets
     )
+    if not target_paths:
+        raise SystemExit("[error] no manifest to compare: --no-default-targets needs --target")
     canonical_snapshot = load_manifest(args.canonical)
     target_snapshots = {
         label: load_manifest(path) for label, path in target_paths.items()

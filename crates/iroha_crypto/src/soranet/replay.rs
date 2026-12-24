@@ -380,6 +380,15 @@ impl PersistentReplayLedger {
         self.active_len(now_ms)
     }
 
+    /// How far the latest time that this ledger has seen lies ahead of `now_ms`, in milliseconds.
+    ///
+    /// The ledger never goes back in time, because it may have forgotten what expired until then. It
+    /// therefore refuses everything that expires before that time.
+    #[must_use]
+    pub const fn clock_lead_ms(&self, now_ms: u64) -> u64 {
+        self.high_watermark_ms.saturating_sub(now_ms)
+    }
+
     /// Configured maximum number of active records.
     #[must_use]
     pub const fn capacity(&self) -> usize {

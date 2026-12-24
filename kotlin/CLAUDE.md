@@ -193,9 +193,11 @@ artifacts and retains custody; wallet opening requires original issuer/account
 frames and the existing account's signature over a fresh native challenge. An
 unavailable native runtime returns `ARTIFACTS_UNAVAILABLE` (`-4`). The separate
 `:kagemusha-wallet-android:testDebugHostNative` task uses the explicit rebuilt
-host library to check native failure results, malformed intake, closed handles
-and unavailable runtime admission. It cannot qualify successful monetary
-operations, Android artifacts or physical devices.
+host library to check native failure results, malformed intake, closed handles,
+unavailable runtime admission and ML-DSA-65 exchange verification, where genuine
+issuer, request and payment signatures are accepted and wrong ones refused. It
+cannot qualify successful monetary operations, Android artifacts or physical
+devices.
 
 ## Version Catalog
 

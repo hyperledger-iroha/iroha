@@ -926,6 +926,12 @@ async fn kaigi_call_participation_reports_only_the_signed_account() {
     assert_eq!(open["active"].as_bool(), Some(false));
     assert_eq!(open["admission_granted"].as_bool(), Some(true));
     assert!(open.get("host_account_id").is_none());
+    // A call in domain metadata has no run and takes no deposits.
+    for view in [&public, &hosted, &open] {
+        for field in ["instance_hex", "tariff", "deposit"] {
+            assert!(view.get(field).is_none(), "{field}");
+        }
+    }
 
     let missing = app
         .clone()

@@ -32,8 +32,8 @@ use crate::workflow::{
 /// Account context and ledger of durable workflows, bound to one [`AccountClient`].
 ///
 /// The unsigned payload of a transaction step is the canonical Norito frame of
-/// [`TransactionPayload`]; the signed bytes are the canonical versioned
-/// [`SignedTransaction`].
+/// [`TransactionPayload`](iroha_data_model::transaction::TransactionPayload);
+/// the signed bytes are the canonical versioned [`SignedTransaction`].
 #[derive(Clone, Debug)]
 pub struct AccountWorkflowContext {
     pub(super) account: AccountClient,
@@ -44,7 +44,8 @@ impl AccountWorkflowContext {
     /// Bind the workflow context to an immutable account context.
     ///
     /// The binding is computed once, here. `network` is the canonical network
-    /// identity text. `authority` is [`authority_binding_text`] of the canonical
+    /// identity text. `authority` is
+    /// [`authority_binding_text`](crate::workflow::authority_binding_text) of the canonical
     /// account address payload: it does not depend on the chain discriminant that
     /// account literals are rendered with, nor on any other process state, so the
     /// same account always resumes the same workflows.

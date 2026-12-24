@@ -5,6 +5,24 @@ use super::*;
 /// configured healthy counts. A mocked 2xx route alone must never complete release.
 pub(super) fn mock_commit_app_status(routes: &mut BTreeMap<String, MockHttpResponse>, body: &[u8]) {
     let request: SignedAppInfraRequest = json::from_slice(body).unwrap();
+    // Core assigns generation 1 to a new service and the next one to an upgrade.
+    let generations = request
+        .deploy_services
+        .iter()
+        .chain(&request.upgrade_services)
+        .map(|service| {
+            let generation = match &service.precondition {
+                SoraServiceMutationPreconditionV1::ServiceAbsent => 1,
+                SoraServiceMutationPreconditionV1::ExactCurrentRevision(current) => {
+                    current.process_generation + 1
+                }
+            };
+            (
+                service.bundle.service.service_name.to_string(),
+                Value::from(generation),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     let manifest = request.manifest;
     let app_name = manifest.app_name.to_string();
     let Some(route) = routes.get_mut(&format!("/v1/soracloud/apps/{app_name}/status")) else {
@@ -44,6 +62,10 @@ pub(super) fn mock_commit_app_status(routes: &mut BTreeMap<String, MockHttpRespo
         }
         for path in ["/latest_revision", "/inrou_readiness"] {
             if let Some(object) = entry.pointer_mut(path).and_then(Value::as_object_mut) {
+                object.insert(
+                    "process_generation".into(),
+                    generations[reference.service_name.as_ref()].clone(),
+                );
                 object.insert(
                     "service_version".into(),
                     json::to_value(&reference.service_version).unwrap(),
@@ -134,7 +156,7 @@ fn inrou_readiness_requires_exact_current_revision_generation_and_counts() {
         ("authoritative_state/replica_count", Value::from(2_u64)),
         (
             "effective_status",
-            json::to_value(&SoraServiceLeaseStatusV1::Suspended).unwrap(),
+            json::to_value(&SoraServiceLeaseStatusV1::Exhausted).unwrap(),
         ),
         (
             "remaining_runtime_balance",
@@ -263,14 +285,28 @@ fn inrou_readiness_distinguishes_committed_pending_from_ready_and_superseded() {
     }
     readiness::validate_projection(&next).unwrap();
     assert_eq!(upgraded.deployment_status(&next).unwrap(), "ready");
+    let deployed = readiness::ExpectedInrouRevision::new(
+        &bundle,
+        &SoraServiceMutationPreconditionV1::ServiceAbsent,
+    )
+    .unwrap();
     let mut app = app_infra_status_fixture().apps.remove(0).manifest;
     app.services = vec![build_app_infra_service_ref(&bundle)];
     let restarted = json::from_value::<ServiceStatusOutput>(next).unwrap();
     assert!(readiness::app_blocker(&bundle.service, &app, &restarted, None).is_none());
     assert!(
-        readiness::app_blocker(&bundle.service, &app, &restarted, Some(1))
+        readiness::app_blocker(&bundle.service, &app, &restarted, Some(&[deployed]))
             .unwrap()
-            .contains("process generation")
+            .contains("process generation 2, expected 1")
+    );
+    assert!(
+        readiness::app_blocker(&bundle.service, &app, &restarted, Some(&[upgraded])).is_none(),
+        "an upgraded service is ready at the next process generation"
+    );
+    assert!(
+        readiness::app_blocker(&bundle.service, &app, &restarted, Some(&[]))
+            .unwrap()
+            .contains("was not submitted")
     );
     let live = json::from_value::<ServiceStatusOutput>(status.clone()).unwrap();
     assert!(readiness::app_blocker(&bundle.service, &app, &live, None).is_none());

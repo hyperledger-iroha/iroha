@@ -13,6 +13,19 @@ struct Leaf {
     depth: usize,
     reference: Option<NodeRef>,
 }
+impl Leaf {
+    /// Everything before the value in the encoded node: the list header, the
+    /// path and the value's own header, which a `single` byte below 0x80 lacks.
+    fn prefix(&self, length: usize, single: bool) -> Vec<u8> {
+        let mut fields = rlp_encode_bytes(&compact(&self.key[self.depth..], true));
+        if !single {
+            fields.extend(bytes_prefix(length, false));
+        }
+        let mut prefix = bytes_prefix(fields.len().saturating_add(length), true);
+        prefix.extend(fields);
+        prefix
+    }
+}
 #[derive(Clone)]
 enum NodeRef {
     Inline(Vec<u8>),
@@ -124,53 +137,73 @@ impl Trie {
             limit,
         })
     }
-    pub(crate) fn insert(&mut self, index: u64, value: &[u8]) -> Result<(), RpcError> {
+    fn position(&self, index: u64) -> Result<usize, RpcError> {
         let key: Vec<_> = rlp_encode_u64(index)
             .into_iter()
             .flat_map(|byte| [byte >> 4, byte & 15])
             .collect();
-        let position = self
-            .leaves
+        self.leaves
             .binary_search_by(|leaf| leaf.key.cmp(&key))
-            .map_err(|_| invalid_response("unexpected indexed trie value"))?;
+            .map_err(|_| invalid_response("unexpected indexed trie value"))
+    }
+
+    fn vacant(&mut self, index: u64) -> Result<&mut Leaf, RpcError> {
+        let position = self.position(index)?;
         let leaf = &mut self.leaves[position];
-        if leaf.reference.is_some() || value.is_empty() {
-            return Err(invalid_response("duplicate or empty indexed trie value"));
+        if leaf.reference.is_some() {
+            return Err(invalid_response("duplicate indexed trie value"));
         }
-        let path = rlp_encode_bytes(&compact(&leaf.key[leaf.depth..], true));
-        let value_prefix = if value.len() == 1 && value[0] < 128 {
-            Vec::new()
-        } else {
-            bytes_prefix(value.len(), false)
-        };
-        let list_prefix = bytes_prefix(path.len() + value_prefix.len() + value.len(), true);
-        let length = list_prefix.len() + path.len() + value_prefix.len() + value.len();
+        Ok(leaf)
+    }
+
+    pub(crate) fn insert(&mut self, index: u64, value: &[u8]) -> Result<(), RpcError> {
+        let (target, limit) = (self.target, self.limit);
+        let leaf = self.vacant(index)?;
+        if value.is_empty() {
+            return Err(invalid_response("empty indexed trie value"));
+        }
+        let single = value.len() == 1 && value[0] < 128;
+        let prefix = leaf.prefix(value.len(), single);
+        let length = prefix.len() + value.len();
         // Short transaction leaves are inline; every unrelated retained reference is <=32 bytes.
         // Larger leaves are hashed directly from slices without allocating a second value copy.
-        let node = if index == self.target || length < 32 {
-            if index == self.target && length > self.limit {
-                return Err(invalid_response(
-                    "target trie leaf exceeds the selected proof budget",
-                ));
-            }
-            let mut bytes = Vec::with_capacity(length);
-            for part in [&list_prefix[..], &path, &value_prefix, value] {
-                bytes.extend_from_slice(part);
-            }
-            Some(bytes)
-        } else {
-            None
-        };
-        leaf.reference = Some(if length < 32 {
-            NodeRef::Inline(node.as_ref().expect("inline node was encoded").clone())
-        } else {
-            NodeRef::Hash(keccak256(&[&list_prefix, &path, &value_prefix, value]))
-        });
-        if index == self.target {
-            self.target_leaf = node;
+        if index != target && length >= 32 {
+            leaf.reference = Some(NodeRef::Hash(keccak256(&[&prefix, value])));
+            return Ok(());
+        }
+        if index == target && length > limit {
+            return Err(invalid_response(
+                "target trie leaf exceeds the selected proof budget",
+            ));
+        }
+        let node = [&prefix, value].concat();
+        leaf.reference = Some(NodeRef::from_node(&node));
+        if index == target {
+            self.target_leaf = Some(node);
         }
         Ok(())
     }
+
+    /// The encoding of the leaf at `index` before a value of `length` bytes,
+    /// for a value too large to hold. Its hash goes to [`Self::insert_hash`].
+    pub(crate) fn leaf_prefix(&self, index: u64, length: usize) -> Result<Vec<u8>, RpcError> {
+        if index == self.target || length < 32 {
+            return Err(invalid_response(
+                "only a large unrelated trie value can be inserted by hash",
+            ));
+        }
+        Ok(self.leaves[self.position(index)?].prefix(length, false))
+    }
+
+    /// Insert the hash of a complete unrelated leaf node.
+    pub(crate) fn insert_hash(&mut self, index: u64, node: [u8; 32]) -> Result<(), RpcError> {
+        if index == self.target {
+            return Err(invalid_response("target trie value is missing"));
+        }
+        self.vacant(index)?.reference = Some(NodeRef::Hash(node));
+        Ok(())
+    }
+
     pub(crate) fn finish(self) -> Result<([u8; 32], EthereumNativeMptProofV1), RpcError> {
         let target_leaf = self
             .target_leaf
@@ -310,6 +343,38 @@ mod tests {
         }
         let mut trie = Trie::new(1, 0, 4096).unwrap();
         assert!(trie.insert(0, &[]).is_err());
+    }
+    #[test]
+    fn a_large_leaf_inserted_by_hash_matches_its_value() {
+        let values: Vec<_> = (0..130_u64)
+            .map(|index| vec![index.to_le_bytes()[0]; 32 + usize::try_from(index).unwrap() * 7])
+            .collect();
+        let entries: Vec<_> = (0..)
+            .map(rlp_encode_u64)
+            .zip(values.iter().cloned())
+            .collect();
+        let mut trie = Trie::new(values.len(), 3, 4096).unwrap();
+        for (index, value) in (0..).zip(&values) {
+            if index == 3 {
+                assert!(trie.leaf_prefix(index, value.len()).is_err());
+                assert!(trie.insert_hash(index, [0; 32]).is_err());
+                trie.insert(index, value).unwrap();
+            } else {
+                let prefix = trie.leaf_prefix(index, value.len()).unwrap();
+                let node = keccak256(&[&prefix, value]);
+                trie.insert_hash(index, node).unwrap();
+                assert!(trie.insert_hash(index, node).is_err());
+            }
+        }
+        // A node below 32 bytes is inlined in its parent and has no hash.
+        assert!(trie.leaf_prefix(4, 31).is_err());
+        assert!(trie.leaf_prefix(130, 32).is_err());
+        let (root, proof) = trie.finish().unwrap();
+        assert_eq!(Some(root), iroha_sccp::ethereum_source::mpt_root(&entries));
+        assert_eq!(
+            Some(proof),
+            iroha_sccp::ethereum_source::mpt_proof(&entries, &rlp_encode_u64(3))
+        );
     }
     #[test]
     fn incomplete_duplicate_and_over_budget_trie_outputs_refuse() {

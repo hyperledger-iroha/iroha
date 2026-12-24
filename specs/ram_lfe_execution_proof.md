@@ -187,9 +187,8 @@ when an SDK row no longer matches its file.
 | `RamLfeReceiptAttestation::Signed`, `RamLfeOutputOpening::verify_signature` | `crates/iroha_data_model/src/ram_lfe.rs` | Signed receipt types still exist. An opening is a signature by the policy's opening key. |
 | `sign_attestation_payload`, `validate_output_opening` | `crates/iroha_torii/src/identifier_resolution.rs` | The Torii runtime signer and the signature check of an opening. |
 | `PhoneRetailCanonicalityAttestationV1`, `phone_retail_attestor_public_key` | `crates/iroha_data_model/src/identifier.rs` | Phone canonicality is a signature by a pinned attestor. |
-| `ramLfeEncryptionUnavailable` | `IrohaSwift/Sources/IrohaSwift/ToriiClient.swift` | The Swift input-encryption helpers throw. The HTTP adapters for the routes exist. |
-| `RamLfeEncryptionUnavailableException` | `kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeEncryptionUnavailableException.kt` | The Kotlin input-encryption helpers throw. The HTTP adapters exist. |
-| `encryptInput`, `encryptedRequestFromInput` | `java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierPolicySummary.java` | The Java duplicate awaiting migration refuses with the same code. |
+| `ToriiRamLfeExecuteRequest`, `executeRamLfeProgram` | `IrohaSwift/Sources/IrohaSwift/ToriiClient.swift` | Swift carries owner-input requests and the HTTP adapters for the routes. It has no input-encryption helper. |
+| `RamLfeExecuteRequest::ownerInput` | `kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteRequest.kt` | Kotlin carries owner-input requests, and its HTTP client has the adapters for the routes. It has no input-encryption helper. |
 | `RamLfeEncryptionUnavailableError`, `encryptIdentifierInputForPolicy` | `javascript/iroha_js/src/toriiClient.js` | The JavaScript input-encryption helper throws before it reads its arguments. |
 | `encode_identifier_resolution_receipt_payload`, `verify_identifier_resolution_receipt` | `python/iroha_torii_client/identifier_receipts.py` | Python carries receipt encoding and signature verification only. It has no input-encryption helper. |
 | `ToriiRamLfeOutputOpening`, `ToriiIdentifierResolveRequest` | `csharp/src/Hyperledger.Iroha.Sdk/Torii/IdentifierResolveRequest.cs` | C# carries request and opening models only. It has no input-encryption helper. |

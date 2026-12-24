@@ -2,13 +2,11 @@
 
 use super::*;
 use crate::managed::stream_token_custody::{
-    bootstrap_test_support::NativeEnrollmentReads,
-    renewal_tests::{Fixture, wait_until},
+    bootstrap_test_support::NativeEnrollmentReads, renewal_tests::Fixture,
 };
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +132,7 @@ pub(super) fn advance_with_reads(
     reads: &impl EnrollmentReads,
 ) -> Result<BodyHistory> {
     if let Some(history) = previous.as_ref() {
-        wait_until(
+        fixture.wait_body_expiry(
             history
                 .bodies
                 .last()
@@ -143,7 +141,6 @@ pub(super) fn advance_with_reads(
                 .unsigned
                 .statement
                 .expires_at_unix_ms,
-            Duration::from_secs(32),
         );
     }
     let mut turn = fixture.renewal_turn();

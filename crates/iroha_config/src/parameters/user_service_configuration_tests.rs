@@ -1748,7 +1748,6 @@ fn soracloud_runtime_defaults_apply() {
         inrou.bundle_archive_max_file_bytes => defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_FILE_BYTES,
         inrou.bundle_archive_max_total_file_bytes => defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES,
         inrou.start_grace => StdDuration::from_millis(defaults::soracloud_runtime::INROU_START_GRACE_MS),
-        runtime.egress.default_allow => defaults::soracloud_runtime::EGRESS_DEFAULT_ALLOW,
     );
     assert!(matches!(
         &runtime.submission.fee_payer,
@@ -1945,7 +1944,7 @@ fn production_soracloud_submission_table() -> Table {
         ),
     ])
 }
-fn production_soracloud_runtime_table(inrou_enabled: Option<bool>, bounded_egress: bool) -> Table {
+fn production_soracloud_runtime_table(inrou_enabled: Option<bool>) -> Table {
     use std::fmt::Write as _;
 
     let mut source = "production_mode = true\n".to_owned();
@@ -1968,17 +1967,6 @@ stop_grace_ms = 10000
             )
             .expect("writing to an owned string cannot fail");
     }
-    if bounded_egress {
-        source.push_str(
-            r"
-[egress]
-default_allow = false
-allowed_hosts = []
-rate_per_minute = 60
-max_bytes_per_minute = 1048576
-",
-        );
-    }
     let mut table = table_with_soracloud_runtime(&source);
     table
         .get_mut("soracloud_runtime")
@@ -1991,20 +1979,33 @@ max_bytes_per_minute = 1048576
     table
 }
 #[test]
-#[should_panic(expected = "egress.rate_per_minute")]
-fn soracloud_runtime_production_mode_requires_fail_closed_egress_limits() {
-    let _ = load_root(production_soracloud_runtime_table(None, false));
+fn soracloud_runtime_rejects_an_egress_table_that_no_code_enforces() {
+    let mut table = production_soracloud_runtime_table(None);
+    load_root(table.clone());
+    table
+        .get_mut("soracloud_runtime")
+        .and_then(Value::as_table_mut)
+        .expect("soracloud_runtime table")
+        .insert(
+            "egress".into(),
+            Value::Table(Table::from_iter([
+                ("default_allow".into(), Value::Boolean(false)),
+                ("allowed_hosts".into(), Value::Array(Vec::new())),
+                ("rate_per_minute".into(), Value::Integer(600)),
+                ("max_bytes_per_minute".into(), Value::Integer(104_857_600)),
+            ])),
+        );
+    let error = actual::Root::from_toml_source(TomlSource::inline(table))
+        .expect_err("configuration must not accept a control that no code enforces");
+    let report = format!("{error:?}");
+    assert!(report.contains("soracloud_runtime.egress"), "{report}");
 }
 #[test]
 fn soracloud_runtime_production_mode_accepts_bounded_posture() {
-    let actual = load_root(production_soracloud_runtime_table(None, true));
+    let actual = load_root(production_soracloud_runtime_table(None));
     let runtime = actual.soracloud_runtime;
     assert!(runtime.production_mode);
     assert!(!runtime.inrou.enabled);
-    assert_eq!(
-        runtime.egress.rate_per_minute.expect("rate quota").get(),
-        60
-    );
     let signer = runtime
         .submission
         .signer
@@ -2018,7 +2019,7 @@ fn soracloud_runtime_production_mode_accepts_bounded_posture() {
 }
 #[test]
 fn soracloud_runtime_first_release_accepts_exact_portable_vm_v1() {
-    let actual = load_root(production_soracloud_runtime_table(Some(true), true));
+    let actual = load_root(production_soracloud_runtime_table(Some(true)));
     let inrou = actual.soracloud_runtime.inrou;
     assert!(inrou.enabled);
     assert!(!inrou.live_preseed);
@@ -2035,7 +2036,7 @@ fn soracloud_runtime_first_release_accepts_exact_portable_vm_v1() {
 }
 #[test]
 fn soracloud_runtime_live_preseed_requires_explicit_host_authority() {
-    let mut table = production_soracloud_runtime_table(Some(true), true);
+    let mut table = production_soracloud_runtime_table(Some(true));
     table
         .get_mut("soracloud_runtime")
         .and_then(Value::as_table_mut)
@@ -2064,7 +2065,7 @@ fn soracloud_runtime_inrou_requires_the_complete_trusted_guest_artifact() {
         "trusted_guest_manifest_digest_hex",
         "trusted_guest_content_cid",
     ] {
-        let mut table = production_soracloud_runtime_table(Some(true), true);
+        let mut table = production_soracloud_runtime_table(Some(true));
         let removed = table
             .get_mut("soracloud_runtime")
             .and_then(Value::as_table_mut)
@@ -2086,7 +2087,7 @@ fn soracloud_runtime_inrou_host_limits_cover_exact_minimum_physical_cost() {
     let minimum_memory = SORA_INROU_MIN_MEMORY_BYTES_V1 + SORA_INROU_VMM_MEMORY_OVERHEAD_BYTES_V1;
     let minimum_storage = SORA_INROU_EPHEMERAL_STORAGE_ALIGNMENT_BYTES_V1;
 
-    let mut exact = production_soracloud_runtime_table(Some(true), true);
+    let mut exact = production_soracloud_runtime_table(Some(true));
     let inrou = exact
         .get_mut("soracloud_runtime")
         .and_then(Value::as_table_mut)
@@ -2121,7 +2122,7 @@ fn soracloud_runtime_inrou_host_limits_cover_exact_minimum_physical_cost() {
         ("max_memory_bytes", minimum_memory - 1),
         ("max_storage_bytes", minimum_storage - 1),
     ] {
-        let mut table = production_soracloud_runtime_table(Some(true), true);
+        let mut table = production_soracloud_runtime_table(Some(true));
         table
             .get_mut("soracloud_runtime")
             .and_then(Value::as_table_mut)
@@ -2311,7 +2312,7 @@ max_storage_bytes = 10737418240
 fn soracloud_runtime_accepts_all_four_canonical_inrou_slots() {
     for slot in 0..defaults::soracloud_runtime::INROU_PORTABLE_VM_ID_SLOT_COUNT {
         let id = defaults::soracloud_runtime::INROU_PORTABLE_VM_ID_BASE + slot;
-        let mut table = production_soracloud_runtime_table(Some(true), true);
+        let mut table = production_soracloud_runtime_table(Some(true));
         let inrou = table
             .get_mut("soracloud_runtime")
             .and_then(Value::as_table_mut)
@@ -2422,20 +2423,14 @@ bundle_archive_max_file_bytes = 20000
 bundle_archive_max_total_file_bytes = 30000
 start_grace_ms = 7500
 stop_grace_ms = 9500
+ended_lease_retention_ms = 3600000
 
 [submission]
 fee_payer = "authority"
-
-[egress]
-default_allow = true
-allowed_hosts = ["cdn.sora.test", "api.sora.test"]
-rate_per_minute = 120
-max_bytes_per_minute = 262144
 "#,
     ));
     let runtime = &actual.soracloud_runtime;
     let inrou = &runtime.inrou;
-    let egress = &runtime.egress;
     assert!(
         runtime
             .state_dir
@@ -2458,9 +2453,7 @@ max_bytes_per_minute = 262144
         inrou.bundle_archive_max_total_file_bytes.get() => 30_000,
         inrou.start_grace => StdDuration::from_millis(7_500),
         inrou.stop_grace => StdDuration::from_millis(9_500),
-        egress.allowed_hosts => vec!["api.sora.test".to_string(), "cdn.sora.test".to_string()],
-        egress.rate_per_minute.expect("rate cap").get() => 120,
-        egress.max_bytes_per_minute.expect("byte cap").get() => 262_144,
+        inrou.ended_lease_retention => StdDuration::from_secs(3_600),
     );
     assert!(!inrou.enabled);
     assert_eq!(inrou.max_cpu_millis.get(), 5_000);
@@ -2472,18 +2465,12 @@ max_bytes_per_minute = 262144
         &runtime.submission.fee_payer,
         actual::SoracloudRuntimeFeePayer::Authority
     ));
-    assert!(egress.default_allow);
 }
 #[test]
 fn soracloud_runtime_rejects_noncanonical_runtime_aliases() {
     let cases = [
         "reconcile_interval_ms = 0\n",
         "[submission]\nfee_payer = \" authority \"\n",
-        "[egress]\nallowed_hosts = [\" cdn.sora.test\"]\n",
-        "[egress]\nallowed_hosts = [\"\"]\n",
-        "[egress]\nallowed_hosts = [\"cdn.sora.test\", \"cdn.sora.test\"]\n",
-        "[egress]\nrate_per_minute = 0\n",
-        "[egress]\nmax_bytes_per_minute = 0\n",
     ];
     for snippet in cases {
         assert!(

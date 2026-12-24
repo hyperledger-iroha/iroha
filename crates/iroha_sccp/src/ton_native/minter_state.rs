@@ -21,8 +21,22 @@ pub struct TonRecoveryStateV1 {
     pub phase: u8,
     /// Dispatch attempt within the current stage; zero only for failed first unconsume.
     pub attempt: u64,
+    /// First outbound nonce of the operation, or the bucket index of an activation.
+    pub nonce: u64,
+    /// Outbound nonces of the operation; zero for an activation.
+    pub count: u16,
     /// Canonical original row and tail bytes retained before a retry is signed.
     pub row_boc: Vec<u8>,
+}
+
+impl TonRecoveryStateV1 {
+    /// Whether the operation consumes, mints, voids or gives back the outbound `nonce`.
+    #[must_use]
+    pub fn covers(&self, nonce: u64) -> bool {
+        nonce
+            .checked_sub(self.nonce)
+            .is_some_and(|offset| offset < u64::from(self.count))
+    }
 }
 
 /// Exact persistent fields of the locked first-release minter.
@@ -31,6 +45,10 @@ pub struct TonRecoveryStateV1 {
 /// `light_client::ton::wallet_state::verify_minter_state` before authorizing an outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TonMinterStateV1 {
+    /// Generation time (seconds) of the shard block that has this state.
+    pub as_of_s: u32,
+    /// Logical time of the minter's last transaction in that state.
+    pub last_lt: u64,
     /// Whether the one-time initial acceptance completed.
     pub initialized: bool,
     /// Native network bound into every certificate.
@@ -177,7 +195,14 @@ fn recovery_row(
     }
     let mut identity = CellBuilder::new();
     // Exactly nonce64 + amount96 + count10 + nextId64 + queryId64.
-    for _ in 0..298 {
+    let nonce = bits.read_u64(64)?;
+    identity.store_uint(nonce.into(), 64).ok()?;
+    for _ in 0..96 {
+        identity.store_bit(bits.read_bit()?).ok()?;
+    }
+    let count = u16::try_from(bits.read_u64(10)?).ok()?;
+    identity.store_uint(count.into(), 10).ok()?;
+    for _ in 0..128 {
         identity.store_bit(bits.read_bit()?).ok()?;
     }
     bits.read_u64(2)?; // Mutable result is not part of the immutable cause.
@@ -219,6 +244,8 @@ fn recovery_row(
         stage,
         phase,
         attempt,
+        nonce,
+        count,
         row_boc,
     })
 }
@@ -311,7 +338,11 @@ fn recovery_dictionary(
     Some(())
 }
 
-fn parse(ton_network: SccpNetworkV1, cells: &TonAccountCells) -> Option<TonMinterStateV1> {
+fn parse(
+    ton_network: SccpNetworkV1,
+    cells: &TonAccountCells,
+    entry: &wallet_state::AccountEntry,
+) -> Option<TonMinterStateV1> {
     let locked = locked_code_refs();
     if code_ref(cells, cells.code)? != locked[0] {
         return None;
@@ -390,6 +421,8 @@ fn parse(ton_network: SccpNetworkV1, cells: &TonAccountCells) -> Option<TonMinte
         return None;
     }
     Some(TonMinterStateV1 {
+        as_of_s: entry.as_of_s,
+        last_lt: entry.last_lt,
         initialized,
         network,
         instance,
@@ -419,13 +452,12 @@ fn parse(ton_network: SccpNetworkV1, cells: &TonAccountCells) -> Option<TonMinte
 pub fn parse_minter_state(
     ton_network: SccpNetworkV1,
     account_state: &[u8],
-    expected_account_hash: &H256,
+    entry: &wallet_state::AccountEntry,
     account: &H256,
     memory: &Memory<'_>,
 ) -> Result<TonMinterStateV1, TonNativeSourceError> {
-    let cells =
-        wallet_state::open_account_state(account_state, expected_account_hash, account, memory)?;
-    parse(ton_network, &cells).ok_or(TonNativeSourceError::InvalidBoc)
+    let cells = wallet_state::open_account_state(account_state, &entry.hash, account, memory)?;
+    parse(ton_network, &cells, entry).ok_or(TonNativeSourceError::InvalidBoc)
 }
 
 #[cfg(test)]

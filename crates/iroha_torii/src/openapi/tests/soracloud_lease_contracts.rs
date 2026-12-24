@@ -315,28 +315,12 @@ fn soracloud_openapi_uses_the_consensus_block_lease_clock() {
             ],
         ),
         (
-            "SoracloudRuntimeMailboxPlan",
-            &["retention_blocks"],
-            &["retention_sequences"],
+            "SoracloudRevisionStatus",
+            &["authoritative_pending_mailbox_messages"],
+            &["reported_pending_mailbox_messages"],
         ),
         (
-            "SoracloudRuntimeServicePlan",
-            &[
-                "lease_expires_height",
-                "authoritative_pending_mailbox_messages",
-            ],
-            &[
-                "lease_expires_sequence",
-                "reported_pending_mailbox_messages",
-            ],
-        ),
-        (
-            "SoracloudRuntimeLeaseVolumePlan",
-            &["lease_expires_height"],
-            &["lease_expires_sequence"],
-        ),
-        (
-            "SoracloudRuntimeApartmentPlan",
+            "SoracloudApartmentStatus",
             &["lease_expires_height"],
             &["lease_expires_sequence"],
         ),
@@ -366,6 +350,97 @@ fn soracloud_openapi_uses_the_consensus_block_lease_clock() {
         .expect("enabled runtime pressure properties");
     assert!(enabled_pressure.contains_key("authoritative_pending_mailbox_messages"));
     assert!(!enabled_pressure.contains_key("reported_pending_mailbox_messages"));
+}
+
+/// The status types are the allowlist of what a node discloses, so the schemas have to list
+/// exactly what those types serialize.
+#[cfg(feature = "app_api")]
+#[test]
+fn soracloud_status_schemas_match_the_serialized_types() {
+    use iroha_torii_shared::soracloud_status::{InrouSlotReadiness, InrouSlotState};
+
+    let document = canonical_document();
+    let schemas = component_schemas(&document);
+    let assert_fields = |name: &str, value: &Value| {
+        let value = value.as_object().expect("serialized object");
+        let fields = value.keys().map(String::as_str).collect::<Vec<_>>();
+        assert_strict_object_schema(schemas, name, &fields, &[]);
+    };
+    let snapshot = crate::tests_runtime_handlers::soracloud_runtime_snapshot_with_replica();
+    let status = norito::json::to_value(&crate::soracloud_status::public_runtime_status(&snapshot))
+        .expect("runtime status serializes");
+    assert_fields("SoracloudRuntimeStatus", &status);
+    for (name, path) in [
+        ("SoracloudRevisionStatus", "/services/web_portal/1.0.0"),
+        ("SoracloudGuestStatus", "/services/web_portal/1.0.0/inrou"),
+        (
+            "SoracloudLocalReplicaStatus",
+            "/services/web_portal/1.0.0/local_replicas/0",
+        ),
+        ("SoracloudApartmentStatus", "/apartments/ops_agent"),
+    ] {
+        assert_fields(name, status.pointer(path).expect("sample value"));
+    }
+    let slot = InrouSlotReadiness {
+        replica_slot: 1,
+        state: InrouSlotState::Ready,
+        reason: None,
+        validator_account_id: None,
+        peer_id: None,
+        remaining_egress_bytes: None,
+    };
+    assert_fields(
+        "InrouSlotReadiness",
+        &norito::json::to_value(&slot).expect("slot serializes"),
+    );
+    let states = schemas["InrouSlotState"]["oneOf"]
+        .as_array()
+        .expect("slot states")
+        .iter()
+        .map(|variant| {
+            let state = norito::json!({
+                "state": (variant["properties"]["state"]["const"].clone()),
+                "value": null,
+            });
+            norito::json::from_value::<InrouSlotState>(state).expect("documented slot state")
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(states.len(), 10);
+    assert_strict_object_schema(
+        schemas,
+        "InrouReadiness",
+        &[
+            "service_version",
+            "service_manifest_hash",
+            "container_manifest_hash",
+            "process_generation",
+            "desired_replicas",
+            "healthy_replicas",
+            "ready",
+            "slots",
+        ],
+        &[],
+    );
+    assert_strict_object_schema(
+        schemas,
+        "ControlPlaneServiceError",
+        &["service_name", "error"],
+        &[],
+    );
+    assert_strict_object_schema(
+        schemas,
+        "ControlPlaneSnapshot",
+        &[
+            "schema_version",
+            "service_count",
+            "audit_event_count",
+            "active_inrou_hosts",
+            "services",
+            "service_errors",
+            "recent_audit_events",
+        ],
+        &[],
+    );
 }
 
 #[test]
@@ -418,24 +493,12 @@ fn soracloud_mailbox_and_agent_request_openapi_are_first_release_exact() {
         ],
         &[],
     );
-    assert_strict_object_schema(
-        schemas,
-        "SoracloudRuntimeMailboxPlan",
-        &[
-            "handler_name",
-            "queue_name",
-            "max_pending_messages",
-            "max_message_bytes",
-            "retention_blocks",
-        ],
-        &[],
+    assert!(
+        !component_properties(schemas, "SoraMailboxContractV1").contains_key("retention_sequences"),
+        "a mailbox must reject the retired sequence-clock field"
     );
-    for owner in ["SoraMailboxContractV1", "SoracloudRuntimeMailboxPlan"] {
-        assert!(
-            !component_properties(schemas, owner).contains_key("retention_sequences"),
-            "{owner} must reject the retired sequence-clock field"
-        );
-    }
+    // A node does not disclose its materialization plans.
+    assert!(!schemas.contains_key("SoracloudRuntimeMailboxPlan"));
 
     assert_strict_object_schema(
         schemas,
@@ -457,18 +520,7 @@ fn soracloud_mailbox_and_agent_request_openapi_are_first_release_exact() {
     };
     assert_eq!(minimum("SoraMailboxContractV1", "max_message_bytes"), 16);
     assert_eq!(minimum("SoraMailboxContractV1", "retention_blocks"), 1);
-    assert_eq!(
-        minimum("SoracloudRuntimeMailboxPlan", "max_pending_messages"),
-        1
-    );
-    assert_eq!(
-        minimum("SoracloudRuntimeMailboxPlan", "max_message_bytes"),
-        16
-    );
-    assert_eq!(
-        minimum("SoracloudRuntimeMailboxPlan", "retention_blocks"),
-        1
-    );
+    assert_eq!(minimum("SoraMailboxContractV1", "max_pending_messages"), 1);
     assert_eq!(minimum("AgentDeployPayload", "lease_blocks"), 1);
     assert_eq!(minimum("AgentDeployPayload", "autonomy_budget_units"), 1);
     assert_eq!(minimum("AgentLeaseRenewPayload", "lease_blocks"), 1);

@@ -14,7 +14,7 @@ import stat
 import subprocess
 import time
 
-from taira_constants import CHAIN_ID, SLUGS, canonical_network_id
+from taira_constants import CHAIN_ID, RESET_ORIGIN, SLUGS, canonical_network_id
 
 
 RUNTIME_ROOT = Path("/private/runtime/taira-public-reset")
@@ -210,7 +210,7 @@ def _project_clients(output: Path, iroha: Path, identity: str, base_port: int,
         return destination
 
     if base_port != 8080:
-        runtime = rebase(runtime, probes[0], "https://taira.sora.org/")
+        runtime = rebase(runtime, probes[0], RESET_ORIGIN + "/")
     for i, row in enumerate(rows):
         if generated[i] != origins[i]:
             validators[i] = rebase(validators[i], generated[i], origins[i])

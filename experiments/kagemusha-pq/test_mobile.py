@@ -227,7 +227,8 @@ class MobileTests(unittest.TestCase):
         self.assertFalse((ordinary / "tests/tensor_dot.rs").exists())
 
     def test_hiding_adds_only_verified_crate_to_an_isolated_tensor_stage(self):
-        for option in ("opening_study", "path_study", "direct_study", "tensor_study"):
+        for option in ("opening_study", "path_study", "direct_study", "tensor_study",
+                       "joint_study", "fold_study"):
             with self.assertRaisesRegex(ValueError, "only one"):
                 mobile.stage(self.out, hiding_study=True, **{option: True})
         tensor = self.exp / "mobile/tensor"
@@ -239,8 +240,24 @@ class MobileTests(unittest.TestCase):
         (overlay / "src/lib.rs").write_text("// Adapter\n")
         (overlay / "hiding.rs").write_text("// Measure\n")
         (overlay / "Cargo.toml.in").write_text("path = @NORITO@\n")
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, joint_study=True, fold_study=True)
+        fold = self.exp / "mobile/fold"
+        fold.mkdir()
+        for name in ("paired", "gate_tests", "rotated", "circuit"):
+            (fold / f"{name}.rs").write_text(f"// {name}\n")
+        joint = self.exp / "mobile/joint"
+        joint.mkdir()
+        (self.exp / "src/recursive/compact").mkdir(parents=True)
+        (joint / "circuit.rs").write_text("// Parents\n")
+        (joint / "hiding.rs").write_text("// Commit\n")
+        (joint / "joint.rs").write_text("// Send\n")
         for kind, name in (("tensor-backend", "plonk/mod"), ("tensor-wallet", "recursive"),
                            ("hiding/backend", "backend"), ("hiding/wallet", "wallet"),
+                           ("joint/backend", "roots"), ("joint/wallet", "payment"),
+                           ("joint/adapter", "reduction"),
+                           ("fold/backend", "folded"), ("fold/wallet", "decision"),
+                           ("root-pairs", "paths"),
                            ("hiding/goldilocks", "field")):
             (self.exp / f"mobile/{kind}.patch").write_text(
                 f"--- /dev/null\n+++ b/src/{name}.rs\n@@ -0,0 +1 @@\n+// {name}\n"
@@ -264,6 +281,42 @@ class MobileTests(unittest.TestCase):
             overlay.unlink()
             moved.rename(overlay)
             wallet = mobile.stage(self.out, hiding_study=True)
+            target = self.base / "one opening"
+            moved = joint.rename(self.base / "moved-joint")
+            joint.symlink_to(moved, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "regular joint"):
+                mobile.stage(target, joint_study=True)
+            self.assertFalse(target.exists())
+            joint.unlink()
+            moved.rename(joint)
+            combined = mobile.stage(target, joint_study=True)
+        self.assertEqual((combined / "src/recursive/compact/joint.rs").read_text(), "// Send\n")
+        self.assertTrue((combined / "src/payment.rs").is_file())
+        self.assertTrue((combined / "hiding/src/reduction.rs").is_file())
+        self.assertFalse((wallet / "hiding/src/reduction.rs").exists())
+        self.assertFalse((combined / "src/wallet.rs").exists())
+        joint_backend = target / mobile.PACKAGE / "src"
+        self.assertEqual((joint_backend / "plonk/hiding.rs").read_text(), "// Commit\n")
+        self.assertTrue((joint_backend / "roots.rs").is_file())
+        self.assertEqual((joint_backend / "plonk/tensor/circuit/joint.rs").read_text(), "// Parents\n")
+        self.assertTrue((joint_backend / "paths.rs").is_file())
+        dst = self.base / "rotated"
+        moved = fold.rename(self.base / "moved-fold")
+        fold.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular fold"):
+            mobile.stage(dst, fold_study=True)
+        self.assertFalse(dst.exists())
+        fold.unlink()
+        moved.rename(fold)
+        folded = mobile.stage(dst, fold_study=True)
+        self.assertFalse((folded / "hiding").exists())
+        self.assertFalse((dst / mobile.GOLDILOCKS).exists())
+        self.assertTrue((folded / "src/paired_gate_cases.rs").is_file())
+        self.assertTrue((folded / "src/decision.rs").is_file())
+        fold_backend = dst / mobile.PACKAGE / "src"
+        for name in ("paths", "folded", "plonk/paired", "plonk/tensor/rotated"):
+            self.assertTrue((fold_backend / f"{name}.rs").is_file())
+        self.assertEqual((fold_backend / "plonk/tensor/circuit/joint.rs").read_text(), "// circuit\n")
         self.assertEqual((self.out / mobile.GOLDILOCKS / "src/field.rs").read_text(), "// field\n")
         self.assertEqual((wallet / "hiding/src/lib.rs").read_text(), "// Adapter\n")
         self.assertIn(str(self.norito), (wallet / "hiding/Cargo.toml").read_text())

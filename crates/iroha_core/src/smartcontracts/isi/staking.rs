@@ -3352,8 +3352,8 @@ impl ConsensusSlashLiability {
                 Some(Self::Root(attribution.height))
             }
             EvidenceScope::Root | EvidenceScope::SccpGeneration { .. } => None,
-            // TODO: SCCP generation admission supplies a distinct authenticated liability owner.
-            // It must never be converted to native root height or lane custody.
+            // SCCP penalties take their liability owner from the retained forgery record
+            // (`sumeragi::penalties::sccp`), never from a native root height or lane custody.
             EvidenceScope::Lane(scope) => Some(Self::Lane {
                 scope,
                 instance: attribution.instance,
@@ -4177,6 +4177,21 @@ pub(crate) fn apply_slash_to_validator_without_observability(
     )
     .map_err(|error| retain_staking_attempt(state_transaction, error))
 }
+/// Return the refusal retained by a consensus slash whose movement reported an
+/// instruction error. No transaction settles this attempt, so the penalty owner
+/// must see the retry reason instead of an invalid block.
+fn settle_consensus_slash(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    result: Result<(), Attempt<Error>>,
+) -> Result<(), Attempt<Error>> {
+    let Err(Attempt::Rejected(error)) = result else {
+        return result;
+    };
+    match state_transaction.ensure_execution_ready() {
+        Ok(()) => Err(Attempt::Rejected(error)),
+        Err(reason) => Err(Attempt::Deferred(reason)),
+    }
+}
 /// Apply a finality-owned slash using a complete key slice from one indexed overlay.
 pub(crate) fn apply_indexed_consensus_slash_to_validator(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -4186,7 +4201,7 @@ pub(crate) fn apply_indexed_consensus_slash_to_validator(
     liability: &ConsensusSlashLiability,
     share_keys: &[PublicLaneStakeShareKey],
 ) -> Result<(), Attempt<Error>> {
-    apply_slash_to_validator_inner(
+    let result = apply_slash_to_validator_inner(
         state_transaction,
         lane_id,
         validator,
@@ -4197,7 +4212,8 @@ pub(crate) fn apply_indexed_consensus_slash_to_validator(
         false,
         true,
         None,
-    )
+    );
+    settle_consensus_slash(state_transaction, result)
 }
 /// Validate a finality-owned slash using a complete key slice without external effects.
 pub(crate) fn apply_indexed_slash_to_validator_without_observability(
@@ -4208,7 +4224,7 @@ pub(crate) fn apply_indexed_slash_to_validator_without_observability(
     liability: &ConsensusSlashLiability,
     share_keys: &[PublicLaneStakeShareKey],
 ) -> Result<(), Attempt<Error>> {
-    apply_slash_to_validator_inner(
+    let result = apply_slash_to_validator_inner(
         state_transaction,
         lane_id,
         validator,
@@ -4219,7 +4235,8 @@ pub(crate) fn apply_indexed_slash_to_validator_without_observability(
         false,
         false,
         None,
-    )
+    );
+    settle_consensus_slash(state_transaction, result)
 }
 #[allow(clippy::too_many_arguments)]
 fn apply_slash_to_validator_inner(
@@ -4492,12 +4509,14 @@ pub(in crate::smartcontracts::isi) fn is_retained_staking_slash_movement(
         && destination_id.scope() == pinned.scope())
 }
 /// Resolve deposits from the original typed monetary policy, without local aliases.
+/// Registration, bonding and their preparation share this gate; withdrawals do not.
 fn stake_context(
     world: &impl WorldReadOnly,
     policy: &PublicLaneStakingPolicy,
     staker: &AccountId,
 ) -> Result<StakeEscrowContext, Attempt<Error>> {
     ensure_committed_xor_asset(world, &policy.stake_asset_id)?;
+    crate::validation_fee_rewards::ensure_reward_identity_current(world, staker)?;
     Ok(StakeEscrowContext {
         asset_definition: policy.stake_asset_id.clone(),
         staker_asset: AssetId::new(policy.stake_asset_id.clone(), staker.clone()),
@@ -9401,6 +9420,89 @@ pub(crate) mod tests {
             .expect("nominator share remains");
         assert_eq!(nominator_share.bonded, Quantity::from(500_u64));
         assert!(nominator_share.pending_unbonds.is_empty());
+    }
+    #[test]
+    fn local_allocation_refusal_during_a_consensus_slash_stays_retryable() {
+        let (receiver, _) = gen_account_in("nexus");
+        let mut policy = committed_staking_fixture_policy();
+        policy.slash_sink_account_id = receiver.clone();
+        let state = setup_state_with_staking_policy(policy);
+        let block = new_block();
+        let mut state_block = state.block(block.as_ref().header());
+        let mut stx = state_block.transaction_for_callback_testing();
+        let (validator, _delegator, escrow, _) =
+            prepare_accounts_with_delegator(&mut stx, receiver.clone());
+        let lane_id = LaneId::new(173);
+        let xor = stx
+            .staking_monetary_policy()
+            .unwrap()
+            .stake_asset_id
+            .clone();
+        RegisterPublicLaneValidator {
+            monetary_plan: fixture_registration_plan(
+                &stx,
+                lane_id,
+                &validator,
+                Quantity::from(1_000_u64),
+            ),
+            lane_id,
+            peer_id: validator_peer_id(&validator),
+            validator: validator.clone(),
+            stake_account: validator.clone(),
+            initial_stake: Quantity::from(1_000_u64),
+            metadata: delegation_fixture_terms(),
+        }
+        .execute(&validator, &mut stx)
+        .expect("register slash-refusal fixture validator");
+        stx.apply();
+        let share_keys = [stake_key(lane_id, &validator, &validator)];
+        let balance = |stx: &StateTransaction<'_, '_>, account: &AccountId| {
+            stx.world
+                .assets
+                .get(&AssetId::new(xor.clone(), account.clone()))
+                .map_or_else(Quantity::zero, |value| value.as_ref().clone())
+        };
+        // Grow the free State budget until the slash completes. Every shortage on
+        // the way, wherever it occurs, is local and must never condemn the block.
+        let mut refusals = 0_u32;
+        for free in (0..64 * 1024).step_by(64) {
+            let mut stx = state_block.transaction_for_callback_testing();
+            let before = (balance(&stx, &escrow), balance(&stx, &receiver));
+            let budget = stx
+                .world
+                .sccp_committee_generations
+                .allocation_budget()
+                .clone();
+            let available = budget.limit_bytes() - budget.reserved_bytes();
+            let held = budget.try_reserve_bytes(available - free).unwrap();
+            let result = apply_indexed_consensus_slash_to_validator(
+                &mut stx,
+                (lane_id, &validator),
+                Hash::new("refused-slash"),
+                &Quantity::from(400_u64),
+                &ConsensusSlashLiability::Root(2),
+                &share_keys,
+            );
+            drop(held);
+            match result {
+                Ok(()) => {
+                    assert!(refusals > 0, "the empty budget must refuse the slash");
+                    assert_eq!(
+                        balance(&stx, &receiver),
+                        before.1.checked_add(&Quantity::from(400_u64)).unwrap()
+                    );
+                    return;
+                }
+                Err(Attempt::Deferred(_)) => {
+                    refusals += 1;
+                    assert_eq!((balance(&stx, &escrow), balance(&stx, &receiver)), before);
+                }
+                Err(Attempt::Rejected(error)) => {
+                    panic!("{free} free bytes reported an invalid block: {error}")
+                }
+            }
+        }
+        panic!("the slash never completed");
     }
     #[test]
     #[allow(clippy::too_many_lines)]

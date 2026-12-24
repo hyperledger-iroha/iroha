@@ -19,6 +19,28 @@ with an additional host measurement of Plonky3 hiding WHIR. The four
 external openings cover only the first Send. They play no role in payment
 acceptance or the Android comparison.
 
+Two further builds share [root-pair constraints](root-pairs.patch)
+across queries within each tree. The [joint study](joint/README.md)
+uses `--joint-study` for a signed WHIR record on each Send. The
+[fold study](fold/README.md) uses `--fold-study` to discharge the
+reduced claim against the original FRI commitments in both parents.
+Each has a distinct pin and requires a fresh setup, column cache,
+binary and benchmark. The studies are mutually exclusive.
+
+The [Lean model](Terminal.lean) proves algebraic identities for the
+weighted projections, round coefficients, adjacent-bit folds, explicit
+multilinear sum, rotation, normalization, split FRI forms and shared
+Merkle orientation. It assumes field operations and constrained bits.
+It does not prove Rust correspondence or any cryptographic property.
+From this directory, use the repository's pinned Lean 4.30.0 with Std.
+
+```sh
+scratch=$(mktemp -d)
+cp Terminal.lean "$scratch/"
+(cd "$scratch" && lean -DwarningAsError=true -o Terminal.olean Terminal.lean &&
+  LEAN_PATH="$scratch" leanchecker -v Terminal)
+```
+
 The mobile Poseidon2 permutation uses the gate implementation's deferred
 Goldilocks reductions for the linear layers. It combines seven sets of
 external round constants with the preceding external matrix outputs.

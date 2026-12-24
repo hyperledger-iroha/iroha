@@ -748,8 +748,8 @@ fn sample_bundle(
             replicas: NonZeroU16::new(2).expect("nonzero"),
             placement_targets: BTreeSet::new(),
             route: Some(SoraRouteTargetV1 {
-                host: format!("{service_name}.example.test"),
-                path_prefix: "/".to_string(),
+                host: format!("{}.example.test", service_name.replace('_', "-")),
+                path_prefix: "/api".to_string(),
                 service_port: NonZeroU16::new(8080).expect("nonzero"),
                 visibility: SoraRouteVisibilityV1::Public,
                 tls_mode: SoraTlsModeV1::Required,
@@ -853,9 +853,11 @@ fn sample_inrou_replica_runtime_state_for(
         health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
         load_factor_bps: 250,
         materialized_bundle_hash: Hash::new(b"inrou-runtime-state-test-bundle"),
+        process_generation: 1,
+        config_generation: 0,
         reporting_epoch: 1,
         accounted_egress_bytes: 0,
-        updated_at_ms: 1_000,
+        updated_at_ms: 1,
         last_error: None,
     }
 }
@@ -960,7 +962,8 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
             max_memory_bytes: 1_073_741_824,
             max_storage_bytes: 16 * 1_073_741_824,
             advertised_at_ms: 1,
-            heartbeat_expires_at_ms: u64::MAX,
+            heartbeat_expires_at_ms:
+                iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
         },
     );
     let bob_other_runtime = sample_inrou_replica_runtime_state_for(
@@ -1047,29 +1050,6 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
         InstructionExecutionError::InvariantViolation(message)
             if message.contains("is not assigned to service")
     ));
-    let runtime_state = SoraServiceRuntimeStateV1 {
-        schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
-        service_name: victim_name.clone(),
-        active_service_version: victim_version.to_owned(),
-        health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
-        load_factor_bps: 125,
-        materialized_bundle_hash: bundle.container.bundle_hash,
-    };
-    let runtime_state_error = execute_initial_soracloud(
-        isi::SetSoracloudRuntimeState {
-            state: runtime_state.clone(),
-        },
-        &BOB_ID,
-        &mut stx,
-    )
-    .expect_err("a validator assigned elsewhere must not replace runtime state");
-    assert_initial_soracloud_core_denial(runtime_state_error, "is not assigned to service");
-    assert!(
-        stx.world
-            .soracloud_service_runtime
-            .get(&victim_name)
-            .is_none()
-    );
     let deployment_before_usage = stx
         .world
         .soracloud_service_deployments
@@ -1345,25 +1325,6 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
             .get(&falsely_attributed_receipt.receipt_id)
             .is_none()
     );
-    let other_runtime_state = SoraServiceRuntimeStateV1 {
-        schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
-        service_name: other_name.clone(),
-        active_service_version: other_version.to_owned(),
-        health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
-        load_factor_bps: 125,
-        materialized_bundle_hash: other_bundle.container.bundle_hash,
-    };
-    execute_initial_soracloud(
-        isi::SetSoracloudRuntimeState {
-            state: other_runtime_state.clone(),
-        },
-        &BOB_ID,
-        &mut stx,
-    )?;
-    assert_eq!(
-        stx.world.soracloud_service_runtime.get(&other_name),
-        Some(&other_runtime_state)
-    );
     Ok(())
 }
 fn bundle_provenance(bundle: &SoraDeploymentBundleV1) -> ManifestProvenance {
@@ -1423,36 +1384,107 @@ fn exact_service_revision_precondition(
         },
     )
 }
-fn rollback_provenance(
+/// Name the revision that is active now, as an operator reads it from status.
+fn current_revision_precondition(
+    stx: &StateTransaction<'_, '_>,
+    service_name: &iroha_model_base::name::Name,
+) -> SoraServiceMutationPreconditionV1 {
+    let current = stx
+        .world
+        .soracloud_service_deployments
+        .get(service_name)
+        .expect("deployed service");
+    SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+        SoraServiceExactCurrentRevisionPreconditionV1 {
+            service_version: current.current_service_version.clone(),
+            service_manifest_hash: current.current_service_manifest_hash,
+            container_manifest_hash: current.current_container_manifest_hash,
+            process_generation: current.process_generation,
+            config_generation: current.config_generation,
+            secret_generation: current.secret_generation,
+        },
+    )
+}
+fn signed_rollback(
     service_name: &iroha_model_base::name::Name,
     target_version: &str,
-) -> ManifestProvenance {
-    let payload = encode_rollback_provenance_payload(service_name.as_ref(), target_version)
-        .expect("rollback payload");
-    ManifestProvenance {
-        signer: ALICE_KEYPAIR.public_key().clone(),
-        signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+    precondition: SoraServiceMutationPreconditionV1,
+) -> isi::RollbackSoracloudService {
+    let payload =
+        encode_rollback_provenance_payload(service_name.as_ref(), target_version, &precondition)
+            .expect("rollback payload");
+    isi::RollbackSoracloudService {
+        service_name: service_name.clone(),
+        target_version: target_version.to_owned(),
+        precondition,
+        provenance: ManifestProvenance {
+            signer: ALICE_KEYPAIR.public_key().clone(),
+            signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+        },
     }
 }
-fn rollout_provenance(
+/// Roll the current revision back to `target_version`.
+fn rollback_from_current(
+    stx: &StateTransaction<'_, '_>,
     service_name: &iroha_model_base::name::Name,
-    rollout_handle: &str,
+    target_version: &str,
+) -> isi::RollbackSoracloudService {
+    signed_rollback(
+        service_name,
+        target_version,
+        current_revision_precondition(stx, service_name),
+    )
+}
+fn signed_rollout_step(
+    service_name: &iroha_model_base::name::Name,
+    (rollout_handle, expected_updated_sequence): (&str, u64),
     healthy: bool,
     promote_to_percent: Option<u8>,
     governance_tx_hash: Hash,
-) -> ManifestProvenance {
+) -> isi::AdvanceSoracloudRollout {
     let payload = encode_rollout_provenance_payload(
         service_name.as_ref(),
         rollout_handle,
+        expected_updated_sequence,
         healthy,
         promote_to_percent,
         governance_tx_hash,
     )
     .expect("rollout payload");
-    ManifestProvenance {
-        signer: ALICE_KEYPAIR.public_key().clone(),
-        signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+    isi::AdvanceSoracloudRollout {
+        service_name: service_name.clone(),
+        rollout_handle: rollout_handle.to_owned(),
+        expected_updated_sequence,
+        healthy,
+        promote_to_percent,
+        governance_tx_hash,
+        provenance: ManifestProvenance {
+            signer: ALICE_KEYPAIR.public_key().clone(),
+            signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+        },
     }
+}
+/// Take the next step of the active rollout from its last accepted step.
+fn next_rollout_step(
+    stx: &StateTransaction<'_, '_>,
+    service_name: &iroha_model_base::name::Name,
+    healthy: bool,
+    promote_to_percent: Option<u8>,
+    governance_tx_hash: Hash,
+) -> isi::AdvanceSoracloudRollout {
+    let rollout = stx
+        .world
+        .soracloud_service_deployments
+        .get(service_name)
+        .and_then(|deployment| deployment.active_rollout.as_ref())
+        .expect("active rollout");
+    signed_rollout_step(
+        service_name,
+        (&rollout.rollout_handle, rollout.updated_sequence),
+        healthy,
+        promote_to_percent,
+        governance_tx_hash,
+    )
 }
 fn sample_bundle_with_state_binding(
     (service_name, service_version): (&str, &str),

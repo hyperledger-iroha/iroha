@@ -1533,12 +1533,27 @@ def validate_native_beacon_admission_and_fixture_isolation(
         require(marker in admission, f"native beacon custody lost `{marker}`")
     positions = [admission.index(marker) for marker in ordered]
     require(positions == sorted(positions), "native own-share custody must precede retention")
-    for marker in (
+    require(
+        "algorithm==crate::sumeragi::crypto::validator_algorithm(key)&&bytes==key.as_bytes()"
+        in admission,
+        "native peer-share admission must compare the full sender key",
+    )
+    require(admission.count("pub(crate)fnaccept(") == 1, "native peer-share admission is not unique")
+    peer = admission.split("pub(crate)fnaccept(", 1)[1].split("pub(crate)fn", 1)[0]
+    ordered = (
         "self.ensure_source(state,&message.context,applied)?;",
-        "ifsender.as_bytes()!=active.roster[index].as_slice(){",
+        ".and_then(|index|current.committee.get(index)).ok_or(NativeBeaconError::Sender)?;",
+        'if!seat_matches(seat,sender)&&!cfg!(all(test,sumeragi_core_mutation="HC932"))'
+        "{returnErr(NativeBeaconError::Sender);}",
         "letinserted=active.aggregator.accept_partial(partial)?;",
-    ):
-        require(marker in admission, f"native peer-share admission lost `{marker}`")
+    )
+    for marker in ordered:
+        require(marker in peer, f"native peer-share admission lost `{marker}`")
+    positions = [peer.index(marker) for marker in ordered]
+    require(
+        positions == sorted(positions) and peer.count(".accept_partial(") == 1,
+        "the source and sender checks must precede the only peer-share admission",
+    )
     require(
         "test_network_emit_invalid_outbound_partial_v1" not in lifecycle
         and "signature_share[0] ^= 1" not in lifecycle,
@@ -1579,13 +1594,23 @@ class SoraParliamentLifecycleCorridorSourceTests(unittest.TestCase):
             ".sign_partial(active.aggregator.session(), active.aggregator.payload())",
             "let encoded = control::encode_partial(&partial)?;",
             "active.own = Some(encoded);",
-            "if sender.as_bytes() != active.roster[index].as_slice() {",
+            ".and_then(|index| current.committee.get(index))",
+            'if !seat_matches(seat, sender) && !cfg!(all(test, sumeragi_core_mutation = "HC932")) {',
+            "&& bytes == key.as_bytes()",
             "let inserted = active.aggregator.accept_partial(partial)?;",
         ):
             with self.subTest(marker=marker), self.assertRaises(ContractError):
                 validate_native_beacon_admission_and_fixture_isolation(
                     *sources[:3], mutate_marker(sources[3], marker), sources[4]
                 )
+        refusal = (
+            'if !seat_matches(seat, sender) && !cfg!(all(test, sumeragi_core_mutation = "HC932")) {'
+            " return Err(NativeBeaconError::Sender); }"
+        )
+        accepted = "let inserted = active.aggregator.accept_partial(partial)?;"
+        late = mutate_marker(mutate_marker(sources[3], refusal), accepted, accepted + "\n" + refusal)
+        with self.assertRaisesRegex(ContractError, "must precede the only peer-share admission"):
+            validate_native_beacon_admission_and_fixture_isolation(*sources[:3], late, sources[4])
         with self.assertRaises(ContractError):
             validate_native_beacon_admission_and_fixture_isolation(
                 *sources[:3], sources[3] + "\npartial.signature_share[0] ^= 1;\n", sources[4]

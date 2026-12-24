@@ -105,8 +105,7 @@ impl<'a> Epoch<'a> {
     ) -> CommittedBlock {
         let height = chain.height() + 1;
         let instance = chain.instance().0;
-        let mut dealt = None;
-        if height == 4 {
+        let dealt = if height == 4 {
             self.replay.replay_from(chain).unwrap();
             let round = {
                 let view = chain.state().view();
@@ -128,8 +127,10 @@ impl<'a> Epoch<'a> {
                 deals.proposal().evidence(),
             )
             .unwrap();
-            dealt = Some(deals);
-        }
+            Some(deals)
+        } else {
+            None
+        };
         let witness = control(chain, &mut self.producer).unwrap();
         assert_eq!(!witness.is_empty(), matches!(height, 4 | 5));
         let proposal = chain.proposal_entrypoints(entries);

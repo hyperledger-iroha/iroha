@@ -343,7 +343,7 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
             ton::TonDestination::connect(
                 &context.sccp_config()?,
                 &args.rpc_url,
-                deployment.master_account,
+                &deployment,
                 destination,
             )?
             .record_preflight(

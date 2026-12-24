@@ -93,6 +93,21 @@ def test_native_wallet_exports_are_required_by_all_ballot_consumers() -> None:
                 raise AssertionError("accepted a missing native wallet export")
 
 
+def test_private_kaigi_exports_are_required_by_every_proving_sdk() -> None:
+    """Proofs, media key IDs and vouchers ship together in each SDK artifact."""
+    for sdk, names in (
+        ("c-jni", MODULE.KAIGI_PROOF_C_EXPORTS + MODULE.KAIGI_PROOF_JNI_EXPORTS),
+        ("csharp", MODULE.KAIGI_PROOF_C_EXPORTS),
+        ("python", ("generate_kaigi_blinding_v1", "kaigi_verifying_key_hashes_v1",
+                    "derive_kaigi_outputs_v1", "prove_kaigi_artifacts_v1",
+                    "verify_kaigi_artifacts_v1", "kaigi_media_key_id_v1",
+                    "kaigi_voucher_public_key_v1", "kaigi_voucher_digest_v1",
+                    "sign_kaigi_voucher_v1", "verify_kaigi_voucher_v1")),
+    ):
+        required = MODULE.REQUIRED_SYMBOLS[sdk]
+        assert all(required.count(name) == 1 for name in names)
+
+
 def test_native_c_contracts_exclude_retired_kagemusha_exports() -> None:
     assert len(RETIRED_KAGEMUSHA_C_SYMBOLS) == 42
     for sdk in ("c-jni", "csharp"):
@@ -958,7 +973,8 @@ def test_required_current_jni_exports_include_windows_hosts() -> None:
     sources = "\n".join(path.read_text(encoding="utf-8") for path in
                          (bridge / "platform_jni").rglob("*.rs"))
     sources += "\n" + (bridge / "kagemusha_wallet_load_original/jni.rs").read_text(encoding="utf-8")
-    for relative in ("kagemusha_wallet_ffi/installed/jni.rs", "parliament_wallet/java.rs"):
+    for relative in ("kagemusha_wallet_ffi/installed/jni.rs", "parliament_wallet/java.rs",
+                     "kaigi_proof/java.rs"):
         sources += "\n" + (bridge / relative).read_text(encoding="utf-8")
     macro_symbols = set()
     for invocation in re.findall(r'(?:revision|default|one_input|two_input|four_input|merkle_path)_export!\((.*?)\);',

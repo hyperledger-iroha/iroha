@@ -21,6 +21,7 @@ export {
   _inspectOrdinaryCanonicalTransactionPayloadBindings as inspectCanonicalTransactionPayloadBindings,
 } from "./transactionCodec.js";
 export {
+  encodeSetProtectedNamespacesV1,
   normalizeGovernanceProposalWireV1,
   normalizeRuntimeChangeSetEndorsementsV1,
   normalizeRuntimeChangeSetV1,

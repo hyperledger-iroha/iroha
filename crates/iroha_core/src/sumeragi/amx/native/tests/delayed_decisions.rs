@@ -118,6 +118,10 @@ fn native_amx_delayed_decisions_close_once_after_three_handoffs_and_certified_re
                 .is_none()
         );
         let frozen = native(bank);
+        assert!(frozen.participant.global_height > transaction.deadline);
+        assert_eq!(frozen.escrows.len(), 1);
+        assert_eq!(frozen.escrows[0].tx, tx);
+        assert_eq!(frozen.escrows[0].settled, None);
         assert_eq!(
             frozen.participant.decision_contexts,
             [before.participant.global.current]
@@ -157,7 +161,15 @@ fn native_amx_delayed_decisions_close_once_after_three_handoffs_and_certified_re
         assert!(norito::encode_canonical(submitted).unwrap() == signed_wire);
         assert!(balance(&restored, FIRST, fee_asset(), account(&payer())) < fee_before);
         let closed = native(&restored);
-        assert_eq!(closed.escrows[0].settled, Some(outcome));
+        // The authenticated height already passed the deadline. The exact
+        // signed payment above remains in the certified block. This transition
+        // retires both resident records without moving that height backwards.
+        assert_eq!(
+            closed.participant.global_height,
+            frozen.participant.global_height
+        );
+        assert!(closed.participant.entry(&tx).is_none());
+        assert!(closed.escrows.is_empty());
         assert!(closed.participant.decision_contexts.is_empty());
         let expected = match outcome {
             AmxOutcomeV1::Commit => [900, 0, 100],

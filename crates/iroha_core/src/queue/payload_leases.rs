@@ -70,6 +70,14 @@ impl Queue {
         std::alloc::Layout::array::<PendingPayloadAdmission>(count).unwrap()
     }
 
+    /// Exercise nonblocking proposal admission while the real mutation fence is busy.
+    #[cfg(test)]
+    pub(crate) fn hold_payload_mutation_fence_for_test(
+        &self,
+    ) -> crate::publication_lock::PublicationGuard<'_> {
+        self.push_remove_lock.lock()
+    }
+
     /// Probe the actual Queue mutation fence from an original-pool test waker.
     #[cfg(test)]
     pub(crate) fn assert_payload_mutation_fence_released_for_test(&self) {

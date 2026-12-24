@@ -2127,7 +2127,7 @@ fn resolve_public_endpoint(host: &str, port: u16) -> Result<Vec<SocketAddr>, Ran
     }
     if addresses
         .iter()
-        .any(|address| !crate::utils::is_public_ip(address.ip()))
+        .any(|address| !iroha_crypto::is_public_ip(address.ip()))
     {
         return Err(RandomnessError::Configuration(format!(
             "DNS for `{host}` resolved to a non-public address"
@@ -2147,7 +2147,7 @@ async fn revalidate_pinned_dns(endpoint: &DrandEndpoint) -> Result<(), Randomnes
         || current.len() > MAX_DRAND_DNS_ADDRESSES
         || current
             .iter()
-            .any(|address| !crate::utils::is_public_ip(address.ip()))
+            .any(|address| !iroha_crypto::is_public_ip(address.ip()))
         || current != endpoint.pinned_addrs
     {
         return Err(RandomnessError::Endpoint(format!(

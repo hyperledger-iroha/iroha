@@ -20,7 +20,7 @@ object IdentifierJsonParser {
             items.add(
                 IdentifierPolicySummary(
                     requiredExactString(item["policy_id"], "identifier policy list.items[$i].policy_id"),
-                    requiredExactString(item["program_id"], "identifier policy list.items[$i].program_id"),
+                    RamLfeWireTags.parseProgramId(item["program_id"], "identifier policy list.items[$i].program_id"),
                     requiredExactString(item["owner"], "identifier policy list.items[$i].owner"),
                     asBoolean(item["active"], "identifier policy list.items[$i].active"),
                     IdentifierNormalization.fromWireValue(
@@ -133,7 +133,7 @@ object IdentifierJsonParser {
     private fun parseModelProgramId(value: Any?, path: String): String {
         val fields = expectObject(value, path)
         exactFields(fields, setOf("name"), emptySet(), path)
-        return requiredExactString(fields["name"], "$path.name")
+        return RamLfeWireTags.parseProgramId(fields["name"], "$path.name")
     }
     private fun parseModelSignature(value: Any?, path: String): String {
         val signature = requiredExactString(value, path)
@@ -355,7 +355,7 @@ object IdentifierJsonParser {
     internal fun parseResolutionExecutionPayload(root: Map<String, Any?>, context: String): IdentifierResolutionExecutionPayload {
         exactFields(root, setOf("program_id", "program_digest", "backend", "verification_mode", "input_ciphertext_hash", "output_ciphertext_hash", "parameter_digest", "evaluation_key_digest", "output_hash", "associated_data_hash", "executed_at_ms", "expires_at_ms"), emptySet(), context)
         return IdentifierResolutionExecutionPayload(
-            requiredExactString(root["program_id"], "$context.program_id"),
+            RamLfeWireTags.parseProgramId(root["program_id"], "$context.program_id"),
             IdentifierOwnerInputV1.rawHash32(requiredExactString(root["program_digest"], "$context.program_digest"), "$context.program_digest"),
             RamLfeWireTags.parseBackend(root["backend"], "$context.backend"),
             RamLfeWireTags.parseVerificationMode(root["verification_mode"], "$context.verification_mode"),
@@ -377,7 +377,7 @@ object IdentifierJsonParser {
         exactFields(payload, setOf("program_id", "input_ciphertext_hash", "output_ciphertext_hash", "parameter_digest", "evaluation_key_digest", "opened_output_hash", "opened_at_ms"), setOf("expires_at_ms"), "$context.payload")
         return RamLfeOutputOpening(
             RamLfeOutputOpeningPayload(
-                requiredExactString(payload["program_id"], "$context.payload.program_id"),
+                RamLfeWireTags.parseProgramId(payload["program_id"], "$context.payload.program_id"),
                 IdentifierOwnerInputV1.rawHash32(requiredExactString(payload["input_ciphertext_hash"], "$context.payload.input_ciphertext_hash"), "$context.payload.input_ciphertext_hash"),
                 IdentifierOwnerInputV1.rawHash32(requiredExactString(payload["output_ciphertext_hash"], "$context.payload.output_ciphertext_hash"), "$context.payload.output_ciphertext_hash"),
                 IdentifierOwnerInputV1.rawHash32(requiredExactString(payload["parameter_digest"], "$context.payload.parameter_digest"), "$context.payload.parameter_digest"),

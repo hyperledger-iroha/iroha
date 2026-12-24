@@ -2953,7 +2953,7 @@ the draft. Runtime upgrades use their own signed creator. Keep voter secrets loc
 and submit a wallet-produced ballot only through `AnonymousBallotClientV1`.
 The choice and tally are public. The network origin may be visible.
 
-`ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals, submit ballots, and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
+`ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals and ballots and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
 
 ```swift
 let canonicalAuth = ToriiCanonicalRequestAuth(
@@ -2969,7 +2969,7 @@ let proposal = ToriiGovernanceDeployContractProposalRequest(proposalOperator: ca
                                                                 signer: "ed25519:…",
                                                                 signature: "ed25519:…"
                                                             ))
-let draft = try await torii.submitGovernanceDeployContractProposal(
+let draft = try await torii.draftGovernanceDeployContractProposal(
     proposal,
     canonicalAuth: canonicalAuth
 )
@@ -2997,7 +2997,7 @@ JSON.
 Both V1 ZK submission formats share `GovernanceZkBallotPublicInputs`, whose
 only fields are `root_hint`, `owner`, `amount`, `duration_blocks`, `direction`,
 and `nullifier`. The flat envelope and nested `BallotProof` routes are available
-through `submitGovernanceZkBallotV1` and `submitGovernanceZkBallotProofV1`.
+through `draftGovernanceZkBallotV1` and `draftGovernanceZkBallotProofV1`.
 Plain ballots accept a `UInt64` duration in Swift and encode it as the canonical
 decimal JSON string required by Torii. ZK backend tags are exact non-empty
 tokens: whitespace and control-character variants are rejected before an HTTP
@@ -3019,7 +3019,7 @@ rejects duplicate JSON keys and noncanonical integer tokens. Live network identi
 authorization, bootstrap authentication and committed state remain node checks.
 
 The same helpers are exposed on `IrohaSDK` via convenience methods (for example,
-`sdk.submitGovernancePlainBallot(...)`, `sdk.getGovernanceProposal(idHex:)`). Unlock statistics (`/v1/gov/locks/stats`) accept optional `height` and `referendum_id` filters.
+`sdk.draftGovernancePlainBallot(...)`, `sdk.getGovernanceProposal(idHex:)`). Unlock statistics (`/v1/gov/locks/stats`) accept optional `height` and `referendum_id` filters.
 
 ### Norito RPC helper
 
@@ -3273,18 +3273,88 @@ The redacted Torii application view cannot supply this record. This projection
 does not authenticate a response, recompute the roster root, check canonical
 account ordering, establish rekey authority or verify an authorization proof.
 
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native bridge derives the public outputs, proves the action and verifies the
+proof before the builder returns. Proving blocks, so call it away from the main
+thread.
+
+```swift
+let blinding = try KaigiBlindingV1.generate()
+defer { blinding.close() }
+try savePrivately(blinding.exportCopy()) // leaving needs the same opening
+let participation = try await torii.getKaigiCallParticipation(
+    callID: callID, canonicalAuth: canonicalAuth)
+let join = try KaigiPrivateCallsV1.join(
+    participation.callState(hostID: hostID), blinding: blinding)
+```
+
+`torii` is a `ToriiClient`. Its read is signed by the account and returns only that
+account's standing. A missing call fails with `ToriiClientError.api` status 404 and
+a refused signature with 401 or 403. An account that was rekeyed also passes the
+identity it was created with. Without it the read is refused, and the error carries
+the account that the answer named as `namedAccountID`: the call knows this member as
+that account; pass it as the original account if it is a former ID of yours.
+
+`create`, `leave`, `end` and `recordUsage` work the same way; only a first join
+needs the `hostID` from the invitation. When `KaigiStaleStateV1.fromRejection`
+recognizes a rejection, the call changed after the proof was made: read the
+participation again and build a new instruction. Every refusal of the native bridge
+is a `KaigiProofErrorV1` with a stable `KaigiProofErrorCodeV1`.
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `setMediaKey`,
+`withdrawMediaKey`, `setTariff`, `fundUsage`, `topUpUsage`, `claimUsage`,
+`refundUsage` and `prune`. A member pays by opening a deposit and signing vouchers
+for the service it received; the host claims with the newest voucher. A closed call
+stays readable for its members for seven days; the ledger refuses `prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person,
+open a deposit with exactly that tariff and instance, then read the serial number that
+the vouchers name.
+
+```swift
+let view = try await torii.getKaigiCall(callID: callID)
+guard let tariff = view.tariff else { return } // nil until the host has set it
+try await confirmPrice(tariff) // the person agrees to exactly this tariff
+let call = try view.callInstance()
+let key = try KaigiVoucherKeyV1.generate()
+defer { key.close() }
+try savePrivately(key.exportCopy()) // every voucher of this deposit needs the same key
+try await submit(KaigiSessionCallsV1.fundUsage(
+    call, tariff: tariff, voucherKey: key, amount: "12.5"))
+
+let paying = try await torii.getKaigiCallParticipation(
+    callID: callID, canonicalAuth: canonicalAuth)
+guard let deposit = paying.deposit else { return }
+let voucher = try key.sign(
+    KaigiUsageVoucherBodyV1(
+        call: call, payer: paying.originalAccountID, serial: deposit.serial,
+        cumulativeMs: servedMs))
+sendToHost(voucher.frame)
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or
+instance differs from the stored one. A voucher with a wrong serial or instance pays
+nothing. `callInstance()` refuses a call that is not typed.
+`KaigiMediaKeyIdV1.of(publicKey:)` identifies the media key that `setMediaKey` names.
+This SDK does not carry encrypted media: it has no handshakes, rooms or certified
+roster reads.
+
 `KaigiFinalWireFixturesV1.swift` pins all nine transparent instruction forms,
 all five private actions and a complex private create to Rust-owned model
-bytes. Its synthetic proofs are wire fixtures. Proof generation, native bridge
-qualification and four-validator execution require separate evidence. The
-canonical Swift package always requires the real exact-ABI NoritoBridge artifact.
+bytes. Its synthetic proofs are wire fixtures. `KaigiPrivateCallsV1Tests` proves
+and verifies every private action over `fixtures/kaigi/private_proofs_v1.json`.
+`KaigiSessionCallsV1Tests` does the same for typed-call instructions and vouchers
+over `fixtures/kaigi/session_instructions_v1.json`.
+Four-validator execution requires separate evidence. The canonical Swift package
+always requires the real exact-ABI NoritoBridge artifact.
 
 `ValidatorStakingNoritoV1` decodes first-release authority generations, epoch
 authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
-`fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, empty or all-zero signatures,
+`fixtures/validator_staking/norito_v1.tsv`, with generations and authorizations of
+BLS-normal and ML-DSA-65 committees; the consumer tests refuse its `refused_*` rows
+and also reject truncated records, malformed peer bindings, empty or all-zero signatures,
 invalid withdrawal hash widths or markers,
 retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
 and noncanonical quantity decimals. Monetary plans require a positive activation

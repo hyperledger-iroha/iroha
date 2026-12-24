@@ -150,3 +150,129 @@ fn a_valid_prefix_does_not_hide_oversized_matches_or_invalid_discarded_data() {
         assert_eq!(server.request_count(), 3);
     }
 }
+
+/// The header of an RLP string or list with a payload of `length` bytes.
+fn rlp_header(length: usize, list: bool) -> Vec<u8> {
+    let base = if list { 0xc0 } else { 0x80 };
+    if length < 56 {
+        return vec![base + u8::try_from(length).unwrap()];
+    }
+    let bytes: Vec<u8> = length
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|byte| *byte == 0)
+        .collect();
+    let mut header = vec![base + 55 + u8::try_from(bytes.len()).unwrap()];
+    header.extend(bytes);
+    header
+}
+
+/// Hash of the trie leaf at index 1 whose receipt has one log of `length` data
+/// bytes: zeros and a last byte `tail`. Hashed in parts, so that the fixture
+/// needs no more memory than the code under test.
+fn huge_leaf(length: usize, tail: u8) -> [u8; 32] {
+    use iroha_sccp::ethereum_source::{rlp_encode_bytes, rlp_encode_u64};
+    let log = [
+        rlp_encode_bytes(&OTHER),
+        vec![0xc0],
+        rlp_header(length, false),
+    ]
+    .concat();
+    let logs = [rlp_header(log.len() + length, true), log].concat();
+    let fields = [
+        vec![1],
+        rlp_encode_u64(0x2000_0000),
+        rlp_encode_bytes(&[0; 256]),
+        rlp_header(logs.len() + length, true),
+        logs,
+    ]
+    .concat();
+    let receipt = [vec![2], rlp_header(fields.len() + length, true), fields].concat();
+    // The path of index 1 below the root branch is the odd leaf nibble 1.
+    let value = [
+        vec![0x31],
+        rlp_header(receipt.len() + length, false),
+        receipt,
+    ]
+    .concat();
+    let prefix = [rlp_header(value.len() + length, true), value].concat();
+    let mut hasher = iroha_sccp::v1::hashes::Keccak256::new();
+    hasher.update(&prefix);
+    let zeros = vec![0; 64 * 1024];
+    let mut left = length - 1;
+    while left > 0 {
+        let part = left.min(zeros.len());
+        hasher.update(&zeros[..part]);
+        left -= part;
+    }
+    hasher.update(&[tail]);
+    hasher.finalize()
+}
+
+#[test]
+fn a_receipt_is_proven_beside_one_that_no_buffer_could_hold() {
+    use iroha_sccp::{
+        ethereum_source::{EthereumReceiptV1, encode_receipt, rlp_encode_bytes, rlp_encode_list},
+        v1::hashes::keccak256,
+    };
+    const SMALL: [u8; 32] = [0x55; 32];
+    let small = encode_receipt(
+        &EthereumReceiptV1 {
+            tx_type: 2,
+            success: true,
+            cumulative_gas_used: 21_000,
+            logs: Vec::new(),
+        },
+        &[0; 256],
+    );
+    let leaf = rlp_encode_list(&[vec![0x30], rlp_encode_bytes(&small)]);
+    let mut children = vec![rlp_encode_bytes(&[]); 17];
+    children[0] = rlp_encode_bytes(&huge_leaf(DIGITS / 2 + 1, 0xab));
+    children[8] = rlp_encode_bytes(&keccak256(&[&leaf]));
+    let root = rlp_encode_list(&children);
+
+    let mut block = fixture_json("evm/eth_getBlockByNumber_hashes")["result"].clone();
+    let fields = block.as_object_mut().unwrap();
+    fields.insert("hash".into(), format_data(&BLOCK).into());
+    fields.insert("number".into(), format_quantity(HEIGHT).into());
+    fields.insert(
+        "receiptsRoot".into(),
+        format_data(&keccak256(&[&root])).into(),
+    );
+    fields.insert(
+        "transactions".into(),
+        norito::json!([(format_data(&SMALL)), (format_data(&TX))]),
+    );
+    let receipt = |hash: [u8; 32], index: u64, gas: u64, logs: Value| {
+        norito::json::to_json(&norito::json!({
+            "type": "0x2", "status": "0x1", "logs": (logs),
+            "transactionHash": (format_data(&hash)),
+            "transactionIndex": (format_quantity(index)),
+            "blockNumber": (format_quantity(HEIGHT)), "blockHash": (format_data(&BLOCK)),
+            "gasUsed": (format_quantity(gas)), "cumulativeGasUsed": (format_quantity(gas)),
+            "logsBloom": (format_data(&[0; 256]))
+        }))
+        .unwrap()
+    };
+    let huge = |tail: &str| {
+        let data = format!("0x<zeros>{tail}");
+        let log = norito::json!({"address": (format_data(&OTHER)), "topics": [], "data": (data)});
+        let text = receipt(TX, 1, 0x2000_0000, Value::Array(vec![log]));
+        Reply::rpc_with_zeros(&text, DIGITS)
+    };
+    let server = MockServer::start(vec![
+        Reply::rpc_result(&norito::json::to_json(&block).unwrap()),
+        Reply::rpc_result(&receipt(SMALL, 0, 21_000, Value::Array(Vec::new()))),
+        // Its lengths come from the first read and its hash from the second.
+        huge("ab"),
+        huge("ab").close_delimited(),
+    ]);
+    let client = client(&server);
+    let block = client
+        .block_by_number(BlockTag::Number(HEIGHT))
+        .unwrap()
+        .unwrap();
+    let proof = client.block_receipt_proof(&block, 0, 4_096).unwrap();
+    assert_eq!(proof.nodes, [root, leaf]);
+    assert_eq!(server.request_count(), 4);
+}

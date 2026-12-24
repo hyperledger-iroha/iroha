@@ -577,59 +577,7 @@ pub mod codec {
     }
     impl<T: Decode> DecodeAll for T {}
 }
-/// Telemetry helpers aggregating Norito metrics for easy ingestion.
-pub mod telemetry {
-    /// Reset all Norito telemetry buckets (columnar and compression).
-    /// Intended for examples/benches/tests.
-    pub fn reset_all() {
-        crate::columnar::adaptive_metrics_reset();
-        crate::core::compression_metrics_reset();
-    }
-    /// Build a compact JSON value aggregating columnar and compression telemetry.
-    pub fn snapshot_json_value() -> crate::json::Value {
-        let mut root = crate::json::Map::new();
-        root.insert(
-            "columnar".into(),
-            crate::columnar::adaptive_metrics_json_value(),
-        );
-        root.insert(
-            "compression".into(),
-            crate::core::compression_metrics_json_value(),
-        );
-        crate::json::Value::Object(root)
-    }
-    /// Serialize the aggregated telemetry snapshot into a compact JSON string.
-    pub fn snapshot_json_string() -> String {
-        let v = snapshot_json_value();
-        crate::json::to_string(&v).unwrap_or_else(|_| String::from("{}"))
-    }
-    /// JSON: compute fieldwise delta for the aggregated telemetry map.
-    pub fn snapshot_delta_json(
-        prev: &crate::json::Value,
-        curr: &crate::json::Value,
-    ) -> crate::json::Value {
-        use crate::json::Value;
-        let mut out = crate::json::Map::new();
-        let empty = crate::json::Map::new();
-        let p = prev.as_object().unwrap_or(&empty);
-        let c = curr.as_object().unwrap_or(&empty);
-        out.insert(
-            "columnar".into(),
-            crate::columnar::adaptive_metrics_delta_json(
-                p.get("columnar").unwrap_or(&Value::Null),
-                c.get("columnar").unwrap_or(&Value::Null),
-            ),
-        );
-        out.insert(
-            "compression".into(),
-            crate::core::compression_metrics_delta_json(
-                p.get("compression").unwrap_or(&Value::Null),
-                c.get("compression").unwrap_or(&Value::Null),
-            ),
-        );
-        Value::Object(out)
-    }
-}
+pub mod telemetry;
 /// Minimal JSON serialization/deserialization helpers without `serde`.
 ///
 /// This module implements a compact JSON writer and a simple, recursive-descent

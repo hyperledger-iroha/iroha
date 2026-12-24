@@ -11,11 +11,35 @@ namespace Iroha.Isi.Soracloud
 /-- `SoraInrouHostCapabilityRecordV1::validate`. -/
 def Host.valid (h : Host) : Bool :=
   h.fmtOk && h.isas.length == 1 && decide (0 < h.advertisedAt) &&
-  decide (h.advertisedAt < h.heartbeatExpires) && h.capacity == 1 && decide (260 ≤ h.maxCpu) &&
+  decide (h.advertisedAt ≤ h.heartbeatExpires) &&
+  decide (h.heartbeatExpires ≤ h.advertisedAt + maxAdvertMs) && h.capacity == 1 &&
+  decide (260 ≤ h.maxCpu) &&
   decide (402653184 ≤ h.maxMemory) && decide (4096 ≤ h.maxStorage)
 
 /-- `can_host_replicas_at`. -/
-def Host.canHost (h : Host) (now : Nat) : Bool := h.valid && decide (now < h.heartbeatExpires)
+def Host.canHost (h : Host) (now : Nat) : Bool := h.valid && h.activeAt now
+
+theorem Host.withdraw_ended (h : Host) (now : Nat) : h.withdraw.canHost now = false := by
+  simp [Host.canHost, Host.activeAt, Host.withdrawn, Host.withdraw]
+
+theorem Host.valid_bound {h : Host} (hv : h.valid = true) :
+    h.heartbeatExpires ≤ h.advertisedAt + maxAdvertMs := by
+  simp only [Host.valid, Bool.and_eq_true, decide_eq_true_eq] at hv
+  exact hv.1.1.1.1.2
+
+/-- When a watermark lapses, every advert that it refused has expired as well. -/
+theorem Host.lapsed_covers {x y : Host} {now : Nat} (hy : y.lapsed now = true)
+    (hx : x.valid = true) (hle : x.advertisedAt ≤ y.advertisedAt) : x.activeAt now = false := by
+  have hb := Host.valid_bound hx
+  simp only [Host.lapsed, decide_eq_true_eq] at hy
+  simp only [Host.activeAt, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  exact Or.inr (by omega)
+
+theorem Host.active_unlapsed {h : Host} {now : Nat} (hv : h.valid = true)
+    (ha : h.activeAt now = true) : h.lapsed now = false := by
+  cases hl : h.lapsed now with
+  | false => rfl
+  | true => rw [Host.lapsed_covers hl hv (Nat.le_refl _)] at ha; cases ha
 
 structure Usage where
   replicas : Nat := 0
@@ -60,7 +84,13 @@ def Host.supports (h : Host) (b : Bundle) (u : Usage) (now : Nat) : Option (Opti
 
 def Bundle.allows (b : Bundle) (a : AccountId) (peer : Nat) : Bool := b.targets.contains (a, peer)
 
-/-- Host adverts that survive the stale sweep. -/
+/-- The stored adverts after the sweep. An ended advert stays as the watermark that refuses delayed
+adverts until every one of them has expired. A host without its peer binding must advertise again. -/
+def State.sweptHosts (s : State) : List Host :=
+  (s.inrou.hosts.filter fun h => !h.lapsed s.env.nowMs).map fun h =>
+    if s.env.peerBound h.validator h.peer = true then h else h.withdraw
+
+/-- The swept adverts that may host replicas. -/
 def State.liveHosts (s : State) : List Host :=
   s.inrou.hosts.filter fun h => h.canHost s.env.nowMs && s.env.peerBound h.validator h.peer
 
@@ -241,7 +271,7 @@ def State.reconcile (s : State) : Option State := do
   let reserved ← reserveAll cs (fun _ => {})
   let rs ← s.placeAll reserved cs reserved
   if rs.all (·.valid) then
-    some { s with inrou := { hosts := s.liveHosts, placements := lookupRecord rs
+    some { s with inrou := { hosts := s.sweptHosts, placements := lookupRecord rs
                              runtime := keepRuntime rs s.inrou.runtime } }
   else none
 

@@ -70,11 +70,7 @@ fn valid_active_manifest_rebuilds_and_validates_exact_registered_keys() {
         .expect("valid retained route survives restart validation");
     for hop in &manifest.hops {
         assert!(
-            world
-                .kaigi_account_dependencies
-                .view()
-                .get(&hop.relay_id)
-                .is_some()
+            !dependencies_of(&world.kaigi_account_dependencies.view(), &hop.relay_id).is_empty()
         );
     }
 }

@@ -479,6 +479,14 @@ class MobileSdkPackagePublisherTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_demo_source_drift_log_cannot_publish_a_package(self) -> None:
+        for mode in ("android", "apple", "all"):
+            with self.subTest(mode=mode):
+                result = self._package(mode=mode, MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG="/external/drift.jsonl")
+                self.assertEqual(result.returncode, 64, result.stderr)
+                self.assertIn("refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG", result.stderr)
+                self.assertFalse(self.output.exists())
+
     def test_held_parent_lock_rejects_before_creating_output(self) -> None:
         lock_path = self.output.parent / ".mobile-sdk.publish.lockfile"
         lock_path.parent.mkdir(parents=True, exist_ok=True)

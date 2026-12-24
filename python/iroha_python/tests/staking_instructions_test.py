@@ -1,0 +1,244 @@
+"""Rust frame parity and intent binding of the public-lane staking builders."""
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from iroha_python import KotodamaQuantity
+from iroha_python.crypto import public_key_multihash
+from iroha_python.staking_instructions import (
+    StakingDelegationTermsV1,
+    build_bond_public_lane_stake_instruction as bond,
+    build_claim_public_lane_rewards_instruction as claim,
+    build_finalize_public_lane_unbond_instruction as finalize,
+    build_register_public_lane_validator_instruction as register,
+)
+from iroha_python.validator_staking import (
+    StakingPeerIdV1,
+    StakingPreparationV1,
+    decode_staking_preparation_frame_v1,
+)
+
+_U64_MAX = (1 << 64) - 1
+# RFC 8032 test 1 public key.
+_ED25519_KEY = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+_PATH = Path(__file__).resolve().parents[3] / "fixtures/validator_staking/preparation_v1.tsv"
+_ROWS = dict(
+    line.split("\t")
+    for line in _PATH.read_text(encoding="utf-8").splitlines()
+    if line and not line.startswith("#")
+)
+
+
+def _row(name):
+    if name not in _ROWS:
+        pytest.fail(
+            f"missing Rust fixture {name}; "
+            "regenerate fixtures/validator_staking/preparation_v1.tsv"
+        )
+    return bytes.fromhex(_ROWS[name])
+
+
+def _prepared(kind):
+    return decode_staking_preparation_frame_v1(
+        StakingPreparationV1, _row(f"prepare_{kind}_response")
+    )
+
+
+def _case(kind, **changes):
+    """Return a preparation and the terms that restate its exact request."""
+    prepared = _prepared(kind)
+    intent = prepared.request.operation
+    terms = {
+        "network_id": prepared.network_id,
+        "xor_asset_definition_id": prepared.xor_asset_definition_id,
+        "lane_id": prepared.request.lane_id,
+    }
+    fields = {
+        "direct_registration": {
+            "validator": "validator",
+            "peer_id": "peer_id",
+            "initial_stake": "amount",
+        },
+        "bond": {"validator": "validator", "staker": "staker", "amount": "amount"},
+        "unbond": {"validator": "validator", "staker": "staker", "request_id": "request_id"},
+        "claim": {"recipient": "recipient"},
+    }[kind]
+    terms.update({term: getattr(intent, field) for term, field in fields.items()})
+    return prepared, {**terms, **changes}
+
+
+def _custody():
+    return _prepared("bond").plan.destination_asset.account
+
+
+def _nomination(**changes):
+    """A nomination differs from the Rust self-bond only in its validator account."""
+    prepared, terms = _case("bond")
+    request = prepared.request
+    operation = replace(request.operation, validator=_custody())
+    return (
+        replace(prepared, request=replace(request, operation=operation)),
+        {
+            **terms,
+            "validator": _custody(),
+            "delegation": StakingDelegationTermsV1(_U64_MAX, 0),
+            **changes,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "row,build,kind,extra",
+    [
+        (
+            "register_validator_instruction",
+            register,
+            "direct_registration",
+            {
+                "delegation": StakingDelegationTermsV1(_U64_MAX, 525),
+                "metadata": {"purpose": "sdk-fixture"},
+            },
+        ),
+        ("bond_stake_instruction", bond, "bond", {}),
+        ("finalize_unbond_instruction", finalize, "unbond", {}),
+        ("claim_rewards_instruction", claim, "claim", {}),
+    ],
+)
+def test_builders_reproduce_every_rust_instruction_frame(row, build, kind, extra):
+    prepared, terms = _case(kind, **extra)
+    instruction = build(prepared, **terms)
+    assert instruction.to_norito_bytes() == _row(row)
+    native = instruction.to_instruction()
+    assert native.wire_id() == instruction.wire_id()
+    assert bytes(native.to_norito_bytes()) == _row(row)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("validator", lambda: _custody()),
+        ("peer_id", lambda: StakingPeerIdV1(public_key_multihash("ed25519", _ED25519_KEY))),
+        ("initial_stake", lambda: KotodamaQuantity("999")),
+        ("lane_id", lambda: 1),
+    ],
+)
+def test_registration_refuses_a_preparation_for_another_intent(field, value):
+    prepared, terms = _case("direct_registration", **{field: value()})
+    named = "amount" if field == "initial_stake" else field
+    with pytest.raises(ValueError, match=f"requested for a different {named}"):
+        register(prepared, **terms)
+
+
+def test_registration_refuses_a_candidate_preparation():
+    prepared = _prepared("registration")
+    intent = prepared.request.operation
+    assert intent.candidate is True
+    with pytest.raises(ValueError, match="requested for a different candidate"):
+        register(
+            prepared,
+            network_id=prepared.network_id,
+            xor_asset_definition_id=prepared.xor_asset_definition_id,
+            lane_id=prepared.request.lane_id,
+            validator=intent.validator,
+            peer_id=intent.peer_id,
+            initial_stake=intent.amount,
+        )
+
+
+@pytest.mark.parametrize(
+    "build,kind,field,value",
+    [
+        (bond, "bond", "amount", lambda: KotodamaQuantity("1000.000000001")),
+        (bond, "bond", "lane_id", lambda: 1),
+        (finalize, "unbond", "validator", _custody),
+        (finalize, "unbond", "staker", _custody),
+        (finalize, "unbond", "request_id", lambda: bytes([0x75]) * 32),
+        (finalize, "unbond", "lane_id", lambda: 1),
+        (claim, "claim", "recipient", _custody),
+        (claim, "claim", "lane_id", lambda: 1),
+    ],
+)
+def test_bond_withdrawal_and_claim_refuse_another_intent(build, kind, field, value):
+    prepared, terms = _case(kind, **{field: value()})
+    with pytest.raises(ValueError, match=f"requested for a different {field}"):
+        build(prepared, **terms)
+
+
+def test_bond_refuses_another_validator_or_staker():
+    other = _custody()
+    prepared, terms = _case("bond", validator=other, staker=other)
+    with pytest.raises(ValueError, match="requested for a different validator"):
+        bond(prepared, **terms)
+    prepared, terms = _nomination(staker=other, delegation=None)
+    with pytest.raises(ValueError, match="requested for a different staker"):
+        bond(prepared, **terms)
+
+
+def test_builders_refuse_another_operation_or_operator_pin():
+    prepared, _ = _case("unbond")
+    _, terms = _case("bond")
+    with pytest.raises(ValueError, match="expected a StakingPrepareBondV1 preparation"):
+        bond(prepared, **terms)
+    prepared, terms = _case("claim")
+    with pytest.raises(ValueError, match="response binding: xor_asset_definition_id"):
+        claim(
+            replace(prepared, xor_asset_definition_id="6TEAJqbb8oEPmLncoNiMRbLEK6tw"),
+            **{**terms, "xor_asset_definition_id": _other_definition()},
+        )
+    with pytest.raises(TypeError, match="typed staking preparation"):
+        claim(prepared.request, **terms)
+    other_network = type(terms["network_id"]).from_bytes(bytes([0x75]) * 32)
+    with pytest.raises(ValueError, match="response binding: network_id"):
+        claim(prepared, **{**terms, "network_id": other_network})
+
+
+def _other_definition():
+    from iroha_python.address import asset_definition_id_from_bytes, asset_definition_id_to_bytes
+
+    raw = bytearray(asset_definition_id_to_bytes("6TEAJqbb8oEPmLncoNiMRbLEK6tw"))
+    raw[0] ^= 1
+    return asset_definition_id_from_bytes(bytes(raw))
+
+
+def test_nominations_restate_covering_terms_and_self_bonds_never_change_them():
+    prepared, terms = _nomination()
+    assert bond(prepared, **terms).name == "BondPublicLaneStake"
+    with pytest.raises(ValueError, match="requires the validator's exact delegation terms"):
+        bond(prepared, **{**terms, "delegation": None})
+    # 1000 XOR is 10^12 minor units.
+    exact = StakingDelegationTermsV1(10**12, 0)
+    assert exact.covers(KotodamaQuantity("1000"))
+    bond(prepared, **{**terms, "delegation": exact})
+    with pytest.raises(ValueError, match="exceeds the signed delegation limit"):
+        bond(prepared, **{**terms, "delegation": StakingDelegationTermsV1(10**12 - 1, 0)})
+    prepared, terms = _case("bond", delegation=exact)
+    with pytest.raises(ValueError, match="self-bond cannot change"):
+        bond(prepared, **terms)
+
+
+def test_delegation_terms_are_exact_integers_and_own_their_metadata_keys():
+    for limit in (0, -1, 1 << 64, True, 1.0, "1"):
+        with pytest.raises(ValueError, match="delegation limit"):
+            StakingDelegationTermsV1(limit, 0)
+    for commission in (-1, 10_000, True, 1.0):
+        with pytest.raises(ValueError, match="operator commission"):
+            StakingDelegationTermsV1(1, commission)
+    prepared, terms = _case("bond")
+    for key in ("delegation_limit_xor_minor", "operator_commission_bps"):
+        with pytest.raises(ValueError, match="cannot restate delegation terms"):
+            bond(prepared, **terms, metadata={key: 1})
+    with pytest.raises(TypeError, match="metadata must be a mapping"):
+        bond(prepared, **terms, metadata=[("purpose", "x")])
+    with pytest.raises(TypeError, match="delegation must be"):
+        bond(prepared, **terms, delegation={"limit_xor_minor": 1})
+
+
+def test_builders_are_exported_from_the_package_root():
+    import iroha_python
+    from iroha_python import staking_instructions
+
+    for name in staking_instructions.__all__:
+        assert name in iroha_python.__all__
+        assert getattr(iroha_python, name) is getattr(staking_instructions, name)

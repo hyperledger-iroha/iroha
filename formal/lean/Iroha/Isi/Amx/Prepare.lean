@@ -1,8 +1,7 @@
 import Iroha.Isi.Amx.Participant
 
-/-! `PrepareAmxV1`: one certified vote per transaction. `Yes` moves the debit into protected custody
-in the same transaction; a held decision, an insufficient balance or an unsupported leg votes `No`
-without touching value. -/
+/-! `PrepareAmxV1` records at most one vote per transaction. A `Yes` admits the original
+payment and funds protected custody in the same transaction. A `No` moves no value. -/
 
 namespace Iroha.Isi.Amx
 variable {A : Type}
@@ -36,11 +35,27 @@ def PrepareArgs.leg (ctx : PCtx A) (a : PrepareArgs) : Option TransferLeg :=
 
 def PrepareArgs.id (ctx : PCtx A) (a : PrepareArgs) : Nat := ctx.crypto.txId a.tx
 
-/-- Whether the vote is `Yes`. -/
+/-- Only an eligible leg reaches the check of the original payment. A failed check
+must stop Prepare, whereas a denied incoming transfer yields an unfunded `No`. -/
+def legAdmission (ctx : PCtx A) (w : World (PState A)) (p : Participant) (a : PrepareArgs)
+    (l : TransferLeg) : Option Bool :=
+  if (p.heldFor (a.id ctx)).isNone && (w.ledger.bal l.source).any (fun q => decide (l.amount ≤ q)) &&
+      ctx.kernel.supported w.fam.asset l.source l.destination then
+    ctx.kernel.delivery w.fam.asset w.ledger l
+  else some false
+
+/-- The vote selected after `legGuards` has excluded a failed check. -/
 def pays (ctx : PCtx A) (w : World (PState A)) (p : Participant) (a : PrepareArgs)
     (l : TransferLeg) : Bool :=
-  (p.heldFor (a.id ctx)).isNone && (w.ledger.bal l.source).any (fun q => decide (l.amount ≤ q)) &&
-  ctx.kernel.supported w.fam.asset l.source l.destination
+  legAdmission ctx w p a l == some true
+
+theorem pays_requires_delivery {ctx : PCtx A} {w : World (PState A)} {p : Participant}
+    {a : PrepareArgs} {l : TransferLeg} (yes : pays ctx w p a l = true) :
+    ctx.kernel.delivery w.fam.asset w.ledger l = some true := by
+  unfold pays legAdmission at yes
+  split at yes
+  · exact beq_iff_eq.mp yes
+  · cases yes
 
 /-- Preview the verified Begin height without publishing any pruning before funding succeeds. -/
 def prepareSpace (p : Participant) (height : Nat) : Bool :=
@@ -65,7 +80,8 @@ def legGuards (ctx : PCtx A) (w : World (PState A)) (p : Participant) (who : Acc
     (w.ledger.account who, .notFound),
     (w.ledger.account l.destination, .notFound),
     (a.tx.valid, .malformed),
-    ((w.authz.direct who).contains (ctx.approval (a.id ctx) l.source), .unauthorized) ]
+    ((w.authz.direct who).contains (ctx.approval (a.id ctx) l.source), .unauthorized),
+    ((legAdmission ctx w p a l).isSome, .policy) ]
 
 def preparedEntry (ctx : PCtx A) (p : Participant) (a : PrepareArgs) (vote : Option Nat) : PEntry :=
   ⟨a.id ctx, a.proof.block.height, a.proof.block.time, a.tx.deadline, a.tx.expires, vote,
@@ -234,6 +250,8 @@ isi "iroha.sumeragi.amx.prepare.v1" where
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer",
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn has_exact_debit_approval",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn prepare",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_verified_amx_movement"]
   model := prepare
   characterization := [prepare_ok]

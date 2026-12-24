@@ -2,86 +2,8 @@
   "description": "Reviewed exceptions to scripts/check_execution_deferral_erasure.py. Each reason explains the scope of the call or how it preserves the deferral. Remove an entry when its finding disappears.",
   "entries": [
     {
-      "path": "crates/ivm/src/core_host.rs",
-      "function": "apply_fastpq_batch",
-      "kind": "decode-erasure",
-      "reason": "ivm::CoreHost is the TLV-validation shim for VM tests, examples and the Kotodama test driver; committed transactions run on iroha_core's CoreHost."
-    },
-    {
-      "path": "crates/ivm/src/core_host.rs",
-      "function": "decode_name_payload",
-      "kind": "decode-erasure",
-      "reason": "ivm::CoreHost is the TLV-validation shim for VM tests, examples and the Kotodama test driver; committed transactions run on iroha_core's CoreHost."
-    },
-    {
-      "path": "crates/ivm/src/core_host.rs",
-      "function": "decode_state_path_tlv",
-      "kind": "decode-erasure",
-      "reason": "ivm::CoreHost is the TLV-validation shim for VM tests, examples and the Kotodama test driver; committed transactions run on iroha_core's CoreHost."
-    },
-    {
-      "path": "crates/ivm/src/core_host.rs",
-      "function": "decode_state_scan_path_tlv",
-      "kind": "decode-erasure",
-      "reason": "ivm::CoreHost is the TLV-validation shim for VM tests, examples and the Kotodama test driver; committed transactions run on iroha_core's CoreHost."
-    },
-    {
-      "path": "crates/ivm/src/core_host.rs",
-      "function": "syscall",
-      "kind": "decode-erasure",
-      "reason": "ivm::CoreHost is the TLV-validation shim for VM tests, examples and the Kotodama test driver; committed transactions run on iroha_core's CoreHost."
-    },
-    {
-      "path": "crates/ivm/src/mock_wsv.rs",
-      "function": "apply_fastpq_batch_tlv",
-      "kind": "decode-erasure",
-      "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
-    },
-    {
-      "path": "crates/ivm/src/mock_wsv.rs",
-      "function": "decode_account_payload",
-      "kind": "decode-erasure",
-      "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
-    },
-    {
-      "path": "crates/ivm/src/mock_wsv.rs",
-      "function": "decode_asset_payload",
-      "kind": "decode-erasure",
-      "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
-    },
-    {
       "path": "crates/ivm/src/mock_wsv.rs",
       "function": "decode_dataspace_reg",
-      "kind": "decode-erasure",
-      "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
-    },
-    {
-      "path": "crates/ivm/src/mock_wsv.rs",
-      "function": "decode_domain_payload",
-      "kind": "decode-erasure",
-      "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
-    },
-    {
-      "path": "crates/ivm/src/mock_wsv.rs",
-      "function": "decode_name_payload",
-      "kind": "decode-erasure",
-      "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
-    },
-    {
-      "path": "crates/ivm/src/mock_wsv.rs",
-      "function": "decode_nft_payload",
-      "kind": "decode-erasure",
-      "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
-    },
-    {
-      "path": "crates/ivm/src/mock_wsv.rs",
-      "function": "decode_state_path_reg",
-      "kind": "decode-erasure",
-      "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
-    },
-    {
-      "path": "crates/ivm/src/mock_wsv.rs",
-      "function": "syscall",
       "kind": "decode-erasure",
       "reason": "Mock world-state host for VM tests and examples; it never executes a committed transaction."
     },

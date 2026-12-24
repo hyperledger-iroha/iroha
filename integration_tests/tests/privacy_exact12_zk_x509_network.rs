@@ -231,7 +231,12 @@ impl X509Peer {
         let peer = self.clone();
         let deadline = std::time::Instant::now() + PEER_CONVERGENCE_TIMEOUT;
         let reader = peer.rpc.client().with_request_deadline(deadline);
-        let height = NonZeroU64::new(reader.status().get().await?.blocks)
+        let status =
+            crate::status_poll::read_until(tokio::time::Instant::from_std(deadline), || async {
+                reader.status().get().await.map_err(Into::into)
+            })
+            .await?;
+        let height = NonZeroU64::new(status.blocks)
             .ok_or_else(|| eyre!("X.509 peer reports no committed block"))?;
         read_on_dedicated_thread(move || {
             let attestation = reader

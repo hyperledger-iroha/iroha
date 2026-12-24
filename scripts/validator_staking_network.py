@@ -5,7 +5,8 @@ Requires Python 3.11+, Unix, the workspace Rust toolchain and local TCP sockets.
 Uses CARGO_TARGET_DIR or target/ by default. Checks each executable's file
 identity before and after the scenarios. No external network or signer input
 is needed. The separate gas asset case exercises signed pipeline gas charges.
-Retail charges and funded monthly rewards require enacted policy evidence.
+The fee governance case enacts a retail price that no fresh ledger can charge
+yet: scripts/validator_staking_ledger.py keeps a ledger through that notice.
 """
 
 from __future__ import annotations
@@ -30,6 +31,9 @@ HARNESS = "sumeragi_npos_committee_transition"
 SCENARIOS = (
     ("self-bond with a separate gas asset", (
         "staking_self_bond_charges_separate_gas_asset_and_preserves_custody_after_restart",
+    )),
+    ("fee governance and payments before activation", (
+        "parliament_enacts_the_payout_lifecycle_then_a_noticed_retail_price_on_four_peers",
     )),
     ("slash and withdrawal", (
         "double_signing_voter_is_slashed_to_the_signed_sink_after_the_signed_delay",
@@ -63,12 +67,12 @@ def require_clean_source(root: Path, commit: str, env: dict[str, str]) -> None:
 
 
 def build(root: Path, target: Path, kind: str, name: str, *features: str,
-          commit_env: dict[str, str] | None = None) -> str:
+          commit_env: dict[str, str] | None = None, package: str = "irohad") -> str:
     """Use only the executable Cargo emitted for this invocation and target."""
     if kind == "test":
         args = ["test", "--no-run", "-p", "integration_tests", "--test", name]
     else:
-        args = ["build", "--profile", "local-release", "-p", "irohad", "--bin", name, *features]
+        args = ["build", "--profile", "local-release", "-p", package, "--bin", name, *features]
     command = [str(root / "scripts/cargo_fast.sh"), "--target-dir", str(target), "--jobs", "1", "--",
                *args, "--locked", "--message-format=json-render-diagnostics"]
     result = subprocess.run(command, cwd=root, env=commit_env, stdout=subprocess.PIPE, text=True, check=True)
@@ -83,10 +87,11 @@ def build(root: Path, target: Path, kind: str, name: str, *features: str,
                 and event["profile"]["test"] == (kind == "test")
                 and event.get("executable")):
             if commit_env is not None:
-                package = root / ("integration_tests" if kind == "test" else "crates/irohad/bins")
-                source = package / ("tests" if kind == "test" else "src/bin") / f"{name}.rs"
+                crate = root / ("integration_tests" if kind == "test" else
+                                "crates/irohad/bins" if package == "irohad" else f"crates/{package}")
+                source = crate / ("tests" if kind == "test" else "src/bin") / f"{name}.rs"
                 executable = Path(event["executable"])
-                if (event.get("manifest_path") != str(package / "Cargo.toml")
+                if (event.get("manifest_path") != str(crate / "Cargo.toml")
                         or event["target"].get("src_path") != str(source)
                         or executable.resolve(strict=True) != executable
                         or not executable.is_relative_to(target)):

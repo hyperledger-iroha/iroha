@@ -9,11 +9,12 @@
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{NetworkId, account::AccountId, proof::ProofBox};
 use iroha_crypto::{
-    Algorithm, Hash, PolicyCommitment, PrivateKey, PublicKey, RamLfeAssociatedDataHashV1,
-    RamLfeBackend, RamLfeError, RamLfeExecutionContextIdV1, RamLfeInitializedMemoryCommitmentV1,
-    RamLfeInputCiphertextCommitmentV1, RamLfeOpeningKeyCommitmentV1,
-    RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1, RamLfePolicyCommitmentV1,
-    RamLfePolicyV1, RamLfePrfKeyCommitmentV1, RamLfeVerificationMode, Signature,
+    Algorithm, BfvError, Hash, LocalCodecRefusal, PolicyCommitment, PrivateKey, PublicKey,
+    RamLfeAssociatedDataHashV1, RamLfeBackend, RamLfeError, RamLfeExecutionContextIdV1,
+    RamLfeInitializedMemoryCommitmentV1, RamLfeInputCiphertextCommitmentV1,
+    RamLfeOpeningKeyCommitmentV1, RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1,
+    RamLfePolicyCommitmentV1, RamLfePolicyV1, RamLfePrfKeyCommitmentV1, RamLfeVerificationMode,
+    Signature,
 };
 use iroha_model_base::name::Name;
 use iroha_schema::IntoSchema;
@@ -227,37 +228,70 @@ impl RamLfeProgramPolicy {
         self
     }
 }
+/// Why the published BFV parameters of a Taira policy gave no digests.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TairaBfvPolicyError {
+    /// The policy is refused. Every node reaches this verdict with this text.
+    #[error("{0}")]
+    Invalid(String),
+    /// This process did not finish decoding or encoding the parameters. It is no verdict on the
+    /// policy and must not be committed as one.
+    #[error("RAM-LFE codec work did not finish: {0}")]
+    Unfinished(LocalCodecRefusal),
+}
+impl TairaBfvPolicyError {
+    fn bfv(prefix: &str, error: &BfvError) -> Self {
+        match error {
+            BfvError::EncodingUnfinished(refusal) => Self::Unfinished(*refusal),
+            error => Self::Invalid(format!("{prefix}{error}")),
+        }
+    }
+    fn encode(error: &norito::Error) -> Self {
+        LocalCodecRefusal::of_encode(error)
+            .map_or_else(|| Self::Invalid(error.to_string()), Self::Unfinished)
+    }
+}
 /// Validate the Taira BFV policy and return its parameter and evaluation-key digests.
 /// An affine policy has no evaluation-key bundle, so the digest commits to
 /// that absence and the exact public key.
 ///
 /// # Errors
-/// Rejects other chains, mismatched tags, proof policies and malformed public parameters.
+/// Rejects other chains, mismatched tags, proof policies and malformed public parameters, and
+/// reports codec work this process did not finish as [`TairaBfvPolicyError::Unfinished`].
 pub fn taira_bfv_parameter_digests(
     policy: &RamLfeProgramPolicy,
     chain_id: &iroha_model_base::chain::ChainId,
-) -> Result<(Hash, Hash), String> {
+) -> Result<(Hash, Hash), TairaBfvPolicyError> {
     if !crate::is_taira_testnet(chain_id)
         || policy.backend != policy.commitment.backend
         || policy.verification_mode != RamLfeVerificationMode::Signed
     {
-        return Err("expected a signed Taira BFV policy with matching backend tags".into());
+        return Err(TairaBfvPolicyError::Invalid(
+            "expected a signed Taira BFV policy with matching backend tags".to_owned(),
+        ));
     }
     let bytes = &policy.commitment.public_parameters;
     match policy.backend {
-        RamLfeBackend::HkdfSha3_512PrfV1 => Err("expected a BFV program policy".to_owned()),
+        RamLfeBackend::HkdfSha3_512PrfV1 => Err(TairaBfvPolicyError::Invalid(
+            "expected a BFV program policy".to_owned(),
+        )),
         RamLfeBackend::BfvAffineV1 => {
+            const INVALID: &str = "invalid BFV public parameters: ";
             let public: iroha_crypto::BfvIdentifierPublicParameters =
-                norito::decode_canonical(bytes)
-                    .map_err(|err| format!("invalid BFV public parameters: {err}"))?;
+                norito::decode_canonical(bytes).map_err(|err| {
+                    LocalCodecRefusal::of_decode(&err).map_or_else(
+                        || TairaBfvPolicyError::Invalid(format!("{INVALID}{err}")),
+                        TairaBfvPolicyError::Unfinished,
+                    )
+                })?;
             public
                 .validate()
-                .map_err(|err| format!("invalid BFV public parameters: {err}"))?;
+                .map_err(|err| TairaBfvPolicyError::bfv(INVALID, &err))?;
             let parameters = iroha_crypto::registered_bfv_parameter_digest(&public.parameters)
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| TairaBfvPolicyError::bfv("", &err))?;
             let public_key =
                 iroha_crypto::bfv_public_key_digest(&public.parameters, &public.public_key)
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| TairaBfvPolicyError::bfv("", &err))?;
             Ok((
                 parameters,
                 Hash::new_from_chunks(&[
@@ -267,13 +301,28 @@ pub fn taira_bfv_parameter_digests(
             ))
         }
         RamLfeBackend::BfvProgrammedV1 => {
-            let public = iroha_crypto::decode_bfv_programmed_public_parameters(bytes)
-                .map_err(|err| format!("invalid programmed BFV public parameters: {err}"))?;
+            let public =
+                iroha_crypto::decode_bfv_programmed_public_parameters(bytes).map_err(|err| {
+                    match err {
+                        RamLfeError::CodecUnfinished(refusal) => {
+                            TairaBfvPolicyError::Unfinished(refusal)
+                        }
+                        err => TairaBfvPolicyError::Invalid(format!(
+                            "invalid programmed BFV public parameters: {err}"
+                        )),
+                    }
+                })?;
             if public.verification_mode != policy.verification_mode {
-                return Err("programmed BFV verification mode differs from the policy".to_owned());
+                return Err(TairaBfvPolicyError::Invalid(
+                    "programmed BFV verification mode differs from the policy".to_owned(),
+                ));
             }
-            if norito::encode_canonical(&public).map_err(|err| err.to_string())? != *bytes {
-                return Err("noncanonical programmed BFV public parameters".to_owned());
+            if norito::encode_canonical(&public).map_err(|err| TairaBfvPolicyError::encode(&err))?
+                != *bytes
+            {
+                return Err(TairaBfvPolicyError::Invalid(
+                    "noncanonical programmed BFV public parameters".to_owned(),
+                ));
             }
             Ok((public.parameter_digest, public.evaluation_key_digest))
         }
@@ -293,12 +342,13 @@ pub fn taira_bfv_execution_metadata(
     policy: &RamLfeProgramPolicy,
     chain_id: &iroha_model_base::chain::ChainId,
     network_id: &NetworkId,
-) -> Result<(Hash, Hash, Hash), String> {
+) -> Result<(Hash, Hash, Hash), TairaBfvPolicyError> {
     let (parameters, evaluation_key) = taira_bfv_parameter_digests(policy, chain_id)?;
     policy
         .require_attestation_keys()
-        .map_err(|err| err.to_string())?;
-    let commitment = norito::encode_canonical(&policy.commitment).map_err(|err| err.to_string())?;
+        .map_err(|err| TairaBfvPolicyError::Invalid(err.to_string()))?;
+    let commitment = norito::encode_canonical(&policy.commitment)
+        .map_err(|err| TairaBfvPolicyError::encode(&err))?;
     let program = Hash::new_from_chunks(&[
         b"iroha:ram-lfe:taira:v1:bfv-program\0",
         network_id.as_bytes(),
@@ -892,6 +942,96 @@ mod tests {
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,
     ];
+    /// Local codec work is reported apart from the completed refusals, whose committed texts stay
+    /// as they were.
+    #[test]
+    fn taira_bfv_digests_separate_unfinished_work_from_refusals() {
+        let chain =
+            iroha_model_base::chain::ChainId::from(iroha_primitives::chain_id::TAIRA_CHAIN_ID);
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            Hash::new(b"taira"),
+        ));
+        let seed = [0x63; 32];
+        let (public, _, relinearization_key) =
+            iroha_crypto::taira_bfv_key_material(chain.as_str(), 63, &seed, b"policy").unwrap();
+        let programmed = iroha_crypto::try_bfv_programmed_public_parameters(
+            public.clone(),
+            iroha_crypto::BfvEvaluationKeyBundle {
+                relinearization_key,
+                rotation_keys: Vec::new(),
+                galois_keys: Vec::new(),
+                bootstrap_key: None,
+            },
+        )
+        .unwrap();
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let work = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: 64,
+        };
+        let unfinished = TairaBfvPolicyError::Unfinished(LocalCodecRefusal::CallerLimit);
+        for (commitment, malformed) in [
+            (
+                iroha_crypto::bfv_affine_policy_commitment(
+                    &seed,
+                    &norito::encode_canonical(&public).unwrap(),
+                )
+                .unwrap(),
+                "invalid BFV public parameters: ",
+            ),
+            (
+                iroha_crypto::bfv_programmed_policy_commitment(
+                    &seed,
+                    &norito::encode_canonical(&programmed).unwrap(),
+                )
+                .unwrap(),
+                "invalid programmed BFV public parameters: policy transcript encoding failed: ",
+            ),
+        ] {
+            let signer = checked_random_keypair().public_key().clone();
+            let owner = AccountId::new(signer.clone());
+            let mut policy = RamLfeProgramPolicy::new(
+                "taira_bfv".parse().unwrap(),
+                owner,
+                commitment.backend,
+                RamLfeVerificationMode::Signed,
+                commitment,
+                signer,
+            );
+            taira_bfv_execution_metadata(&policy, &chain, &network).unwrap();
+            assert_eq!(
+                norito::core::with_decode_limits_scope(limits, || {
+                    taira_bfv_parameter_digests(&policy, &chain)
+                }),
+                Err(unfinished.clone())
+            );
+            let mut encoding = None;
+            let _ = norito::core::with_bounded_encode_work(work, || {
+                encoding = Some(taira_bfv_execution_metadata(&policy, &chain, &network));
+                Ok(())
+            });
+            assert_eq!(encoding, Some(Err(unfinished.clone())));
+            policy.commitment.public_parameters = vec![0xff];
+            let error = taira_bfv_parameter_digests(&policy, &chain).unwrap_err();
+            let detail = match policy.backend {
+                RamLfeBackend::BfvAffineV1 => {
+                    norito::decode_canonical::<iroha_crypto::BfvIdentifierPublicParameters>(&[0xff])
+                        .unwrap_err()
+                }
+                _ => norito::decode_from_bytes::<iroha_crypto::BfvProgrammedPublicParameters>(&[
+                    0xff,
+                ])
+                .unwrap_err(),
+            };
+            assert_eq!(
+                error,
+                TairaBfvPolicyError::Invalid(format!("{malformed}{detail}"))
+            );
+            assert_eq!(error.to_string(), format!("{malformed}{detail}"));
+        }
+    }
     fn checked_random_keypair() -> KeyPair {
         checked_random_keypair_with_algorithm(Algorithm::MlDsa87)
     }

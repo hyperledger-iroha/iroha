@@ -258,9 +258,9 @@ Standalone frame caps (complete frame, checked before decoding) and padding:
 | `SchemeV1` | 512 | 0 | `PaymentV1` | 10,034 | 8 |
 | `SignerCertificateV1` | 512 | 0 | `PackageV1` | 10,034 | 8 |
 | `CredentialV1` | 1,024 | 0 | `MarkerV1` | 1,024 | 8 |
-| `RenewalRequestV1` | 73,728 | 0 | `RecoveryCapsuleV1` | 524,288 | 0 |
+| `RenewalRequestV1` | 73,728 | 0 | `RecoveryCapsuleV1` | 1,327,104 | 0 |
 | `ArtifactManifestV1` | 1,024 | 0 | `CompletionRecordV1` | 65,536 | 0 |
-| `VerifyingKeyAllowlistV1` | 2,048 | 0 | `LoadFinalityV1` | 262,144 | 0 |
+| `VerifyingKeyAllowlistV1` | 2,048 | 0 | `LoadFinalityV1` | 1,064,960 | 0 |
 | `SchemePolicyV1` | 1,024 | 0 | `FoldRecordV1` | 10,034 | 8 |
 | `FeeScheduleV1` | 1,024 | 8 | `LoadReceiptV1` | 512 | 8 |
 | `BlacklistV1` | 2,228,736 | 0 | `UnloadClaimV1` | 16,384 | 8 |
@@ -269,7 +269,7 @@ Standalone frame caps (complete frame, checked before decoding) and padding:
 | `ChargeQuoteV1` | 1,024 | 8 | `ActivationV1` | 16,384 | 8 |
 | `EnvelopeV1` | per kind | 8 | `CloseLoadsV1` | 16,384 | 8 |
 | `QuotaRefreshWitnessV1` | 8,192 | 8 | `AbandonmentV1` | 1,024 | 8 |
-| `RecoveryBodyV1` | 524,288, also subject to its complete wrapper cap | 8 | `PayerCompanionV1` | 2,048 | 0 |
+| `RecoveryBodyV1` | 1,327,104, also subject to its complete wrapper cap | 8 | `PayerCompanionV1` | 2,048 | 0 |
 
 Type names omit the `KagemushaWallet` prefix. `LoadReceiptV1` has the canonical
 `iroha_data_model::isi::kagemusha_wallet` namespace; the other wallet frames use
@@ -1074,7 +1074,7 @@ with no decoder or transition path for a manifest lacking the operation index.
 | Object | Frame and transcript | Interoperability rules |
 |---|---|---|
 | Ordinary Load receipt (unsigned) | `LE16 version ‖ scheme_id ‖ asset_digest ‖ wallet_id ‖ request_id ‖ LE128 ordinal ‖ LE128 amount ‖ LE128 online_charge ‖ charge_quote ‖ transaction_hash ‖ LE64 block_height ‖ payer_account_digest` (282 bytes) | Digest `P_bytes(kgwolod1, transcript)`. Ordinary successful `IssueLoad` execution, authenticated by the installed genesis-rooted native certificate verifier. `block_height ≥ 2`; `amount > 0`; nonzero request identity; `charge_quote` nonzero iff `online_charge > 0`, and then a Load quote with the same scheme, asset, wallet, ordinal, amount and charge; `amount + online_charge` and `ordinal + 1` fit. A state absorbs only its `next_load`. Decoding or recomputing the digest grants no authority. |
-| Load finality (local custody frame) | `{version, receipt_digest, certificate: SumeragiCommitCertificateV1, event_proof: MerkleProof<EventBox>}` | Complete frame at most 262,144 bytes, containing only the receipt certificate and counted event path. The certificate carries the canonical consensus header, ordinary BLS CommitQC and execution-result preimage. Native selects its epoch authority from independently authenticated signed global genesis or its protected local epoch archive, then verifies the exact receipt before Advance signing. No finality prover, history-vector layout, accumulator or caller verdict is accepted. This local frame is not carried in each Payment; the 10,034-byte peer bound is unchanged. |
+| Load finality (local custody frame) | `{version, receipt_digest, certificate: SumeragiCommitCertificateV1, event_proof: MerkleProof<EventBox>}` | Complete frame at most 1,064,960 bytes: certificate ≤1,048,576, path and framing ≤16,384. It contains only the receipt certificate and counted event path. The certificate carries the canonical consensus header, ordinary BLS CommitQC and execution-result preimage. Native selects its epoch authority from independently authenticated signed global genesis or its protected local epoch archive, then verifies the exact receipt before Advance signing. No finality prover, history-vector layout, accumulator or caller verdict is accepted. This local frame is not carried in each Payment; the 10,034-byte peer bound is unchanged. |
 | Epoch boundary (online DATA frame) | `SumeragiCommitCertificateV1 {consensus_header, commit_qc, result_preimage}` | At most 1,048,576 bytes. Request one exact incumbent boundary through the payer-authenticated `/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}/epochs/{boundary}` route. The boundary must precede the retained receipt. Native verifies the incumbent's exact-quorum certificate before atomically selecting the successor under its rollback-sensitive manifest; it never imports a peer checkpoint. Older selected epochs remain available for delayed receipts. Each read and checkpoint is bounded independently of chain lifetime, with no ordinary-block replay. |
 | Ledger finality (online DATA and local custody original) | `{version, entrypoint_hash, certificate: SumeragiCommitCertificateV1, inclusion: {entry_proof: MerkleProof<TransactionEntrypoint>, output: ExecutionOutputV1, output_proof: MerkleProof<ExecutionOutputV1>}}` | Complete frame ≤2,113,536 bytes: certificate ≤1,048,576, one output row ≤1,048,576 (the genesis `ExecutionOutputPolicyV1.max_output_bytes`), paths and framing ≤16,384; a genesis that raises the row limit raises this bound in the same change. Each audit path ≤32 siblings; output is the Network row. Read through the account-authenticated `/v1/kagemusha/{scheme}/wallets/{wallet}/ledger/{entrypoint}/finality`. Torii serves only an External entrypoint that carries the path scheme's Activate or Unload for the path wallet and whose attempt the caller owns: the caller is the entrypoint's authority or, for an Unload, the account its claim pays, because any account may relay an Unload. A relayed Unload is served to its relayer and to its claim account; an Activate only to its signer. Anything else, and an uncommitted entrypoint, answers 404 `kagemusha_ledger_entry_not_committed`. 503 `kagemusha_ledger_finality_unavailable` is a retryable wait; any other status is an error. Native recomputes the entrypoint hash from its retained signed wire, restores the certificate's epoch from its protected index, verifies the exact-quorum CommitQC, global scope, entry membership in `transaction_input_commitment` and joined-output membership in `transaction_output_commitment` with the entry leaf index, the output leaf index and `input_index` all equal. `Ok` confirms; `Err` is that attempt's authenticated rejection. Absence, 404/503, expiry, decode or proof failure are never verdicts. The first authenticated outcome per entrypoint is retained immutably with its exact original; a different original that verifies to the same entrypoint, height, commit hash and result is idempotent, and a differing verified outcome is a proof error. |
 | Ledger epoch boundary (online DATA frame) | `SumeragiCommitCertificateV1` | At most 1,048,576 bytes. Request one boundary through `…/ledger/{entrypoint}/epochs/{boundary}`; Torii refuses `boundary` not below the attempt's inclusion height before reading any block body, and serves only an attempt the caller owns under the ledger finality row's rule. Native selection is identical to, and shared with, Load epoch synchronization. |
@@ -1161,7 +1161,7 @@ under its 8,192-byte cap. The maintained Rust generator emits a Receive recovery
 body of 8,326 bytes and its selected wrapper of 8,409 bytes, including the retained
 opening and wrapper framing. The quota-refresh wrapper with all 64 retained
 predecessor slots is 7,674 bytes. These native64 codec samples contain labelled
-stand-in step proofs and fit the unchanged 524,288-byte cap. Consumer readback,
+stand-in step proofs and fit the 1,327,104-byte cap. Consumer readback,
 negative cap checks and native32/SDK qualification remain pending. These private
 frame measurements do not qualify a native proof or a payment envelope.
 

@@ -1,9 +1,7 @@
 import Iroha.Isi.Amx.Reachable
 
 /-! Custody solvency of a private root: every protected balance grows by exactly the amount of each
-`Yes` and shrinks by exactly the amount of each settlement, so it always covers the open escrows.
-The last theorem is a counterexample: a certified decision does not guarantee that the payment is
-admitted. -/
+`Yes` and shrinks by exactly the amount of each settlement, so it always covers the open escrows. -/
 
 namespace Iroha.Isi.Amx
 variable {A : Type}

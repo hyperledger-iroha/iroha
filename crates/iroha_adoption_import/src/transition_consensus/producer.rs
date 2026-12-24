@@ -289,9 +289,10 @@ impl StakeStoreV1 {
             let share = row.share;
             let key = (share.lane_id.as_u32(), share.validator.clone());
             let registration = bindings.validators.get(&key).ok_or(reject)?;
+            let staker = &share.staker;
             if registration.lane_id != share.lane_id
                 || registration.validator != share.validator
-                || registration.stake_account != share.staker
+                || &registration.stake_account != staker
                 || registration.peer_id.public_key() != &row.peer
                 || registration.self_stake != share.bonded
                 || registration.total_stake != share.bonded

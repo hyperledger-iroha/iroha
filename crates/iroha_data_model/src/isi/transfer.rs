@@ -2,11 +2,11 @@ use super::*;
 use iroha_model_base::domain::DomainId;
 use iroha_primitives::numeric::Quantity;
 
-use norito::json::{FastJsonWrite, JsonSerialize};
 use std::{fmt::Display, format, string::String};
 isi! {
     /// Generic instruction for a transfer of an object from the identifiable source to the identifiable destination.
     #[norito_schema(name = "iroha_data_model::isi::transfer::Transfer")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct Transfer<S: Identifiable, O, D: Identifiable> {
         /// Source object `Id`.
         pub source: S::Id,
@@ -122,8 +122,7 @@ where
     Self: norito::codec::Decode,
 {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let source = super::decode_aos_canonical_field::<S::Id>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -151,46 +150,12 @@ where
         ))
     }
 }
-impl<'a> norito::core::DecodeFromSlice<'a> for TransferBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        let value = match tag {
-            0 => Self::Domain(super::decode_aos_slice_field::<
-                Transfer<Account, DomainId, Account>,
-            >(
-                super::read_aos_field(bytes, &mut offset, flags)?, flags
-            )?),
-            1 => Self::AssetDefinition(super::decode_aos_slice_field::<
-                Transfer<Account, AssetDefinitionId, Account>,
-            >(
-                super::read_aos_field(bytes, &mut offset, flags)?, flags
-            )?),
-            2 => Self::Asset(super::decode_aos_slice_field::<
-                Transfer<Asset, Quantity, Account>,
-            >(
-                super::read_aos_field(bytes, &mut offset, flags)?, flags
-            )?),
-            3 => Self::Nft(super::decode_aos_slice_field::<
-                Transfer<Account, NftId, Account>,
-            >(
-                super::read_aos_field(bytes, &mut offset, flags)?, flags
-            )?),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid TransferBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
+super::impl_box_decode_from_slice!(TransferBox {
+    0 => Domain(Transfer<Account, DomainId, Account>),
+    1 => AssetDefinition(Transfer<Account, AssetDefinitionId, Account>),
+    2 => Asset(Transfer<Asset, Quantity, Account>),
+    3 => Nft(Transfer<Account, NftId, Account>),
+});
 // Stable wire ID for encoding
 impl TransferBox {
     /// Norito wire identifier for boxed transfer instructions.
@@ -199,6 +164,7 @@ impl TransferBox {
 isi! {
     /// Single entry within a [`TransferAssetBatch`] instruction.
     #[norito_schema(name = "iroha_data_model::isi::transfer::TransferAssetBatchEntry")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct TransferAssetBatchEntry {
         /// Caller-selected identifier used to correlate this leg with its receipt.
         leg_id: String,
@@ -284,6 +250,7 @@ pub enum BatchMode {
 isi! {
     /// Deterministic batch transfer instruction covering multiple `Transfer::asset_quantity` calls.
     #[norito_schema(name = "iroha_data_model::isi::transfer::TransferAssetBatch")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct TransferAssetBatch {
         /// Whether failures roll back the whole batch or only the affected leg.
         mode: BatchMode,
@@ -318,51 +285,16 @@ impl TransferAssetBatch {
     }
 }
 impl crate::seal::Instruction for TransferAssetBatch {}
-impl<'a> norito::core::DecodeFromSlice<'a> for TransferAssetBatchEntry {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let leg_id = super::decode_aos_canonical_field::<String>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let from = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let to = super::decode_aos_canonical_field::<AccountId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let asset_definition = super::decode_aos_canonical_field::<AssetDefinitionId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let amount = super::decode_aos_canonical_field::<Quantity>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                leg_id,
-                from,
-                to,
-                asset_definition,
-                amount,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(TransferAssetBatchEntry {
+    leg_id: String,
+    from: AccountId,
+    to: AccountId,
+    asset_definition: AssetDefinitionId,
+    amount: Quantity,
+});
 impl<'a> norito::core::DecodeFromSlice<'a> for TransferAssetBatch {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let mode = super::decode_aos_canonical_field::<BatchMode>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -385,114 +317,6 @@ impl From<TransferAssetBatch> for InstructionBox {
     }
 }
 
-impl<S, O, D> FastJsonWrite for Transfer<S, O, D>
-where
-    S: Identifiable,
-    S::Id: JsonSerialize,
-    O: JsonSerialize,
-    D: Identifiable,
-    D::Id: JsonSerialize,
-{
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"source\":");
-        JsonSerialize::json_serialize(&self.source, out);
-        out.push_str(",\"object\":");
-        JsonSerialize::json_serialize(&self.object, out);
-        out.push_str(",\"destination\":");
-        JsonSerialize::json_serialize(&self.destination, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"source\":")?;
-            JsonSerialize::json_serialize_to(&self.source, out)?;
-            out.push_str(",\"object\":")?;
-            JsonSerialize::json_serialize_to(&self.object, out)?;
-            out.push_str(",\"destination\":")?;
-            JsonSerialize::json_serialize_to(&self.destination, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl FastJsonWrite for TransferAssetBatchEntry {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"leg_id\":");
-        JsonSerialize::json_serialize(&self.leg_id, out);
-        out.push(',');
-        out.push_str("\"from\":");
-        JsonSerialize::json_serialize(&self.from, out);
-        out.push_str(",\"to\":");
-        JsonSerialize::json_serialize(&self.to, out);
-        out.push_str(",\"asset_definition\":");
-        JsonSerialize::json_serialize(&self.asset_definition, out);
-        out.push_str(",\"amount\":");
-        JsonSerialize::json_serialize(&self.amount, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"leg_id\":")?;
-            JsonSerialize::json_serialize_to(&self.leg_id, out)?;
-            out.push_str(",\"from\":")?;
-            JsonSerialize::json_serialize_to(&self.from, out)?;
-            out.push_str(",\"to\":")?;
-            JsonSerialize::json_serialize_to(&self.to, out)?;
-            out.push_str(",\"asset_definition\":")?;
-            JsonSerialize::json_serialize_to(&self.asset_definition, out)?;
-            out.push_str(",\"amount\":")?;
-            JsonSerialize::json_serialize_to(&self.amount, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl FastJsonWrite for TransferAssetBatch {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"mode\":");
-        JsonSerialize::json_serialize(&self.mode, out);
-        out.push(',');
-        out.push_str("\"entries\":");
-        JsonSerialize::json_serialize(&self.entries, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"mode\":")?;
-            JsonSerialize::json_serialize_to(&self.mode, out)?;
-            out.push_str(",\"entries\":")?;
-            JsonSerialize::json_serialize_to(&self.entries, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,43 +469,59 @@ mod tests {
 mod checked_container_cleanup_tests {
     //! Original owning writer refusal and nested-depth controls.
     use super::*;
-    use crate::checked_container_refusal_controls::{account, asset, audit, definition};
+    use crate::checked_container_refusal_controls::{account, asset, audit_object, definition};
 
     #[test]
     fn original_transfer_checked_container_retains_bytes_errors_and_depth() {
-        audit(&Transfer::asset_quantity(asset(), 7_u32, account(62)));
+        audit_object!(
+            Transfer::asset_quantity(asset(), 7_u32, account(62)),
+            source,
+            object,
+            destination
+        );
     }
 
     #[test]
     fn original_batch_entry_checked_container_retains_bytes_errors_and_depth() {
-        audit(&TransferAssetBatchEntry::with_leg_id(
-            "original",
-            account(61),
-            account(62),
-            definition(),
-            7_u32,
-        ));
+        audit_object!(
+            TransferAssetBatchEntry::with_leg_id(
+                "original",
+                account(61),
+                account(62),
+                definition(),
+                7_u32,
+            ),
+            leg_id,
+            from,
+            to,
+            asset_definition,
+            amount
+        );
     }
 
     #[test]
     fn original_batch_transfer_checked_container_retains_bytes_errors_and_depth() {
-        audit(&TransferAssetBatch::new(vec![
-            TransferAssetBatchEntry::with_leg_id(
+        audit_object!(
+            TransferAssetBatch::new(vec![TransferAssetBatchEntry::with_leg_id(
                 "original",
                 account(61),
                 account(62),
                 definition(),
                 7_u32,
-            ),
-        ]));
-        audit(&TransferAssetBatch::independent(vec![
-            TransferAssetBatchEntry::with_leg_id(
+            )]),
+            mode,
+            entries
+        );
+        audit_object!(
+            TransferAssetBatch::independent(vec![TransferAssetBatchEntry::with_leg_id(
                 "original",
                 account(61),
                 account(62),
                 definition(),
                 7_u32,
-            ),
-        ]));
+            )]),
+            mode,
+            entries
+        );
     }
 }

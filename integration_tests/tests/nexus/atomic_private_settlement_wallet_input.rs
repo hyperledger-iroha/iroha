@@ -100,8 +100,8 @@ pub(super) fn authorize_funded_leg(
     ordinal: usize,
     governance: &PrivateSettlementPoolGovernanceV1,
     data: &PrivateSettlementLegPrivateData,
-    opening: PrivateSettlementAuditNoteOpeningV1,
-    spending_secret: [u8; 32],
+    (opening, spending_secret): (PrivateSettlementAuditNoteOpeningV1, [u8; 32]),
+    addresses: Option<&[NoteAddress; 3]>,
     plan_inputs: impl FnOnce([[u8; 32]; 2]) -> Result<[AtomicPrivateSettlementInputSecretV1; 2]>,
 ) -> Result<AtomicPrivateSettlementAuthorizedWalletLegV1> {
     let expected = opening.commitment;
@@ -113,7 +113,7 @@ pub(super) fn authorize_funded_leg(
         (opening, spending_secret),
         expected,
         None,
-        None,
+        addresses,
     )?;
     Ok(AtomicPrivateSettlementAuthorizedWalletLegV1::new(
         plaintext,

@@ -337,18 +337,17 @@ Defaults first: configuration values are curated for typical Iroha blockchain de
     padding bandwidth across every circuit, and `burst_bytes` bounds the shared
     bucket capacity (defaults to `max(cell_size, rate)` when omitted) so relays can
     absorb short spikes without violating the steady-state budget.
-- `exit_routing.norito_stream`: Reserved bridge to Torii’s Norito streaming adapter. V1 may configure the exact adapter endpoint, but it admits no filesystem routes.
-    - `torii_ws_url`: Exact canonical `wss://` endpoint exposed by Torii for Norito streaming traffic. Plaintext WebSockets, userinfo, queries, fragments, authority escapes, ambiguous/non-canonical hosts or ports, zero ports, redirects, and fallback targets are not permitted.
-    - `connect_timeout_millis` (default: `5000`): Relays abort connection attempts that exceed this bound.
-    - `padding_target_millis` (default: `35`): Idle padding cadence applied when the spool entry omits `padding_budget_ms`. Set to `0` to disable background padding.
-    - `gar_category_read_only` / `gar_category_authenticated`: Reserved canonical bounded GAR labels. RouteOpen cannot prove viewer authority in V1, so authenticated routing is unavailable.
-    - `spool_dir`: Must be omitted in V1. Any configured value is rejected, and the relay independently rejects every catalog record. Re-enablement requires a proof-bound RouteOpen plus a durable unpublish/tombstone lifecycle; its filesystem contract will require a direct effective-UID-owned mode-`0700` chain, direct single-link mode-`0600` channel-bound token files, and atomic one-live-record replacement.
-    - `route_refresh_secs` (default: `5`): Reserved catalog refresh cadence; dormant while filesystem catalogs are disabled.
-- `exit_routing.kaigi_stream`: Reserved bridge to Kaigi conferencing hubs. V1 may configure the exact hub endpoint, but it admits no filesystem routes.
-    - `hub_ws_url`: Exact canonical `wss://` Kaigi endpoint. Catalog `exit_multiaddr` values are diagnostic-only and cannot redirect the connection; plaintext, redirects, fallback targets, userinfo, queries, fragments, authority escapes, ambiguous/non-canonical hosts or ports, and zero ports are rejected.
-    - `connect_timeout_millis` / `route_refresh_secs`: Reserve the exact-origin connection bound and dormant catalog refresh cadence respectively.
-    - `gar_category_public` / `gar_category_authenticated`: Reserved canonical bounded GAR labels; authenticated routing requires a cryptographic viewer proof.
-    - `spool_dir`: Must be omitted in V1 and follows the same fail-closed rule as `norito_stream`.
+- `exit_routing`: Services of an exit relay. An unknown service stops the start. The relay refuses every `norito-stream` route, because `RouteOpen` carries no proof of the viewer's authority.
+- `exit_routing.kaigi_stream`: Kaigi hubs that this exit relay serves ([kaigi_over_soranet.md](../soranet/kaigi_over_soranet.md)). Without a hub in the list the relay refuses every Kaigi route and opens neither store. An unknown field, a value outside its range, a repeated hub, an unreadable trust anchor, a damaged, foreign or locked store, a mode other than `Exit`, or a relay certificate without the exit role and the Kaigi bridge capability stops the start.
+    - `hubs[].public_key_hex`: Ed25519 identity of the hub, unique in the list.
+    - `hubs[].ws_url`: The only address dialled for this hub, an exact canonical `wss://` URL. Redirects are not followed.
+    - `hubs[].trust_anchor_path` (default: platform authorities): PEM file with the only certificate authorities accepted for this hub.
+    - `replay_store_path` (default: `./storage/soranet/kaigi_route_replays.norito`), `replay_store_capacity` (default: `16384`): Tickets this relay has used, until their opening windows end.
+    - `revocation_store_path` (default: `./storage/soranet/kaigi_route_revocations.norito`), `revocation_store_capacity` (default: `4096`, at most `16384`): Newest revocation of every channel.
+    - `connect_timeout_millis` and `handshake_timeout_millis` (default: `5000`, at most `60000`): Bound for the connection to the hub, and for each step of an opening.
+    - `idle_timeout_millis` (default and maximum: `900000`): Longest time without a complete record in either direction.
+    - `max_sessions` (default: `1024`, at most `8192`), `max_sessions_per_circuit` (default: `4`, at most `32`): Live routes. One call gets at most half of `max_sessions`.
+    - `gar_category_public` / `gar_category_authenticated`: GAR labels of refused and admitted routes.
 
 - `[crypto]`: Local generation defaults and implementation selection.
   - `sm_intrinsics` (default `auto`): exactly `auto`, `force-enable`, or `force-disable`; portable semantics remain identical.

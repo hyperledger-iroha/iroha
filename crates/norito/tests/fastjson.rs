@@ -26,7 +26,7 @@ struct FlattenedDepthProbe {
     #[norito(flatten)]
     fields: FlattenedDepthFields,
 }
-#[derive(Debug, PartialEq, Eq, norito::derive::FastJson)]
+#[derive(Debug, PartialEq, Eq, norito::derive::JsonDeserialize)]
 #[norito(tag = "kind", content = "payload", rename_all = "snake_case")]
 enum EnumDepthProbe {
     Unit,

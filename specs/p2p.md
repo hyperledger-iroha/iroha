@@ -808,7 +808,7 @@ admission API.
 - Build-time: enable `iroha_p2p/quic` to include QUIC support.
 - Current shipping status: `[network].quic_enabled = true` is rejected before
   any UDP socket is created. The lockfile resolves patched quinn-proto
-  0.11.18; dependency memory and panic fixes do not replace complete
+  0.11.19; dependency memory and panic fixes do not replace complete
   authenticated-transport, resource and interoperability qualification.
   Mandatory authenticated TLS-over-TCP remains the active P2P transport.
 - The QUIC implementation remains dormant shipping material; focused
@@ -828,7 +828,7 @@ admission API.
   `TrustGossip`, and `Health` therefore use their reliable-stream fallback.
   - The payload and per-connection buffer knobs remain in the schema for
     requalification but cannot currently enable the extension.
-  - Locked `quinn-proto` 0.11.18 charges its private receive and send
+  - Locked `quinn-proto` 0.11.19 charges its private receive and send
     buffers by payload plus fixed `Datagram` overhead, including empty entries.
     Private requalification requires each buffer to hold one maximum payload
     plus that overhead. Shipping DATAGRAM enablement still requires complete
@@ -1053,5 +1053,5 @@ Recommended:
 - TLS: TLS 1.3 and the exact raw-P2P ALPN are unconditional.
 - QUIC: configure idle timeout via `[network].quic_max_idle_timeout_ms`.
 - QUIC DATAGRAM (best-effort): unavailable in the shipping profile until
-  the locked quinn-proto 0.11.18 transport is requalified. Leave
+  the locked quinn-proto 0.11.19 transport is requalified. Leave
   `[network].quic_datagrams_enabled = false`; an explicit `true` aborts startup.

@@ -43,6 +43,7 @@ import {
   assertPipelineTransactionStatusMiss,
   captureTransactionWaiter,
   followAbortSignal,
+  followAbortSignals,
   PIPELINE_STATUS_MISS_MAX_BYTES,
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
@@ -1081,7 +1082,7 @@ function requestSignal(options, timeoutMs) {
   }
   const controller = new AbortController();
   const signal = callerSignal == null ? controller.signal
-    : AbortSignal.any([callerSignal, controller.signal]);
+    : followAbortSignals([callerSignal, controller.signal]);
   const cancelDeadline = signal.aborted
     ? undefined
     : scheduleTransportTimeout(

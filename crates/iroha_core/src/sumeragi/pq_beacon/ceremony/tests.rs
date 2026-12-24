@@ -2,6 +2,17 @@
 
 use super::*;
 use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+use norito::core::DecodeAllocationUsage;
+
+/// Run one decode and return everything it charged. A frame refused for its length charges
+/// nothing, because that refusal precedes the decoder. Malformed contents are found later.
+pub(super) fn measured<T>(decode: impl FnOnce() -> T) -> (T, DecodeAllocationUsage) {
+    const ALL: usize = usize::MAX;
+    norito::core::with_decode_limits_measured(
+        norito::DecodeLimits::new(ALL, ALL, ALL, ALL, ALL),
+        decode,
+    )
+}
 
 fn fixture() -> (RoundV1, Vec<KeyPair>) {
     let round = NativeFinalityFixture::start_pq_beacon("pq-beacon-row-custody").pq_beacon_round();
@@ -190,16 +201,54 @@ fn pq_beacon_recipient_checks_membership_signatures_and_every_row_before_retenti
 fn pq_beacon_row_frames_require_canonical_bounded_encodings() {
     assert!(RecipientV1::decode(&[]).is_err());
     assert!(DeliveryV1::decode(&[]).is_err());
-    assert!(RecipientV1::decode(&vec![0; MAX_RECIPIENT_BYTES + 1]).is_err());
-    assert!(DeliveryV1::decode(&vec![0; MAX_DELIVERY_BYTES + 1]).is_err());
+    let nothing = DecodeAllocationUsage::default();
     let (round, validators) = fixture();
     let keys = generate_keypair().unwrap();
     let registered = register(&round, &validators[1], &keys).unwrap();
     let mut registration = norito::encode_canonical(&registered).unwrap();
+    let (decoded, charged) = measured(|| RecipientV1::decode(&registration));
+    assert_eq!(decoded.as_ref(), Ok(&registered));
+    assert_ne!(charged, nothing);
     registration.push(0);
     assert!(RecipientV1::decode(&registration).is_err());
+
+    // Both oversized frames are canonical encodings with nothing wrong except their length.
+    let mut oversized = registered.clone();
+    oversized.signature.resize(MAX_RECIPIENT_BYTES, 0);
+    let frame = norito::encode_canonical(&oversized).unwrap();
+    assert!(frame.len() > MAX_RECIPIENT_BYTES);
+    assert_eq!(
+        norito::decode_canonical::<RecipientV1>(&frame).unwrap(),
+        oversized
+    );
+    assert_eq!(
+        measured(|| RecipientV1::decode(&frame)),
+        (Err(BeaconError::Frame), nothing)
+    );
+
     let original = deal(&round, &validators[0], &[registered]).unwrap();
     let mut delivery = norito::encode_canonical(&original[0]).unwrap();
+    let (decoded, charged) = measured(|| DeliveryV1::decode(&delivery));
+    assert_eq!(decoded.as_ref(), Ok(&original[0]));
+    assert_ne!(charged, nothing);
     delivery.push(0);
     assert!(DeliveryV1::decode(&delivery).is_err());
+
+    // This table stays under the element limit, so only the frame size excludes it.
+    let mut oversized = original[0].clone();
+    oversized
+        .commitment
+        .tags
+        .resize(MAX_DELIVERY_BYTES / 48, [0; 48]);
+    assert!(oversized.commitment.tags.len() < ML_DSA_65_SIGNATURE_BYTES);
+    let frame = norito::encode_canonical(&oversized).unwrap();
+    assert!(frame.len() > MAX_DELIVERY_BYTES);
+    assert_eq!(
+        norito::decode_canonical::<DeliveryV1>(&frame).unwrap(),
+        oversized
+    );
+    assert_eq!(
+        measured(|| DeliveryV1::decode(&frame)),
+        (Err(BeaconError::Frame), nothing)
+    );
 }

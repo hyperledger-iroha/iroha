@@ -409,6 +409,8 @@ class SccpGovernanceProposalV1Test {
             )
             add("initialize_light_client", "params.max_proof_bytes", 0x1_0000_0000L)
             add("initialize_light_client", "params.set_retention_ms", SAFE_MAX + 1)
+            // The fixture retains a set for 1 ms, shorter than a proof could then use it.
+            add("initialize_light_client", "params.ws_bound_ms", 2)
             for ((field, value) in listOf(
                 "enabled" to 1, "committee_validity_ms" to 2_592_000_001L, "committee_validity_ms" to 1,
                 "committee_heartbeat_ms" to 3_599_999, "committee_heartbeat_ms" to SAFE_MAX,
