@@ -106,14 +106,17 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (AUTHORING, "switchInt(move _18) -> [0: bb7, otherwise: bb11];",
      "switchInt(move _18) -> [0: bb11, otherwise: bb11];"),
     # on_payload_authored proposes a template authored at another view.
-    (AUTHORED, "switchInt(move _48) -> [0: bb26, otherwise: bb52];",
+    (AUTHORED, "switchInt(move _48) -> [0: bb26, otherwise: bb55];",
      "switchInt(move _48) -> [0: bb26, otherwise: bb26];"),
     # An unready admission must return to the builder before reservation.
     (AUTHORED, "ProposalAdmission::defer_reservation(move _75)", "ProposalAdmission::other(move _75)"),
-    (AUTHORED, "switchInt(move _74) -> [0: bb44, otherwise: bb42];",
-     "switchInt(move _74) -> [0: bb44, otherwise: bb44];"),
-    (AUTHORED, "wait_for_work(copy _1, copy _2, const false, const false)",
-     "wait_for_work(copy _1, copy _2, const true, const false)"),
+    (AUTHORED, "switchInt(move _74) -> [0: bb47, otherwise: bb42];",
+     "switchInt(move _74) -> [0: bb47, otherwise: bb47];"),
+    (AUTHORED, "<u64 as std::cmp::Ord>::min(copy _76, move _78)",
+     "<u64 as std::cmp::Ord>::max(copy _76, move _78)"),
+    (AUTHORED, "saturating_add(move _82, copy _77)", "saturating_add(move _82, copy _76)"),
+    (AUTHORED, "Build::IdleWait { req: copy _2, until: move _81 }",
+     "Build::IdleWait { req: copy _2, until: copy _82 }"),
     # send_proposal accepts its own proposal over a held one.
     (SEND, "switchInt(move _139) -> [0: bb69, otherwise: bb68];",
      "switchInt(move _139) -> [0: bb68, otherwise: bb68];"),

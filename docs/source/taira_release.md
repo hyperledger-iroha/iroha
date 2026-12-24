@@ -23,9 +23,11 @@ initial setup, `~/.ssh/known_hosts` against the provisioning fingerprint.
 Each validator has an 8 GiB memory limit to accommodate startup and Inrou.
 Fresh OVH controllers use the `taira-edge` account, Torii ports 28880–28883
 and P2P ports 21337–21340. Installation checks all eight listeners before startup.
-The existing public TLS ports for peers 0 through 3 are 9442, 9444, 9443 and 9441,
-respectively. The native client rebasing command projects these routes without
-changing account or network identity. Existing profiles keep their selected ports.
+Their networks use `https://reset.sorafs.taira.sora.org`, and peers 0 through 3 use
+`https://reset-1.sorafs.taira.sora.org` through `https://reset-4.sorafs.taira.sora.org`.
+`https://taira.sora.org` and its ports 9441–9444 belong to the original network.
+The native client rebasing command projects these routes without changing account
+or network identity. Existing profiles keep their selected ports.
 To update an existing profile, pass `--base-api-port 28880 --edge-user taira-edge`
 once to `scripts/deploy_taira.py`. For different paths or accounts, run
 `python3 scripts/deploy_taira.py --help` and supply the overrides once.
@@ -112,12 +114,30 @@ refuses the inventory at preflight, before anything stops. Replace it first:
    hashes.
 5. Run the replacement.
 
+Move `https://taira.sora.org` back to the original network before a replacement.
+Every deployment publishes `taira.conf` from the authority directory over the live
+file. It therefore stops before touching a validator unless the live file has the
+captured digest, sends traffic only to the original ports 18880–18883 and equals
+the authority copy byte for byte. The same check guards a fresh installation.
+
 Prepare the host first:
 
+- After that move, copy the live `taira.conf` into the authority directory. If the
+  file was replaced by hand, the publisher's journal no longer matches it. The
+  [signed owner adoption](../../crates/iroha_cli/DISPATCHER_TRANSITION.md) archives
+  the old journals unread and takes over the current file. No test covers a file
+  replaced by hand, so rehearse the adoption before relying on it.
 - Refresh `native-edge-capability.json` so that its incumbent is the running
-  network. The capability from the first installation names the original one. Do
-  this again after every rollback that touched the edge. The edge refuses an old
-  capability only after the validators have been replaced.
+  network and its publication is the moved file. The capability from the first
+  installation names the original network. Do this again after every rollback that
+  touched the edge. The edge refuses an old capability only after the validators
+  have been replaced.
+- Serve the five new names from the host's system nginx: a certificate that covers
+  them, a route from `reset` to ports 28880–28883 and one from each `reset-N` to
+  port 28879 + N. `/etc/nginx/nginx.conf` includes each site file by name, so add
+  an include line for a new file. The deployment neither creates nor checks these
+  routes. The connect relay (`/v1/connect/ml-kem-768/v1/`) and the wallet failover
+  paths need their own locations there.
 - Remove unit drop-ins from the four `iroha3d-taira-validator-*` units, such as
   a runtime `CPUQuota`. Every deployment refuses them.
 - Keep the unit files of the four BPNG validators installed. The command refuses

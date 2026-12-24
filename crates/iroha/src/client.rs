@@ -15599,6 +15599,9 @@ impl AccountClient {
 
     /// Register one `SoraFS` pin manifest through the bound account authority.
     ///
+    /// The transaction is sent once. If nothing proves whether Torii admitted it, the error is a
+    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities.
+    ///
     /// # Errors
     /// Returns an error for invalid Norito, fee quoting, local signing,
     /// transport failure, or Torii rejection.
@@ -15626,13 +15629,28 @@ impl AccountClient {
             .header("Accept", APPLICATION_JSON)
             .body(transaction.encode_versioned())
             .build()?;
-        let response = client.dispatch_request(request).await?;
+        let sent = TransactionDispatchOutcomeUnknownIdentity::for_transaction(&transaction);
+        let unconfirmed = |error: eyre::Report| {
+            transaction_dispatch_outcome_unknown_ambiguity_report(&sent.into(), error)
+        };
+        let response = client
+            .dispatch_request(request)
+            .await
+            .map_err(unconfirmed)?;
+        // A success status that cannot be read admitted the transaction, and a server error proves
+        // nothing unless Torii names a definite result.
+        let refused = match transaction_dispatch_error::classify_definite(&response) {
+            Some(transaction_dispatch_error::DefiniteDispatchResult::AlreadyKnown) => false,
+            Some(_) => true,
+            None => response.status().is_client_error(),
+        };
         Client::decode_json_response(
             response,
             StatusCode::ACCEPTED,
             "Failed to register pin manifest",
             " ",
         )
+        .map_err(|error| if refused { error } else { unconfirmed(error) })
     }
 
     /// Submit a prebuilt transaction with the asynchronous HTTP transport.

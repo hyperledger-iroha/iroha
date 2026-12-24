@@ -65,8 +65,15 @@ impl AnchorSource for Anchors {
     fn wait_for(&self, height: u64, _timeout: Duration) -> bool {
         self.applied_hash(height).is_some()
     }
-    fn tip(&self) -> (u64, HashOf<GlobalHeader>) {
-        (3, self.hash)
+    fn proposal_tip(
+        &self,
+        _: &SumeragiLaneRecord,
+        _: u64,
+    ) -> Result<
+        Option<(u64, HashOf<GlobalHeader>)>,
+        crate::sumeragi::driver::traits::PublicationError,
+    > {
+        Ok(Some((3, self.hash)))
     }
 }
 struct NoTransactions;

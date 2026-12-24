@@ -39,6 +39,16 @@ qualification and four-validator delivery remain open.
 
 ## Immediate blockers
 
+The compiled runtime baseline differs from the [frozen catalog](specs/runtime_baseline_catalog.json).
+The instruction registry omits `soracloud::SetSoracloudRuntimeState` and
+17 instruction layouts differ, including Parliament attempt creation.
+The baseline and Parliament candidate selection checks fail. Another
+27 storage positions differ beyond the reviewed
+[fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv).
+Preserve installed definitions and publish replacements through
+[governed additions](specs/runtime_upgrades.md#release-additions).
+Disposable Parliament activation establishes no retained-network compatibility.
+
 SCCP uses native finality, original committee/staking custody and the 199-byte
 control leaf. Shared Keepalive and bounded due work, the native Prepare clock
 guard, fast-pause lifecycle consumers, retained pruning and reconciliation

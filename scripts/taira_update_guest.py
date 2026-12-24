@@ -50,6 +50,12 @@ ORIGINAL_TAIRA = 'hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF
 # public network founded the day before (specs/account_id_commitment.md section 9.2).
 # It names that single network, so it expires once the network is replaced.
 REPLACEABLE_TAIRA = 'hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5'
+# Offline tests bind the reset names to taira_constants.
+ORIGINAL_ORIGIN = 'https://taira.sora.org'
+RESET_ORIGIN = 'https://reset.sorafs.taira.sora.org'
+RESET_VALIDATOR_ORIGINS = tuple(f'https://reset-{i}.sorafs.taira.sora.org/' for i in range(1, 5))
+# Loopback Torii ports of the original network behind the main public name.
+ORIGINAL_PORTS = (18880, 18881, 18882, 18883)
 HISTORY_CONFLICT = 'history_boundary_requires_genesis_replay'
 RESULT_CONFLICT = 'certified_result_diverged'
 DEFINITION_CONFLICT = 'missing_runtime_definition'
@@ -71,6 +77,11 @@ DEPLOYMENT_LOCK_FD = None
 CONFIG_RETIREMENT = None
 RETIRED_WORKER_STATE = Path('/var/lib/taira-epoch-supervisor')
 RETIRED_WORKER_UNIT = Path('/etc/systemd/system/iroha-taira-epoch-supervisor.service')
+
+
+def public_origin(network_id):
+    """Name one network. The replaceable one was recorded under the original network's name."""
+    return ORIGINAL_ORIGIN if network_id in (ORIGINAL_TAIRA, REPLACEABLE_TAIRA) else RESET_ORIGIN
 
 
 def reject_retired_worker_plan(plan):

@@ -444,6 +444,15 @@ async fn a_hub_cannot_name_more_sessions_than_a_call_has() {
     );
 }
 
+/// `tokio::spawn` takes only futures and results that can move to another thread.
+#[test]
+fn a_call_over_any_channel_can_run_in_a_task_of_its_own() {
+    fn next<C: KaigiChannel>(live: &mut KaigiLive<C>) -> impl Future<Output: Send> + Send {
+        live.next()
+    }
+    let _ = next::<Wire>;
+}
+
 #[test]
 fn a_slow_transport_loses_the_oldest_media_and_keeps_the_order() {
     let payload = |media, number: usize| KaigiOutgoing {

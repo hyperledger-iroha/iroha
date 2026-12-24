@@ -38,7 +38,10 @@ use parking_lot::Mutex;
 
 use super::{
     executor::LaneExecutor,
-    global::{AppliedWatch, GlobalAnchors, QueueLaneTransactions, StatelessChecks},
+    global::{
+        AppliedWatch, GlobalAnchors, QueueLaneTransactions, StatelessChecks, merge_rotation_width,
+        proposal_ceiling,
+    },
     lane_genesis_result, lane_height_config, lane_instance,
     registry::LaneStores,
 };
@@ -114,6 +117,9 @@ pub struct LaneRunnerInputs {
 struct RunningLane {
     instance: Hash32,
     driver: RunningDriver,
+    // An advisory wake edge for this incarnation only. The executor rechecks
+    // the current committed anchor and Queue on every fresh selection.
+    last_proposal_ceiling: Option<u64>,
     // The original entry owns all shutdown handles until they physically finish.
     // Retirement removes delivery/status membership immediately, not join custody.
     retiring: bool,
@@ -522,25 +528,41 @@ impl Inner {
         } else {
             self.inputs.stores.release_retired(&lanes);
         }
+        let rotation = merge_rotation_width(&lanes, applied);
         for record in &lanes.lanes {
             let key = (record.lane, record.incarnation);
-            let already_running = if cfg!(all(test, sumeragi_core_mutation = "HC394")) {
-                self.running.lock().contains_key(&key)
-            } else {
-                self.running
-                    .lock()
-                    .keys()
-                    .any(|(lane, _)| *lane == record.lane)
-            };
+            {
+                let mut running = self.running.lock();
+                if let Some(lane) = running.get_mut(&key) {
+                    // Ready already wakes a new owner. A later merge or shorter
+                    // rotation may admit previously queued work without a new
+                    // admission. Never lend that wake to a retiring driver.
+                    if !lane.retiring && record.admits_anchor(applied) {
+                        let ceiling = proposal_ceiling(record, rotation);
+                        let previous = lane.last_proposal_ceiling.replace(ceiling);
+                        if previous.is_some_and(|old| old < ceiling)
+                            && !self.stop.load(Ordering::Acquire)
+                            && !cfg!(all(test, sumeragi_core_mutation = "HC1066"))
+                        {
+                            let handle = lane.driver.handle();
+                            drop(running);
+                            handle.transactions_available();
+                        }
+                    }
+                    continue;
+                }
+                if !cfg!(all(test, sumeragi_core_mutation = "HC394"))
+                    && running.keys().any(|(lane, _)| *lane == record.lane)
+                {
+                    continue;
+                }
+            }
             let already_starting = self
                 .starting
                 .lock()
                 .keys()
                 .any(|(lane, _)| *lane == record.lane);
-            if record.active_from > applied
-                || already_running
-                || already_starting
-                || self.stop.load(Ordering::Acquire)
+            if record.active_from > applied || already_starting || self.stop.load(Ordering::Acquire)
             {
                 continue;
             }
@@ -674,6 +696,7 @@ impl LaneRunner {
                 RunningLane {
                     instance,
                     driver,
+                    last_proposal_ceiling: None,
                     retiring: false,
                 },
             )

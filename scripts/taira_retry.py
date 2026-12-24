@@ -512,6 +512,8 @@ OVH_LOGIN = "ubuntu"
 OVH_DESTINATION = f"{OVH_LOGIN}@{OVH_HOST}"
 OVH_HOST_KEY_FINGERPRINT = "SHA256:5+uorphhgp9scV9Ipyah5xbqgoDlec9Jh/bZZQdz190"
 OVH_VALIDATOR_COMMAND = "/usr/bin/sudo -n -H -u root -- /usr/bin/python3 -I -"
+# Public name of a reset network. Offline tests bind this to taira_constants.
+RESET_ORIGIN = "https://reset.sorafs.taira.sora.org"
 
 
 def ovh_validator_command(source):
@@ -5194,7 +5196,7 @@ def public_validation(binary, inventory, directory):
                 "--data-binary",
                 json.dumps(body, separators=(",", ":")),
             ]
-        command.append("https://taira.sora.org" + path)
+        command.append(RESET_ORIGIN + path)
         run_native(
             command,
             log,

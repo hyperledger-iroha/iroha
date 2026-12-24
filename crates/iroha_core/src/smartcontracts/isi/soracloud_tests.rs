@@ -21405,6 +21405,11 @@ fn rollout_step_requires_branch_specific_explicit_promotion_target() -> Result<(
         "the upgrade records its rollout"
     );
     let governance_tx_hash = Hash::new(b"gov-hash");
+    let next_step = next_rollout_step(&stx, &service_name, true, None, governance_tx_hash);
+    assert_eq!(
+        next_step.rollout_handle, rollout_handle,
+        "the audit event names the active rollout"
+    );
 
     for (healthy, promote_to_percent, expected) in [
         (
@@ -21464,6 +21469,11 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
         "the upgrade records its rollout"
     );
     let governance_tx_hash = Hash::new(b"gov-hash");
+    let next_step = next_rollout_step(&stx, &service_name, true, None, governance_tx_hash);
+    assert_eq!(
+        next_step.rollout_handle, rollout_handle,
+        "the audit event names the active rollout"
+    );
     next_rollout_step(&stx, &service_name, false, None, governance_tx_hash)
         .execute(&ALICE_ID, &mut stx)?;
     assert!(

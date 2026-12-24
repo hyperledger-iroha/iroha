@@ -192,6 +192,10 @@ mod tests {
         };
         let mut context = TestContext::new();
         let first = norito::json!({ "total": 1 });
+        // A report with problems fails the command and is only printed.
+        assert!(args.finish(&mut context, &first, false, false).is_err());
+        assert_eq!(context.outputs().len(), 1);
+        assert!(!path.exists());
         args.finish(&mut context, &first, true, false).unwrap();
         // The identical report is a harmless repetition.
         args.finish(&mut context, &first, true, false).unwrap();

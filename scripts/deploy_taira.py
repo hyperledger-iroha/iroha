@@ -220,7 +220,7 @@ def installation_record(observation, transport, attempt, network_id):
         network_id = constants.canonical_network_id(proof["network_id"])
     need(record["network_id"] == network_id and record["runtime_root"] == str(host.RUNTIME)
          and record["config_root"] == str(host.CONFIG) and record["state_root"] == str(host.STATE)
-         and record["public_origin"] == host.ORIGIN, "Taira network or installation root changed")
+         and record["public_origin"] == host.guest.public_origin(network_id), "Taira network or installation root changed")
     retry.write_public(attempt / "deployment.json", record)
     return record
 

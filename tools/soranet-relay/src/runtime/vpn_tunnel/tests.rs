@@ -676,14 +676,16 @@ async fn open_requests_are_refused_unless_every_bound_value_matches() {
         refusal(&Hello::new(&ticket_of([1; 16], opened + 60_000), 1)).await,
         VpnOpenError::NotYetValid
     ));
-    let long = VpnHelperTicketV1 {
-        expires_at_ms: opened + 3_600_000,
-        ..ticket.clone()
-    };
-    assert!(matches!(
-        refusal(&Hello::new(&long, 1)).await,
-        VpnOpenError::Lifetime
-    ));
+    for extra_ms in [1, 3_600_000] {
+        let long = VpnHelperTicketV1 {
+            expires_at_ms: ticket.expires_at_ms + extra_ms,
+            ..ticket.clone()
+        };
+        assert!(matches!(
+            refusal(&Hello::new(&long, 1)).await,
+            VpnOpenError::Lifetime
+        ));
+    }
     let untrusted = relay
         .service
         .verify_open_at(
@@ -1339,7 +1341,7 @@ async fn simultaneous_circuits_of_one_ticket_open_one_session() {
 async fn a_failed_record_ends_the_service_and_admits_nobody_else() {
     let mut relay = Relay::start();
     let ticket = ticket(now_ms());
-    // Without its backend the circuit would end for another reason.
+    // A backend that goes away would end the circuit before the record does.
     let (circuit, client, _, _backend) = relay.connect(&ticket, 1, 1, GENEROUS).await;
     relay.service.store.poison_for_test();
     tokio::time::pause();

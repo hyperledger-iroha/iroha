@@ -2683,14 +2683,20 @@ pub mod torii {
     /// Longest time one public response body, streams included, may hold its admission.
     pub const SORACLOUD_HOSTED_HTTP_BODY_HOLD_TIMEOUT: Duration = Duration::from_secs(120);
     /// Hosted requests this node exchanges with peers at once, separately in each direction.
-    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT: NonZeroUsize = nonzero!(32usize);
+    ///
+    /// It equals the gateway's limit, so it takes as many services and clients to fill it. Each
+    /// request holds at most one request body and one response body.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT: NonZeroUsize = nonzero!(128usize);
     /// Hosted peer requests one service may hold at once in each direction.
     ///
     /// It equals the gateway's limit, so a service gets the same share whichever node hosts it.
     pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE: NonZeroUsize =
         nonzero!(16usize);
     /// Hosted requests this node exchanges with one peer at once in each direction.
-    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER: NonZeroUsize = nonzero!(16usize);
+    ///
+    /// The other three nodes of the smallest network cannot fill the lane together, and neither
+    /// one service nor a few clients can use up what a peer may hold.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER: NonZeroUsize = nonzero!(32usize);
     /// Time a tenant has to finish a body that this node returns to a peer in one message.
     pub const SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT: Duration = Duration::from_secs(15);
     /// Default signed Soracloud mutation rate per account+origin every second.

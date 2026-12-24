@@ -9,8 +9,12 @@ are the ones an operator uses, and every guest is launched by an unmodified `iro
 `taira_devnet.py up` proves the signed deployment, four distinct routed replicas and one graceful
 validator restart. This file then examines the running workers from the host and from inside each
 guest, kills one validator without warning, alters a guest image that this validator had unpacked,
-and proves that nothing is left after teardown. The evidence file is written only after every step
-has passed.
+and proves that nothing is left after teardown. A validator that must be killed because it does not
+stop in time fails the run, both in the graceful restart and in the final stop. The evidence file is
+written only after every step has passed.
+
+The first Ctrl-C, SIGTERM or SIGHUP ends the run and stops the network. During a teardown a signal
+changes nothing: the teardown finishes and the command reports its result.
 """
 
 from __future__ import annotations
@@ -65,6 +69,7 @@ UNPRIVILEGED_ID = 65_534
 CRASH_EXIT_SECONDS = 10.0
 ORPHAN_KILL_SECONDS = 30.0
 RECLAIM_SECONDS = 60.0
+LISTING_SECONDS = 30.0
 # The daemon unpacks the authenticated guest images here for each launch of a replica.
 GUEST_KERNEL = Path(devnet.INROU_CANARY_GUEST_ISA) / "vmlinux"
 UNPACKED_GUEST_KERNEL = Path("inrou_bundle") / "inrou" / GUEST_KERNEL
@@ -709,7 +714,7 @@ def require_signed_kernel(target: Path, peer: int, change: dict[str, Any]) -> No
 def firewall_rules(run: Callable[..., subprocess.CompletedProcess[Any]]) -> list[str]:
     """List the filter rules that mention an Inrou chain."""
 
-    listing = run(["iptables", "-w", "5", "-S"], timeout=30).stdout or ""
+    listing = run(["iptables", "-w", "5", "-S"], timeout=LISTING_SECONDS).stdout or ""
     return [line for line in listing.splitlines() if FIREWALL_CHAIN.search(line)]
 
 
@@ -745,7 +750,10 @@ def require_vacant(host: Host, run: Callable[..., subprocess.CompletedProcess[An
 def reclaim_command(iroha: Path | str, slot: int) -> list[str]:
     """Build the command that releases what a dead validator left in one owner slot.
 
-    It takes the slot's lock first, so it refuses the slot of a validator that is still alive.
+    It takes the slot's lock first. A validator holds that lock while it checks its host at startup
+    and while it has a guest, so the slot of a live guest is refused. A validator without a guest
+    does not hold it: the command then finds nothing to release, but a guest that this validator
+    launches at the same moment fails.
     """
 
     return [str(iroha), "taira", "stopped-owner-maintenance", "--dead-owner-slot", str(slot)]
@@ -943,8 +951,6 @@ def qualify(
 
     report: dict[str, Any] | None = None
     scratch: Path | None = None
-    crashed: int | None = None
-    processes: tuple[dict[str, object], ...] = ()
     try:
         if args.inrou_canary_dir is None:
             scratch = Path(tempfile.mkdtemp(prefix="iroha-inrou-canary-", dir=root.parent))
@@ -961,10 +967,9 @@ def qualify(
         # A different host than the graceful restart, so both paths leave their own evidence.
         victim = (restarted + 1) % devnet.PEER_COUNT
         print(f"Killing peer{victim} to test guest teardown and recovery...", flush=True)
-        crashed = victim
         orphan_seconds = crash_validator(host, target, victim, processes)
         altered = alter_unpacked_kernel(target, victim)
-        current = restart_crashed_validator(
+        processes = restart_crashed_validator(
             target,
             roots,
             victim,
@@ -975,7 +980,6 @@ def qualify(
             run,
             request,
         )
-        processes, crashed = current, None
         routed, _, _ = devnet.run_inrou_check(
             target,
             Path(str(report["toolchain"]["iroha"]["path"])),
@@ -991,28 +995,26 @@ def qualify(
         require_signed_kernel(target, victim, altered)
 
         print("Stopping the network and checking what remains...", flush=True)
-        stopping = time.monotonic()
-        devnet.down(up, run=run)
-        stop_seconds = time.monotonic() - stopping
+        with devnet.signals_ignored():
+            stopping = time.monotonic()
+            # `down` accepts a validator that had to be killed. This is the proof that none had to.
+            devnet.stop_network(root, run, require_graceful=True)
+            stop_seconds = time.monotonic() - stopping
+            devnet.down(up, run=run)
         require_vacant(host, run)
     except BaseException:
-        # `up` already stopped, reported and kept a network that it could not finish.
-        if report is not None and target.exists():
-            devnet.dump_logs(target)
-            stopped = devnet.stop_network(
-                root,
-                run,
-                tolerate_failure=True,
-                expected_partial_peer_index=crashed,
-                expected_partial_processes=processes or None,
-            )
-            print(
-                f"{'Stopped' if stopped else 'Could not stop'} the failed network. "
-                f"Its files are kept in {target}",
-                file=sys.stderr,
-            )
-        # A validator that was killed cannot release its owner slot itself.
-        reclaim_dead_owners(host, target_dir, run)
+        with devnet.signals_ignored():
+            # `up` already stopped, reported and kept a network that it could not finish.
+            if report is not None and target.exists():
+                devnet.dump_logs(target)
+                stopped = devnet.stop_network(root, run, tolerate_failure=True)
+                print(
+                    f"{'Stopped' if stopped else 'Could not stop'} the failed network. "
+                    f"Its files are kept in {target}",
+                    file=sys.stderr,
+                )
+            # A validator that was killed cannot release its owner slot itself.
+            reclaim_dead_owners(host, target_dir, run)
         raise
     finally:
         if scratch is not None:

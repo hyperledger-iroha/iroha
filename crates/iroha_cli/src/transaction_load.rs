@@ -1381,7 +1381,14 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
             }
         }
 
-        while !closing && observations.len() < bounds.observations {
+        let prioritize_offer = failure.is_none()
+            && prepared.contains_key(&next_offer)
+            && submissions.len() < bounds.submissions
+            && outstanding.len() < bounds.in_flight;
+        while !closing
+            && observations.len() < bounds.observations
+            && !(prioritize_offer && offer_due())
+        {
             let Some(Reverse((due, index, scope))) = polls.peek().copied() else {
                 break;
             };
@@ -1400,7 +1407,10 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                 .hash
                 .ok_or_else(|| eyre!("offered request lost its exact hash"))?;
             let account = records[index].plan.account_index;
-            observations.push(dispatch_observation(
+            // One poll of FuturesUnordered can start several pending reads.
+            // Start each here so a signed offer that becomes due during
+            // dispatch takes priority before we start another scope.
+            let mut observation = dispatch_observation(
                 backend.clone(),
                 clock.clone(),
                 observation_start_tx.clone(),
@@ -1411,7 +1421,14 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                     scope,
                     deadline,
                 },
-            ));
+            );
+            if let Some(completed) = observation.as_mut().now_or_never() {
+                // Preserve the original completion time and charge this slot
+                // until the ordinary completion path consumes its result.
+                observations.push(futures::future::ready(completed).boxed());
+            } else {
+                observations.push(observation);
+            }
         }
 
         if failure.is_none()
@@ -1463,10 +1480,6 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
         // The timer below wakes this task. Recheck the clock on every poll:
         // a select guard alone only runs before the first sleep, so a reply
         // waking alongside the offer timer could otherwise take precedence.
-        let prioritize_offer = failure.is_none()
-            && prepared.contains_key(&next_offer)
-            && submissions.len() < bounds.submissions
-            && outstanding.len() < bounds.in_flight;
         tokio::select! {
             biased;
             () = std::future::poll_fn(|_| {

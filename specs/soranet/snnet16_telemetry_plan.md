@@ -49,16 +49,16 @@ downgrade reason, and ticket cost without bespoke parsing.
   harness fixtures under `fixtures/soranet_handshake/capabilities/*.json`, so
   any new reason requires a fixture bump plus README/documentation updates.
 - The NDJSON payloads reuse the Norito types in
-  `crates/iroha_data_model/src/soranet/privacy.rs`. Operators consuming
+  `crates/iroha_data_model/src/soranet/privacy_metrics.rs`. Operators consuming
   `/privacy/events` or Torii’s `POST /v1/soranet/privacy/event` will see
   `SoranetPrivacyEventKindV1::HandshakeFailure` with a closed `reason`, a
   typed `pow_reason` exactly for proof-of-work failures, and an optional RTT.
   Free-form failure details are not accepted.
 - Proxy toggle events are the same `SoranetPrivacyEventV1` entries, but the
   buffer constrains output to downgrade failures so orchestrators can throttle
-  without parsing unrelated telemetry. `/policy/proxy-toggle` honours
-  `privacy.proxy_toggle_capacity` and drains events atomically, ensuring
- automations cannot replay stale downgrades.
+  without parsing unrelated telemetry. `/policy/proxy-toggle` drains
+  the buffer atomically, so automations cannot replay stale downgrades.
+  `privacy.event_buffer_capacity` bounds it.
 
 ## Dashboards & Alerts
 

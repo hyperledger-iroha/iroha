@@ -205,7 +205,7 @@ struct FakeBackend {
     local_error: bool,
     submission_start_advances_to: Option<i64>,
     observation_start_advances_to: Option<i64>,
-    observation_dispatches: Mutex<Vec<(ObservationScope, i64)>>,
+    observation_dispatches: Mutex<Vec<(ObservationScope, i64, usize)>>,
     source: &'static str,
     status: &'static str,
     submission_error: bool,
@@ -305,12 +305,15 @@ impl Backend for FakeBackend {
         scope: ObservationScope,
     ) -> BoxFuture<'static, Result<Option<PipelineTransactionStatusResponse>>> {
         // Exercise a backend that starts work while constructing its future.
-        self.observation_dispatches
-            .lock()
-            .expect("dispatches")
-            .push((scope, self.clock.now()));
-        if let Some(deadline) = self.observation_start_advances_to {
-            self.clock.timer_reached(deadline);
+        {
+            let offers = self.offers.lock().expect("offers").len();
+            let mut starts = self.observation_dispatches.lock().expect("dispatches");
+            starts.push((scope, self.clock.now(), offers));
+            if starts.len() == 1
+                && let Some(offset) = self.observation_start_advances_to
+            {
+                self.clock.timer_reached(offset);
+            }
         }
         async move {
             let offer = *self
@@ -1871,6 +1874,54 @@ fn global_and_local_share_the_original_observation_capacity_and_deadline() {
     );
     assert!(rows[0].local_applied.is_none());
     assert!(rows[0].trace_value().is_err());
+}
+
+#[test]
+fn prepared_offer_precedes_second_read_when_first_dispatch_reaches_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = arguments(dir.path());
+    args.measurement_seconds = "1".to_owned();
+    args.max_submission_lag_ms = "0".to_owned();
+    args.max_status_requests = 2;
+    let schedule = Schedule::from_args(&args).unwrap();
+    let bounds = Bounds::from_args(&args).unwrap();
+    let clock = TestClock::new(-NS);
+    let mut backend = FakeBackend::new(clock.clone());
+    // Constructing the first read reaches the second offer. Neither read
+    // can finish before it, and the second status slot remains free.
+    backend.observation_start_advances_to = Some(NS / 2);
+    backend.state_delay = 3 * NS / 4;
+    backend.local_delay = 3 * NS / 4;
+    let backend = Arc::new(backend);
+    let mut records = schedule.plan(&args.seed, 1).unwrap();
+    runtime()
+        .block_on(collect_phase(
+            backend.clone(),
+            clock,
+            Arc::new(MemoryRecorder::default()),
+            PhaseRun {
+                schedule: &schedule,
+                bounds: &bounds,
+                range: 0..records.len(),
+                records: &mut records,
+                cohort: Cohort::Measurement,
+            },
+            &mut BTreeSet::new(),
+        ))
+        .unwrap();
+    let starts = backend.observation_dispatches.lock().unwrap();
+    assert_eq!(starts.len(), 4);
+    assert_eq!(starts[0], (ObservationScope::Global, 0, 1));
+    assert_eq!(
+        starts[1],
+        (ObservationScope::Local, NS / 2, 2),
+        "the due signed submission must precede the second read"
+    );
+    for row in &records {
+        assert_eq!(row.offer_ns, Some(row.plan.scheduled_offset_ns));
+        assert_eq!((row.attempts, row.local_attempts), (1, 1));
+        assert!(row.settled());
+    }
 }
 
 #[test]

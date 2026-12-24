@@ -86,8 +86,8 @@ pub enum KaigiChannelEvent<E> {
 /// The transport between the members of one call.
 ///
 /// It names sessions by numbers and carries opaque payloads. `KaigiRelayChannel` (feature
-/// `kaigi-soranet`) is the one over a `SoraNet` relay and a Kaigi hub. A call can run in a spawned
-/// task, so the channel must be usable from any thread.
+/// `kaigi-soranet`) is the one over a `SoraNet` relay and a Kaigi hub. A call shares its channel
+/// between the futures it waits for, and an application can run the call in a task of its own.
 pub trait KaigiChannel: Send + Sync {
     /// Why a connection or the channel ended.
     type Error: std::error::Error + Send;

@@ -2132,7 +2132,8 @@ impl AppReleaseMutationArgs {
             mode,
             "Soracloud app infra",
         )?;
-        check_release_permission(&manifest.app_name, &[], (&torii_url, self.timeout_secs))?;
+        let release_authority =
+            check_release_permission(&manifest.app_name, &[], (&torii_url, self.timeout_secs))?;
         let (_, service_preflight_status) =
             fetch_torii_soracloud_status(&torii_url, None, api_token, self.timeout_secs)?;
         let mode_label = mode.label_lowercase().to_owned();
@@ -2207,7 +2208,7 @@ impl AppReleaseMutationArgs {
                     configs: &initial_service_configs,
                     secrets: &initial_service_secrets,
                 },
-                mode,
+                (mode, release_authority),
                 (&torii_url, api_token, self.timeout_secs),
                 "Soracloud app service",
             )?;
@@ -4861,7 +4862,8 @@ impl ServiceReleaseArgs {
             MutationMode::Deploy => Vec::new(),
             MutationMode::Upgrade => service_upgrade_grants(&bundle, &materials),
         };
-        check_release_permission(&service_name, &grants, (&torii_url, self.timeout_secs))?;
+        let release_authority =
+            check_release_permission(&service_name, &grants, (&torii_url, self.timeout_secs))?;
         let ReleasePreflight {
             precondition,
             guest_platform,
@@ -4869,7 +4871,7 @@ impl ServiceReleaseArgs {
             &preflight_status,
             &bundle,
             &materials,
-            mode,
+            (mode, release_authority),
             (&torii_url, api_token, self.timeout_secs),
             "Soracloud service",
         )?;
@@ -10833,22 +10835,32 @@ fn service_upgrade_grants(
 fn check_release_permission(
     release: &str,
     grants: &[Permission],
+    torii: (&str, u64),
+) -> Result<revision::ReleaseAuthority> {
+    check_account_release_permission(&soracloud_submission_config()?, release, grants, torii)
+}
+
+fn check_account_release_permission(
+    config: &ClientConfig,
+    release: &str,
+    grants: &[Permission],
     (torii_url, timeout_secs): (&str, u64),
-) -> Result<()> {
-    let config = soracloud_submission_config()?;
+) -> Result<revision::ReleaseAuthority> {
     let account = &config.account;
-    let held = soracloud_transaction_client(&config, torii_url, timeout_secs)?
+    let held = soracloud_transaction_client(config, torii_url, timeout_secs)?
         .client()
         .read_effective_permissions(account)
         .wrap_err_with(|| format!("cannot read the permissions of account `{account}`"))?;
-    let platform = Permission::new("CanManageSoracloud".into(), Json::new(()));
+    if held.contains(&Permission::new("CanManageSoracloud".into(), Json::new(()))) {
+        return Ok(revision::ReleaseAuthority::Platform);
+    }
     let missing = grants
         .iter()
         .filter(|grant| !held.contains(*grant))
         .map(|grant| format!("`{grant}`"))
         .collect::<Vec<_>>();
-    if held.contains(&platform) || (!grants.is_empty() && missing.is_empty()) {
-        return Ok(());
+    if !grants.is_empty() && missing.is_empty() {
+        return Ok(revision::ReleaseAuthority::ServiceGrants);
     }
     let alternative = if grants.is_empty() {
         String::new()
@@ -10872,7 +10884,7 @@ fn preflight_service_release(
     status: &json::Value,
     bundle: &UnpublishedDeploymentBundleV1,
     materials: &revision::Materials<'_>,
-    mode: MutationMode,
+    (mode, authority): (MutationMode, revision::ReleaseAuthority),
     (torii_url, api_token, timeout_secs): (&str, Option<&str>, u64),
     context: &str,
 ) -> Result<ReleasePreflight> {
@@ -10892,6 +10904,12 @@ fn preflight_service_release(
             let deployed = deployed
                 .ok_or_else(|| eyre!("{context} upgrade requires a deployed `{service}`"))?;
             deployed.check(bundle)?;
+            deployed.check_scope(
+                authority,
+                &bundle.service,
+                &bundle.container.capabilities,
+                &bundle.container.resources,
+            )?;
             deployed.guest_platform().cloned()
         }
     };
@@ -10941,6 +10959,7 @@ fn preflight_service_release(
 
 /// Check committed status before the first paid operation of a canary, and again before each next.
 fn preflight_taira_inrou_canary(
+    config: &ClientConfig,
     bundle: &SoraDeploymentBundleV1,
     torii_url: &str,
     api_token: Option<&str>,
@@ -10957,11 +10976,30 @@ fn preflight_taira_inrou_canary(
         mode,
         "Taira Inrou",
     )?;
+    // An upgrade of the canary writes configs and no secrets.
+    let grants = match mode {
+        MutationMode::Deploy => Vec::new(),
+        MutationMode::Upgrade => [ServiceOperation::Release, ServiceOperation::Config]
+            .map(|operation| operation.token(&bundle.service.service_name))
+            .to_vec(),
+    };
+    let authority = check_account_release_permission(
+        config,
+        &service_name,
+        &grants,
+        (torii_url, timeout_secs),
+    )?;
     if mode == MutationMode::Upgrade {
         let (_, snapshot) = decode_network_control_plane_snapshot(&status)?;
-        revision::Deployed::find(&snapshot, &bundle.service.service_name)?
-            .ok_or_else(|| eyre!("Taira Inrou upgrade requires a deployed `{service_name}`"))?
-            .check_admitted(bundle)?;
+        let deployed = revision::Deployed::find(&snapshot, &bundle.service.service_name)?
+            .ok_or_else(|| eyre!("Taira Inrou upgrade requires a deployed `{service_name}`"))?;
+        deployed.check_admitted(bundle)?;
+        deployed.check_scope(
+            authority,
+            &bundle.service,
+            &bundle.container.capabilities,
+            &bundle.container.resources,
+        )?;
     }
     Ok(precondition)
 }
@@ -11268,8 +11306,14 @@ pub fn prepare_taira_inrou_canary_operation(
     let mode = MutationMode::from(requested_mode);
     let staged = load_verified_taira_inrou_stage(stage_dir, &config.key_pair, mode)?;
     // Each pin is a paid transaction, so a network that would refuse the release is found first.
-    let precondition =
-        preflight_taira_inrou_canary(&staged.bundle, torii_url, api_token, timeout_secs, mode)?;
+    let precondition = preflight_taira_inrou_canary(
+        config,
+        &staged.bundle,
+        torii_url,
+        api_token,
+        timeout_secs,
+        mode,
+    )?;
     match operation {
         TairaInrouCanaryPreparedOperationV1::BundlePin => {
             return prepare_built_sorafs_manifest_registration(
@@ -15305,6 +15349,10 @@ fn register_sorafs_pin_manifest_and_wait(
         SorafsPinManifestReadiness::Missing => {
             client
                 .post_sorafs_pin_register(args)
+                .map_err(|error| match unconfirmed_transaction(&error) {
+                    Some(unconfirmed) => error.wrap_err(unconfirmed),
+                    None => error,
+                })
                 .wrap_err_with(|| format!("failed to register {description} manifest"))?;
         }
     }
@@ -19968,18 +20016,20 @@ fn submit_soracloud_draft_transaction(
     client
         .submit_transaction_and_wait(&transaction)
         .map(Into::into)
-        .map_err(|error| {
-            let unconfirmed = error
-                .chain()
-                .find_map(|cause| {
-                    cause.downcast_ref::<iroha::client::TransactionDispatchOutcomeUnknownError>()
-                })
-                .map(|error| UnconfirmedTransaction(Hash::from(*error.signed_transaction_hash())));
-            match unconfirmed {
-                Some(unconfirmed) => error.wrap_err(unconfirmed),
-                None => error.wrap_err("failed to submit Soracloud mutation transaction"),
-            }
+        .map_err(|error| match unconfirmed_transaction(&error) {
+            Some(unconfirmed) => error.wrap_err(unconfirmed),
+            None => error.wrap_err("failed to submit Soracloud mutation transaction"),
         })
+}
+
+/// The transaction that `error` leaves without a confirmed outcome.
+fn unconfirmed_transaction(error: &eyre::Report) -> Option<UnconfirmedTransaction> {
+    error
+        .chain()
+        .find_map(|cause| {
+            cause.downcast_ref::<iroha::client::TransactionDispatchOutcomeUnknownError>()
+        })
+        .map(|error| UnconfirmedTransaction(Hash::from(*error.signed_transaction_hash())))
 }
 
 /// A dispatched transaction without a confirmed outcome. It may still commit.

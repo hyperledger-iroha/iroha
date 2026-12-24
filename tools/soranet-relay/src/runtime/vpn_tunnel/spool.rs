@@ -29,7 +29,7 @@ const VPN_SETTLEMENT_TEMP_PREFIX_V1: &str = ".vpn-settlement-tmp-";
 const VPN_SETTLEMENT_STAGING_DIR_V1: &str = ".vpn-settlement-staging";
 const VPN_SETTLEMENT_OWNER_LOCK_V1: &str = ".vpn-settlement-owner.lock";
 
-/// Name and content of every file that a spool directory held when it was opened.
+/// Names and contents of the files that a previous process left behind.
 pub(super) type SpoolFiles = Vec<(String, Vec<u8>)>;
 
 /// Exclusively owned spool directory.
@@ -613,7 +613,7 @@ mod tests {
 
     const PREFIX: &str = ".live-";
 
-    fn open(path: &Path) -> (SettlementSpool, Vec<(String, Vec<u8>)>) {
+    fn open(path: &Path) -> (SettlementSpool, SpoolFiles) {
         SettlementSpool::open(path, PREFIX).expect("open spool")
     }
 

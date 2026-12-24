@@ -66,7 +66,9 @@ tests:
               description: |
                 No runtime pass has ended cleanly for 15 minutes, which is longer
                 than the slowest permitted guest start. Health reports and usage
-                checkpoints of this node are out of date. Check the node's log.
+                checkpoints of this node are out of date. `last_error` in the
+                runtime snapshot of the node and its log name the cause. It can be
+                a fee sponsor that does not cover the node's own transactions.
   - name: a node without a SoraCloud runtime does not alert
     interval: 1m
     input_series:
@@ -300,6 +302,20 @@ tests:
       - alertname: SoracloudServiceExpired
         eval_time: 50m
         exp_alerts: []
+  - name: one new node of two does not alert
+    interval: 1m
+    input_series:
+      - series: 'soracloud_service_leases{job="iroha",instance="n1",status="expired"}'
+        values: '5x60'
+      - series: 'soracloud_service_leases{job="iroha",instance="n2",status="expired"}'
+        values: '0+1x5 5x55'
+    alert_rule_test:
+      - alertname: SoracloudServiceExpired
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: SoracloudServiceExpired
+        eval_time: 50m
+        exp_alerts: []
   - name: an exhausted service alerts until an upgrade restores it
     interval: 1m
     input_series:
@@ -317,7 +333,7 @@ tests:
         eval_time: 14m
         exp_alerts:
           - exp_labels:
-              severity: critical
+              severity: warning
               job: iroha
             exp_annotations:
               summary: "A SoraCloud service has used its whole egress allowance"

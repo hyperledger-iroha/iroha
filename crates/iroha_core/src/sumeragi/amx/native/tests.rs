@@ -837,7 +837,14 @@ fn check_tighter_limit(
     outcome: AmxOutcomeV1,
     balances: [u32; 3],
 ) {
-    use iroha_data_model::{block::BlockHeader, isi::SetAssetHoldingLimit};
+    use iroha_data_model::{
+        ValidationFail,
+        block::BlockHeader,
+        isi::{
+            SetAssetHoldingLimit,
+            error::{AssetTransferAdmissionError, InstructionExecutionError},
+        },
+    };
 
     // The private root does not route ordinary control edits. Exercise the definition
     // owner's actual handler in a disposable overlay on the original certified Yes.
@@ -866,11 +873,23 @@ fn check_tighter_limit(
         .execute(&owner, &mut tx)
         .unwrap();
     assert_principal_balances(tx.world(), FIRST, [900, 200, 100]);
-    tx.world
-        .executor
-        .clone()
-        .execute_instruction(&mut tx, &account(&payer()), settle)
-        .expect("a tighter holding limit cannot veto an original certified settlement");
+    let delivery =
+        tx.world
+            .executor
+            .clone()
+            .execute_instruction(&mut tx, &account(&payer()), settle);
+    assert!(
+        !matches!(
+            &delivery,
+            Err(ValidationFail::InstructionFailed(
+                InstructionExecutionError::AssetTransferAdmission(
+                    AssetTransferAdmissionError::HoldingLimitExceeded(_)
+                )
+            ))
+        ),
+        "a tighter holding limit cannot veto an original certified settlement"
+    );
+    delivery.expect("the independently certified settlement must execute");
     assert_principal_balances(tx.world(), FIRST, balances);
     assert_eq!(
         tx.world
@@ -944,17 +963,18 @@ fn native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_l
         decision.canonical().record,
         AmxRecordV1::Decision(record) if record.outcome == AmxOutcomeV1::Commit
     ));
-    // Deliver the other bank's leg first, then exercise tighter limits at FIRST.
+    // Probe the tighter limit before the other leg can fail on a double-counted
+    // reservation. A refusal at the other bank cannot establish this control.
     settle_once_and_retry(
-        &mut roots.participants[1],
-        SECOND,
+        &mut roots.participants[0],
+        FIRST,
         &roots.global,
         &decision,
         [900, 300, 0],
     );
     settle_once_and_retry(
-        &mut roots.participants[0],
-        FIRST,
+        &mut roots.participants[1],
+        SECOND,
         &roots.global,
         &decision,
         [900, 300, 0],

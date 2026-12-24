@@ -54,15 +54,16 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) async fn open(seed: u64) -> Self {
+    /// Open a circuit over a path with these faults in each direction.
+    pub(super) async fn open(to_relay: LinkProfile, to_client: LinkProfile, seed: u64) -> Self {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()]).unwrap();
         let key = PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
         let server_config =
             RelayRuntime::server_config(vec![cert.der().clone()], key, true).unwrap();
         let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let relay_socket = TapSocket::bind(loopback, seed).unwrap();
-        let client_socket = TapSocket::bind(loopback, seed ^ u64::MAX).unwrap();
+        let relay_socket = TapSocket::bind(loopback, to_client, seed).unwrap();
+        let client_socket = TapSocket::bind(loopback, to_relay, seed ^ u64::MAX).unwrap();
         let runtime = || Arc::new(quinn::TokioRuntime);
         let relay = Endpoint::new_with_abstract_socket(
             Default::default(),
@@ -302,7 +303,7 @@ pub(super) struct Outcome {
 
 pub(super) async fn run(scenario: Scenario, duration: Duration, seed: u64) -> Outcome {
     let before = resident_kib();
-    let mut session = Session::open(seed).await;
+    let mut session = Session::open(scenario.to_relay, scenario.to_client, seed).await;
     let relay_mux = session.relay_mux.take().unwrap();
     let client_mux = session.client_mux.take().unwrap();
     let server = tokio::spawn(echo(relay_mux, session.relay.connection.clone()));
@@ -310,8 +311,6 @@ pub(super) async fn run(scenario: Scenario, duration: Duration, seed: u64) -> Ou
     let settled = session.client.connection.close_reason().is_none();
 
     let pressure = (scenario.pressure != 0).then(|| Pressure::start(scenario.pressure));
-    session.client.socket.set_profile(scenario.to_relay);
-    session.relay.socket.set_profile(scenario.to_client);
     let from = session.client.socket.restart();
     session.relay.socket.restart();
     let until = from + duration;
@@ -327,11 +326,12 @@ pub(super) async fn run(scenario: Scenario, duration: Duration, seed: u64) -> Ou
     };
     let mut failure = None;
     let delivered = {
+        // It borrows the session, which closes after this block.
         let closed = async {
             let reason = session.client.connection.closed().await;
             (reason.to_string(), from.elapsed())
         };
-        tokio::pin!(traffic, closed);
+        tokio::pin!(closed, traffic);
         tokio::select! {
             delivered = &mut traffic => delivered,
             reason = &mut closed => {
@@ -525,7 +525,7 @@ pub(super) async fn churn(duration: Duration, seed: u64) -> Value {
 
 /// Abandon a circuit in the middle of an exchange, from either side.
 async fn drop_circuit(seed: u64, relay_closes: bool) {
-    let mut session = Session::open(seed).await;
+    let mut session = Session::open(LinkProfile::CLEAR, LinkProfile::CLEAR, seed).await;
     let relay_mux = session.relay_mux.take().unwrap();
     let client_mux = session.client_mux.take().unwrap();
     let server = tokio::spawn(echo(relay_mux, session.relay.connection.clone()));

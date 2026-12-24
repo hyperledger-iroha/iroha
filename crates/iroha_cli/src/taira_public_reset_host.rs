@@ -18194,7 +18194,7 @@ pub(super) mod tests {
         // The retained signed proof uses SORA account literals, as do its other consumers.
         let _chain = ChainDiscriminantGuard::enter(0x02f1);
         let (host_admission, prepared, bytes, _, _) =
-            authenticated_proof_required_fixture("https://taira.sora.org");
+            authenticated_proof_required_fixture(PUBLIC_ROOT);
         let stdout = proof_required_evidence(&host_admission, &prepared);
         let report = json::from_slice(&stdout).expect("Applied report JSON");
         let mut admitted = admitted_reset_fixture();
@@ -21366,7 +21366,7 @@ time.sleep(120)
         let report = norito::json!({
             "command": "taira_inrou_canary",
             "status": "ok",
-            "public_root": "https://taira.sora.org",
+            "public_root": PUBLIC_ROOT,
             "checks": [],
             "warnings": [],
             "failures": [],
@@ -23156,7 +23156,7 @@ time.sleep(120)
     #[test]
     fn retained_proof_required_pending_report_accepts_only_live_state_classes() {
         let (host_admission, prepared, bytes, _, _) =
-            authenticated_proof_required_fixture("https://taira.sora.org");
+            authenticated_proof_required_fixture(PUBLIC_ROOT);
         let mut admitted = admitted_reset_fixture();
         admitted.inventory = host_admission.inventory.clone();
         admitted.inventory_sha256 = host_admission.inventory_sha256.clone();
@@ -23302,8 +23302,7 @@ time.sleep(120)
 
     #[test]
     fn proof_required_receipt_rejects_every_omitted_v1_onboarding_slot() {
-        let (admitted, _, bytes, _, _) =
-            authenticated_proof_required_fixture("https://taira.sora.org");
+        let (admitted, _, bytes, _, _) = authenticated_proof_required_fixture(PUBLIC_ROOT);
         for receipt_path in [
             &["body", "request", "permissions"][..],
             &["body", "owner_auto_renew_instruction"][..],
@@ -23350,8 +23349,7 @@ time.sleep(120)
 
     #[test]
     fn proof_required_rejects_a_forged_server_signature() {
-        let (admitted, _, bytes, _, _) =
-            authenticated_proof_required_fixture("https://taira.sora.org");
+        let (admitted, _, bytes, _, _) = authenticated_proof_required_fixture(PUBLIC_ROOT);
         let mut envelope: norito::json::Value =
             json::from_slice(&bytes).expect("fixture envelope JSON");
         let result = envelope
@@ -23398,8 +23396,7 @@ time.sleep(120)
 
     #[test]
     fn proof_required_rejects_network_and_complete_request_substitution() {
-        let (admitted, _, bytes, _, _) =
-            authenticated_proof_required_fixture("https://taira.sora.org");
+        let (admitted, _, bytes, _, _) = authenticated_proof_required_fixture(PUBLIC_ROOT);
         let mut wrong_network = progress_admission();
         wrong_network.inventory = admitted.inventory.clone();
         wrong_network.inventory.next_genesis_hash = "00".repeat(32);

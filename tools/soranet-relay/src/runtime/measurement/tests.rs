@@ -262,7 +262,10 @@ async fn a_frame_that_is_no_authentic_proof_changes_nothing() {
     longer.push(0);
     let refused = relay.intake().take(&longer, EPOCH).await;
     assert!(
-        matches!(refused, Err(Error::Decode(_) | Error::TrailingBytes(1))),
+        matches!(
+            refused,
+            Err(Error::Decode(norito::codec::Error::LengthMismatch))
+        ),
         "{refused:?}"
     );
 

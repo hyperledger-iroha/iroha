@@ -57,8 +57,8 @@ pub const CONSTANT_RATE_DELIVERY_WINDOW: usize = 128;
 /// RESET transitions that may exceed the delivery window. An open lane can be
 /// reset once and opening one needs credit, so this also caps strict lanes.
 pub const CONSTANT_RATE_RESET_ALLOWANCE: usize = 16;
-/// Later records that must arrive before a missing record counts as lost.
-/// Reordering within this distance costs no repair slot.
+/// A missing record counts as lost once one that is this much newer has arrived.
+/// Being overtaken by fewer records costs no repair slot.
 const REORDER_TOLERANCE_TICKS: u64 = 6;
 /// Longest time that one transition may stay unacknowledged. It covers a path
 /// outage just inside the silence deadline and the repair of a full window.
@@ -79,10 +79,11 @@ pub const CONSTANT_RATE_MAX_PAYLOAD_BYTES: usize =
 
 /// Bounded arrival envelope for a strict constant-rate receiver.
 ///
-/// The first cell establishes time zero. A receiver can accept the current
-/// slot and two early slots immediately. Lost cells leave room for delayed
-/// arrivals, limited to the ticks inside the silence deadline. This bounds
-/// a coalesced burst even after prolonged sparse traffic.
+/// The receiver cannot know how late a cell is, and that includes the first
+/// one. So it accepts at any time what a punctual peer could have sent since
+/// the silence deadline began, and two early slots. Every accepted cell uses
+/// one tick of that room, and each tick gives one back. This bounds a coalesced
+/// burst at the start and after prolonged sparse traffic alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstantRateReceivePacer {
     tick_nanos: u128,
@@ -102,22 +103,22 @@ impl ConstantRateReceivePacer {
         })
     }
 
-    /// Admit one received cell at the supplied elapsed time since the first cell.
+    /// Admit one received cell. `elapsed` is the time since the receiver started.
     ///
-    /// Returns `false` when accepting the cell would exceed the two-tick lead.
-    /// A rejected observation does not advance the schedule. The transport
-    /// separately enforces the deadline for a fresh authenticated cell.
+    /// Returns `false` when the cell exceeds the envelope. A rejected observation
+    /// does not advance the schedule. The transport separately enforces the
+    /// deadline for a fresh authenticated cell.
     #[must_use]
-    pub fn admit(&mut self, elapsed_since_first: Duration) -> bool {
-        let now = elapsed_since_first.as_nanos();
-        let lead = self.tick_nanos * u128::from(CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS);
-        if self.next_due_nanos > now + lead {
+    pub fn admit(&mut self, elapsed: Duration) -> bool {
+        const ROOM_TICKS: u32 =
+            STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS - 1 + CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS;
+        let now = elapsed.as_nanos();
+        if self.next_due_nanos > now + self.tick_nanos * u128::from(ROOM_TICKS) {
             return false;
         }
         // Expire older unused slots. Keep the fractional tick so crossing
         // a clock boundary cannot immediately refill a depleted allowance.
-        let delay = self.tick_nanos * u128::from(STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS - 1);
-        self.next_due_nanos = self.next_due_nanos.max(now.saturating_sub(delay)) + self.tick_nanos;
+        self.next_due_nanos = self.next_due_nanos.max(now) + self.tick_nanos;
         true
     }
 }
@@ -2231,17 +2232,20 @@ mod tests {
     const GRACE: u32 = STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS;
     const BURST: u32 = GRACE + CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS;
 
+    /// The first cells may wait until the receiver starts. The cells after them are punctual,
+    /// not early.
     #[test]
-    fn receive_pacer_allows_only_two_early_cells() {
-        let mut pacing =
-            ConstantRateReceivePacer::new(Duration::from_millis(5)).expect("non-zero tick");
-        assert!(pacing.admit(Duration::ZERO), "anchor cell");
-        assert!(pacing.admit(Duration::ZERO), "first jitter cell");
-        assert!(pacing.admit(Duration::ZERO), "second jitter cell");
-        assert!(
-            !pacing.admit(Duration::ZERO),
-            "a third early cell must exceed the two-tick envelope"
-        );
+    fn receive_pacer_does_not_hold_a_late_first_cell_against_the_next_ones() {
+        let tick = Duration::from_millis(5);
+        for late in [3, 6, GRACE - 1] {
+            let mut pacing = ConstantRateReceivePacer::new(tick).expect("non-zero tick");
+            for slot in 0..4 * GRACE {
+                assert!(
+                    pacing.admit(tick * slot.saturating_sub(late)),
+                    "slot {slot} after a first cell that was {late} ticks late"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2312,7 +2316,7 @@ mod tests {
     fn receive_pacer_handles_extreme_tick_lengths_without_overflow() {
         assert!(ConstantRateReceivePacer::new(Duration::ZERO).is_none());
         let mut pacing = ConstantRateReceivePacer::new(Duration::MAX).unwrap();
-        for _ in 0..3 {
+        for _ in 0..BURST {
             assert!(pacing.admit(Duration::ZERO));
         }
         assert!(!pacing.admit(Duration::ZERO));
@@ -2324,14 +2328,17 @@ mod tests {
     fn receive_pacer_rejects_one_cell_beyond_cumulative_envelope() {
         let tick = Duration::from_millis(5);
         let mut pacing = ConstantRateReceivePacer::new(tick).expect("non-zero tick");
-        assert!(pacing.admit(Duration::ZERO));
+        for cell in 0..BURST {
+            assert!(
+                pacing.admit(Duration::ZERO),
+                "cell {cell} of the first burst"
+            );
+        }
+        assert!(!pacing.admit(Duration::ZERO));
         let delayed = tick.saturating_mul(4);
-        for _ in 0..6 {
+        for _ in 0..4 {
             assert!(pacing.admit(delayed));
         }
-        assert!(
-            !pacing.admit(delayed),
-            "elapsed slots plus the two-tick jitter lead are exhausted"
-        );
+        assert!(!pacing.admit(delayed), "each tick gives one slot back");
     }
 }

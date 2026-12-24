@@ -5028,7 +5028,7 @@
     ["crates/irohad/src/runtime_provider_broker/protocol_operation_validation.rs", "qualification", "qualification", 1],
     ["crates/irohad/src/runtime_provider_registry.rs", "qualification", "qualification", 12],
     ["crates/irohad/src/runtime_provider_registry/catalog.rs", "qualification", "qualification", 1],
-    ["crates/irohad/src/soracloud_runtime.rs", "qualification", "qualification", 38],
+    ["crates/irohad/src/soracloud_runtime.rs", "qualification", "qualification", 40],
     ["crates/irohad/src/soracloud_runtime_signer.rs", "qualification", "qualification", 77],
     ["crates/irohad/src/sorafs_native_software_signers.rs", "qualification", "qualification", 1]
    ]

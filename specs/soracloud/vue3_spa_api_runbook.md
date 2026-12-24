@@ -183,7 +183,7 @@ any process already uses that uid or primary gid.
 The runtime derives exactly the group of a direct, root-owned Linux KVM
 character device at `/dev/kvm` (misc major 10, minor 232) whose group grants
 read/write access and whose world access is disabled; any additional group
-aborts startup. Pinned bubblewrap and setpriv place QEMU behind a token barrier
+fences hosting, and the validator runs on without guests. Pinned bubblewrap and setpriv place QEMU behind a token barrier
 in private mount, network, IPC, UTS, PID, and cgroup namespaces. Its
 authenticated minimal root exposes only the fixed runtime closure, `/dev/kvm`,
 exact inputs and disks, anonymous QMP, and bounded stderr; host `/run`, broad
@@ -490,8 +490,10 @@ Receipts exist for Inrou services. Omit `--receipt-out` for an IVM service.
   you want the CLI to resolve the generated root rebuild path from the app manifest.
 - Use `./release.sh` for the first single-api revision and
   `iroha soracloud app upgrade` for every later one.
-- Use `http-service` for hosted collectors, SSE, and shared caches, and require
-  qualified PortableVM V1 capacity before deployment.
+- Use `http-service` for hosted collectors and SSE, and require qualified
+  PortableVM V1 capacity before deployment. Each replica has its own disk, so
+  replicas share no cache or state. An SSE stream needs a node that runs a
+  replica of the service.
 - Use `iroha soracloud service dev --container ... --service ... --dry-run`
   or `iroha soracloud service build --container ... --service ... --dry-run`
   when you want the CLI to resolve the generated hosted-service root scripts

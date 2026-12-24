@@ -827,6 +827,16 @@ fn det_ct5_successful_prepare_signature_is_exact_durable_and_authenticated_on_re
 
 #[test]
 fn superseded_authoring_rebuilds_before_reserving_the_view() {
+    // A deferred reservation is work, even when the driver has already
+    // consumed the last readiness notification. Both timeout orders matter.
+    for (build_timeout, payload_retry_interval, retry_after) in
+        [(200, 5_000, 200), (1_200, 1_000, 1_000)]
+    {
+        check_deferred_reservation(build_timeout, payload_retry_interval, retry_after);
+    }
+}
+
+fn check_deferred_reservation(build_timeout: u64, payload_retry_interval: u64, retry_after: u64) {
     use crate::proposal_admission::{
         ProposalAdmission, ProposalAdmissionOwner, ProposalSigningRequest,
     };
@@ -843,7 +853,18 @@ fn superseded_authoring_rebuilds_before_reserving_the_view() {
         }
     }
 
-    let mut h = H::new(4, pick::leader(0));
+    let mut h = H::with(
+        4,
+        LocalParams {
+            build_timeout,
+            ..LocalParams::default()
+        },
+        ChainParams {
+            payload_retry_interval,
+            ..ChainParams::default()
+        },
+        pick::leader(0),
+    );
     h.run_until(1_000);
     let req = h.last_build.unwrap();
     let mut built = h.payload(b"overtaken by global publication").unwrap();
@@ -870,11 +891,19 @@ fn superseded_authoring_rebuilds_before_reserving_the_view() {
             | Action::BuildPayload { .. }
     )));
     assert!(h.core.fresh_build.is_none() && h.core.proposal_admission.is_none());
-    let retry = h.tick(h.core.cfg.params.payload_retry_interval);
+    let early = h.tick(retry_after - 1);
+    assert!(
+        !early
+            .iter()
+            .any(|a| matches!(a, Action::BuildPayload { .. }))
+    );
+    assert!(h.core.safety.as_ref().unwrap().proposal.is_none());
+    let retry = h.tick(1);
     assert!(
         retry
             .iter()
-            .any(|a| matches!(a, Action::BuildPayload { req: next, view: 0, .. } if *next != req))
+            .any(|a| matches!(a, Action::BuildPayload { req: next, view: 0, .. } if *next != req)),
+        "deferred nonempty authoring must retry by the shorter build or payload interval"
     );
     assert_eq!(proposals(&h.built(b"current selection")).len(), 1);
 }

@@ -2868,10 +2868,7 @@ mod tests {
     use super::*;
     use hex::FromHex;
     use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
-    use norito::{
-        derive::{JsonDeserialize, JsonSerialize},
-        json::{self, to_string_pretty},
-    };
+    use norito::{derive::JsonDeserialize, json};
     use std::{fs, path::PathBuf};
     const FIXTURE_PATH: &str = "../../IrohaSwift/Tests/IrohaSwiftTests/Fixtures/vpn_vectors.json";
     const HELPER_TICKET_METERING_PUBLIC_KEY_OFFSET: usize =
@@ -4931,12 +4928,12 @@ mod tests {
         let err = VpnExitClassV1::try_from_label("ultra-fast").expect_err("label rejected");
         assert_eq!("ultra-fast", err.label);
     }
-    #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+    #[derive(Debug, PartialEq, Eq, JsonDeserialize)]
     struct VpnVectorFixtureFile {
         flow_label_bits: u8,
         vectors: Vec<VpnVectorFixture>,
     }
-    #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+    #[derive(Debug, PartialEq, Eq, JsonDeserialize)]
     struct VpnVectorFixture {
         name: String,
         class: String,
@@ -4954,7 +4951,6 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH)
         }
         fn load() -> Self {
-            let expected = sample_fixture();
             let path = Self::path();
             let data = fs::read_to_string(&path).unwrap_or_else(|error| {
                 panic!(
@@ -4962,18 +4958,7 @@ mod tests {
                     path.display()
                 )
             });
-            let actual: VpnVectorFixtureFile =
-                json::from_str(&data).expect("vpn vector fixture should parse");
-            if actual != expected {
-                let value = json::to_value(&expected)
-                    .expect("vpn vector fixture should convert to json value");
-                let mut rendered =
-                    to_string_pretty(&value).expect("vpn vector fixture should render to json");
-                rendered.push('\n');
-                fs::write(&path, rendered).expect("failed to refresh vpn vector fixture");
-                return expected;
-            }
-            actual
+            json::from_str(&data).expect("vpn vector fixture should parse")
         }
     }
     impl VpnVectorFixture {

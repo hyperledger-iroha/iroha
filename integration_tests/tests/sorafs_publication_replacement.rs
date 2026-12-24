@@ -331,8 +331,9 @@ async fn authorize_issuer(
     restart(published, ISSUER_PEER).await
 }
 
-/// Destroy the provider's disk. Its validator keeps running without the storage service.
-async fn lose_provider(published: &mut PublishedNetwork, lost: usize) -> Result<()> {
+/// Destroy the provider's disk. Its validator keeps running without the storage service, so no
+/// repair worker of the provider acts on the lost copy either.
+pub(super) async fn lose_provider(published: &mut PublishedNetwork, lost: usize) -> Result<()> {
     let prior = stop_provider(published, lost).await?;
     fs::remove_dir_all(&published.providers[lost].storage_dir)?;
     let mut layer = toml::Table::new();

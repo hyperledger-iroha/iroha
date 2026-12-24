@@ -1150,18 +1150,23 @@ mod tests {
 
     #[test]
     fn issuer_keys_load_as_they_were_stored() {
-        let temporary = tempfile::tempdir().expect("temporary directory");
+        let here = std::env::current_dir().expect("working directory");
+        let temporary = tempfile::tempdir_in(&here).expect("temporary directory");
+        // Operators name the directory relative to the working directory in both commands.
         let output = temporary
             .path()
-            .canonicalize()
-            .expect("canonical path")
+            .strip_prefix(&here)
+            .expect("below the working directory")
             .join("issuer");
+        assert!(output.is_relative());
         let keys = IssuerKeys::generate(&mut rand::rng()).expect("generate issuer");
         let stored = store_issuer_keys(&output, &keys).expect("store issuer");
-        let loaded = IssuerKeys::load(&stored).expect("load issuer");
-        assert_eq!(loaded.fingerprint, keys.fingerprint);
-        assert_eq!(loaded.ed25519_secret, keys.ed25519_secret);
-        assert_eq!(loaded.mldsa_secret, keys.mldsa_secret);
+        for directory in [&output, &stored] {
+            let loaded = IssuerKeys::load(directory).expect("load issuer");
+            assert_eq!(loaded.fingerprint, keys.fingerprint);
+            assert_eq!(loaded.ed25519_secret, keys.ed25519_secret);
+            assert_eq!(loaded.mldsa_secret, keys.mldsa_secret);
+        }
     }
 
     #[test]

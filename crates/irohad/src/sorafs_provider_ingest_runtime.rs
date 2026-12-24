@@ -2832,6 +2832,15 @@ impl ProviderIngestDaemonStatusV1 {
         self.finalized_cursor_consistent.is_set()
     }
 }
+/// Whether the last tick that passed is recent enough for a ready runtime.
+fn tick_is_fresh(last: Option<Instant>, scan_interval_ms: u64) -> bool {
+    last.is_some_and(|instant| {
+        instant.elapsed()
+            <= Duration::from_millis(scan_interval_ms)
+                .checked_mul(READINESS_STALE_TICK_MULTIPLIER_V1)
+                .unwrap_or(Duration::MAX)
+    })
+}
 /// Cloneable status/metrics handle retained by `irohad`.
 #[derive(Clone)]
 pub struct ProviderIngestRuntimeHandleV1 {
@@ -2885,14 +2894,8 @@ impl ProviderIngestRuntimeHandleV1 {
         let last_tick_fresh = self
             .last_successful_tick
             .lock()
-            .map_err(|_| eyre::eyre!("provider-ingest tick freshness state is poisoned"))?
-            .as_ref()
-            .is_some_and(|instant| {
-                instant.elapsed()
-                    <= Duration::from_millis(self.config.scan_interval_ms)
-                        .checked_mul(READINESS_STALE_TICK_MULTIPLIER_V1)
-                        .unwrap_or(Duration::MAX)
-            });
+            .map_err(|_| eyre::eyre!("provider-ingest tick freshness state is poisoned"))
+            .map(|last| tick_is_fresh(*last, self.config.scan_interval_ms))?;
         let (active_jobs, terminal_jobs, dead_letters) = self.outbox_counts()?;
         let worker_running = self.worker_running.load(Ordering::Acquire);
         let external_dependencies_healthy =
@@ -3779,10 +3782,20 @@ impl ProviderIngestWorkerV1 {
             .external_dependencies_healthy
             .store(false, Ordering::Release);
         self.handle.tick_in_flight.store(false, Ordering::Release);
-        iroha_logger::error!(
-            %reason,
-            "SoraFS provider-ingest tick failed; no assignment advances until a later tick passes"
-        );
+        let last = *self
+            .handle
+            .last_successful_tick
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tick_is_fresh(last, self.handle.config.scan_interval_ms) {
+            // A ledger read can meet a block that is being committed. The next tick repeats it.
+            iroha_logger::warn!(%reason, "SoraFS provider-ingest tick failed and will be repeated");
+        } else {
+            iroha_logger::error!(
+                %reason,
+                "SoraFS provider-ingest tick failed; no assignment advances until a later tick passes"
+            );
+        }
         ProviderIngestWorkerControlV1::RetryLater
     }
     fn record_successful_tick(&self, outcome: ProviderIngestTickOutcomeV1) {

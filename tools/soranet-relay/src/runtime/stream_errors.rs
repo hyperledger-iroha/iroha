@@ -34,8 +34,6 @@ enum IncentiveStreamError {
 
     #[error("failed to decode relay bandwidth proof: {0}")]
     Decode(#[from] norito::codec::Error),
-    #[error("measurement frame contains {0} trailing bytes after decoding proof")]
-    TrailingBytes(usize),
     #[error("relay incentive ingestion is disabled or has no trusted verifier roster")]
     IncentivesDisabled,
     #[error("relay bandwidth proof was signed by an untrusted verifier")]

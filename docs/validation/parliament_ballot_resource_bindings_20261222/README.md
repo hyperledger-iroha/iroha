@@ -429,6 +429,30 @@ The object free requires a prior weak count of one and a non-sentinel
 pointer. These per-entry facts do not bound entries, other native
 allocations or stack depth.
 
+The [stack audit](../../../scripts/parliament_ballot_stack_audit.py) was
+repeated on the same four images with identical LLVM output. It checks
+the register forms of carry arithmetic, atomic updates and SIMD operations
+in these workers. At each of two branches per canonical image, the
+caller has 48 bytes allocated and the branch target executes
+`add sp, sp, #0x30` followed by `ret`. The analyzer checks the release
+against each incoming frame. The same instructions entered as a new
+function still fail the stack check.
+
+| Worker entry | Resolved stack region in bytes | Native edges | Indirect calls | Indirect branches |
+| --- | ---: | ---: | ---: | ---: |
+| Canonical accelerated | 15,472 | 249 | 143 | 11 |
+| Canonical portable | 18,256 | 255 | 143 | 11 |
+| Charged accelerated | 13,456 | 147 | 36 | 5 |
+| Charged portable | 15,952 | 153 | 36 | 5 |
+
+The resolved regions include one 128-byte red zone. The counts describe
+static sites, not execution frequencies. No traced path stops on an
+unknown instruction form. Each graph still retains the ambiguous stack
+merge after a terminal panic call for exceptional-path review. Trap,
+fallthrough, indirect and native boundaries prevent a complete stack
+bound on every image. To repeat, pass the corresponding executable to
+`python3 scripts/parliament_ballot_stack_audit.py BINARY --root '::workspace::worker' --raw-dir NEW_DIR --output NEW_FILE`.
+
 The [diagnostic string model](../../../scripts/parliament_ballot_diagnostic_accounting.py)
 counts both strings during malformed envelope rejection and rounds old
 and replacement buffers separately. The longest of six header messages

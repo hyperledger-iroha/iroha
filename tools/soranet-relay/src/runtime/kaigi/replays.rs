@@ -184,9 +184,13 @@ mod tests {
         let refused = replays.spend(&greedy, &ticket(&greedy, 1, NOW + WINDOW), NOW);
         assert_eq!(reason(refused), REPLAYED);
 
-        // Another channel, and another issuer that reuses the channel identifier, have their own.
-        // An issuer uses a session identifier once, whatever the channel.
-        for (other, session) in [(grant(2, 9), 21), (grant(3, 1), 1)] {
+        // A session identifier opens one route for all channels of its issuer.
+        let other = grant(2, 9);
+        let refused = replays.spend(&other, &ticket(&other, 1, NOW + WINDOW), NOW);
+        assert_eq!(reason(refused), REPLAYED);
+        // Another channel has a share of its own. So has another issuer, which can also reuse the
+        // channel and session identifiers of the first one.
+        for (other, session) in [(other, 21), (grant(3, 1), 1)] {
             replays
                 .spend(&other, &ticket(&other, session, NOW + WINDOW), NOW)
                 .expect("a share of its own");

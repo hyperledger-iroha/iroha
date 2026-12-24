@@ -34,8 +34,10 @@ The daemon loads a Norito JSON document. A minimal example looks like:
 - `dot_listen` requires `dot_tls`: one DER certificate and its PKCS#8 DER key.
 - The daemon stops at start if it cannot bind a configured listener.
 - `last_sync_unix` in `/healthz` and `soradns_resolver_last_sync_unix_seconds`
-  give the last pass that read every source. Alert on their age: a failing source
-  does not stop the daemon.
+  give the last pass that read every source. The alert
+  `SoraDnsResolverSyncStale` watches their age: a failing source does not stop the
+  daemon. Until it can be read again, its entries are missing and
+  the event stream reports them as removed. DNS answers use only `static_zones`.
 - `doq_listen` is rejected in the first release; no raw UDP or unauthenticated
   QUIC-compatible listener is compiled into the daemon.
 - `doh_listen` and `event_listen` must be loopback addresses because they serve

@@ -231,13 +231,13 @@ Use the CLI subcommands to keep snapshots in sync with the directory publisher:
 
 ```bash
 # Download + verify the latest snapshot before refreshing the cache
-sorafs_cli guard-directory fetch \
+iroha app sorafs guard-directory fetch \
   --url https://directory.soranet.dev/mainnet_snapshot.norito \
   --output ./state/guard_directory.norito \
   --expected-snapshot-digest <trusted-snapshot-digest-hex>
 
 # Re-verify a snapshot shipped by another team or via an artefact repository
-sorafs_cli guard-directory verify \
+iroha app sorafs guard-directory verify \
   --path ./state/guard_directory.norito \
   --expected-snapshot-digest <trusted-snapshot-digest-hex>
 ```

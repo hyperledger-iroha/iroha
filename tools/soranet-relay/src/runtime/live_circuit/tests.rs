@@ -80,7 +80,8 @@ async fn scene(edit: impl FnOnce(&mut MonitorCircuitResources)) -> Scene {
     let congestion = CongestionController::new(CongestionConfig {
         max_circuits_per_client: 1,
         max_active_circuits: 1,
-        handshake_cooldown_millis: 0,
+        // Zero would select the default of 200 ms.
+        handshake_cooldown_millis: 1,
     });
     let lease = congestion
         .reserve(remote, Instant::now())

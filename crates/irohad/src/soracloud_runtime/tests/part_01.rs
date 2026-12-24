@@ -840,12 +840,18 @@ fn artifact_cache_verification_rejects_substitution_and_size_overrun() -> Result
         &cache_path,
         expected_hash,
         u64::try_from(expected_bytes.len())?,
+        &ShutdownSignal::new(),
     )
     .map_err(|error| eyre::eyre!("{}", error.message))?;
     assert_eq!(fingerprint.bytes, u64::try_from(expected_bytes.len())?);
     fs::write(&cache_path, b"substituted-artifact")?;
-    let substituted = verify_cached_soracloud_artifact(&cache_path, expected_hash, u64::MAX)
-        .expect_err("substituted cache bytes must fail");
+    let substituted = verify_cached_soracloud_artifact(
+        &cache_path,
+        expected_hash,
+        u64::MAX,
+        &ShutdownSignal::new(),
+    )
+    .expect_err("substituted cache bytes must fail");
     assert_eq!(
         substituted.kind,
         SoracloudRuntimeExecutionErrorKind::Internal
@@ -855,6 +861,7 @@ fn artifact_cache_verification_rejects_substitution_and_size_overrun() -> Result
         &cache_path,
         expected_hash,
         u64::try_from(expected_bytes.len() - 1)?,
+        &ShutdownSignal::new(),
     )
     .expect_err("cache bytes above their class budget must fail");
     assert_eq!(oversized.kind, SoracloudRuntimeExecutionErrorKind::Internal);
@@ -871,10 +878,11 @@ fn artifact_cache_verification_rejects_symbolic_and_hard_links() -> Result<()> {
     let expected_hash = Hash::new(bytes);
     fs::write(&target, bytes)?;
     std::os::unix::fs::symlink(&target, &symbolic)?;
-    verify_cached_soracloud_artifact(&symbolic, expected_hash, u64::MAX)
+    let shutdown = ShutdownSignal::new();
+    verify_cached_soracloud_artifact(&symbolic, expected_hash, u64::MAX, &shutdown)
         .expect_err("symbolic-link cache entry must fail");
     fs::hard_link(&target, &hard)?;
-    verify_cached_soracloud_artifact(&hard, expected_hash, u64::MAX)
+    verify_cached_soracloud_artifact(&hard, expected_hash, u64::MAX, &shutdown)
         .expect_err("multiply linked cache entry must fail");
     Ok(())
 }
@@ -890,11 +898,12 @@ fn artifact_plans_reverify_hash_named_cache_entries() -> Result<()> {
         .path()
         .join(hash_cache_name(bundle.container.bundle_hash));
     let cache_budgets = iroha_config::parameters::actual::SoracloudRuntimeCacheBudgets::default();
+    let cache = artifact_cache_check(temp_dir.path(), &cache_budgets);
     fs::write(&cache_path, b"substituted")?;
-    let plans = build_artifact_plans(&bundle, temp_dir.path(), &cache_budgets);
+    let plans = build_artifact_plans(&bundle, cache);
     assert!(!plans[0].available_locally);
     fs::write(&cache_path, &bundle_bytes)?;
-    let plans = build_artifact_plans(&bundle, temp_dir.path(), &cache_budgets);
+    let plans = build_artifact_plans(&bundle, cache);
     assert!(plans[0].available_locally);
     fs::write(&cache_path, b"changed-after-plan")?;
     assert!(
@@ -902,6 +911,7 @@ fn artifact_plans_reverify_hash_named_cache_entries() -> Result<()> {
             &cache_path,
             bundle.container.bundle_hash,
             cache_budgets.bundle_bytes.get(),
+            cache.shutdown,
         )
         .is_err(),
         "a cache entry changed after planning must be rejected when hydration revalidates it"
@@ -1253,6 +1263,63 @@ fn a_shutdown_stops_an_extraction_and_keeps_the_live_root() -> Result<()> {
     assert_eq!(fs::read(bundle_root.join("live.txt"))?, b"keep-live");
     assert!(!bundle_root.join("app").exists());
     assert_no_inrou_transaction_paths(temp_dir.path(), "bundle-root")
+}
+/// A source during whose first read the daemon starts to shut down.
+#[cfg(unix)]
+struct ShutsDownWhileRead<'a> {
+    bytes: &'a mut dyn io::Read,
+    shutdown: &'a ShutdownSignal,
+}
+#[cfg(unix)]
+impl io::Read for ShutsDownWhileRead<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.shutdown.send();
+        self.bytes.read(buffer)
+    }
+}
+#[cfg(unix)]
+#[test]
+fn a_shutdown_ends_a_long_copy_after_the_read_that_it_interrupts() -> Result<()> {
+    let shutdown = ShutdownSignal::new();
+    let mut endless = io::repeat(1);
+    let mut source = ShutsDownWhileRead {
+        bytes: &mut endless,
+        shutdown: &shutdown,
+    };
+    let mut disk = tempfile::tempfile()?;
+    let error = copy_inrou_root_disk(
+        &mut UntilShutdown {
+            reader: &mut source,
+            shutdown: &shutdown,
+        },
+        &mut disk,
+        1 << 40,
+    )
+    .expect_err("a shutdown must not wait for the rest of a disk");
+    assert!(error.to_string().contains("the daemon is shutting down"));
+    assert!(disk.metadata()?.len() <= 256 * 1024);
+
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let root = secure_test_inrou_disk_directory(&temp_dir)?;
+    let archive = canonical_inrou_test_archive(&[("app/service", 0o755, b"service")])?;
+    let shutdown = ShutdownSignal::new();
+    let error = visit_gzip_ustar(
+        archive.as_slice(),
+        canonical_inrou_test_archive_limits(),
+        |entry, payload| {
+            let mut payload = ShutsDownWhileRead {
+                bytes: payload,
+                shutdown: &shutdown,
+            };
+            materialize_inrou_bundle_entry(&root, entry, &mut payload, &shutdown)
+        },
+    )
+    .expect_err("a shutdown must not wait for the rest of an archive file");
+    assert!(
+        error.to_string().contains("the daemon is shutting down"),
+        "{error}"
+    );
+    Ok(())
 }
 #[cfg(unix)]
 #[test]
@@ -3368,8 +3435,8 @@ fn materialize_inrou_replica_plan_for_tests(
         let snapshot = build_runtime_snapshot(
             &view,
             &bundle_registry,
-            (&manager.config.state_dir, &manager.artifacts_root()),
-            &manager.config.cache_budgets,
+            &manager.config.state_dir,
+            artifact_cache_check(&manager.artifacts_root(), &manager.config.cache_budgets),
             manager.config.local_validator_account_id.as_ref(),
             manager.config.local_peer_id.as_deref(),
             true,

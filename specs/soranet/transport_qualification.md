@@ -47,7 +47,8 @@ Both endpoints use the relay's transport configuration, record layer, slot
 clock, repair, receive pacing and lane workers over real QUIC on loopback. A
 tap records each packet as Quinn hands it to the kernel. Loss, delay,
 reordering, duplication, a bottleneck and a packet size limit then apply to the
-encrypted packet, so neither endpoint can see the fault directly.
+encrypted packet, so neither endpoint can see the fault directly. They act from
+the first packet of the handshake on.
 
 The `relay-*` scenarios run the shipping accept loop with a certified relay,
 its production limits and an admission puzzle of production cost. Only the

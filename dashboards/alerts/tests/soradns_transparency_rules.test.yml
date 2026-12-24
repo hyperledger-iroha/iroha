@@ -4,7 +4,7 @@ evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
-      - series: 'soradns_bundle_proof_age_seconds{resolver_id="resolver-1"}'
+      - series: 'soradns_resolver_bundle_proof_age_max_seconds{resolver_id="resolver-1",region="global"}'
         values: '0 0 0 1000 1500 4000 4000 4000 4000 4000 4000 4000'
       - series: 'soradns_bundle_cid_drift_total{resolver_id="resolver-1",namehash="deadbeef"}'
         values: '0 0 0 0 0 0 0 1 1 1 2 2'
@@ -18,10 +18,11 @@ tests:
           - exp_labels:
               severity: warning
               resolver_id: resolver-1
+              region: global
             exp_annotations:
               summary: "SoraDNS proof age exceeded"
               description: |
-                Resolver resolver-1 served bundles older than one hour (age 4000s). Investigate Signed Tree Head ingestion and transparency tailer pipelines.
+                Resolver resolver-1 holds a proof bundle older than one hour (age 4000s). Publish a fresh bundle before its freshness window ends; an expired bundle is dropped.
       - alertname: SoradnsCidDriftDetected
         eval_time: 6m
         exp_alerts: []

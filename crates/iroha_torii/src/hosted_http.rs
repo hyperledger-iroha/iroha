@@ -612,38 +612,38 @@ pub(crate) async fn execute_soracloud_public_runtime_request(
         .unwrap_or_default();
     let route_match = match soracloud::resolve_public_route(&app, host, method.as_str(), uri.path())
     {
+        // An upgrade can restore this service, so it has to judge its preflights itself. Torii's
+        // approval would stay in the browser and permit what the application then refuses.
         Some(soracloud::PublicRouteMatch::Inactive(service)) => {
-            Err(HostedHttpFailure::NotDispatched(format!(
+            return HostedHttpFailure::NotDispatched(format!(
                 "Soracloud service `{service}` owns this path but cannot serve it now"
             ))
-            .into_response())
+            .into_response();
         }
         Some(soracloud::PublicRouteMatch::OrderedMailbox(_)) => {
             // Preserve the route reservation even when a less specific HTTP route exists.
             // TODO: submit a ledger transaction once Core can verify its effect certificate.
-            Err(torii_proxy_error_response(
+            return torii_proxy_error_response(
                 StatusCode::NOT_IMPLEMENTED,
                 "ordered_mailbox_disabled",
                 "Ordered service updates cannot be committed. No message was enqueued.",
-            ))
+            );
         }
-        Some(route_match) => Ok(route_match),
-        None => Err(StatusCode::NOT_FOUND.into_response()),
-    };
-    let route_match = match route_match {
-        Ok(route_match) => route_match,
-        Err(mut refusal) => {
+        Some(soracloud::PublicRouteMatch::Unserved(_)) | None => {
+            let mut refusal = StatusCode::NOT_FOUND.into_response();
             if method == Method::OPTIONS {
                 refusal.extensions_mut().insert(PreflightWithoutTenant);
             }
             return refusal;
         }
+        Some(route_match) => route_match,
     };
     let service_name = match &route_match {
         soracloud::PublicRouteMatch::HostedHttp(route) => &route.service_name,
         soracloud::PublicRouteMatch::LocalRead(route) => &route.service_name,
         soracloud::PublicRouteMatch::OrderedMailbox(route) => &route.service_name,
-        soracloud::PublicRouteMatch::Inactive(service) => service,
+        soracloud::PublicRouteMatch::Inactive(service)
+        | soracloud::PublicRouteMatch::Unserved(service) => service,
     };
     let Some(permit) = app.soracloud_public_lane.try_claim(slot, service_name) else {
         return public_lane_busy("this Soracloud service has too many open requests");
@@ -686,7 +686,8 @@ pub(crate) async fn execute_soracloud_public_runtime_request(
             execute_local_read(&app, route, &method, &uri, &headers, &body).await
         }
         soracloud::PublicRouteMatch::OrderedMailbox(_)
-        | soracloud::PublicRouteMatch::Inactive(_) => {
+        | soracloud::PublicRouteMatch::Inactive(_)
+        | soracloud::PublicRouteMatch::Unserved(_) => {
             unreachable!("these matches returned before the body was read")
         }
     }

@@ -576,18 +576,20 @@ fn run_historical_reward_lifecycle() {
     }
     .execute(&validator, &mut stx)
     .unwrap();
+    // Leave exactly 100 XOR of the validator's signed 1,000 XOR delegation limit
+    // for the successor's nomination at the end of this lifecycle.
     BondPublicLaneStake {
         monetary_plan: fixture_bond_plan(
             &stx,
             lane,
             &validator,
             &late_nominator,
-            Quantity::from(1_000_u32),
+            Quantity::from(900_u32),
         ),
         lane_id: lane,
         validator: validator.clone(),
         staker: late_nominator.clone(),
-        amount: Quantity::from(1_000_u32),
+        amount: Quantity::from(900_u32),
         metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&late_nominator, &mut stx)
@@ -652,7 +654,7 @@ fn run_historical_reward_lifecycle() {
         .as_ref()
         .clone();
     let sink_before = stx.world.assets.get(&sink_asset).unwrap().as_ref().clone();
-    assert_eq!(custody_before, Quantity::from(2_000_u32));
+    assert_eq!(custody_before, Quantity::from(1_900_u32));
     assert_eq!(sink_before, Quantity::from(400_u32));
     // This component supplies exactly the XOR receipt of the independently
     // authenticated conversion suite; reserve/accrual/claims all run unchanged.

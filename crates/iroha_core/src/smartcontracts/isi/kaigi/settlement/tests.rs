@@ -551,7 +551,7 @@ fn a_payers_own_limits_cannot_hold_its_deposit_open() {
     // A host's own limit does stop its earnings. It has to make room before the window ends.
     let earned = voucher(&room, &ann, 0, 3 * MINUTE_MS);
     room.ok(&host, limit(&room, &host, Some("2")));
-    room.refused(&host, claim(&room, earned.clone()), "above");
+    room.refused(&host, claim(&room, earned.clone()), "HoldingLimitExceeded");
     room.ok(&host, limit(&room, &host, None));
     room.ok(&host, claim(&room, earned));
     room.ok(&host, refund(&room, &ann));
@@ -562,7 +562,7 @@ fn a_payers_own_limits_cannot_hold_its_deposit_open() {
         quantity("1"),
         ann,
     );
-    room.refused(&host, transfer, "above");
+    room.refused(&host, transfer, "HoldingLimitExceeded");
 }
 
 #[test]

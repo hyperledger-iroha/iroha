@@ -142,6 +142,10 @@ INPUT_SLOTS_METRIC = "sumeragi_global_work_input_slots"
 MIN_LATENCY_SAMPLES = 100
 MAX_ACCOUNTS = 64
 MAX_EFFECTS_PER_ACCOUNT = 1024
+# Matches transaction_load::workload::ACCOUNT_SELECTION in the CLI journal.
+ACCOUNT_SELECTION = (
+    "(zero_based_cohort_sequence + first8le(sha256(scaling-account-offset-v1:seed))) modulo pool_length"
+)
 MAX_REQUESTS = 1_000_000
 LANE_POLICY_PARAMETER = "sumeragi_lane_policy"
 # The model-owned `SumeragiLanePolicy::for_chain` bounds of a chain's first lane policy.
@@ -654,13 +658,27 @@ def verified_captures(
         expected = {
             "event": "plan", "schema": JOURNAL_SCHEMA, "pair_index": pair, "variant": variant,
             "seed": seed, "workload": "self_owned_account_metadata_insert_v1",
+            "account_selection": ACCOUNT_SELECTION, "max_effects_per_account": MAX_EFFECTS_PER_ACCOUNT,
             "warmup_ns": options.warmup_ns, "measurement_ns": options.measurement_ns, "drain_ns": options.drain_ns,
+            # Poll resolution and concurrency affect observed commit latency. A valid
+            # receipt alone cannot establish that both collectors used the same bounds.
+            "submission_lag_bound_ns": ns_of_seconds(
+                options.max_submission_lag_ms, "--max-submission-lag-ms", 1_000_000
+            ),
+            "preparation_lookahead": options.preparation_lookahead,
+            "preparation_concurrency": options.preparation_concurrency,
+            "preparation_ahead_ns": options.preparation_ahead_ms * 1_000_000,
+            "max_submissions": options.max_submissions,
+            "max_in_flight": options.max_in_flight,
+            "max_status_requests": options.max_status_requests,
+            "poll_interval_ns": options.poll_interval_ms * 1_000_000,
             "scheduled_requests": sum(
                 cohort_count(ns, options.rate_for(variant)) for ns in (options.warmup_ns, options.measurement_ns)
             ),
         }
         if (not isinstance(plan, dict) or plan.get("local_applied_required") is not True
-                or any(plan.get(key) != value for key, value in expected.items())):
+                or any(type(plan.get(key)) is not type(value) or plan[key] != value
+                       for key, value in expected.items())):
             raise TraceError("collector plan differs from the matched workload")
         accounts = plan.get("accounts")
         if (not isinstance(accounts, list) or len(accounts) != options.accounts
@@ -1935,6 +1953,12 @@ def judge(out: Path) -> int:
             authorities, manifests = verified_captures(directory, options, pair, variant, seed, digest)
             if authorities != authorities_by_pair.setdefault(pair, authorities):
                 raise TraceError("matched runs used different signing authorities or account order")
+            slots = preflight_input_slots(directory / "captures", manifests)
+            cadence = run.get("block_cadence_ms")
+            if (global_ceiling(slots, cadence) is None
+                    or run.get("global_ceiling") != {"input_slots": slots, "block_cadence_ms": cadence}):
+                run["global_ceiling"] = None
+                raise TraceError("global ceiling differs from preflight slots or recorded block cadence")
             run["resources"] = resource_maxima(manifests, options.geometry.sample_count)
             lanes = run.get("lanes") or {}
             used, problems = lanes_used(variant, run.get("lanes_before") or {}, run.get("lanes_after") or {},

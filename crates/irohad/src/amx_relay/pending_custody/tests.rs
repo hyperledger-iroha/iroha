@@ -259,6 +259,86 @@ fn storage_envelope_checks_expansion_before_allocation_and_consumes_exactly_one_
 }
 
 #[test]
+fn cold_maximum_custody_recovers_every_carrier_handoff_and_newer_approval_floor() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("pending");
+    let mut native = NativeFinalityFixture::start("amx-maximum-cold-custody");
+    let owner = open(&path, &native, MAX_PENDING_RECORDS);
+    let mut expected = Vec::new();
+    for index in 1..=MAX_PENDING_RECORDS {
+        let seed = u8::try_from(index).unwrap();
+        let slot = Slot::Pending(carrier(seed));
+        let progress = Progress::Carrier {
+            identity: TransactionIdentityV1 {
+                signed_transaction_hash: [seed; 32],
+                entrypoint_hash: [!seed; 32],
+            },
+            target_height: u64::from(seed) + 3,
+        };
+        let digest = publish(&owner, &slot, None, progress, &native).unwrap();
+        expected.push((slot, digest, progress, 1));
+    }
+    let block = native.block_with_submitted_work(native.next_header());
+    native.certify(block);
+    let effect = Hash::new(b"maximum custody handoff");
+    let [funded, inspection] = handoff_group(200, effect);
+    let lease = owner
+        .acquire_observation(funded.source_plan, funded.instruction, Some(effect))
+        .unwrap();
+    for (key, progress) in [
+        (
+            funded,
+            Progress::Carrier {
+                identity: identity(),
+                target_height: 80,
+            },
+        ),
+        (
+            inspection,
+            Progress::Handoff {
+                inspected_height: 2,
+                captured_tip: 80,
+            },
+        ),
+    ] {
+        let slot = Slot::Pending(key);
+        let digest = publish(&owner, &slot, None, progress, &native).unwrap();
+        expected.push((slot, digest, progress, 2));
+    }
+    drop(lease);
+    // The approval cut is newer than every walk. No carrier may inherit it
+    // as proof of its own progress or rewind it when reopened.
+    let block = native.block_with_submitted_work(native.next_header());
+    native.certify(block);
+    let floor = publish(
+        &owner,
+        &Slot::LiveApproval,
+        None,
+        Progress::LiveApproval,
+        &native,
+    )
+    .unwrap();
+    drop(owner);
+    let cold = open(&path, &native, MAX_PENDING_RECORDS);
+    assert!(matches!(
+        cold.reserve(&carrier(201)),
+        Err(CustodyError::Capacity)
+    ));
+    assert!(matches!(
+        cold.reserve_group(&handoff_group(202, Hash::new(b"unrelated handoff"))),
+        Err(CustodyError::Capacity)
+    ));
+    expected.push((Slot::LiveApproval, floor, Progress::LiveApproval, 3));
+    for (slot, digest, progress, height) in expected {
+        let saved = cold.load(&slot).unwrap().unwrap();
+        assert_eq!(saved.digest, digest);
+        assert_eq!(saved.progress, progress);
+        assert_eq!(saved.tip.unwrap().height(), height);
+        assert_eq!(saved.verifier.unwrap().authenticated_height(), Some(height));
+    }
+}
+
+#[test]
 fn signed_pending_slots_reserve_capacity_and_resume_originals_when_full() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("pending");

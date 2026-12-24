@@ -519,63 +519,65 @@ bb41: _78 = copy _71 as *const () (PtrToPtr); _79 = copy _78 as usize (Transmute
 bb42: _27 = copy ((*_71).1: types::EpochId); _28 = copy Core.height; _29 = copy Core.view; _30 = copy (Core.tip.1: types::Hash32); _31 = copy (Core.tip.2: types::Hash32); _64 = no_retag copy Core.crypto; _72 = copy (_64.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _33 = &(*_72); _35 = &_3; _34 = ByteSequence::<SharedBytes<PayloadDomain>>::as_slice(move _35) => bb13;
 bb43: unreachable;""",
     'authored': """()
-bb0: _90 = const false; _89 = const false; _88 = const false; _90 = const true; _4 = copy Core.awaiting; switchInt(move _4) -> [0: bb1, otherwise: bb53];
+bb0: _96 = const false; _95 = const false; _94 = const false; _96 = const true; _4 = copy Core.awaiting; switchInt(move _4) -> [0: bb1, otherwise: bb56];
 bb1: _8 = &(*_1); _7 = propose::<impl Core>::leader_eligible(move _8) => bb2;
 bb2: _6 = &_7; _5 = @Option::<Me>::is_none(move _6) => bb3;
-bb3: switchInt(move _5) -> [0: bb4, otherwise: bb53];
+bb3: switchInt(move _5) -> [0: bb4, otherwise: bb56];
 bb4: _10 = &_3; _11 = &Core.body_budget; _9 = AvailableBody::admitted_to(move _10, copy _11) => bb5;
-bb5: switchInt(move _9) -> [0: bb53, otherwise: bb6];
+bb5: switchInt(move _9) -> [0: bb56, otherwise: bb6];
 bb6: _16 = &_3; _15 = AvailableBody::source(move _16) => bb7;
 bb7: _14 = AvailabilitySource::instance(copy _15) => bb8;
 bb8: _13 = &_14; _17 = &Core.instance; _12 = <Hash32 as PartialEq>::ne(move _13, move _17) => bb9;
-bb9: switchInt(move _12) -> [0: bb10, otherwise: bb53];
+bb9: switchInt(move _12) -> [0: bb10, otherwise: bb56];
 bb10: _22 = &_3; _21 = AvailableBody::source(move _22) => bb11;
 bb11: _20 = AvailabilitySource::config(copy _21) => bb12;
 bb12: _19 = &_20; _24 = &Core.cfg; _23 = &_24; _18 = <&HeightConfig as PartialEq>::ne(move _19, move _23) => bb13;
-bb13: switchInt(move _18) -> [0: bb14, otherwise: bb53];
-bb14: _26 = discriminant(Core.build); switchInt(move _26) -> [2: bb15, otherwise: bb53];
-bb15: _25 = copy ((Core.build as Requested).0: u64); _27 = @reqOp(copy _2, copy _25); switchInt(move _27) -> [0: bb16, otherwise: bb53];
+bb13: switchInt(move _18) -> [0: bb14, otherwise: bb56];
+bb14: _26 = discriminant(Core.build); switchInt(move _26) -> [2: bb15, otherwise: bb56];
+bb15: _25 = copy ((Core.build as Requested).0: u64); _27 = @reqOp(copy _2, copy _25); switchInt(move _27) -> [0: bb16, otherwise: bb56];
 bb16: _30 = &Core.fresh_build; _29 = @Option::<FreshBuild>::as_ref(move _30) => bb17;
-bb17: _31 = discriminant(_29); switchInt(move _31) -> [1: bb18, 0: bb53, otherwise: bb65];
-bb18: _28 = copy ((_29 as Some).0: &machine::FreshBuild); _33 = &FreshBuild.authoring; _34 = discriminant((*_33)); switchInt(move _34) -> [1: bb19, 0: bb53, otherwise: bb65];
+bb17: _31 = discriminant(_29); switchInt(move _31) -> [1: bb18, 0: bb56, otherwise: bb68];
+bb18: _28 = copy ((_29 as Some).0: &machine::FreshBuild); _33 = &FreshBuild.authoring; _34 = discriminant((*_33)); switchInt(move _34) -> [1: bb19, 0: bb56, otherwise: bb68];
 bb19: _32 = &((((*_33) as Some).0: (message::BlockHeader, @Option<message::TimeoutCert>)).0: message::BlockHeader); _35 = <BlockHeader as Clone>::clone(copy _32) => bb20;
 bb20: _38 = &_3; _37 = AvailableBody::header(move _38) => bb21;
 bb21: _36 = copy ((*_37).7: types::Hash32); (_35.7: types::Hash32) = move _36; _41 = &_35; _40 = &_41; _44 = &_3; _43 = AvailableBody::header(move _44) => bb22;
 bb22: _42 = &_43; _39 = <&BlockHeader as PartialEq>::ne(move _40, move _42) => bb23;
-bb23: switchInt(move _39) -> [0: bb24, otherwise: bb52];
-bb24: _46 = copy (_35.2: u64); _47 = copy Core.height; _45 = @templateHeight(move _46, move _47); switchInt(move _45) -> [0: bb25, otherwise: bb52];
-bb25: _49 = copy (_35.3: u64); _50 = copy Core.view; _48 = @originView(move _49, move _50); switchInt(move _48) -> [0: bb26, otherwise: bb52];
-bb26: _52 = &(_35.1: types::EpochId); _86 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _91 = copy (_86.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _93 = copy _91 as *const () (PtrToPtr); _94 = copy _93 as usize (Transmute); _95 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _96 = BitAnd(copy _94, copy _95); _97 = Eq(copy _96, const 0_usize); assert(copy _97, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _94) success bb63;
-bb27: switchInt(move _51) -> [0: bb28, otherwise: bb52];
+bb23: switchInt(move _39) -> [0: bb24, otherwise: bb55];
+bb24: _46 = copy (_35.2: u64); _47 = copy Core.height; _45 = @templateHeight(move _46, move _47); switchInt(move _45) -> [0: bb25, otherwise: bb55];
+bb25: _49 = copy (_35.3: u64); _50 = copy Core.view; _48 = @originView(move _49, move _50); switchInt(move _48) -> [0: bb26, otherwise: bb55];
+bb26: _52 = &(_35.1: types::EpochId); _92 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _97 = copy (_92.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _99 = copy _97 as *const () (PtrToPtr); _100 = copy _99 as usize (Transmute); _101 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _102 = BitAnd(copy _100, copy _101); _103 = Eq(copy _102, const 0_usize); assert(copy _103, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _100) success bb66;
+bb27: switchInt(move _51) -> [0: bb28, otherwise: bb55];
 bb28: _55 = &(_35.4: types::Hash32); _56 = &(Core.tip.1: types::Hash32); _54 = <Hash32 as PartialEq>::ne(move _55, move _56) => bb29;
-bb29: switchInt(move _54) -> [0: bb30, otherwise: bb52];
+bb29: switchInt(move _54) -> [0: bb30, otherwise: bb55];
 bb30: _58 = &(_35.5: types::Hash32); _59 = &(Core.tip.2: types::Hash32); _57 = <Hash32 as PartialEq>::ne(move _58, move _59) => bb31;
-bb31: switchInt(move _57) -> [0: bb32, otherwise: bb52];
+bb31: switchInt(move _57) -> [0: bb32, otherwise: bb55];
 bb32: _66 = &mut Core.fresh_build; _65 = @Option::<FreshBuild>::as_mut(move _66) => bb33;
 bb33: _67 = const "exact source retained"; _64 = @Option::<&mut FreshBuild>::expect(move _65, move _67) => bb34;
 bb34: _63 = &mut FreshBuild.authoring; _62 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::take(move _63) => bb35;
 bb35: _68 = const "exact template retained"; _61 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::expect(move _62, move _68) => bb36;
-bb36: _89 = const true; _60 = move (_61.1: @Option<message::TimeoutCert>); drop((_61.0: message::BlockHeader)) => bb37;
+bb36: _95 = const true; _60 = move (_61.1: @Option<message::TimeoutCert>); drop((_61.0: message::BlockHeader)) => bb37;
 bb37: _72 = &mut Core.fresh_build; _71 = @Option::<FreshBuild>::as_mut(move _72) => bb38;
 bb38: _70 = @Option::<&mut FreshBuild>::and_then::<ProposalAdmission, {closure on_payload_authored::{closure#0}}>(move _71, const ZeroSized: {closure on_payload_authored::{closure#0}}) => bb39;
-bb39: _73 = discriminant(_70); switchInt(move _73) -> [1: bb40, 0: bb50, otherwise: bb65];
-bb40: _88 = const true; _69 = move ((_70 as Some).0: proposal_admission::ProposalAdmission); _75 = &_69; _74 = ProposalAdmission::defer_reservation(move _75) => bb41;
-bb41: switchInt(move _74) -> [0: bb44, otherwise: bb42];
-bb42: _76 = propose::<impl Core>::wait_for_work(copy _1, copy _2, const false, const false) => bb43;
-bb43: drop(_69) => bb49;
-bb44: _80 = &_3; _87 = no_retag copy Core.crypto; _92 = copy (_87.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _81 = &(*_92); _79 = AvailableBody::hash(move _80, copy _81) => bb45;
-bb45: _88 = const false; _82 = move _69; _78 = (move _79, move _82); _77 = @Option::<(Hash32, ProposalAdmission)>::Some(move _78); drop(Core.proposal_admission) => bb46;
-bb46: Core.proposal_admission = move _77; _90 = const false; _84 = move _3; _89 = const false; _85 = move _60; _83 = propose::<impl Core>::propose_block(copy _1, move _84, move _85) => bb48;
-bb48: _88 = const false; _89 = const false; drop(_35) => bb54;
-bb49: _88 = const false; goto -> bb50;
-bb50: drop(_60) => bb51;
-bb51: _89 = const false; goto -> bb52;
-bb52: drop(_35) => bb53;
-bb53: drop(_3) => bb54;
-bb54: return;
-bb63: _98 = copy _91 as *const () (PtrToPtr); _99 = copy _98 as usize (Transmute); _100 = Eq(copy _99, const 0_usize); _101 = BitAnd(copy _100, const true); _102 = Not(copy _101); assert(copy _102, "null reference produced") success bb64;
-bb64: _53 = &((*_91).1: types::EpochId); _51 = <EpochId as PartialEq>::ne(move _52, move _53) => bb27;
-bb65: unreachable;""",
+bb39: _73 = discriminant(_70); switchInt(move _73) -> [1: bb40, 0: bb53, otherwise: bb68];
+bb40: _94 = const true; _69 = move ((_70 as Some).0: proposal_admission::ProposalAdmission); _75 = &_69; _74 = ProposalAdmission::defer_reservation(move _75) => bb41;
+bb41: switchInt(move _74) -> [0: bb47, otherwise: bb42];
+bb42: _76 = copy ((Core.cfg.2: types::ChainParams).1: u64); _78 = copy (Core.local.6: u64); _77 = <u64 as std::cmp::Ord>::min(copy _76, move _78) => bb43;
+bb43: _79 = @Option::<FreshBuild>::None; drop(Core.fresh_build) => bb44;
+bb44: Core.fresh_build = move _79; _82 = copy Core.now; _81 = core::num::<impl u64>::saturating_add(move _82, copy _77) => bb46;
+bb46: _80 = Build::IdleWait { req: copy _2, until: move _81 }; Core.build = move _80; drop(_69) => bb52;
+bb47: _86 = &_3; _93 = no_retag copy Core.crypto; _98 = copy (_93.0: std::ptr::Unique<dyn crypto::Crypto>) as *const dyn crypto::Crypto (BoxDerefTransmute); _87 = &(*_98); _85 = AvailableBody::hash(move _86, copy _87) => bb48;
+bb48: _94 = const false; _88 = move _69; _84 = (move _85, move _88); _83 = @Option::<(Hash32, ProposalAdmission)>::Some(move _84); drop(Core.proposal_admission) => bb49;
+bb49: Core.proposal_admission = move _83; _96 = const false; _90 = move _3; _95 = const false; _91 = move _60; _89 = propose::<impl Core>::propose_block(copy _1, move _90, move _91) => bb51;
+bb51: _94 = const false; _95 = const false; drop(_35) => bb57;
+bb52: _94 = const false; goto -> bb53;
+bb53: drop(_60) => bb54;
+bb54: _95 = const false; goto -> bb55;
+bb55: drop(_35) => bb56;
+bb56: drop(_3) => bb57;
+bb57: return;
+bb66: _104 = copy _97 as *const () (PtrToPtr); _105 = copy _104 as usize (Transmute); _106 = Eq(copy _105, const 0_usize); _107 = BitAnd(copy _106, const true); _108 = Not(copy _107); assert(copy _108, "null reference produced") success bb67;
+bb67: _53 = &((*_97).1: types::EpochId); _51 = <EpochId as PartialEq>::ne(move _52, move _53) => bb27;
+bb68: unreachable;""",
     'authoredAdmission': """@Option<ProposalAdmission>
 bb0: _3 = &mut FreshBuild.admission; _0 = @Option::<ProposalAdmission>::take(move _3) => bb1;
 bb1: return;""",
@@ -815,6 +817,10 @@ propose.rs::request_authoring | Core.build = move _;
 propose.rs::request_authoring | _ = &mut Core.fresh_build;
 propose.rs::on_payload_authored | _ = &mut Core.fresh_build;
 propose.rs::on_payload_authored | _ = &mut Core.fresh_build;
+propose.rs::on_payload_authored | drop(Core.fresh_build);
+propose.rs::on_payload_authored | Core.fresh_build = move _;
+propose.rs::on_payload_authored | Core.fresh_build = move _;
+propose.rs::on_payload_authored | Core.build = move _;
 propose.rs::propose_block | Core.build = move _;
 propose.rs::propose_block | drop(Core.fresh_build);
 propose.rs::propose_block | Core.fresh_build = move _;
@@ -1110,7 +1116,7 @@ structure AuthoredIn where
   admission : Bool
   /-- The original owner requests a retry before reservation. -/
   deferReservation : Bool
-  /-- The local retry wake computed by `wait_for_work(req, false, false)`. -/
+  /-- Deferred authoring wakes at now plus the smaller of the build timeout and payload retry interval, saturating. -/
   retryWake : UInt64
   /-- The authored body. -/
   body : Nat
