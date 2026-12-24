@@ -555,6 +555,7 @@
     "crates/iroha_sumeragi/src/machine/proposal.rs::fn put_body(": "6a116c26ad3ba21e53d2247ca95e76e6861e1b914394a02744f0a5d875c3e53f",
     "crates/iroha_sumeragi/src/machine/propose.rs::fn build_tick(": "b1dc24cac69476758c07dda672aceeb89f216a3e34c8dee6d7991079ce5f6511",
     "crates/iroha_sumeragi/src/machine/propose.rs::fn on_control_witness_built(": "9afe0263f5a23c2195580b6bc9ec68c724fc5f6458834e7a0cc8a5c52a352df5",
+    "crates/iroha_sumeragi/src/machine/propose.rs::fn on_payload_authored(": "06e477fdea1e49943f9a52b278f8da02ef528f04c659d2c1cac829f6689a6071",
     "crates/iroha_sumeragi/src/machine/propose.rs::fn on_payload_built(": "6a5f953333bf3cd18fc3875fbb53d64fbc459ae8661e8d0a85224554557a7700",
     "crates/iroha_sumeragi/src/machine/propose.rs::fn on_payload_ready(": "3206d93c26e509dac07d91544b3d054948427681a478201ae7630a472524ceb3",
     "crates/iroha_sumeragi/src/machine/propose.rs::fn propose_block(": "daa59a4341d1332b16a3fe978ef2cd95d317b61e7ee86fce53910ee89d47b939",

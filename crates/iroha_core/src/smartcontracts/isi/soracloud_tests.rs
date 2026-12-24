@@ -21399,11 +21399,9 @@ fn rollout_step_requires_branch_specific_explicit_promotion_target() -> Result<(
     }
     .execute(&ALICE_ID, &mut stx)?;
     let service_name: iroha_model_base::name::Name = "portal".parse().expect("valid");
-    assert!(
-        latest_service_audit_event(&stx, &service_name)
-            .is_some_and(|event| event.rollout_state.is_some()),
-        "the upgrade records its rollout"
-    );
+    let rollout_handle = latest_service_audit_event(&stx, &service_name)
+        .and_then(|event| event.rollout_state.map(|rollout| rollout.rollout_handle))
+        .expect("rollout handle");
     let governance_tx_hash = Hash::new(b"gov-hash");
     let next_step = next_rollout_step(&stx, &service_name, true, None, governance_tx_hash);
     assert_eq!(
@@ -21463,11 +21461,9 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
     .execute(&ALICE_ID, &mut stx)?;
     let service_name: iroha_model_base::name::Name = "portal".parse().expect("valid");
     publish_healthy_service(&mut stx, &upgrade_bundle)?;
-    assert!(
-        latest_service_audit_event(&stx, &service_name)
-            .is_some_and(|event| event.rollout_state.is_some()),
-        "the upgrade records its rollout"
-    );
+    let rollout_handle = latest_service_audit_event(&stx, &service_name)
+        .and_then(|event| event.rollout_state.map(|rollout| rollout.rollout_handle))
+        .expect("rollout handle");
     let governance_tx_hash = Hash::new(b"gov-hash");
     let next_step = next_rollout_step(&stx, &service_name, true, None, governance_tx_hash);
     assert_eq!(
