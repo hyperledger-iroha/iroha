@@ -5031,6 +5031,7 @@
      "decode_bfv_canonical_material_bytes_v1",
      "decode_bfv_ciphertext_bytes_v1",
      "decode_bfv_public_key_bytes_v1",
+     "digest_encoding_error",
      "registered_bfv_key_switch_decomposition_chain_digest",
      "registered_bfv_parameter_digest",
      "registered_bfv_rns_modulus_chain_digest",
