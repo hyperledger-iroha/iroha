@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import taira_constants as constants
 import taira_deploy_genesis as genesis
 
-OVH_ORIGINS = tuple(f"https://taira.sora.org:{port}/" for port in (9442, 9444, 9443, 9441))
+OVH_ORIGINS = tuple(f"https://reset-{index}.sorafs.taira.sora.org/" for index in range(1, 5))
 
 
 # Run the real subprocess boundary, including umask, argv, separate credentials
@@ -104,7 +104,7 @@ elif "prepare-runtime-clients" in args:
         rows[-1]["probe_origin"] = rows[0]["probe_origin"]
     touch(directory / "validator-clients.json", json.dumps(rows))
     touch(directory / "runtime-client.toml", "private-client-" + (
-        rows[0]["probe_origin"] if alternate else "https://taira.sora.org/"))
+        rows[0]["probe_origin"] if alternate else "https://reset.sorafs.taira.sora.org/"))
     touch(directory / "faucet-policy.json")
 elif "client-config-rebase" in args:
     assert arg("--expected-network-id") == arg("--network-id") == identity("3")
@@ -134,7 +134,7 @@ elif "inrou-stage" in args:
     assert arg("--mode") == "deploy" and "--json" in args
     expected = "public-clients" if alternate else "clients"
     assert path("--config") == Path.cwd() / expected / "runtime-client.toml"
-    assert path("--config").read_text() == "private-client-https://taira.sora.org/"
+    assert path("--config").read_text() == "private-client-https://reset.sorafs.taira.sora.org/"
     assert [args[i+1] for i, a in enumerate(args) if a == "--placement-target"] == [
         f"validator{i},peer{i}" for i in range(1,5)]
     assert sorted(p.name for p in path("--bind-validator-config-dir").iterdir()) == [

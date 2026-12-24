@@ -15,6 +15,7 @@ import secrets
 import stat
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
 
 import taira_retry as native
 import taira_update_guest as guest
@@ -61,7 +62,25 @@ def _public(path: Path, *, limit: int = 1024**2) -> dict | list:
     return native.decode(native.public_record(path, limit=limit))
 
 
-def _custody(custody: Path) -> tuple[dict, list[str]]:
+def _retained_route(custody: Path, capability: dict, ports: list[int]) -> None:
+    """Prove the main public name serves the original network and stays there.
+
+    The coordinator always publishes the custody include. Only the exact live bytes
+    are admitted, so a deployment cannot move the name to its own validators.
+    """
+    claims = capability["incumbent"]["claims"]
+    live = claims["owned_publication"]["publication"]
+    route = native.public_record(live["file"]["path"], live["sha256"],
+                                 owner=claims["owner_uid"], limit=1024**2)
+    upstreams = re.findall(rb"^[ \t]*server[ \t]+([^\s;{}]+)[^;{}\n]*;", route, re.MULTILINE)
+    require(sorted(upstreams) == [b"127.0.0.1:%d" % port for port in guest.ORIGINAL_PORTS]
+            and not any(re.search(rb"(?<![0-9])%d(?![0-9])" % port, route) for port in ports),
+            "the main public name must serve the original network before a deployment")
+    require(native.public_record(custody / "taira.conf", limit=1024**2) == route,
+            "a deployment must republish the live public route unchanged")
+
+
+def _custody(custody: Path, ports: list[int]) -> tuple[dict, list[str]]:
     """Bind each validator guard and filesystem to the independently captured host pair."""
     require(os.geteuid() == OWNER, "native Taira deployment requires the root controller")
     _directory(custody)
@@ -98,12 +117,13 @@ def _custody(custody: Path) -> tuple[dict, list[str]]:
         }, f"{slug} guard does not match the provisioned Taira authority")
         hashes.append(hashlib.sha256(raw).hexdigest())
     require(hashes[0] == guest["guard_sha256"], "Taira coordinator guard differs from the host pair")
+    _retained_route(custody, capability, ports)
     return capability, hashes
 
 
-def check_vacant(custody: Path) -> tuple[dict, list[str]]:
+def check_vacant(custody: Path, ports: list[int]) -> tuple[dict, list[str]]:
     """Require existing owner custody, four empty state roots and no selected release."""
-    binding = _custody(custody)
+    binding = _custody(custody, ports)
     for slug in ROLES:
         require(not any((STATE / slug).iterdir()), f"{slug} has existing state")
         for entry in (SERVICE / slug).iterdir():
@@ -217,13 +237,13 @@ def _running_release(i: int, deployment: dict, plan: dict | None, previous_hash:
 
 def check_occupied(custody: Path, deployment: dict) -> tuple[dict, list[str], list[dict]]:
     """Admit only a complete, live, positively identified Taira predecessor."""
-    capability, guards = _custody(custody)
+    capability, guards = _custody(custody, deployment["ports"])
     previous = capability["incumbent"]["claims"]["next_genesis_hash"]
     current, ports = deployment["current"], deployment["ports"]
     modern = deployment["schema"] == "taira.runtime-deployment.v2"
     require((modern or deployment["schema"] == "taira.runtime-deployment.v1")
             and deployment["provider"] == "ovh"
-            and deployment["public_origin"] == "https://taira.sora.org"
+            and deployment["public_origin"] == guest.public_origin(deployment["network_id"])
             and deployment["runtime_root"] == str(RUNTIME) and deployment["config_root"] == str(SERVICE)
             and deployment["state_root"] == str(STATE) and deployment["roles"] == list(ROLES)
             and canonical_network_id(deployment["network_id"])[5:69].lower() == previous
@@ -445,7 +465,8 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
             and re.fullmatch(f"release-import-{commit}-[0-9a-f]{{64}}", bin_dir.parents[1].name)
             and bin_dir.parts[-2:] == ("artifacts", "bin"), "wrong Taira run or signed import")
     if deployment is None:
-        capability, guards = check_vacant(custody)
+        ports = [urlsplit(row["probe_origin"]).port for row in _public(Path(genesis["validator_clients_file"]))]
+        capability, guards = check_vacant(custody, ports)
         releases = None
     else:
         capability, guards, releases = check_occupied(custody, deployment)
@@ -485,7 +506,7 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
                       "--trusted-public-key", trusted, "--ssh-identity", custody / "id_ed25519",
                       "--known-hosts", custody / "known_hosts"]
     if deployment is None:
-        require(check_vacant(custody) == (capability, guards), "Taira first-install custody changed")
+        require(check_vacant(custody, ports) == (capability, guards), "Taira first-install custody changed")
     else:
         require(check_occupied(custody, deployment) == (capability, guards, releases),
                 "Taira predecessor or custody changed")

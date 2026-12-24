@@ -30,9 +30,9 @@ OPERATOR = "ed0120" + "A"*64
 PROOF = dict(commit=OLD, receipt_sha256="c"*64, network_id=NETWORK)
 
 
-def installation():
-    return dict(schema="taira.runtime-deployment.v2", provider="ovh", network_id=NETWORK,
-                public_origin=host.ORIGIN, config_root=str(host.CONFIG), config_release=OLD,
+def installation(network=NETWORK):
+    return dict(schema="taira.runtime-deployment.v2", provider="ovh", network_id=network,
+                public_origin=host.guest.public_origin(network), config_root=str(host.CONFIG), config_release=OLD,
                 runtime_root=str(host.RUNTIME), state_root=str(host.STATE), ports=PORTS,
                 genesis_manifest=str(host.RUNTIME / "run/network/genesis.json"), roles=list(host.ROLES),
                 replay_floor=120, renderer_sha256=RENDERER, config_filename="beacon.toml",
@@ -208,7 +208,7 @@ class Controller(unittest.TestCase):
         self.assertEqual(record["current"]["local_plan_sha256"], deploy.update.sha((self.state / "plan.json").read_bytes()))
 
     def test_lost_pin_recovered_only_from_matching_completion_and_reused_for_verification(self):
-        observed = dict(action="adopt", deployment=dict(installation(), network_id=NEXT),
+        observed = dict(action="adopt", deployment=installation(NEXT),
                         commissioning=dict(PROOF, network_id=NEXT))
         self.head.return_value = (OLD, self.profile["signer"])
         self.build.return_value = deploy.build.Release(OLD, self.candidate.result, {}, DIGESTS)
@@ -407,7 +407,7 @@ class Controller(unittest.TestCase):
         self.remote.assert_not_called()
         # Vacant seats, a successor network and the running release all end the exception.
         for observed in ({"action": "initialize"},
-                         dict(action="adopt", deployment=installation() | dict(network_id=NEXT),
+                         dict(action="adopt", deployment=installation(NEXT),
                               commissioning=PROOF | dict(network_id=NEXT))):
             self.remote.return_value = observed
             with self.assertRaisesRegex(RuntimeError, "named network installed"):
@@ -673,7 +673,7 @@ class Host(unittest.TestCase):
         self.receipt = write(self.terminal, receipt)
         write(self.proven, dict(receipt, status="sealing", phase="seal", next_step=12))
         if updated:
-            record = dict(installation(), network_id=NEXT, ports=ports, genesis_manifest=str(attempt / "network/genesis.json"))
+            record = dict(installation(NEXT), ports=ports, genesis_manifest=str(attempt / "network/genesis.json"))
             plan, _ = incompatible_plan(record, "6"*64)
             plan["network_id"] = NEXT
             retained = host.RUNTIME / plan["operation"]
@@ -947,10 +947,18 @@ class Host(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Catalog8 service binding"):
             host.approved_predecessor(request, deployment["ports"], RENDERER)
 
+    def test_only_the_original_and_replaceable_networks_use_the_main_public_name(self):
+        guest = host.guest
+        self.assertNotEqual(guest.REPLACEABLE_TAIRA, guest.ORIGINAL_TAIRA)
+        for network in (guest.ORIGINAL_TAIRA, guest.REPLACEABLE_TAIRA):
+            self.assertEqual(guest.public_origin(network), "https://taira.sora.org")
+        self.assertEqual(guest.public_origin(NEXT), "https://reset.sorafs.taira.sora.org")
+        self.assertEqual(deploy.retry.RESET_ORIGIN, deploy.constants.RESET_ORIGIN)
+
     def test_approved_predecessor_accepts_a_completed_routine_update(self):
         ports = host.api_ports(28880)
-        self.commission(updated=True, ports=ports)
         self.enterContext(patch.object(host.guest, "REPLACEABLE_TAIRA", NEXT))
+        self.commission(updated=True, ports=ports)
         for role in host.ROLES:
             (host.STATE / role / host.JOURNALS[0]).write_bytes(b"h" * 64)
         request = dict(network_id=NEXT, sccp_operator=OPERATOR, commit="c"*40)
@@ -1169,14 +1177,16 @@ class Host(unittest.TestCase):
             self.assertEqual(host.initialize(REV, "2"*64, operation, DIGESTS), public)
             self.assertEqual(Path.cwd(), source)
             self.assertEqual(sys.path[0], str(source / "scripts"))
-            check.assert_called_once_with(host.RUNTIME / "authority")
+            check.assert_called_once_with(host.RUNTIME / "authority", host.api_ports(28880))
             self.assertEqual(run.call_args.args[0], [
                 bins / "iroha", "taira", "public-reset", "source-manifest", "--source-root", source])
             self.assertEqual(run.call_args.kwargs["stdout"].name, str(manifest))
             prepare.assert_called_once_with(output, bins, REV, Path("/private/runtime/taira-inrou-canary"), manifest,
                                             base_port=28880, public_origins=(
-                                                "https://taira.sora.org:9442/", "https://taira.sora.org:9444/",
-                                                "https://taira.sora.org:9443/", "https://taira.sora.org:9441/"))
+                                                "https://reset-1.sorafs.taira.sora.org/",
+                                                "https://reset-2.sorafs.taira.sora.org/",
+                                                "https://reset-3.sorafs.taira.sora.org/",
+                                                "https://reset-4.sorafs.taira.sora.org/"))
             self.assertEqual([call.args[0] for call in self.bind.call_args_list],
                              [("127.0.0.1", p) for p in (*range(28880, 28884), *range(21337, 21341))])
             apply.assert_called_once_with(output, bins, REV, genesis, manifest, host.RUNTIME / "authority", apply=True)

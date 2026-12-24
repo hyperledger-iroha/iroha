@@ -51,7 +51,12 @@ const OVH_PUBLIC_SERVER_KEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnKZMj/fef2fwwt73zaS+UGiIbqtv0wQjPzcoxF6reF";
 const BUILD_PROFILE: &str = "release";
 const SOURCE_BRANCH: &str = "optimizations";
-const PUBLIC_ROOT: &str = "https://taira.sora.org";
+/// Public name of a network founded by this coordinator. The original network owns
+/// `https://taira.sora.org`, and a reset never publishes a route for it.
+const PUBLIC_ROOT: &str = "https://reset.sorafs.taira.sora.org";
+/// Name signed into the custody of the network founded on 2026-12-22.
+#[cfg(any(target_os = "linux", test))]
+const FOUNDING_PUBLIC_ROOT: &str = "https://taira.sora.org";
 const SSH: &str = "/usr/bin/ssh";
 const GIT: &str = "/usr/bin/git";
 const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
@@ -905,7 +910,7 @@ impl<Beacon> InventoryRecordV1<Beacon> {
                         "full_inrou stage hash differs from the complete canary closure"
                     ));
                 }
-                validate_inrou(canary)
+                validate_inrou(canary, PUBLIC_ROOT)
             }
             _ => Err(eyre!(
                 "core_testnet requires null Inrou fields; full_inrou requires the complete Inrou closure"
@@ -2727,8 +2732,8 @@ fn require_remote_artifact(artifacts: &[ArtifactV1], role: &str, path: &str) -> 
     }
 }
 
-fn validate_inrou(canary: &InrouCanaryV1) -> Result<()> {
-    if canary.public_root != PUBLIC_ROOT
+fn validate_inrou(canary: &InrouCanaryV1, public_root: &str) -> Result<()> {
+    if canary.public_root != public_root
         || canary.service_name != "taira_inrou_canary"
         || canary.replicas != 4
         || canary.route_host != "taira.sora.org"
@@ -7296,14 +7301,23 @@ mod executor_model {
         }
 
         #[test]
+        fn a_new_network_cannot_claim_the_original_public_name() {
+            assert_ne!(PUBLIC_ROOT, FOUNDING_PUBLIC_ROOT);
+            let mut canary = sample_inventory().inrou_canary.expect("full Inrou fixture");
+            validate_inrou(&canary, PUBLIC_ROOT).expect("candidate public name");
+            canary.public_root = FOUNDING_PUBLIC_ROOT.to_owned();
+            assert!(validate_inrou(&canary, PUBLIC_ROOT).is_err());
+        }
+
+        #[test]
         fn inrou_canary_requires_exact_first_release_service_version_format() {
             let canonical = sample_inventory().inrou_canary.expect("full Inrou fixture");
-            validate_inrou(&canonical).expect("canonical artifact-version format");
+            validate_inrou(&canonical, PUBLIC_ROOT).expect("canonical artifact-version format");
 
             let mut another_canonical_digest = canonical.clone();
             another_canonical_digest.service_version =
                 format!("artifact-{}", Hash::new(b"another fixture Inrou bundle"));
-            validate_inrou(&another_canonical_digest)
+            validate_inrou(&another_canonical_digest, PUBLIC_ROOT)
                 .expect("format admission defers bundle derivation to retained-stage apply");
 
             for malformed in [
@@ -7316,7 +7330,7 @@ mod executor_model {
             ] {
                 let mut canary = canonical.clone();
                 canary.service_version = malformed;
-                let _error = validate_inrou(&canary)
+                let _error = validate_inrou(&canary, PUBLIC_ROOT)
                     .expect_err("legacy or malformed Inrou service revisions must fail closed");
             }
         }
@@ -7338,7 +7352,7 @@ mod executor_model {
             ] {
                 let mut malformed = canonical.clone();
                 mutate(&mut malformed);
-                let _error = validate_inrou(&malformed)
+                let _error = validate_inrou(&malformed, PUBLIC_ROOT)
                     .expect_err("printable legacy hash spellings must fail closed");
             }
         }
@@ -7378,7 +7392,7 @@ mod executor_model {
                     }
                     _ => unreachable!("closed Inrou hash fixture field"),
                 };
-                let error = validate_inrou(&malformed)
+                let error = validate_inrou(&malformed, PUBLIC_ROOT)
                     .expect_err("an unmarked Inrou hash must fail admission");
                 assert!(format!("{error:#}").contains(expected_label));
             }
