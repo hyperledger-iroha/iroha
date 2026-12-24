@@ -39,7 +39,7 @@ the capacity marketplace contract.
 
 | Task | Owner(s) | Notes |
 |------|----------|-------|
-| Persist `sorafs_car::ChunkStore` data through the canonical filesystem backend and Norito manifest index. | Storage Team | Deterministic layout: `<data_dir>/<manifest_cid>/chunk_{idx}.bin`; unsafe path and corrupt-index inputs fail closed. |
+| Persist `sorafs_car::ChunkStore` data through the canonical filesystem backend and Norito manifest index. | Storage Team | Layout and commit order: `sorafs_node_storage.md`; unsafe path and corrupt-index inputs fail closed. |
 | Maintain PoR metadata (64 KiB/4 KiB trees) using existing `ChunkStore::sample_leaves`. | Storage Team | Support resuming after restart. |
 | Implement integrity replay on startup (rehash manifest entries, prune incomplete pins). | Storage Team | Fail fast if corruption detected. |
 

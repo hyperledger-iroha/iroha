@@ -117,6 +117,7 @@ on:
       - "crates/iroha_allocation/Cargo.toml"
       - "crates/norito/src/**"
       - "crates/norito_derive/src/**"
+      - "crates/norito_derive_syntax/src/**"
       - "crates/iroha_primitives/Cargo.toml"
       - "crates/iroha_primitives/src/lib.rs"
       - "crates/iroha_primitives/src/erasure/mod.rs"

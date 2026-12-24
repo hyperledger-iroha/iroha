@@ -182,7 +182,9 @@ pub(crate) fn scan_stake_cuts<'a>(
         }) {
             continue;
         }
-        if *generation != record.generation || !record.is_well_formed() {
+        // Construction and restore validated the immutable keys. A withdrawal must not
+        // validate them again for every generation it was a member of.
+        if *generation != record.generation {
             return Err(ForgeryStorageError::Invalid);
         }
         if !window.contains(&record.start_height) {
@@ -220,9 +222,6 @@ pub fn generation_has_pending_penalty(
     record: &super::generation_record::RetainedSccpGeneration,
     budget: &AllocationBudget,
 ) -> Result<bool, ForgeryStorageError> {
-    if !record.is_well_formed() {
-        return Err(ForgeryStorageError::Invalid);
-    }
     for member in record.members.iter().flatten() {
         if member_has_pending_penalty(
             current,

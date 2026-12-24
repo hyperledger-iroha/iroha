@@ -10,7 +10,9 @@ test("staking codecs are exported by the root and Norito entrypoints", () => {
   assert.equal(typeof root.decodeValidatorStakingValueV1, "function");
   assert.equal(root.encodeValidatorStakingValueV1, norito.encodeValidatorStakingValueV1);
   assert.equal(root.decodeValidatorStakingValueV1, norito.decodeValidatorStakingValueV1);
-  for (const name of ["encodeValidatorStakingPreparationFrameV1", "decodeValidatorStakingPreparationFrameV1", "validateValidatorStakingPreparationV1"]) {
+  for (const name of ["encodeValidatorStakingPreparationFrameV1", "decodeValidatorStakingPreparationFrameV1", "validateValidatorStakingPreparationV1",
+    "buildRegisterPublicLaneValidatorInstruction", "buildBondPublicLaneStakeInstruction",
+    "buildFinalizePublicLaneUnbondInstruction", "buildClaimPublicLaneRewardsInstruction"]) {
     assert.equal(typeof root[name], "function", name);
     assert.equal(root[name], norito[name], name);
   }

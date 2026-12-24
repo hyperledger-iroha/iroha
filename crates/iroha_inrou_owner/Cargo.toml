@@ -1,0 +1,22 @@
+[package]
+name = "iroha_inrou_owner"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Root custody of one canonical Inrou worker-owner slot: its lock, processes, cgroups and firewall"
+
+[lints]
+workspace = true
+
+[dependencies]
+iroha_config = { workspace = true }
+
+eyre = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = { workspace = true }

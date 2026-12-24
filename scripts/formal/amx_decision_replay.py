@@ -12,6 +12,7 @@ import tempfile
 from isi_catalog import ROOT, rust_item
 
 SOURCE = "crates/iroha_data_model/src/sumeragi_amx/participant.rs"
+RETAINED = "crates/iroha_core/src/sumeragi/amx/native/retained.rs"
 MAX_HEIGHT = 2**64 - 1
 NO, OPEN, SETTLED = range(3)
 PENDING = 4096
@@ -26,7 +27,14 @@ struct ValidatorEpochContextV1 { authorization: Range }
 struct Global { current: ValidatorEpochContextV1 }
 enum AmxVoteV1 { No, Yes(()) }
 struct AmxPreparedEntryV1 {
-    begun_at: u64, deadline: u64, vote: AmxVoteV1, settled: Option<()>,
+    tx: [u8; 32], begun_at: u64, deadline: u64, vote: AmxVoteV1, settled: Option<u64>,
+}
+type AmxParticipantStateV1 = Participant;
+struct AmxTransferEscrowV1 { tx: [u8; 32], settled: Option<u64> }
+fn identity(index: u64) -> [u8; 32] {
+    let mut tx = [0; 32];
+    tx[24..].copy_from_slice(&index.to_be_bytes());
+    tx
 }
 struct Verified { height: u64 }
 struct AmxDecisionV1 { tx: u64 }
@@ -80,6 +88,37 @@ DRIVER = """
 fn main() {
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
+        if let Some(resident) = line.strip_prefix("resident ") {
+            let mut words = resident.split_whitespace().map(|s| s.parse::<u64>().unwrap());
+            let prior = words.next().unwrap();
+            let incoming = words.next().unwrap();
+            let global = Global { current: context(0, prior.max(incoming)) };
+            let mut p = Participant {
+                global, global_height: prior, prepared: vec![], held: vec![], decision_contexts: vec![]
+            };
+            let mut escrows = Vec::new();
+            while let Some(deadline) = words.next() {
+                let state = words.next().unwrap();
+                let tx = identity(p.prepared.len() as u64 + 1);
+                let settled = (state >= 2).then_some(state);
+                let vote = if state == 0 { AmxVoteV1::No } else {
+                    escrows.push(AmxTransferEscrowV1 { tx, settled });
+                    AmxVoteV1::Yes(())
+                };
+                p.prepared.push(AmxPreparedEntryV1 {
+                    tx, begun_at: deadline - 1, deadline, vote, settled,
+                });
+            }
+            p.observe(incoming);
+            escrows.retain(|record| retain_escrow(&p, record));
+            let id = |tx: &[u8; 32]| u64::from_be_bytes(tx[24..].try_into().unwrap());
+            print!("prepared");
+            for e in p.prepared { print!(" {}", id(&e.tx)); }
+            print!(" escrows");
+            for s in escrows { print!(" {}/{}", id(&s.tx), s.settled.unwrap_or(1)); }
+            println!();
+            continue;
+        }
         if let Some(handoff) = line.strip_prefix("handoff ") {
             let values: Vec<u64> = handoff.split_whitespace().map(|s| s.parse().unwrap()).collect();
             let [epoch, height, identity, valid] = values[..] else { panic!() };
@@ -105,9 +144,9 @@ fn main() {
             let [n, prior, incoming, deadline, at, state] = values[..] else { panic!() };
             let global = Global { current: context(0, prior) };
             let prepared = (0..n).map(|i| AmxPreparedEntryV1 {
-                begun_at: deadline - 1, deadline,
+                tx: identity(i), begun_at: deadline - 1, deadline,
                 vote: if i == 0 && state == 0 { AmxVoteV1::No } else { AmxVoteV1::Yes(()) },
-                settled: (i == 0 && state == 2).then_some(()),
+                settled: (i == 0 && state == 2).then_some(state),
             }).collect();
             let held = (0..n).map(|tx| AmxHeldDecisionV1 {
                 decision: AmxDecisionV1 { tx }, height: if tx == 0 { at } else { prior },
@@ -133,8 +172,9 @@ fn main() {
             let deadline = words.next().unwrap();
             let state = words.next().unwrap();
             let vote = if state == 0 { AmxVoteV1::No } else { AmxVoteV1::Yes(()) };
-            let settled = (state == 2).then_some(());
-            prepared.push(AmxPreparedEntryV1 { begun_at, deadline, vote, settled });
+            let settled = (state == 2).then_some(state);
+            let tx = identity(prepared.len() as u64);
+            prepared.push(AmxPreparedEntryV1 { tx, begun_at, deadline, vote, settled });
         }
         let global = Global { current: context(start, tip) };
         let mut p = Participant {
@@ -150,7 +190,7 @@ fn main() {
 
 
 def harness() -> str:
-    """Compile the original Prepare guard, full hold method and history predicates."""
+    """Compile native observation, escrow retention, Prepare, hold and history predicates."""
     def item(name):
         return rust_item(f"{SOURCE}::{name}")[2]
 
@@ -159,7 +199,8 @@ def harness() -> str:
         "fn fits_after_pruning<T>(",
     ))
     methods = item("fn covers_decision_intervals(") + item("pub fn prune_decision_contexts(")
-    methods += item("fn hold(")
+    methods += item("fn hold(") + item("pub fn entry(") + item("fn observe(")
+    retain = rust_item(f"{RETAINED}::fn retain_escrow(")[2]
     # Exercise the actual admission guard and its watermark without fabricating
     # a transaction, authorization, or host. The hold method can run unchanged.
     prepare = item("fn prepare<E: AmxEscrow>(")
@@ -176,7 +217,7 @@ def harness() -> str:
         raise ValueError("missing AMX table or window bound")
     handoff = rust_item("crates/iroha_data_model/src/sumeragi_amx/tracker.rs::fn verify_handoff(")[2]
     _, verified = handoff.split("let verified = self.verify_block(&proof.block)?;")
-    return "\n".join([TYPES, *constants, helpers, "impl Participant {", methods, "}",
+    return "\n".join([TYPES, *constants, helpers, "impl Participant {", methods, "}", retain,
                        HANDOFF, verified, "}", DRIVER])
 
 
@@ -254,6 +295,27 @@ def capacity_cases():
                         yield row, f"{prepare} {hold}".lower(), f"{n < PENDING} {n < PENDING}".lower()
 
 
+def residence_cases():
+    """No, open Yes, Abort and Commit on either side of the authenticated watermark."""
+    for tip in (WINDOW + 10, MAX_HEIGHT - 1):
+        for prior, incoming in ((tip, tip - 1), (tip - 1, tip)):
+            for states in product(range(4), repeat=3):
+                fields = ["resident", str(prior), str(incoming)]
+                prepared, retained, original = [], [], []
+                for tx, state in enumerate(states, start=1):
+                    deadline = tip + tx - 2
+                    fields.extend((str(deadline), str(state)))
+                    live = deadline >= tip or state == OPEN
+                    if live:
+                        prepared.append(str(tx))
+                    if state != NO:
+                        original.append(f"{tx}/{state}")
+                        if live:
+                            retained.append(f"{tx}/{state}")
+                prefix = ["prepared", *prepared, "escrows"]
+                yield " ".join(fields), " ".join(prefix + retained), " ".join(prefix + original)
+
+
 def main():
     lean = ROOT / "formal/lean"
     corpus = list(cases())
@@ -265,8 +327,12 @@ def main():
     handoffs, expected_handoffs, mutated_handoffs = zip(*handoff_cases())
     rows.extend(handoffs)
     answers.extend(expected_handoffs)
+    residence, expected_residence, mutated_residence = zip(*residence_cases())
+    rows.extend(residence)
+    answers.extend(expected_residence)
     data = "\n".join(rows) + "\n"
-    subprocess.run(["lake", "build", "Amx.DecisionCoverage", "Amx.DecisionContext"], cwd=lean, check=True)
+    subprocess.run(["lake", "build", "Amx.DecisionCoverage", "Amx.DecisionContext",
+                    "Amx.Settlement"], cwd=lean, check=True)
     with tempfile.TemporaryDirectory(prefix="amx-decision-") as directory:
         source = Path(directory) / "check.rs"
         binary = source.with_suffix("")
@@ -282,12 +348,13 @@ def main():
             for row, want, got in zip(rows, answers, output, strict=True):
                 if want != got:
                     raise ValueError(f"{name} decision replay {row}: expected {want!r}, got {got!r}")
-        for rule, inputs, normal, mutated in (
-            ("DM61", slots, expected_slots, mutated_slots),
-            ("DM62", handoffs, expected_handoffs, mutated_handoffs),
+        for rule, scope, inputs, normal, mutated in (
+            ("DM61", "model", slots, expected_slots, mutated_slots),
+            ("DM62", "model", handoffs, expected_handoffs, mutated_handoffs),
+            ("HC1064", "core", residence, expected_residence, mutated_residence),
         ):
             subprocess.run(["rustc", "--edition=2024", "--cfg", "test", "--cfg",
-                            f'sumeragi_model_mutation="{rule}"', str(source), "-o", str(binary)],
+                            f'sumeragi_{scope}_mutation="{rule}"', str(source), "-o", str(binary)],
                            cwd=ROOT, check=True)
             mutant = subprocess.check_output([binary], input="\n".join(inputs) + "\n", text=True).splitlines()
             if tuple(mutant) != mutated or mutated == normal:
@@ -295,6 +362,7 @@ def main():
     print(f"Rust and Lean matched coverage and retained epochs on {len(corpus)} AMX histories.")
     print(f"Matched Prepare and hold on {len(slots)} capacity cases and detected DM61.")
     print(f"Matched {len(handoffs)} certified handoff cases and detected DM62.")
+    print(f"Matched {len(residence)} resident escrow cases and detected HC1064.")
 
 
 if __name__ == "__main__":

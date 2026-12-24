@@ -15,7 +15,9 @@
 //! already durable here. The store bounds that verification work per exact
 //! verifier input: at most one verification of an input runs concurrently,
 //! and its definitive verdict is remembered in memory only
-//! ([`ProvisionalProofVerificationsV1`]). Prepare can use a positive verdict
+//! ([`ProvisionalProofVerificationsV1`]). The committed height is not part of
+//! that input: every request first decides the intent's live window at its own
+//! height ([`proof_intent_live_at_v1`]). Prepare can use a positive verdict
 //! for exactly that input after its own checks on the certified leg and
 //! committed state. Only a successful verification
 //! mints the [`PrivateSettlementVerifiedProvisionalUploadV1`] that the write
@@ -64,15 +66,16 @@ use std::{
 /// verifier and the stored height describe the same committed block. An
 /// exact upload already durable here is verified again: a record on disk is
 /// evidence of its bytes, not of a verified proof. Only the store's in-memory
-/// verdict for the exact verifier input, which includes the height, stands in
-/// for a run of the verifier. The returned upload is the only way to write the
-/// material, and it holds the precheck's reservation until the write takes it
-/// over or the upload is dropped.
+/// verdict for the exact verifier input stands in for a run of the verifier,
+/// and only while the intent is live at `authoritative_height`. The returned
+/// upload is the only way to write the material, and it holds the precheck's
+/// reservation until the write takes it over or the upload is dropped.
 ///
 /// # Errors
 ///
 /// - [`PrivateSettlementSidecarStoreErrorV1::InvalidSidecar`] for malformed
-///   material or a proof that does not verify;
+///   material, an intent that is not live at `authoritative_height`, or a
+///   proof that does not verify;
 /// - [`PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted`]
 ///   when the native verifier stopped on a local resource limit, such as a
 ///   failed allocation, and
@@ -108,20 +111,20 @@ pub fn admit_private_settlement_provisional_upload_v1<'store>(
         &material,
         || store.precheck_provisional_admission_v1(&material, authoritative_height),
         || {
-            let input = provisional_proof_verifier_input_v1(
+            store.verify_live_provisional_proof_v1(
                 &material,
                 canonical_genesis_hash,
                 authoritative_height,
-            )?;
-            store.verify_provisional_proof_once_v1(input, || {
-                provisional_proof_verdict_v1(verify_atomic_private_settlement_intent_v1(
-                    &material.manifest.proof_intent(),
-                    &material.statement,
-                    canonical_genesis_hash,
-                    authoritative_height,
-                    &material.proof,
-                ))
-            })
+                || {
+                    provisional_proof_verdict_v1(verify_atomic_private_settlement_intent_v1(
+                        &material.manifest.proof_intent(),
+                        &material.statement,
+                        canonical_genesis_hash,
+                        authoritative_height,
+                        &material.proof,
+                    ))
+                },
+            )
         },
     )?;
     Ok(PrivateSettlementVerifiedProvisionalUploadV1 {
@@ -241,32 +244,40 @@ fn provisional_proof_verdict_v1(
     }
 }
 
+/// Whether the manifest's proof intent is live at `height`.
+///
+/// The ordinary APZ1 verifier reads the height only for this window. Neither
+/// its relation nor its transcript contains the height, so its verdict on one
+/// input is the same at every live height. Every caller decides the window at
+/// its own committed height before it consults the verification memory, as the
+/// priced path does.
+fn proof_intent_live_at_v1(manifest: &AtomicPrivateSettlementV1, height: u64) -> bool {
+    (manifest.authority_context_height..=manifest.expiry_height).contains(&height)
+}
+
 /// The ordinary verifier input for a provisional upload.
 fn provisional_proof_verifier_input_v1(
     material: &PrivateSettlementProvisionalLegMaterialV1,
     canonical_genesis_hash: [u8; 32],
-    authoritative_height: u64,
 ) -> Result<Hash, PrivateSettlementSidecarStoreErrorV1> {
     ordinary_proof_verifier_input_v1(
         &material.manifest,
         &material.statement,
         &material.proof,
         canonical_genesis_hash,
-        authoritative_height,
     )
 }
 
-/// Digest of every argument to the ordinary APZ1 intent verifier.
+/// Digest of every argument to the ordinary APZ1 intent verifier except the
+/// height, which [`proof_intent_live_at_v1`] decides separately.
 ///
 /// The provisional and certified manifests project to the same proof intent.
 /// Their artifact digests and availability certificates are checked separately.
-/// The height binds the verifier's liveness check to this exact snapshot height.
 fn ordinary_proof_verifier_input_v1(
     manifest: &AtomicPrivateSettlementV1,
     statement: &PrivateSettlementProofStatementV1,
     proof: &[u8],
     canonical_genesis_hash: [u8; 32],
-    authoritative_height: u64,
 ) -> Result<Hash, PrivateSettlementSidecarStoreErrorV1> {
     let intent = norito::encode_canonical(&manifest.proof_intent())
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
@@ -281,11 +292,9 @@ fn ordinary_proof_verifier_input_v1(
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?
             .to_le_bytes();
     }
-    let height = authoritative_height.to_le_bytes();
     Ok(Hash::new_from_chunks(&[
         b"iroha:private-settlement:provisional-proof-verification:v1".as_slice(),
         canonical_genesis_hash.as_slice(),
-        height.as_slice(),
         lengths[0].as_slice(),
         intent.as_slice(),
         lengths[1].as_slice(),
@@ -307,7 +316,8 @@ fn ordinary_proof_verifier_input_v1(
 /// identical requests, which then do not run the verifier. A resource limit
 /// or invariant fault is not remembered. It is keyed only by the verifier
 /// input, never derived from a record's existence and never persisted: a
-/// restart forgets it, and a new height is a new input. It holds at most the
+/// restart forgets it. It holds no height: a verdict answers only a request
+/// that already found the intent live at its own. It holds at most the
 /// store's configured record count of verdicts, forgetting the oldest first,
 /// and of running verifications.
 #[derive(Debug, Default)]
@@ -392,7 +402,8 @@ impl PrivateSettlementFileSidecarStoreV1 {
     ///
     /// The full proof verifier validates the final manifest and then calls the
     /// ordinary intent verifier used by admission. Only that second step can
-    /// be reused. A miss, an unfinished check, or an unavailable cache leaves
+    /// be reused, at any height where the intent is live. An intent that is
+    /// not live, a miss, an unfinished check, or an unavailable cache leaves
     /// the caller to run the full verifier. Prepare never occupies an upload
     /// slot or waits for an in-flight verification.
     pub(in crate::private_settlement) fn admission_verified_proof_v1(
@@ -402,12 +413,14 @@ impl PrivateSettlementFileSidecarStoreV1 {
         canonical_genesis_hash: [u8; 32],
         current_height: u64,
     ) -> bool {
+        if !proof_intent_live_at_v1(manifest, current_height) {
+            return false;
+        }
         let Ok(input) = ordinary_proof_verifier_input_v1(
             manifest,
             &payload.statement,
             &payload.proof,
             canonical_genesis_hash,
-            current_height,
         ) else {
             return false;
         };
@@ -416,6 +429,27 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .lock()
             .is_ok_and(|memory| memory.verdicts.get(&input) == Some(&true));
         verified && manifest.validate().is_ok()
+    }
+
+    /// Decide an upload's proof at `authoritative_height`.
+    ///
+    /// The live window is decided for every request and never remembered: a
+    /// verdict outlives this height, the window does not. An intent that is
+    /// not live is refused like any other relation failure, without a lookup
+    /// and without a run. Remembering that refusal would refuse the same
+    /// upload after a lagging member caught up.
+    fn verify_live_provisional_proof_v1(
+        &self,
+        material: &PrivateSettlementProvisionalLegMaterialV1,
+        canonical_genesis_hash: [u8; 32],
+        authoritative_height: u64,
+        verify: impl FnOnce() -> ProvisionalProofVerdictV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        if !proof_intent_live_at_v1(&material.manifest, authoritative_height) {
+            return Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
+        }
+        let input = provisional_proof_verifier_input_v1(material, canonical_genesis_hash)?;
+        self.verify_provisional_proof_once_v1(input, verify)
     }
 
     /// Verify one exact verifier input, never twice concurrently.
@@ -458,7 +492,14 @@ impl PrivateSettlementFileSidecarStoreV1 {
             bound,
             verdict: None,
         };
+        let started = std::time::Instant::now();
         let verdict = verify();
+        // Only the duration and the closed verdict. Nothing here names the bundle or leg.
+        iroha_logger::debug!(
+            elapsed_us = started.elapsed().as_micros(),
+            ?verdict,
+            "private settlement: leg proof verified"
+        );
         run.verdict = match verdict {
             ProvisionalProofVerdictV1::Verified => Some(true),
             ProvisionalProofVerdictV1::Refused => Some(false),
@@ -660,15 +701,25 @@ mod tests {
             material: &PrivateSettlementProvisionalLegMaterialV1,
             height: u64,
         ) {
-            let input = provisional_proof_verifier_input_v1(
+            self.verify_live_provisional_proof_v1(
                 material,
                 *material.manifest.network_id.as_bytes(),
                 height,
+                || ProvisionalProofVerdictV1::Verified,
             )
-            .expect("admission proof input");
-            self.verify_provisional_proof_once_v1(input, || ProvisionalProofVerdictV1::Verified)
-                .expect("successful synthetic verification");
+            .expect("successful synthetic verification");
         }
+    }
+
+    /// Distinct verifier inputs of one upload, one per `number`.
+    fn numbered_input(
+        material: &PrivateSettlementProvisionalLegMaterialV1,
+        genesis: [u8; 32],
+        number: u64,
+    ) -> Hash {
+        let mut material = material.clone();
+        material.statement.anchor_epoch = number;
+        provisional_proof_verifier_input_v1(&material, genesis).expect("verifier input")
     }
 
     /// Publish a precheck's admission as if its proof had verified; the
@@ -1231,26 +1282,112 @@ mod tests {
             Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
         );
         let runs = Cell::new(0_usize);
-        for height in [11, 11, 11, 12, 12] {
-            let admission = admit_provisional_upload_with_v1(
+        let admit = |store: &PrivateSettlementFileSidecarStoreV1, height| {
+            admit_provisional_upload_with_v1(
                 &world.view(),
                 &upload.material,
-                || store.precheck_provisional_admission_v1(&upload.material, height),
                 || {
-                    let input =
-                        provisional_proof_verifier_input_v1(&upload.material, [7; 32], height)?;
-                    store.verify_provisional_proof_once_v1(input, || {
-                        runs.set(runs.get() + 1);
-                        ProvisionalProofVerdictV1::Verified
-                    })
+                    store
+                        .precheck_provisional_admission_v1(&upload.material, height)
+                        .map(|admission| admission.already_durable())
+                },
+                || {
+                    store.verify_live_provisional_proof_v1(
+                        &upload.material,
+                        [7; 32],
+                        height,
+                        || {
+                            runs.set(runs.get() + 1);
+                            ProvisionalProofVerdictV1::Verified
+                        },
+                    )
                 },
             )
-            .expect("an exact durable retry is admitted");
-            assert!(admission.already_durable());
+        };
+        for height in [11, 11, 11, 12, 12] {
+            assert_eq!(
+                admit(&store, height),
+                Ok(true),
+                "an exact durable retry is admitted"
+            );
         }
-        // The record on disk never stands in for a verification: each new
-        // height is a new verifier input and runs the verifier once.
+        // A committed block between two retries changes no verifier input.
+        assert_eq!(runs.get(), 1);
+        drop(store);
+        // The record on disk never stands in for a verification: the reopened
+        // store has the record but no verdict, so it runs the verifier again.
+        let reopened = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("shared-verification"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("reopened store");
+        assert_eq!(admit(&reopened, 12), Ok(true));
         assert_eq!(runs.get(), 2);
+    }
+
+    /// The window is decided at every request, so a remembered verdict never
+    /// admits an intent that is no longer live, and a request that was too
+    /// early leaves nothing behind that could refuse the live one.
+    #[test]
+    fn a_verdict_answers_every_live_height_and_no_other() {
+        let upload = aligned_upload();
+        let manifest = &upload.material.manifest;
+        let (first, last) = (manifest.authority_context_height, manifest.expiry_height);
+        assert!(first > 0 && first < last);
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("live-window"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        let runs = Cell::new(0_usize);
+        let verify = |height, verdict| {
+            store.verify_live_provisional_proof_v1(&upload.material, [7; 32], height, || {
+                runs.set(runs.get() + 1);
+                verdict
+            })
+        };
+        let refused = Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
+        // A member behind the context height refuses, runs nothing and
+        // remembers nothing.
+        assert_eq!(
+            verify(first - 1, ProvisionalProofVerdictV1::Verified),
+            refused
+        );
+        assert_eq!(runs.get(), 0);
+        for height in [first, first + 1, last] {
+            assert_eq!(verify(height, ProvisionalProofVerdictV1::Verified), Ok(()));
+        }
+        assert_eq!(runs.get(), 1, "one run answers every live height");
+        assert_eq!(
+            verify(last + 1, ProvisionalProofVerdictV1::Verified),
+            refused,
+            "a remembered verdict does not extend the window"
+        );
+        assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn a_proof_refusal_holds_at_every_live_height() {
+        let upload = aligned_upload();
+        let first = upload.material.manifest.authority_context_height;
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("refused-proof"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        let runs = Cell::new(0_usize);
+        for height in [first, first + 1] {
+            assert_eq!(
+                store.verify_live_provisional_proof_v1(&upload.material, [7; 32], height, || {
+                    runs.set(runs.get() + 1);
+                    ProvisionalProofVerdictV1::Refused
+                }),
+                Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+            );
+        }
+        assert_eq!(runs.get(), 1);
     }
 
     #[test]
@@ -1266,8 +1403,8 @@ mod tests {
             PrivateSettlementSidecarStoreConfigV1::default(),
         )
         .expect("store");
-        let input = provisional_proof_verifier_input_v1(&upload.material, [7; 32], 11)
-            .expect("verifier input");
+        let input =
+            provisional_proof_verifier_input_v1(&upload.material, [7; 32]).expect("verifier input");
         let runs = AtomicUsize::new(0);
         let (store, runs) = (&store, &runs);
         let (started, started_rx) = mpsc::channel();
@@ -1366,13 +1503,10 @@ mod tests {
             config,
         )
         .expect("store");
-        let input = |height: u64| {
-            provisional_proof_verifier_input_v1(&upload.material, [7; 32], height)
-                .expect("verifier input")
-        };
+        let input = |number: u64| numbered_input(&upload.material, [7; 32], number);
         let runs = Cell::new(0_usize);
-        let verify = |height: u64, verdict: ProvisionalProofVerdictV1| {
-            store.verify_provisional_proof_once_v1(input(height), || {
+        let verify = |number: u64, verdict: ProvisionalProofVerdictV1| {
+            store.verify_provisional_proof_once_v1(input(number), || {
                 runs.set(runs.get() + 1);
                 verdict
             })
@@ -1395,7 +1529,7 @@ mod tests {
         );
         assert_eq!(verify(12, ProvisionalProofVerdictV1::Verified), Ok(()));
         assert_eq!(runs.get(), 4);
-        // One record's worth of verdicts: height 12 displaced height 11.
+        // One record's worth of verdicts: input 12 displaced input 11.
         assert_eq!(verify(11, ProvisionalProofVerdictV1::Verified), Ok(()));
         assert_eq!(runs.get(), 5);
         // At most one record's worth of verifications run at once.
@@ -1433,13 +1567,10 @@ mod tests {
         let store =
             PrivateSettlementFileSidecarStoreV1::open(temp.path().join("busy-slots"), config)
                 .expect("store");
-        let input = |height: u64| {
-            provisional_proof_verifier_input_v1(&upload.material, [7; 32], height)
-                .expect("verifier input")
-        };
+        let input = |number: u64| numbered_input(&upload.material, [7; 32], number);
         let runs = Cell::new(0_usize);
-        let verify = |height: u64, verdict: ProvisionalProofVerdictV1| {
-            store.verify_provisional_proof_once_v1(input(height), || {
+        let verify = |number: u64, verdict: ProvisionalProofVerdictV1| {
+            store.verify_provisional_proof_once_v1(input(number), || {
                 runs.set(runs.get() + 1);
                 verdict
             })
@@ -1449,7 +1580,7 @@ mod tests {
         assert_eq!(verify(11, ProvisionalProofVerdictV1::Verified), Ok(()));
         assert_eq!(verify(12, ProvisionalProofVerdictV1::Refused), refused);
         assert_eq!(runs.get(), 2);
-        // Heights 13 and 14 occupy both slots while the inner requests run.
+        // Inputs 13 and 14 occupy both slots while the inner requests run.
         let outer = store.verify_provisional_proof_once_v1(input(13), || {
             let inner = store.verify_provisional_proof_once_v1(input(14), || {
                 // The stand-ins would answer the other way if they ran.
@@ -1488,9 +1619,8 @@ mod tests {
             PrivateSettlementSidecarStoreConfigV1::default(),
         )
         .expect("store");
-        let verify = |height: u64, result: Result<(), AtomicPrivateSettlementProofErrorV1>| {
-            let input = provisional_proof_verifier_input_v1(&upload.material, [7; 32], height)
-                .expect("verifier input");
+        let verify = |number: u64, result: Result<(), AtomicPrivateSettlementProofErrorV1>| {
+            let input = numbered_input(&upload.material, [7; 32], number);
             store.verify_provisional_proof_once_v1(input, || provisional_proof_verdict_v1(result))
         };
 
@@ -1532,35 +1662,43 @@ mod tests {
         )
         .expect("store");
         let seen = |height| store.admission_verified_proof_v1(manifest, payload, genesis, height);
-        let input = |height| {
-            provisional_proof_verifier_input_v1(&material, genesis, height).expect("proof input")
-        };
+        let input = provisional_proof_verifier_input_v1(&material, genesis).expect("proof input");
+        let other_input = numbered_input(&material, genesis, u64::MAX);
 
-        assert_eq!(
-            store
-                .verify_provisional_proof_once_v1(input(11), || ProvisionalProofVerdictV1::Refused),
-            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
-        );
-        assert!(!seen(11));
         for stop in [
             ProvisionalProofVerdictV1::ResourceExhausted,
             ProvisionalProofVerdictV1::Faulted,
         ] {
             assert!(
                 store
-                    .verify_provisional_proof_once_v1(input(12), || stop)
+                    .verify_provisional_proof_once_v1(input, || stop)
                     .is_err()
             );
             assert!(!seen(12));
         }
+        assert_eq!(
+            store.verify_provisional_proof_once_v1(input, || ProvisionalProofVerdictV1::Refused),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        assert!(!seen(12), "a remembered refusal is not a verification");
+        // The bound of one verdict forgets that refusal.
         store
-            .verify_provisional_proof_once_v1(input(12), || {
+            .verify_provisional_proof_once_v1(other_input, || ProvisionalProofVerdictV1::Verified)
+            .expect("another input");
+        assert!(!seen(12), "another input's verdict is not this one's");
+        store
+            .verify_provisional_proof_once_v1(input, || {
                 assert!(!seen(12), "in-flight verification has no verdict");
                 ProvisionalProofVerdictV1::Verified
             })
             .expect("positive admission verdict");
         assert!(seen(12), "certification preserves the exact proof input");
-        assert!(!seen(13));
+        // Blocks committed between the share and the vote change no input.
+        let (first, last) = (manifest.authority_context_height, manifest.expiry_height);
+        assert!(first < last);
+        assert!([first, first + 1, last].into_iter().all(seen));
+        assert!(!seen(first - 1), "before the authority context");
+        assert!(!seen(last + 1), "after expiry");
         let mut other_genesis = genesis;
         other_genesis[0] ^= 1;
         assert!(!store.admission_verified_proof_v1(manifest, payload, other_genesis, 12));
@@ -1575,17 +1713,18 @@ mod tests {
             !store.admission_verified_proof_v1(&material.manifest, payload, genesis, 12),
             "an equal intent never replaces validation of the certified manifest"
         );
-        store.assume_admission_verified_for_prepare_test(&material, 13);
-        assert!(seen(13));
+        store
+            .verify_provisional_proof_once_v1(other_input, || ProvisionalProofVerdictV1::Verified)
+            .expect("another input");
         assert!(!seen(12), "eviction also applies to Prepare");
     }
 
     #[test]
-    fn verifier_input_covers_every_verifier_argument() {
+    fn verifier_input_covers_every_verifier_argument_except_the_height() {
         let material = aligned_upload().material;
-        let base = provisional_proof_verifier_input_v1(&material, [7; 32], 11).expect("input");
+        let base = provisional_proof_verifier_input_v1(&material, [7; 32]).expect("input");
         assert_eq!(
-            provisional_proof_verifier_input_v1(&material, [7; 32], 11),
+            provisional_proof_verifier_input_v1(&material, [7; 32]),
             Ok(base)
         );
         let mut other_proof = material.clone();
@@ -1597,24 +1736,20 @@ mod tests {
         other_intent.manifest.bundle_id = Hash::new(b"another bundle");
         for (label, other) in [
             (
-                "height",
-                provisional_proof_verifier_input_v1(&material, [7; 32], 12),
-            ),
-            (
                 "genesis",
-                provisional_proof_verifier_input_v1(&material, [8; 32], 11),
+                provisional_proof_verifier_input_v1(&material, [8; 32]),
             ),
             (
                 "proof",
-                provisional_proof_verifier_input_v1(&other_proof, [7; 32], 11),
+                provisional_proof_verifier_input_v1(&other_proof, [7; 32]),
             ),
             (
                 "statement",
-                provisional_proof_verifier_input_v1(&other_statement, [7; 32], 11),
+                provisional_proof_verifier_input_v1(&other_statement, [7; 32]),
             ),
             (
                 "intent",
-                provisional_proof_verifier_input_v1(&other_intent, [7; 32], 11),
+                provisional_proof_verifier_input_v1(&other_intent, [7; 32]),
             ),
         ] {
             assert_ne!(other.expect("input"), base, "{label}");

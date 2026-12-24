@@ -614,6 +614,12 @@ fn run() -> Result<(), String> {
         };
         let context =
             GatewayFetchContext::new(config, gateway_specs).map_err(|err| format!("{err}"))?;
+        for skipped in context.skipped_providers() {
+            eprintln!(
+                "warning: provider `{}` is not used: {}",
+                skipped.name, skipped.reason
+            );
+        }
         gateway_fetch_providers = context.providers();
         gateway_fetcher_opt = Some(context.fetcher());
     }

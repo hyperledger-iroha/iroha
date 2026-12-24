@@ -1,7 +1,7 @@
 //! Reconcile Torii's committed Inrou health projection with a revision or release.
 use super::*;
 
-pub(super) const INITIAL_PROCESS_GENERATION: u64 = 1;
+const INITIAL_PROCESS_GENERATION: u64 = 1;
 
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -13,6 +13,7 @@ pub(super) struct InrouReadiness {
     desired_replicas: u16,
     pub(super) healthy_replicas: u16,
     pub(super) ready: bool,
+    pub(super) slots: Vec<iroha_torii_shared::soracloud_status::InrouSlotReadiness>,
 }
 
 impl ServiceStatusOutput {
@@ -98,7 +99,7 @@ pub(super) fn app_blocker(
     service: &SoraServiceManifestV1,
     app: &SoraAppInfraManifestV1,
     status: &ServiceStatusOutput,
-    expected_generation: Option<u64>,
+    submitted: Option<&[ExpectedInrouRevision]>,
 ) -> Option<String> {
     let name = &service.service_name;
     let Some(report) = &status.inrou_readiness else {
@@ -106,13 +107,21 @@ pub(super) fn app_blocker(
             "service `{name}` has no authoritative Inrou readiness report"
         ));
     };
-    if let Some(expected) = expected_generation
-        && report.process_generation != expected
-    {
-        return Some(format!(
-            "service `{name}` has process generation {}, expected {expected} for this release",
-            report.process_generation
-        ));
+    if let Some(submitted) = submitted {
+        let Some(expected) = submitted
+            .iter()
+            .find(|revision| revision.service_name == name.as_ref())
+        else {
+            return Some(format!(
+                "service `{name}` was not submitted as an Inrou revision of this release"
+            ));
+        };
+        if report.process_generation != expected.process_generation {
+            return Some(format!(
+                "service `{name}` has process generation {}, expected {} for this release",
+                report.process_generation, expected.process_generation
+            ));
+        }
     }
     if report.service_version != service.service_version
         || report.desired_replicas != service.replicas.get()
@@ -136,16 +145,31 @@ pub(super) fn app_blocker(
     })
 }
 
-/// Identity selected by the signed deploy or upgrade, including Core's next generation.
+/// Identity selected by the signed mutation, including Core's next generation.
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 pub(super) struct ExpectedInrouRevision {
     pub(super) service_name: String,
     service_version: String,
-    service_manifest_hash: Hash,
-    container_manifest_hash: Hash,
+    /// Hashes of the submitted manifests. A rollback submits none: its version names one
+    /// admitted revision, because Core never admits a version twice.
+    #[norito(required)]
+    manifests: Option<ManifestHashes>,
     process_generation: u64,
     pub(super) desired_replicas: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+struct ManifestHashes {
+    service: Hash,
+    container: Hash,
+}
+
+fn next_process_generation(current: u64) -> Result<u64> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| eyre!("Inrou process generation is exhausted"))
 }
 
 impl ExpectedInrouRevision {
@@ -155,25 +179,48 @@ impl ExpectedInrouRevision {
     ) -> Result<Self> {
         let process_generation = match precondition {
             SoraServiceMutationPreconditionV1::ServiceAbsent => INITIAL_PROCESS_GENERATION,
-            SoraServiceMutationPreconditionV1::ExactCurrentRevision(current) => current
-                .process_generation
-                .checked_add(1)
-                .ok_or_else(|| eyre!("Inrou process generation is exhausted"))?,
+            SoraServiceMutationPreconditionV1::ExactCurrentRevision(current) => {
+                next_process_generation(current.process_generation)?
+            }
         };
         Ok(Self {
             service_name: submitted.service.service_name.to_string(),
             service_version: submitted.service.service_version.clone(),
-            service_manifest_hash: submitted.service_manifest_hash(),
-            container_manifest_hash: submitted.container_manifest_hash(),
+            manifests: Some(ManifestHashes {
+                service: submitted.service_manifest_hash(),
+                container: submitted.container_manifest_hash(),
+            }),
             process_generation,
             desired_replicas: submitted.service.replicas.get(),
         })
     }
 
+    /// Expect an earlier revision to replace the one at `current_generation`.
+    /// Every revision in one lease has the same replica count.
+    pub(super) fn rollback(
+        service_name: &str,
+        target_version: &str,
+        current_generation: u64,
+        replicas: u16,
+    ) -> Result<Self> {
+        Ok(Self {
+            service_name: service_name.to_owned(),
+            service_version: target_version.to_owned(),
+            manifests: None,
+            process_generation: next_process_generation(current_generation)?,
+            desired_replicas: replicas,
+        })
+    }
+
     pub(super) fn matches(&self, report: &InrouReadiness) -> bool {
         report.service_version == self.service_version
-            && report.service_manifest_hash == self.service_manifest_hash
-            && report.container_manifest_hash == self.container_manifest_hash
+            && self.manifests.is_none_or(|expected| {
+                expected
+                    == ManifestHashes {
+                        service: report.service_manifest_hash,
+                        container: report.container_manifest_hash,
+                    }
+            })
             && report.process_generation == self.process_generation
             && report.desired_replicas == self.desired_replicas
     }

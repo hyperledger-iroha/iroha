@@ -108,6 +108,9 @@ During execution the orchestrator tracks per-provider state (`ProviderState`):
 - `bytes_inflight`: Guardrail for burst budgets when `stream_budget.burst_bytes`
   is present.
 - `consecutive_failures`: Incremented on failed payload attempts; reset on success.
+  Requests that were already running when one of them failed count as the same
+  failure, and so do repeated failures of one chunk within its retry limit. One lost
+  connection or one missing chunk therefore cannot disable a provider alone.
 - Signed token quotas: request dispatch consumes one request in a 60-second window
   and the planned bytes in a one-second window. Completing a request does not refund
   either time-based quota. The separate in-flight burst budget is released on completion.
@@ -124,12 +127,24 @@ Failover policy:
   error are included).
 - Retry attempts per chunk are bounded by `FetchOptions::per_chunk_retry_limit`.
   When the limit is exceeded the orchestrator returns
-  `MultiSourceError::ExhaustedRetries`.
+  `MultiSourceError::ExhaustedRetries`. The limit never hides a provider that has not
+  been asked for the chunk yet.
+- A failed chunk goes to a provider that has not failed it. While none can take it, a
+  provider that failed it is asked again, within the retry limit.
+- A failed range names no single chunk as missing. Its chunks are requested one by one,
+  also from the same provider.
+- An idle provider takes over the earliest running request of a slower one after three
+  times its own measured duration for that size plus one second, or after ten seconds if
+  it has served nothing yet. The slower request is cancelled, spends no retry and is no
+  health failure. Its provider gets no new request for 30 seconds and stays usable, since
+  it may hold a chunk that no other has. Providers of similar speed never reach the limit.
 - HTTP 429 preserves the gateway's numeric `Retry-After` delay and cools down that
   provider without consuming its health-failure or payload-retry budget. Missing or
   malformed delays use one second. Repeated throttling is bounded by the absolute
   session deadline. Governed policy denials retain their structured code, source,
   and catalog digest through the transport and scheduler boundary.
+- The final verification of a streamed object counts toward the session deadline. It
+  runs on a blocking thread and stops at the deadline, or when the caller gives up.
 
 # 4. API Surface
 

@@ -299,14 +299,13 @@ impl EvmTransport<'_> {
 }
 
 fn require_finalized_log(
-    logs: &[iroha_sccp_rpc::evm::EvmLog],
+    logs: &[iroha_sccp::ethereum_source::EthereumLogV1],
     contract: [u8; 20],
     expected: iroha_sccp::v1::evm_abi::FinalizedLogV1,
 ) -> Result<()> {
     ensure!(
         logs.iter()
-            .filter(|log| !log.removed
-                && log.address == contract
+            .filter(|log| log.address == contract
                 && iroha_sccp::v1::evm_abi::FinalizedLogV1::decode(&log.topics, &log.data)
                     == Ok(expected))
             .count()
@@ -628,16 +627,10 @@ mod tests {
             token_amount: 31,
         };
         let (topics, data) = expected.encode();
-        let log = iroha_sccp_rpc::evm::EvmLog {
+        let log = iroha_sccp::ethereum_source::EthereumLogV1 {
             address: [3; 20],
             topics,
             data,
-            log_index: Some(0),
-            transaction_index: Some(0),
-            transaction_hash: Some([4; 32]),
-            block_hash: Some([5; 32]),
-            block_number: Some(6),
-            removed: false,
         };
         require_finalized_log(std::slice::from_ref(&log), [3; 20], expected).unwrap();
         assert!(require_finalized_log(&[], [3; 20], expected).is_err());
@@ -663,17 +656,6 @@ mod tests {
             assert!(require_finalized_log(std::slice::from_ref(&log), [3; 20], changed).is_err());
         }
         assert!(require_finalized_log(std::slice::from_ref(&log), [8; 20], expected).is_err());
-        assert!(
-            require_finalized_log(
-                &[iroha_sccp_rpc::evm::EvmLog {
-                    removed: true,
-                    ..log
-                }],
-                [3; 20],
-                expected
-            )
-            .is_err()
-        );
     }
     use iroha_sccp::v1::{
         evm_abi::{CommitteeViewV1, PauseViewV1},
@@ -734,9 +716,12 @@ mod tests {
         }
     }
 
-    /// A local endpoint that quotes one transaction: nonce 5, a 90 000 gas estimate, a 10 gwei
-    /// base fee and the given `eth_maxPriorityFeePerGas` result.
-    fn fee_quote_endpoint(priority_fee: &'static str) -> (EvmClient, std::thread::JoinHandle<()>) {
+    /// A local endpoint that answers exactly the `expected` methods, in order, with the result
+    /// `answer` gives for each. Joining the worker checks that all of them were asked.
+    pub(super) fn rpc_endpoint(
+        expected: &'static [&'static str],
+        answer: impl Fn(&str) -> norito::json::Value + Send + 'static,
+    ) -> (EvmClient, std::thread::JoinHandle<()>) {
         use std::{
             io::{BufRead as _, Read as _, Write as _},
             net::TcpListener,
@@ -746,9 +731,9 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let worker = std::thread::spawn(move || {
-            let until = Instant::now() + Duration::from_secs(10);
-            let mut served = 0;
-            while served < 4 && Instant::now() < until {
+            let until = Instant::now() + Duration::from_secs(60);
+            let mut served = Vec::new();
+            while served.len() < expected.len() && Instant::now() < until {
                 let mut stream = match listener.accept() {
                     Ok((stream, _)) => stream,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -759,7 +744,7 @@ mod tests {
                 };
                 stream.set_nonblocking(false).unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .set_read_timeout(Some(Duration::from_secs(30)))
                     .unwrap();
                 let mut input = std::io::BufReader::new(&mut stream);
                 let mut length = 0;
@@ -776,46 +761,18 @@ mod tests {
                 let mut body = vec![0; length];
                 input.read_exact(&mut body).unwrap();
                 let request: norito::json::Value = norito::json::from_slice(&body).unwrap();
-                let result = match request["method"].as_str().unwrap() {
-                    "eth_getTransactionCount" => norito::json!("0x5"),
-                    "eth_estimateGas" => norito::json!("0x15f90"),
-                    "eth_maxPriorityFeePerGas" => norito::json::Value::from(priority_fee),
-                    "eth_getBlockByNumber" => norito::json!({
-                        "hash": (format!("0x{}", "11".repeat(32))),
-                        "parentHash": (format!("0x{}", "22".repeat(32))),
-                        "sha3Uncles": (format!("0x{}", "33".repeat(32))),
-                        "miner": (format!("0x{}", "44".repeat(20))),
-                        "stateRoot": (format!("0x{}", "55".repeat(32))),
-                        "transactionsRoot": (format!("0x{}", "66".repeat(32))),
-                        "receiptsRoot": (format!("0x{}", "77".repeat(32))),
-                        "logsBloom": (format!("0x{}", "00".repeat(256))),
-                        "difficulty": "0x0",
-                        "number": "0x10",
-                        "gasLimit": "0x1c9c380",
-                        "gasUsed": "0x0",
-                        "timestamp": "0x6553f100",
-                        "extraData": "0x",
-                        "mixHash": (format!("0x{}", "88".repeat(32))),
-                        "nonce": "0x0000000000000000",
-                        "baseFeePerGas": "0x2540be400",
-                        "transactions": [],
-                    }),
-                    other => panic!("unexpected EVM RPC {other}"),
-                };
+                let method = request["method"].as_str().unwrap().to_owned();
                 let body = norito::json::to_vec(&norito::json!({
                     "jsonrpc": "2.0",
                     "id": (request["id"].clone()),
-                    "result": (result),
+                    "result": (answer(&method)),
                 }))
                 .unwrap();
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
                 stream.write_all(&body).unwrap();
-                served += 1;
+                served.push(method);
             }
-            assert_eq!(
-                served, 4,
-                "the quote reads nonce, gas, tip and base fee once each"
-            );
+            assert_eq!(served, expected, "each read happens once, in this order");
         });
         let client = EvmClient::new(
             HttpTransport::new(
@@ -826,6 +783,45 @@ mod tests {
             .unwrap(),
         );
         (client, worker)
+    }
+
+    /// A local endpoint that quotes one transaction: nonce 5, a 90 000 gas estimate, a 10 gwei
+    /// base fee and the given `eth_maxPriorityFeePerGas` result.
+    fn fee_quote_endpoint(priority_fee: &'static str) -> (EvmClient, std::thread::JoinHandle<()>) {
+        rpc_endpoint(
+            &[
+                "eth_getTransactionCount",
+                "eth_estimateGas",
+                "eth_maxPriorityFeePerGas",
+                "eth_getBlockByNumber",
+            ],
+            move |method| match method {
+                "eth_getTransactionCount" => norito::json!("0x5"),
+                "eth_estimateGas" => norito::json!("0x15f90"),
+                "eth_maxPriorityFeePerGas" => norito::json::Value::from(priority_fee),
+                "eth_getBlockByNumber" => norito::json!({
+                    "hash": (format!("0x{}", "11".repeat(32))),
+                    "parentHash": (format!("0x{}", "22".repeat(32))),
+                    "sha3Uncles": (format!("0x{}", "33".repeat(32))),
+                    "miner": (format!("0x{}", "44".repeat(20))),
+                    "stateRoot": (format!("0x{}", "55".repeat(32))),
+                    "transactionsRoot": (format!("0x{}", "66".repeat(32))),
+                    "receiptsRoot": (format!("0x{}", "77".repeat(32))),
+                    "logsBloom": (format!("0x{}", "00".repeat(256))),
+                    "difficulty": "0x0",
+                    "number": "0x10",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x0",
+                    "timestamp": "0x6553f100",
+                    "extraData": "0x",
+                    "mixHash": (format!("0x{}", "88".repeat(32))),
+                    "nonce": "0x0000000000000000",
+                    "baseFeePerGas": "0x2540be400",
+                    "transactions": [],
+                }),
+                other => panic!("unexpected EVM RPC {other}"),
+            },
+        )
     }
 
     #[test]

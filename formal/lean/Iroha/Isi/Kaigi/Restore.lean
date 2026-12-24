@@ -2,7 +2,9 @@ import Iroha.Isi.Kaigi.Reachable
 
 /-! Correspondence between the guards that write Kaigi state and the time-dependent
 route and feedback conditions checked during restoration. Each projection uses its
-own ledger time. The Rust tests additionally exercise snapshot decoding and undo. -/
+own ledger time. The Rust tests additionally exercise snapshot decoding and undo.
+A report is checked against the call that metadata or the typed tables hold. Under a root that selects
+`iroha.kaigi.sessions.v1` a report may outlive a typed call that was pruned; that rule is not modelled here. -/
 
 namespace Iroha.Isi.Kaigi.Restore
 

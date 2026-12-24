@@ -42,23 +42,23 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
     Good w'.fam ∧ w.fam.seq ≤ w'.fam.seq := by
   cases hs with
   | setConfig h' =>
-    obtain ⟨_, _, n, hn, d, hd, b, _, g, _, _, _, _, _, rfl⟩ := (Materials.SetConfig.ok ..).1 h'
+    obtain ⟨_, _, n, hn, d, hd, b, _, g, _, _, _, _, _, _, rfl⟩ := (Materials.SetConfig.ok ..).1 h'
     have hf := h.inv.fhe.get hd
     exact service_step h rfl (next_le hn) hf
   | deleteConfig h' =>
-    obtain ⟨_, _, n, hn, d, hd, b, _, g, _, _, _, _, _, rfl⟩ := (Materials.DeleteConfig.ok ..).1 h'
+    obtain ⟨_, _, n, hn, d, hd, b, _, g, _, _, _, _, _, _, rfl⟩ := (Materials.DeleteConfig.ok ..).1 h'
     have hf := h.inv.fhe.get hd
     exact service_step h rfl (next_le hn) hf
   | setSecret h' =>
-    obtain ⟨_, _, _, n, hn, d, hd, b, _, g, _, _, _, _, _, rfl⟩ := (Materials.SetSecret.ok ..).1 h'
+    obtain ⟨_, _, _, n, hn, d, hd, b, _, g, _, _, _, _, _, _, rfl⟩ := (Materials.SetSecret.ok ..).1 h'
     have hf := h.inv.fhe.get hd
     exact service_step h rfl (next_le hn) hf
   | deleteSecret h' =>
-    obtain ⟨_, _, _, n, hn, d, hd, b, _, g, _, _, _, _, _, rfl⟩ := (Materials.DeleteSecret.ok ..).1 h'
+    obtain ⟨_, _, _, n, hn, d, hd, b, _, g, _, _, _, _, _, _, rfl⟩ := (Materials.DeleteSecret.ok ..).1 h'
     have hf := h.inv.fhe.get hd
     exact service_step h rfl (next_le hn) hf
   | deploy h' =>
-    obtain ⟨_, _, _, _, n, hn, cg, _, sg, _, _, l, _, v, _, _, _, s, hs, _, rfl⟩ := (Deploy.ok ..).1 h'
+    obtain ⟨_, _, _, _, _, n, hn, cg, _, sg, _, _, l, _, _, _, s, hs, _, rfl⟩ := (Deploy.ok ..).1 h'
     obtain ⟨_, e2, e3, e4, e5, e6⟩ := Deploy.place_frame hs
     exact ⟨h.rest (h.inv.admitted ⟨e2, e3, e4, e5, e6⟩ (next_le hn) (fun _ => rfl)) (next_le hn) e4 e5 e6,
       next_le hn⟩
@@ -70,28 +70,19 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
     exact ⟨h.rest (h.inv.admitted (d := q.row _ d) ⟨e2, e3, e4, e5, e6⟩ (next_le hn) hf)
       (next_le hn) e4 e5 e6, next_le hn⟩
   | rollback h' =>
-    obtain ⟨_, _, d, hd, _, _, cur, _, b, _, _, _, _, p, _, n, hn, l, _, v, _, _, _, placed, hs, rfl⟩ :=
+    obtain ⟨_, _, d, hd, _, _, _, n, hn, r, hr, b, _, _, _, placed, hs, rfl⟩ :=
       (Rollback.ok ..).1 h'
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, rfl⟩ := Rollback.activate_spec hr
     have hf := h.inv.fhe.get hd
     obtain ⟨_, hseq, hsvc, hhf, ha, hm⟩ := Upgrade.place_frame hs
     have hle : w.fam.seq ≤ placed.seq := by rw [hseq]; exact next_le hn
     refine ⟨h.rest (Inv.placed ?_ hseq hsvc hhf ha hm) hle hhf ha hm, hle⟩
     exact h.inv.service (next_le hn) hf
   | rollout h' =>
-    obtain ⟨_, _, _, _, _, d, hd, _, _, _, r, _, _, n, hn, q, hq, b, _, _, _, rfl⟩ := (Advance.ok ..).1 h'
-    refine service_step h rfl (next_le hn) ?_
-    have hf := h.inv.fhe.get hd
-    unfold Advance.next at hq
-    split at hq
-    · split at hq
-      · cases hq
-      · cases hq; exact hf
-    · split at hq
-      · cases hq; exact hf
-      · simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
-          Option.some.injEq] at hq
-        obtain ⟨_, _, _, _, _, _, _, _, rfl⟩ := hq
-        exact hf
+    obtain ⟨_, _, _, _, _, d, hd, _, _, _, r, _, _, _, _, _, n, hn, q, hq, b, _, _, _, rfl⟩ :=
+      (Advance.ok ..).1 h'
+    refine service_step h rfl (next_le hn) fun hp => ?_
+    exact (Advance.next_spec hq).2.2.2.1.trans (h.inv.fhe.get hd hp)
   | deployApp h' =>
     obtain ⟨_, _, _, _, _, _, n, hn, rfl⟩ := (AppInfra.DeployApp.ok ..).1 h'
     exact ⟨h.rest ⟨h.inv.fresh.grow (next_le hn) keep
@@ -128,11 +119,11 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
     exact ⟨h.rest ⟨h.inv.fresh.grow (next_le hn) (added (f := ServiceEvent.seq) (Nat.le_refl _))
       keep keep keep keep keep keep, h.inv.fhe⟩ (next_le hn) rfl rfl rfl, next_le hn⟩
   | advertise h' =>
-    obtain ⟨_, _, _, _, _, _, s, hs, rfl⟩ := (InrouHost.Advertise.ok ..).1 h'
+    obtain ⟨_, _, _, _, _, _, _, s, hs, rfl⟩ := (InrouHost.Advertise.ok ..).1 h'
     obtain ⟨_, e2, e3, e4, e5, e6⟩ := InrouHost.Advertise.frame hs
     exact place_step h rfl e2 e3 e4 e5 e6
   | withdraw h' =>
-    obtain ⟨_, _, _, _, s, hs, rfl⟩ := (InrouHost.Withdraw.ok ..).1 h'
+    obtain ⟨_, _, _, _, _, _, s, hs, rfl⟩ := (InrouHost.Withdraw.ok ..).1 h'
     obtain ⟨_, e2, e3, e4, e5, e6⟩ := reconcile_frame hs
     exact place_step h rfl e2 e3 e4 e5 e6
   | reconcile h' =>
@@ -140,7 +131,7 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
     obtain ⟨_, e2, e3, e4, e5, e6⟩ := reconcile_frame hs
     exact place_step h rfl e2 e3 e4 e5 e6
   | setReplica h' =>
-    obtain ⟨_, _, _, _, p, _, _, _, _, _, _, d, _, _, _, l, _, _, _, _, b, _, _, rfl⟩ :=
+    obtain ⟨_, _, _, _, p, _, _, _, _, _, _, d, _, _, _, l, _, _, _, _, _, _, _, b, _, _, rfl⟩ :=
       (Replica.SetRuntime.ok ..).1 h'
     exact place_step h rfl rfl rfl rfl rfl rfl
   | clearReplica h' =>
@@ -148,7 +139,7 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
     unfold Replica.ClearRuntime.Cleared at hc
     split at hc
     · rw [hc]; exact ⟨h, Nat.le_refl _⟩
-    · obtain ⟨_, _, rfl⟩ := hc
+    · obtain ⟨_, _, _, _, rfl⟩ := hc
       exact place_step h rfl rfl rfl rfl rfl rfl
   | usage h' =>
     obtain ⟨_, d, hd, l, _, _, o, _, _, e, _, q, _, hc⟩ := (LeaseUsage.ok ..).1 h'
@@ -160,12 +151,8 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
       obtain ⟨st, _, l', _, n, hn, _, _, b, _, _, hosts, _, rfl⟩ := hc
       have hf := h.inv.fhe.get hd
       have hi := h.inv.service (d := LeaseUsage.row d l')
-        (e := LeaseUsage.event (LeaseUsage.row d l') rolled n w.fam.env.height) (next_le hn) hf
+        (e := LeaseUsage.event (LeaseUsage.row d l') rolled n w.fam.env) (next_le hn) hf
       exact ⟨h.rest (hi.placed rfl rfl rfl rfl rfl) (next_le hn) rfl rfl rfl, next_le hn⟩
-  | setRuntime h' =>
-    obtain ⟨_, _, _, d, _, _, b, _, _, rfl⟩ := (Receipts.SetRuntime.ok ..).1 h'
-    exact ⟨h.rest (h.inv.quiet rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl) (Nat.le_refl _) rfl rfl rfl,
-      Nat.le_refl _⟩
   | receipt h' =>
     obtain ⟨_, _, _, _, _, _, d, _, _, b, _, _, _, n, hn, rfl⟩ := (Receipts.RecordReceipt.ok ..).1 h'
     exact ⟨h.rest ⟨h.inv.fresh.grow (next_le hn) keep keep keep keep keep keep keep, h.inv.fhe⟩

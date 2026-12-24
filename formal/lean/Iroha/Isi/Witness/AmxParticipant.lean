@@ -11,8 +11,9 @@ open Iroha Iroha.Isi.Amx
 
 def kernelOk : PKernel Unit where
   supported := fun _ _ _ => true
+  delivery := fun _ _ _ => some true
   charges := fun _ _ _ => ([], ())
-  admit := fun _ _ _ _ => true
+  fundingAllowed := fun _ _ _ => true
   apply := fun _ _ _ => ()
   transcript := fun _ _ _ => true
 

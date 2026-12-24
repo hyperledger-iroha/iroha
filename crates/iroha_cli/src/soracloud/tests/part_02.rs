@@ -392,14 +392,16 @@ fn assert_captured_payload_service_name(
     body
 }
 fn fixture_container() -> SoraContainerManifestV1 {
-    load_json(&workspace_fixture(DEFAULT_CONTAINER_MANIFEST)).expect("container fixture")
+    scaffold_container_manifest().expect("container fixture")
 }
 fn fixture_service() -> SoraServiceManifestV1 {
-    load_json(&workspace_fixture(DEFAULT_SERVICE_MANIFEST)).expect("service fixture")
+    scaffold_service_manifest().expect("service fixture")
 }
 fn fixture_agent_apartment() -> AgentApartmentManifestV1 {
-    load_json(&workspace_fixture(DEFAULT_AGENT_APARTMENT_MANIFEST))
-        .expect("agent apartment fixture")
+    json::from_str(include_str!(
+        "../../../../../fixtures/soracloud/agent_apartment_manifest_v1.json"
+    ))
+    .expect("agent apartment fixture")
 }
 fn agent_apartment_status_fixture(
     apartment_name: &str,
@@ -1383,18 +1385,16 @@ fn assert_signed_mutation_omits_inline_signing_material<T: JsonSerialize + ?Size
 #[test]
 fn signed_soracloud_mutation_requests_omit_inline_signing_material() {
     let key_pair = soracloud_fixture_key_pair(0x12);
-    let authority = AccountId::new(key_pair.public_key().clone());
     let config_set = signed_service_config_set_request(
         "web_portal",
         "feature_flags",
         norito::json!({ "enabled": true }),
-        &authority,
         &key_pair,
     )
     .expect("signed service config set request");
     assert_signed_mutation_omits_inline_signing_material(&config_set);
     let config_delete =
-        signed_service_config_delete_request("web_portal", "feature_flags", &authority, &key_pair)
+        signed_service_config_delete_request("web_portal", "feature_flags", &key_pair)
             .expect("signed service config delete request");
     assert_signed_mutation_omits_inline_signing_material(&config_delete);
     let secret = SecretEnvelopeV1 {
@@ -1408,12 +1408,11 @@ fn signed_soracloud_mutation_requests_omit_inline_signing_material() {
         aad_digest: None,
     };
     let secret_set =
-        signed_service_secret_set_request("web_portal", "api_token", secret, &authority, &key_pair)
+        signed_service_secret_set_request("web_portal", "api_token", secret, &key_pair)
             .expect("signed service secret set request");
     assert_signed_mutation_omits_inline_signing_material(&secret_set);
-    let secret_delete =
-        signed_service_secret_delete_request("web_portal", "api_token", &authority, &key_pair)
-            .expect("signed service secret delete request");
+    let secret_delete = signed_service_secret_delete_request("web_portal", "api_token", &key_pair)
+        .expect("signed service secret delete request");
     assert_signed_mutation_omits_inline_signing_material(&secret_delete);
     let app_infra = signed_app_infra_request(
         MutationMode::Deploy,
@@ -1525,28 +1524,270 @@ fn uploaded_model_register_validation_error(
         .expect_err("uploaded-model register request must be rejected")
         .to_string()
 }
-#[test]
-fn decode_soracloud_tx_instructions_accepts_framed_payloads() {
-    use iroha::data_model::{
-        domain::Domain,
-        isi::{Register, framed_instruction_payload},
+/// Frame instructions as Torii returns them in a mutation draft.
+fn draft_with_instructions(
+    instructions: &[InstructionBox],
+    authority: &AccountId,
+    key_pair: &KeyPair,
+) -> SoracloudMutationDraftResponse {
+    SoracloudMutationDraftResponse {
+        ok: true,
+        authority: authority.clone(),
+        signed_by: key_pair.public_key().clone(),
+        tx_instructions: instructions
+            .iter()
+            .map(|instruction| {
+                let (wire_id, framed) =
+                    iroha::data_model::isi::framed_instruction_payload(instruction)
+                        .expect("frame one registered instruction");
+                SoracloudTxInstruction {
+                    wire_id: wire_id.to_owned(),
+                    payload_hex: hex::encode(framed),
+                }
+            })
+            .collect(),
+    }
+}
+/// The instructions that Torii drafts at `path`, with contents that no test inspects.
+fn mock_soracloud_instructions(path: &str, key_pair: &KeyPair) -> Vec<InstructionBox> {
+    use iroha::data_model::isi::soracloud as isi;
+    let provenance = || signed_manifest_provenance(key_pair, b"mock").expect("sign mock payload");
+    let service_name = || "echo_console".parse::<Name>().expect("service name");
+    let text = || "mock".to_owned();
+    let hash = Hash::new(b"mock");
+    let bundle = || SoraDeploymentBundleV1 {
+        schema_version: SORA_DEPLOYMENT_BUNDLE_VERSION_V1,
+        container: fixture_container(),
+        service: fixture_service(),
     };
-    let instruction = InstructionBox::from(Register::domain(Domain::new(
+    let app = || {
+        app_infra_status_fixture_for_name("travel_ops")
+            .apps
+            .remove(0)
+            .manifest
+    };
+    let deploy = || {
+        InstructionBox::from(isi::DeploySoracloudService {
+            bundle: bundle(),
+            initial_service_configs: BTreeMap::new(),
+            initial_service_secrets: BTreeMap::new(),
+            precondition: SoraServiceMutationPreconditionV1::ServiceAbsent,
+            provenance: provenance(),
+        })
+    };
+    let upgrade = || {
+        InstructionBox::from(isi::UpgradeSoracloudService {
+            bundle: bundle(),
+            initial_service_configs: BTreeMap::new(),
+            initial_service_secrets: BTreeMap::new(),
+            precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+                current_revision(),
+            ),
+            provenance: provenance(),
+        })
+    };
+    let instruction = match path {
+        "/v1/soracloud/deploy" => deploy(),
+        "/v1/soracloud/upgrade" => upgrade(),
+        "/v1/soracloud/apps/deploy" => {
+            let app = isi::DeploySoracloudAppInfra {
+                manifest: app(),
+                precondition: SoraAppInfraMutationPreconditionV1::AppAbsent,
+                provenance: provenance(),
+            };
+            return vec![deploy(), app.into()];
+        }
+        "/v1/soracloud/apps/upgrade" => {
+            let app = isi::UpgradeSoracloudAppInfra {
+                manifest: app(),
+                precondition: SoraAppInfraMutationPreconditionV1::AppAbsent,
+                provenance: provenance(),
+            };
+            return vec![upgrade(), app.into()];
+        }
+        "/v1/soracloud/rollback" => isi::RollbackSoracloudService {
+            service_name: service_name(),
+            target_version: text(),
+            precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+                current_revision(),
+            ),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/rollout" => isi::AdvanceSoracloudRollout {
+            service_name: service_name(),
+            rollout_handle: text(),
+            expected_updated_sequence: 1,
+            healthy: false,
+            promote_to_percent: None,
+            governance_tx_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/service/config/set" => isi::SetSoracloudServiceConfig {
+            service_name: service_name(),
+            config_name: text(),
+            value_json: Json::from(norito::json!(null)),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/agent/restart" => isi::RestartSoracloudAgentApartment {
+            apartment_name: "test_apartment".parse().expect("apartment name"),
+            reason: text(),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/training/job/start" => isi::StartSoracloudTrainingJob {
+            service_name: service_name(),
+            model_name: text(),
+            job_id: text(),
+            worker_group_size: 1,
+            target_steps: 1,
+            checkpoint_interval_steps: 1,
+            max_retries: 1,
+            step_compute_units: 1,
+            compute_budget_units: 1,
+            storage_budget_bytes: 1,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/training/job/checkpoint" => isi::CheckpointSoracloudTrainingJob {
+            service_name: service_name(),
+            job_id: text(),
+            completed_step: 1,
+            checkpoint_size_bytes: 1,
+            metrics_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/training/job/retry" => isi::RetrySoracloudTrainingJob {
+            service_name: service_name(),
+            job_id: text(),
+            reason: text(),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/model/artifact/register" => isi::RegisterSoracloudModelArtifact {
+            service_name: service_name(),
+            model_name: text(),
+            training_job_id: text(),
+            weight_artifact_hash: hash,
+            dataset_ref: text(),
+            training_config_hash: hash,
+            reproducibility_hash: hash,
+            provenance_attestation_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/model/weight/register" => isi::RegisterSoracloudModelWeight {
+            service_name: service_name(),
+            model_name: text(),
+            weight_version: text(),
+            training_job_id: text(),
+            parent_version: None,
+            weight_artifact_hash: hash,
+            dataset_ref: text(),
+            training_config_hash: hash,
+            reproducibility_hash: hash,
+            provenance_attestation_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/model/weight/promote" => isi::PromoteSoracloudModelWeight {
+            service_name: service_name(),
+            model_name: text(),
+            weight_version: text(),
+            gate_approved: true,
+            gate_report_hash: hash,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/model/weight/rollback" => isi::RollbackSoracloudModelWeight {
+            service_name: service_name(),
+            model_name: text(),
+            target_version: text(),
+            reason: text(),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/hf/lease/join" => isi::JoinSoracloudHfSharedLease {
+            repo_id: text(),
+            resolved_revision: text(),
+            service_name: service_name(),
+            apartment_name: None,
+            storage_class: StorageClass::Warm,
+            lease_term_ms: 1,
+            lease_asset_definition_id: hf_shared_lease_asset_definition(),
+            base_fee: "1".parse().expect("base fee"),
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/hf/lease/leave" => isi::LeaveSoracloudHfSharedLease {
+            repo_id: text(),
+            resolved_revision: text(),
+            storage_class: StorageClass::Warm,
+            lease_term_ms: 1,
+            service_name: None,
+            apartment_name: None,
+            provenance: provenance(),
+        }
+        .into(),
+        "/v1/soracloud/hf/lease/renew" => isi::RenewSoracloudHfSharedLease {
+            repo_id: text(),
+            resolved_revision: text(),
+            service_name: service_name(),
+            apartment_name: None,
+            storage_class: StorageClass::Warm,
+            lease_term_ms: 1,
+            lease_asset_definition_id: hf_shared_lease_asset_definition(),
+            base_fee: "1".parse().expect("base fee"),
+            provenance: provenance(),
+        }
+        .into(),
+        other => panic!("no mock draft for {other}"),
+    };
+    vec![instruction]
+}
+#[test]
+fn decode_soracloud_tx_instructions_rejects_instructions_of_other_endpoints() {
+    use iroha::data_model::{domain::Domain, isi::Register};
+    let key_pair = soracloud_fixture_key_pair(0x30);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let foreign = InstructionBox::from(Register::domain(Domain::new(
         iroha_model_base::domain::DomainId::try_new("wonderland", "universal").expect("domain id"),
     )));
-    let (wire_id, framed) =
-        framed_instruction_payload(&instruction).expect("frame registered Soracloud instruction");
-    let key_pair = soracloud_fixture_key_pair(0x31);
-    let response = SoracloudMutationDraftResponse {
-        ok: true,
-        authority: AccountId::new(key_pair.public_key().clone()),
-        signed_by: key_pair.public_key().clone(),
-        tx_instructions: vec![SoracloudTxInstruction {
-            wire_id: wire_id.to_owned(),
-            payload_hex: hex::encode(framed),
-        }],
+    let mock = |path| mock_soracloud_instructions(path, &key_pair).remove(0);
+    let deploy = mock("/v1/soracloud/deploy");
+    let rollback = mock("/v1/soracloud/rollback");
+    let decode = |instructions: &[InstructionBox]| {
+        decode_soracloud_tx_instructions(
+            &draft_with_instructions(instructions, &authority, &key_pair),
+            endpoints::DEPLOY,
+        )
     };
-    let decoded = decode_soracloud_tx_instructions(&response).expect("decode framed instructions");
+    assert_eq!(decode(std::slice::from_ref(&deploy)).unwrap().len(), 1);
+    // One valid instruction covers neither a transfer of another module nor another service step.
+    for refused in [
+        vec![foreign.clone()],
+        vec![deploy.clone(), foreign],
+        vec![deploy, rollback],
+    ] {
+        let error = decode(&refused).expect_err("another instruction");
+        assert!(error.to_string().contains("never drafts"), "{error}");
+    }
+}
+#[test]
+fn decode_soracloud_tx_instructions_accepts_framed_payloads() {
+    use iroha::data_model::isi::framed_instruction_payload;
+    let key_pair = soracloud_fixture_key_pair(0x31);
+    let instruction =
+        mock_soracloud_instructions("/v1/soracloud/agent/restart", &key_pair).remove(0);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let response =
+        draft_with_instructions(std::slice::from_ref(&instruction), &authority, &key_pair);
+    let wire_id = response.tx_instructions[0].wire_id.as_str();
+    let decoded = decode_soracloud_tx_instructions(&response, endpoints::AGENT_RESTART)
+        .expect("decode framed instructions");
     let decoded_instruction = decoded.first().expect("single instruction");
     assert_eq!(decoded.len(), 1);
     let (decoded_wire_id, _) = framed_instruction_payload(decoded_instruction)
@@ -1574,7 +1815,8 @@ fn decode_soracloud_tx_instructions_rejects_raw_wire_payloads() {
             payload_hex: hex::encode(&framed),
         }],
     };
-    let error = decode_soracloud_tx_instructions(&response).expect_err("raw draft rejected");
+    let error = decode_soracloud_tx_instructions(&response, endpoints::UPGRADE)
+        .expect_err("raw draft rejected");
     assert!(
         error
             .to_string()
@@ -1590,7 +1832,7 @@ fn decode_soracloud_tx_instructions_rejects_empty_draft() {
         signed_by: key_pair.public_key().clone(),
         tx_instructions: Vec::new(),
     };
-    let error = decode_soracloud_tx_instructions(&response)
+    let error = decode_soracloud_tx_instructions(&response, endpoints::UPGRADE)
         .expect_err("empty mutation drafts must be rejected");
     assert!(error.to_string().contains("at least one"));
 }
@@ -2585,8 +2827,8 @@ fn prepare_http_service_bundle(dir: &Path, label: &str) -> PathBuf {
     .expect("pack direct HTTP service bundle");
     SyncManifestsArgs {
         app_manifest: None,
-        container: dir.join("container_manifest.json"),
-        service: dir.join("service_manifest.json"),
+        container: Some(dir.join("container_manifest.json")),
+        service: Some(dir.join("service_manifest.json")),
         bundle_file: Some(bundle_file.clone()),
     }
     .run()
@@ -2612,6 +2854,7 @@ impl MockHttpResponse {
 struct CapturedHttpRequest {
     method: String,
     path: String,
+    api_token: Option<String>,
     body: Vec<u8>,
 }
 #[derive(Clone, Debug)]
@@ -2661,12 +2904,21 @@ impl MockHttpServer {
                         if request.path.is_empty() {
                             continue;
                         }
-                        let path = request.path.clone();
+                        // The path names the account, so tests configure this read by its suffix.
+                        let reads_permissions = request.path.ends_with(MOCK_PERMISSIONS_ROUTE);
+                        let path = if reads_permissions {
+                            MOCK_PERMISSIONS_ROUTE.to_owned()
+                        } else {
+                            request.path.clone()
+                        };
                         if request.method == "POST"
                             && mutation_route.as_deref() == Some(path.as_str())
                         {
                             mutation_requested = true;
-                            if path == "/v1/soracloud/apps/deploy" {
+                            if matches!(
+                                path.as_str(),
+                                "/v1/soracloud/apps/deploy" | "/v1/soracloud/apps/upgrade"
+                            ) {
                                 mock_commit_app_status(&mut routes, &request.body);
                             }
                         }
@@ -2722,6 +2974,11 @@ impl MockHttpServer {
                                     (response, "200 OK")
                                 } else if let Some(response) = pin_registry_response {
                                     (response, "200 OK")
+                                } else if reads_permissions {
+                                    (
+                                        mock_permission_page(&[mock_platform_permission()]),
+                                        "200 OK",
+                                    )
                                 } else {
                                     (
                                         MockHttpResponse {
@@ -2743,9 +3000,14 @@ impl MockHttpServer {
                                 registration.manifest_payload,
                             );
                         }
+                        let semantics = if reads_permissions {
+                            "x-iroha-account-permission-semantics: effective-v1\r\n"
+                        } else {
+                            ""
+                        };
                         if let Err(error) = write!(
                             stream,
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {}\r\n{semantics}Connection: close\r\n\r\n",
                             response.body.len(),
                             response.content_type
                         ) {
@@ -2782,6 +3044,16 @@ impl MockHttpServer {
             .expect("lock captured requests")
             .clone()
     }
+}
+/// End of the path that reads the effective permissions of one account.
+const MOCK_PERMISSIONS_ROUTE: &str = "/permissions/query";
+/// The permission of the platform operator, which the mock node grants to every account.
+fn mock_platform_permission() -> Permission {
+    Permission::new("CanManageSoracloud".into(), Json::new(()))
+}
+fn mock_permission_page(permissions: &[Permission]) -> MockHttpResponse {
+    let page = iroha::collections::Page::last(permissions.to_vec());
+    MockHttpResponse::json(json::to_vec(&page).expect("encode permission page"))
 }
 fn mock_fee_quote_response(request: &CapturedHttpRequest) -> Option<MockHttpResponse> {
     if request.method != "POST"

@@ -1,7 +1,10 @@
 //! Consensus-owned SBD conversion accounting and reserved SORA Nexus staking rewards.
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize, account::AccountId, oracle::Observation};
-use crate::{oracle::ObservationOutcome, validation_fee::ValidationFeeTreasuryPayoutBindingV1};
+use crate::{
+    oracle::{ObservationOutcome, ObservationValue},
+    validation_fee::ValidationFeeTreasuryPayoutBindingV1,
+};
 use iroha_crypto::Hash;
 use iroha_model_base::state_path::StatePath;
 use iroha_primitives::{bigint::BigInt, numeric::Quantity};
@@ -510,8 +513,10 @@ pub struct ValidationFeeConversionAttempt {
 ///
 /// # Errors
 ///
-/// Returns an error for an invalid payout binding, unsupported scale, zero input,
-/// or overflowing conversion arithmetic.
+/// Returns an error for an invalid payout binding, unsupported scale or zero input.
+/// Provider reports never return an error: every signed magnitude keeps its rank in
+/// the quorum, so one provider cannot stop the mandatory conversion phase. A quorum
+/// whose own minimum exceeds the minor-unit domain supplies no offer.
 pub fn reference_minimum(
     binding: &ValidationFeeTreasuryPayoutBindingV1,
     records: &[ValidationFeeReferenceObservation],
@@ -526,7 +531,7 @@ pub fn reference_minimum(
     if xor_scale > 18 || sbd_minor == 0 {
         return Err("reference minimum requires positive exact supported-scale input".into());
     }
-    let mut groups: BTreeMap<(u64, Hash), Vec<u128>> = BTreeMap::new();
+    let mut groups: BTreeMap<(u64, Hash), Vec<BigInt>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for record in records {
         let body = &record.observation.body;
@@ -556,34 +561,54 @@ pub fn reference_minimum(
         if value.mantissa <= 0 || value.scale > 18 || xor_scale > 18 {
             continue;
         }
-        let numerator = u128::try_from(value.mantissa)
-            .map_err(|_| String::from("negative reference price"))?
-            .checked_mul(u128::from(sbd_minor))
-            .and_then(|v| v.checked_mul(10u128.pow(xor_scale)))
-            .ok_or_else(|| String::from("reference price overflow"))?;
-        let denominator = 100u128
-            .checked_mul(10u128.pow(value.scale))
-            .ok_or_else(|| String::from("reference scale overflow"))?;
-        let loss_adjusted = numerator
-            .checked_mul(u128::from(10_000 - binding.max_slippage_bps))
-            .ok_or_else(|| String::from("minimum conversion overflow"))?;
-        let denominator = denominator
-            .checked_mul(10_000)
-            .ok_or_else(|| String::from("minimum denominator overflow"))?;
-        // Apply the execution-loss limit to the exact reference output before
-        // rounding upward. Flooring the reference first could permit >1% loss.
-        let minimum = loss_adjusted / denominator + u128::from(loss_adjusted % denominator != 0);
         groups
             .entry((body.slot, body.request_hash))
             .or_default()
-            .push(minimum);
+            .push(reference_report_minimum(
+                value,
+                sbd_minor,
+                xor_scale,
+                binding.max_slippage_bps,
+            )?);
     }
     let Some((_, mut values)) = groups.into_iter().rev().find(|(_, v)| v.len() >= 3) else {
         return Ok(None);
     };
     values.sort_unstable();
-    let minimum = values[values.len() / 2];
-    Ok((minimum > 0).then_some(minimum))
+    Ok(values[values.len() / 2]
+        .try_to_u128()
+        .filter(|minimum| *minimum > 0))
+}
+
+/// Exact loss-adjusted output of one positive report at a supported scale.
+///
+/// The product is at most `i128::MAX * u64::MAX * 10^18 * 10^4`, below 2^266, so
+/// it always fits the exact 512-bit integer domain.
+fn reference_report_minimum(
+    value: &ObservationValue,
+    sbd_minor: u64,
+    xor_scale: u32,
+    max_slippage_bps: u16,
+) -> Result<BigInt, String> {
+    let scale = |exp| BigInt::pow10(exp).ok_or("unsupported reference scale");
+    let numerator = BigInt::from_i128(value.mantissa)
+        .checked_mul(&BigInt::from(sbd_minor))
+        .and_then(|v| v.checked_mul(&BigInt::from(u64::from(10_000 - max_slippage_bps))))
+        .map_err(|error| error.to_string())?
+        .checked_mul(&scale(xor_scale)?)
+        .map_err(|error| error.to_string())?;
+    // SBD cents and basis points contribute 10^2 and 10^4.
+    let (floor, remainder) = numerator
+        .checked_div_rem(&scale(value.scale + 6)?)
+        .map_err(|error| error.to_string())?;
+    // Apply the execution-loss limit to the exact reference output before
+    // rounding upward. Flooring the reference first could permit >1% loss.
+    if remainder.is_zero() {
+        return Ok(floor);
+    }
+    floor
+        .checked_add(&BigInt::one())
+        .map_err(|error| error.to_string())
 }
 
 /// Validate one bounded historical exposure page.

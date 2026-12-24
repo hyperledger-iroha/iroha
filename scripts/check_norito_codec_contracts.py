@@ -22,7 +22,7 @@ ENCODER = "crates/norito/src/core/encoder.rs"
 FRAMES = "crates/norito/src/core/encode_frames.rs"
 COLUMNAR = "crates/norito/src/columnar.rs"
 DERIVE = "crates/norito_derive/src/lib.rs"
-ATTRS = "crates/norito_derive/src/attribute_helpers.rs"
+ENUM_INDEX = "crates/norito_derive_syntax/src/enum_index.rs"
 JSON_WRITER = "crates/norito_derive/src/json_write_bounded.rs"
 JSON_BOUNDED = "crates/norito/src/json/bounded.rs"
 JSON_PARSER = "crates/norito/src/lib.rs"
@@ -31,7 +31,7 @@ IDENTITY_DERIVE = "crates/norito_derive/src/schema_identity.rs"
 CODEGEN = "crates/norito_derive/src/tests/deserialize_codegen.rs"
 COUNT_TESTS = "crates/norito/src/core/counting_tests.rs"
 ENCODER_TESTS = "crates/norito/src/core/encoder_tests.rs"
-OWNERS = (CORE, ENCODER, FRAMES, COLUMNAR, DERIVE, ATTRS, JSON_WRITER, JSON_BOUNDED, JSON_PARSER, IDENTITY, IDENTITY_DERIVE)
+OWNERS = (CORE, ENCODER, FRAMES, COLUMNAR, DERIVE, ENUM_INDEX, JSON_WRITER, JSON_BOUNDED, JSON_PARSER, IDENTITY, IDENTITY_DERIVE)
 SOURCE_FILES = (*OWNERS, CODEGEN, COUNT_TESTS, ENCODER_TESTS)
 
 
@@ -180,7 +180,7 @@ def role(sources: dict[str, str], path: str, predicate, diagnostic: str) -> Func
 def reachable(sources: dict[str, str], roots: tuple[str, ...]) -> tuple[Function, ...]:
     """Follow uniquely named local codegen helpers from public derive entry points."""
     available: dict[str, list[Function]] = {}
-    for path in (DERIVE, ATTRS, JSON_WRITER):
+    for path in (DERIVE, JSON_WRITER):
         for item in functions(production(sources[path])):
             available.setdefault(item.name, []).append(item)
     pending = [operation(sources, DERIVE, name) for name in roots]
@@ -482,7 +482,7 @@ def validate_codegen(sources: dict[str, str]) -> None:
     require(all("try_reserve_exact(" not in item.code and "Vec::with_capacity(" not in item.code for item in generated), "codegen.runtime_allocation_owner")
     classification = [item for item in binary if has_literal_syntax(item.raw_body, 'path.path.is_ident("u8")') and "syn::Type::Array" in item.code]
     require(bool(classification), "codegen.raw_array_is_u8_only")
-    enum_index = role(sources, DERIVE, lambda item: "assigned.insert(index," in item.code, "codegen.enum_index_owner")
+    enum_index = role(sources, ENUM_INDEX, lambda item: "assigned.insert(index," in item.code, "codegen.enum_index_owner")
     require("rust_discriminant.checked_add(1)" in enum_index.code and "explicit!=codec_index" in enum_index.code, "codegen.explicit_enum_indices")
 
     json_roots = reachable(sources, ("derive_fast_json", "derive_json_deserialize"))
@@ -528,11 +528,12 @@ def validate_codegen(sources: dict[str, str]) -> None:
     field = operation(sources, JSON_BOUNDED, "write_json_field_value")
     named = operation(sources, JSON_BOUNDED, "write_json_named_field")
     named_writer = operation(sources, JSON_WRITER, "named_field_writer")
-    derive_writer = operation(sources, DERIVE, "derive_fast_json_write")
+    struct_writer = operation(sources, DERIVE, "named_struct_writer")
+    enum_writer = operation(sources, DERIVE, "enum_writer")
     require(
         "write_json_field_value(#value,#out)" in helper.code
-        and "attrs.named_field_writer(&key,quote!(&self.#fname))" in derive_writer.code
-        and "attrs.named_field_writer(&key,quote!(#binding))" in derive_writer.code
+        and "named_field_writer(&attrs,&key,quote!(&self.#name))" in struct_writer.code
+        and "named_field_writer(&attrs,&string_literal(&key),quote!(#binding),)" in enum_writer.code
         and "write_json_named_field(out,&mut__norito_first,#key,#value)" in named_writer.code
         and "write_json_field_prefix(output,first,key)?;write_json_field_value(value,output)" in named.code
         and "output.unbounded_output()" in field.code

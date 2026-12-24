@@ -23,7 +23,7 @@ use super::funded_wallet_case_from;
 use crate::privacy_engines::{
     atomic_private_settlement::{
         AtomicPrivateSettlementInputWitnessV1, AtomicPrivateSettlementProofErrorV1,
-        AtomicPrivateSettlementProverWitnessV1,
+        AtomicPrivateSettlementProverWitnessV1, AtomicPrivateSettlementRelationErrorV1,
         audit::{
             open_private_settlement_audit_capsule_v1,
             private_settlement_audit_plaintext_commitment_v1,
@@ -310,11 +310,19 @@ impl FrozenApz1InputsV1 {
 
     /// Verify through the ordinary verifier of the 138-coefficient APZ1 profile.
     fn verify(&self, proof: &[u8]) -> Result<(), AtomicPrivateSettlementProofErrorV1> {
+        self.verify_at(self.intent.authority_context_height, proof)
+    }
+
+    fn verify_at(
+        &self,
+        height: u64,
+        proof: &[u8],
+    ) -> Result<(), AtomicPrivateSettlementProofErrorV1> {
         verify_atomic_private_settlement_intent_v1(
             &self.intent,
             &self.statement,
             self.genesis(),
-            self.intent.authority_context_height,
+            height,
             proof,
         )
     }
@@ -339,6 +347,27 @@ fn apz1_seed_741_proof_of_frozen_inputs_has_the_pinned_sha256() {
         proof.len(),
         sha256_hex(&proof)
     );
+
+    // The height decides only the live window: `iroha_core` reuses one verdict
+    // for the same input at every live height of the committee.
+    let (first, last) = (
+        frozen.intent.authority_context_height,
+        frozen.intent.expiry_height,
+    );
+    assert!(first > 0 && first < last);
+    for height in [first + 1, last] {
+        frozen
+            .verify_at(height, &proof)
+            .expect("the same proof verifies at every live height");
+    }
+    for height in [first - 1, last + 1] {
+        assert!(matches!(
+            frozen.verify_at(height, &proof),
+            Err(AtomicPrivateSettlementProofErrorV1::Relation(
+                AtomicPrivateSettlementRelationErrorV1::NotLive
+            ))
+        ));
+    }
 
     // One changed byte fails the pin, and the ordinary verifier rejects it.
     let mut altered = proof.clone();

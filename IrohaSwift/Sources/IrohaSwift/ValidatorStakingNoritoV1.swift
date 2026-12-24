@@ -123,10 +123,27 @@ public enum ValidatorStakingNoritoV1 {
                     throw CanonicalNoritoDecodingError.invalidField("invalid voting upgrade")
                 }
             }
+            // Rust treats an all-zero identity as absent.
+            func isAbsent(_ identity: Data) -> Bool { identity.allSatisfy { $0 == 0 } }
             switch beacon {
             case .bootstrap where decision != .genesis, .installed where decision == .genesis:
                 throw CanonicalNoritoDecodingError.invalidField("incompatible beacon decision")
+            case let .installed(installed)
+                where isAbsent(installed.sessionID) || isAbsent(installed.transcriptHash):
+                throw CanonicalNoritoDecodingError.invalidField("incompatible beacon decision")
             default: break
+            }
+            guard !isAbsent(authorityID) else {
+                throw CanonicalNoritoDecodingError.invalidField("epoch authorization names no authority")
+            }
+            // Only plain retention names no frozen attempt.
+            let consistent = decision == .genesis
+                ? epoch == 0 && authorityGeneration == 0 && firstHeight == 1
+                    && isAbsent(previousAuthorizationID) && isAbsent(transitionID)
+                : epoch != 0 && firstHeight != 1 && !isAbsent(previousAuthorizationID)
+                    && isAbsent(transitionID) == (decision == .retain)
+            guard consistent else {
+                throw CanonicalNoritoDecodingError.invalidField("epoch authorization contradicts its decision")
             }
             self.decision = decision
         }

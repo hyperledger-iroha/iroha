@@ -53,15 +53,16 @@ def joinedRow (m : Member) (x : Args) (now paid fee : Nat) : Member :=
                        lastCharge := fee } x.service x.apartment
 
 /-- Nothing is distributed without members or without a fee. -/
-def plannedRefunds (fee n : Nat) : Option (List Nat) :=
-  if n = 0 ∨ fee = 0 then some [] else refunds fee n
+def plannedRefunds (fee n s : Nat) : Option (List Nat) :=
+  if n = 0 ∨ fee = 0 then some [] else refunds fee n s
 
-/-- The joiner's fee and its refund list. -/
-def joinPlan (s : State) (x : Args) (p : Pool) : Option (Nat × List (Member × Nat)) := do
+/-- The joiner's fee and its refund list, in shares that the settlement asset can move. -/
+def joinPlan (s : State) (x : Args) (p : Pool) (sp : NumericSpec) :
+    Option (Nat × List (Member × Nat)) := do
   let es := ordered s.hf.members x.pool
-  let remaining ← prorate x.fee (p.expires - s.env.nowMs) x.term
-  let fee ← perMember remaining (es.length + 1)
-  let rs ← plannedRefunds fee es.length
+  let remaining ← prorate x.fee (p.expires - s.env.nowMs) x.term (feeScale sp x.fee)
+  let fee ← perMember remaining (es.length + 1) (feeScale sp x.fee)
+  let rs ← plannedRefunds fee es.length (feeScale sp x.fee)
   return (fee, es.zip rs)
 
 def joinedPool (s : State) (x : Args) (p : Pool) : Pool :=
@@ -77,7 +78,8 @@ def newRow (s : State) (a : AccountId) (x : Args) (old : Option Member) (paid fe
 def buyIn (a : AccountId) (x : Args) (p : Pool) (old : Option Member) : Prog State Unit := do
   let w ← view
   require (p.fee == x.fee) .policy
-  let plan ← expect (joinPlan w.fam x p) .arithmetic
+  let sp ← expect (w.ledger.spec x.asset) .notFound
+  let plan ← expect (joinPlan w.fam x p sp) .arithmetic
   refundAll a x.asset plan.2
   let v ← view
   let paid ← expect (checkedAdd (old.getD (freshMember a x w.fam.env.nowMs)).paid plan.1) .arithmetic
@@ -87,7 +89,8 @@ def buyIn (a : AccountId) (x : Args) (p : Pool) (old : Option Member) : Prog Sta
   setFam (joined v.fam a (newRow w.fam a x old paid plan.1) (joinedPool w.fam x p) plan.1 n)
 
 def BoughtIn (a : AccountId) (x : Args) (p : Pool) (old : Option Member) (w w' : W) : Prop :=
-  p.fee = x.fee ∧ ∃ plan, joinPlan w.fam x p = some plan ∧ ∃ v, Refunded a x.asset plan.2 w v ∧
+  p.fee = x.fee ∧ ∃ sp, w.ledger.spec x.asset = some sp ∧
+  ∃ plan, joinPlan w.fam x p sp = some plan ∧ ∃ v, Refunded a x.asset plan.2 w v ∧
   ∃ paid, checkedAdd (old.getD (freshMember a x w.fam.env.nowMs)).paid plan.1 = some paid ∧
   (newRow w.fam a x old paid plan.1).valid = true ∧ (joinedPool w.fam x p).valid = true ∧
   ∃ n, v.fam.next = some n ∧

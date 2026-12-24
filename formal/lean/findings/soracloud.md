@@ -13,7 +13,9 @@ relative to `Iroha.Isi.Soracloud` and describe model transitions.
 `record_deployment_state` invalidates published health when the active revision or process
 generation changes. Keeping the current revision through a rollout step preserves its health.
 `RestoreFindings.upgrade_runtime_current`, `Rollback.runtime_cleared` and
-`RestoreFindings.rollout_runtime_cleared` cover the three revision changes.
+`RestoreFindings.rollout_runtime_cleared` cover the three revision changes. A replica observation
+also names its process and config generation, and `Replica.SetRuntime.monotone` proves that accepted
+observations only move forward.
 `Witness.upgrade_succeeds` exercises an upgrade with published health. Rust coverage includes
 `unhealthy_rollout_auto_rolls_back_to_baseline`, `rollback_soracloud_service_reuses_admitted_revision`
 and `new_process_generation_drops_health_but_keeps_same_revision_placement`.
@@ -55,6 +57,8 @@ Both `Upgrade.capacity_checked` and `Rollback.capacity_checked` require a comple
 reservation, an active projected lease, headroom for one more byte on each slot and the exact
 host's ability to run the candidate. The check uses the previous committed placement and the
 proposed resource envelope. It makes no claim about subsequent guest startup.
+Explicit and automatic rollback share `Rollback.activate`. `Advance.automatic_rollback_checked`
+states that the automatic path makes the same support, material, budget and capacity checks.
 Upgrades and explicit rollbacks rekey the previous placement before reconciliation. This preserves
 host affinity under the same lease incarnation and removes abandoned replica observations.
 `Rollback.placements_current` and `InrouHost.Reconcile.keeps_hosts` describe the resulting ownership
@@ -79,32 +83,23 @@ must match the weight's recorded approval. See `Model.Rollback.prior_promotion`,
 `rollback_soracloud_model_weight_updates_authoritative_registry_state` and
 `soracloud_uploaded_model_finalize_uses_sorafs_pin_metadata_without_chunks`.
 
-## 7. A refund cap can close a shared-lease window to new members
+## 7. Refunds of a shared lease have no cap per member
 
-`distribute_hf_join_refunds` credits every active member; the member row must satisfy
-`total_refunded <= total_paid` (`crates/iroha_data_model/src/soracloud/hosting.rs:776`), and leaving
-refunds nothing. Once one member's refunds reach its payments, every join that owes it a positive
-refund is refused until that member pays again, leaves, or the window ends.
-`Hf.Join.refund_cap_counterexample`.
+Joiners pay the refunds. A member that leaves forfeits its share to the members that stay, so a
+member that stays can receive more than it paid. The former bound `total_refunded <= total_paid` on
+each member row refused every later join of such a pool. It is gone. `Hf.refundedRow_valid` proves
+that a refund keeps a valid row valid, and `Hf.Join.conservation` that a join creates no value. For
+each pool, payments minus refunds equal what the fee account received.
 
-Trigger: `A` opens a window for 100; at the same block time `B` joins (50 to `A`) and leaves, `C`
-joins (50 to `A`) and leaves; any further join would refund `A` 150 in total and fails.
+## 8. Shared-lease fees use decimals that the asset can hold
 
-Fix: drop the cap (refunds are paid by joiners, not from the member's own payments) or refund a
-leaving member's remaining share.
-
-## 8. Shared-lease proration ignores the asset's numeric specification
-
-**Reproduced** by `isi_findings::shared_lease_proration_ignores_the_assets_numeric_specification` on 2026-12-02 in the shared checkout at `46bf38daa8`. Two members joined using whole units. The third join returned `AssetNumericSpec` with scale 9 for an integer asset. The member count stayed at two and the entrant retained its balance.
-
-`prorated_window_fee` and `divide_quantity_by_member_count` round at `scale().max(9)`
-(`soracloud.rs:7397` and `7418`). For an asset with fewer decimals the refund movement is refused by
-the numeric specification, so joining an open window fails whenever the division is not exact at the
-asset's scale. `Hf.Join.coarse_asset_counterexample` proves the ledger refusal.
-
-Trigger: an integer asset, base fee 100, two members; a third join owes 33.333333333.
-
-Fix: round at the settlement asset's scale and keep the exact residual split.
+`hf_shared_lease_fee_scale` selects the smaller of the asset's scale and `max(9, fee scale)`. Prorated
+fees and refund shares round toward zero at that scale. The refunds of one join add up to the
+prorated fee, because the remainder goes one unit each to the first members in the settlement order.
+`Hf.Join.plan_admitted` proves that the asset admits every planned movement, and
+`Hf.Join.plan_exact` that the refunds add up. A share below one unit of a coarse asset rounds to
+zero. `isi_findings::shared_lease_joins_split_whole_units_and_conserve_value` joins three members to
+a pool that settles in an integer asset and repeats the join and leave sequence of finding 7.
 
 ## 9. Terminal egress allowance is bounded
 
@@ -151,7 +146,7 @@ Approval moves no asset. See `Agent.Request.replay_bound`, `Agent.Approve.replay
 ## 12. The decryption authority policy is supplied by the requester
 
 `RecordSoracloudDecryptionRequest` validates the request against the policy carried by the same
-instruction (`soracloud.rs:11401`); no policy is stored or governed. A requester that a real policy
+instruction; no policy is stored or governed. A requester that a real policy
 would refuse (break-glass, consent, jurisdiction, time limit) can supply a permissive one.
 `Decryption.caller_chooses_policy_counterexample`.
 

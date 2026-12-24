@@ -24,9 +24,10 @@ It is also the field source identity in the frozen ideal-sampler accounting
 report. Three additional pins bind that report, its accounting note, and the
 existing oracle-log circuit's elementary-gate convention. The current helper
 also binds the accelerated module and a [source comparison](../parliament_ballot_resource_bindings_20261220/field-source-delta.json).
-It checks six inputs before and after reporting, reconstructs the previous
-field source, and removes the pinned decoder attribute to check the historical
-digest. This preserves historical provenance. Compiler, dependency, target
+It checks six inputs before and after reporting and removes two pinned inline
+hints on field addition to recover the compared source. It then reconstructs the
+previous field source and removes the pinned decoder attribute to check the
+historical digest. This preserves historical provenance. Compiler, dependency, target
 behavior and complete historical-accounting closure remain separate obligations.
 
 The source encodes polynomial coefficient `x^i` at bit `i mod 8` of byte

@@ -47,7 +47,8 @@ Norito key bytes. Each key uses lowercase hexadecimal. Cells use the empty key.
 ```
 
 The reader needs `CanReadAllLedgerData` or a current direct grant for every
-requested position. A position may use an exact `CanReadStateRow` grant or a
+requested position. Rows of a typed Kaigi call need no grant for the people they are about
+([Who may read a call](kaigi_sessions.md#who-may-read-a-call)). A position may use an exact `CanReadStateRow` grant or a
 matching `CanReadStateScope` grant once its permission definition is active.
 Escrow and claim scope checks verify ownership against the original value at
 the certified cut (see [State read permissions](data_model_and_isi_spec.md)). Torii checks current grants before

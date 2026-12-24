@@ -30,7 +30,7 @@ RUST_REVISION = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 # See docs/validation/parliament_ballot_resource_bindings_20261221. The field
 # multiplier still takes one carry-less product per ordered pair of limbs.
 # clmul64_calls_upper_bound counts those logical products on both paths.
-REVIEWED_RUST_SOURCE_SHA256 = "3ad210059dec9f429b40d7f3929aac62b0bb3e21638c8c61656e7f3887a6f935"
+REVIEWED_RUST_SOURCE_SHA256 = "a1d8cbdbd08dcf952c7c6d7652288127dd88b89b6d517913b6a796ac74a6c4dd"
 SOURCE_DIRECTORIES = ("crates/iroha_zkp_vole/src", "crates/iroha_parliament_ballot_proof/src", "vendor/aes/src")
 SOURCE_MANIFESTS = ("Cargo.toml", "rust-toolchain.toml", "vendor/aes/Cargo.toml",
                     "crates/iroha_zkp_vole/Cargo.toml", "crates/iroha_parliament_ballot_proof/Cargo.toml")

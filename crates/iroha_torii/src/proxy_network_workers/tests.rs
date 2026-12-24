@@ -288,6 +288,37 @@ async fn signalled_shutdown_drops_queued_owner_without_processing() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn a_hosted_request_that_panics_does_not_end_the_others() {
+    let shutdown = ShutdownSignal::new();
+    let (input_tx, input_rx) = mpsc::channel(1);
+    let (served_tx, mut served_rx) = mpsc::channel(1);
+    let worker = tokio::spawn(run_hosted(
+        input_rx,
+        shutdown.clone(),
+        move |panics: bool| {
+            let served = served_tx.clone();
+            async move {
+                if panics {
+                    std::panic::resume_unwind(Box::new("deliberate hosted request panic"));
+                }
+                served.send(()).await.unwrap();
+            }
+        },
+    ));
+    input_tx.send(true).await.unwrap();
+    input_tx.send(false).await.unwrap();
+    timeout(Duration::from_secs(1), served_rx.recv())
+        .await
+        .expect("the next request still runs")
+        .unwrap();
+    shutdown.send();
+    assert_eq!(
+        worker.await.unwrap(),
+        ToriiCriticalWorkerExit::StoppedByShutdown
+    );
+}
+
 #[test]
 fn missing_runtime_returns_precise_error() {
     assert_eq!(
@@ -305,6 +336,148 @@ async fn unsupported_runtime_returns_precise_error() {
 }
 
 #[cfg(feature = "app_api")]
+fn hosting_test_peer(seed: u8) -> Peer {
+    let keypair =
+        iroha_crypto::KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::BlsNormal);
+    Peer::new(
+        "127.0.0.1:1337".parse().unwrap(),
+        keypair.public_key().clone(),
+    )
+}
+
+/// List `peer` as a current validator, whose hosted requests this node accepts.
+#[cfg(feature = "app_api")]
+fn register_hosting_test_peer(app: &SharedAppState, peer: &Peer) {
+    let mut topology = app.state.commit_topology.block();
+    topology.push(peer.id().clone());
+    topology.commit();
+}
+
+/// One hosted request that `peer` forwards for the client at `remote_ip`.
+#[cfg(feature = "app_api")]
+fn hosted_message(peer: &Peer, remote_ip: Option<&str>) -> PeerMessage<iroha_core::NetworkMessage> {
+    let request = iroha_core::NetworkMessage::ToriiProxyRequest(Arc::new(ToriiProxyRequestV1 {
+        schema_version: TORII_PROXY_REQUEST_VERSION_V1,
+        request_id: Hash::new(b"hosted-request"),
+        deadline_unix_ms: crate::torii_proxy_test_deadline_unix_ms(),
+        hop_count: 0,
+        max_hops: 3,
+        visited_peer_ids: Vec::new(),
+        request: ToriiProxyRequestKindV1::HostedHttp(
+            iroha_core::torii_proxy::ToriiHostedHttpProxyRequestV1 {
+                service_name: "web_portal".to_owned(),
+                service_version: "2026.02.0".to_owned(),
+                replica_slot: 1,
+                request_path: "/".to_owned(),
+                method: "GET".to_owned(),
+                query_string: None,
+                headers: Vec::new(),
+                body: Vec::new(),
+                remote_ip: remote_ip.map(ToOwned::to_owned),
+            },
+        ),
+    }));
+    let bytes = norito::to_bytes(&request).unwrap().len();
+    PeerMessage::new(peer.clone(), request, bytes)
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn hosted_requests_take_a_place_only_for_nodes_of_the_network() {
+    let app = crate::mk_app_state_for_tests();
+    let peer = hosting_test_peer(0x7a);
+    let (network, mut actor) = iroha_core::IrohaNetwork::actor_admission_for_tests(
+        hosting_test_peer(0x7b).id().clone(),
+        std::collections::BTreeSet::from([peer.id().clone()]),
+        std::num::NonZeroUsize::new(2).unwrap(),
+    );
+    let lane = &app.soracloud_hosting_lane;
+    let (requests, _request_rx) = mpsc::channel(1);
+    let (hosted, mut hosted_rx) = mpsc::channel(lane.capacity());
+    let queues = WorkQueues { requests, hosted };
+    let client = Some("203.0.113.5");
+
+    dispatch(&app, &network, &queues, hosted_message(&peer, client)).await;
+    let mut codes = Vec::new();
+    actor.drain_posts(|post| {
+        let iroha_core::NetworkMessage::ToriiProxyResponse(response) = &post.data else {
+            panic!("expected a refusal");
+        };
+        codes.extend(
+            response
+                .response
+                .headers
+                .iter()
+                .filter(|header| header.name == "x-iroha-reject-code")
+                .map(|header| String::from_utf8(header.value.clone()).unwrap()),
+        );
+    });
+    assert_eq!(codes, ["untrusted_proxy_ingress"]);
+    assert!(hosted_rx.try_recv().is_err());
+    assert_eq!(lane.available_permits(), lane.capacity());
+
+    register_hosting_test_peer(&app, &peer);
+    let credits = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut message = hosted_message(&peer, client);
+    message.retain_authenticated_source_credit(Arc::clone(&credits).try_acquire_owned().unwrap());
+    dispatch(&app, &network, &queues, message).await;
+    assert_eq!(
+        credits.available_permits(),
+        1,
+        "the transport has its buffers back although the request still waits"
+    );
+    let work = hosted_rx.try_recv().expect("an admitted request");
+    assert!(matches!(
+        &work.request.request,
+        ToriiProxyRequestKindV1::HostedHttp(hosted) if hosted.remote_ip.as_deref() == client
+    ));
+    assert_eq!(lane.available_permits(), lane.capacity() - 1);
+    drop(work);
+    assert_eq!(lane.available_permits(), lane.capacity());
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn hosting_counts_each_client_across_all_peers() {
+    let app = crate::mk_app_state_for_tests();
+    let network = iroha_core::IrohaNetwork::closed_for_tests();
+    let peers = [hosting_test_peer(0x7c), hosting_test_peer(0x7d)];
+    for peer in &peers {
+        register_hosting_test_peer(&app, peer);
+    }
+    let (requests, _request_rx) = mpsc::channel(1);
+    let (hosted, mut hosted_rx) = mpsc::channel(app.soracloud_hosting_lane.capacity());
+    let queues = WorkQueues { requests, hosted };
+    let share = app.soracloud_hosted_http.max_inflight_per_client.get();
+    // One IPv6 network is one client. Senders that state no usable address share one key.
+    for clients in [
+        [Some("2001:db8:1:2::1"), Some("2001:db8:1:2:ffff::9")],
+        [None, Some("not an address")],
+    ] {
+        for index in 0..=share {
+            let message = hosted_message(&peers[index % 2], clients[index % 2]);
+            dispatch(&app, &network, &queues, message).await;
+        }
+        dispatch(
+            &app,
+            &network,
+            &queues,
+            hosted_message(&peers[0], Some("203.0.113.6")),
+        )
+        .await;
+        let mut admitted = Vec::new();
+        while let Ok(work) = hosted_rx.try_recv() {
+            admitted.push(work);
+        }
+        assert_eq!(
+            admitted.len(),
+            share + 1,
+            "one client has its share, and another still has room"
+        );
+    }
+}
+
+#[cfg(feature = "app_api")]
 #[tokio::test]
 async fn response_dispatch_ignores_full_admission_queues_and_separate_proxy_slots() {
     let app = crate::mk_app_state_for_tests();
@@ -319,6 +492,8 @@ async fn response_dispatch_ignores_full_admission_queues_and_separate_proxy_slot
         keypair.public_key().clone(),
     );
     let (requests, request_rx) = mpsc::channel(1);
+    let (hosted, _hosted_rx) = mpsc::channel(1);
+    let queues = WorkQueues { requests, hosted };
     let route = iroha_core::queue::RoutingDecision::new(
         iroha_model_base::topology::LaneId::SINGLE,
         iroha_model_base::topology::DataSpaceId::UNIVERSAL,
@@ -341,11 +516,11 @@ async fn response_dispatch_ignores_full_admission_queues_and_separate_proxy_slot
     dispatch(
         &app,
         &network,
-        &requests,
+        &queues,
         PeerMessage::new(peer.clone(), request_payload, bytes),
     )
     .await;
-    assert_eq!(requests.capacity(), 0);
+    assert_eq!(queues.requests.capacity(), 0);
     assert_eq!(app.torii_proxy_memory_inflight.available_permits(), 0);
     assert_eq!(
         app.torii_proxy_receiver_memory_inflight.available_permits(),
@@ -375,14 +550,14 @@ async fn response_dispatch_ignores_full_admission_queues_and_separate_proxy_slot
         dispatch(
             &app,
             &network,
-            &requests,
+            &queues,
             PeerMessage::new(peer, response, bytes),
         ),
     )
     .await
     .unwrap();
     assert_eq!(response_rx.await.unwrap(), expected);
-    assert_eq!(requests.capacity(), 0);
+    assert_eq!(queues.requests.capacity(), 0);
     assert_eq!(app.torii_proxy_memory_inflight.available_permits(), 0);
     assert_eq!(
         app.torii_proxy_receiver_memory_inflight.available_permits(),

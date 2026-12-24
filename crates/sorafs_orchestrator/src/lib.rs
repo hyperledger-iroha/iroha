@@ -1,7 +1,7 @@
 //! High-level orchestrator facade wiring SoraFS scoreboards to the async
 //! multi-source fetch loop implemented in `sorafs_car`.
 use futures::future::join_all;
-use iroha_crypto::Hash;
+use iroha_crypto::{Hash, is_public_ip};
 use iroha_data_model::soranet::privacy_metrics::{
     SoranetPrivacyEventKindV1, SoranetPrivacyEventV1, SoranetPrivacyHandshakeFailureV1,
     SoranetPrivacyModeV1,
@@ -20,7 +20,7 @@ use sorafs_car::{
     CarBuildPlan, CarWriteStats,
     gateway::{
         GatewayBuildError, GatewayFetchConfig, GatewayFetchContext, GatewayFetchedManifest,
-        GatewayManifestError, GatewayProviderInput,
+        GatewayManifestError, GatewayProviderInput, MAX_GATEWAY_PROVIDERS,
     },
     multi_fetch::{
         self, AttemptFailure, ChunkObserver, ChunkResponse, ChunkVerificationError, FetchOptions,
@@ -36,7 +36,7 @@ use sorafs_manifest::{
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc, Mutex,
@@ -134,53 +134,6 @@ enum OutboundTargetError {
     #[error("DNS lookup returned more than {HARD_MAX_DNS_ANSWERS} addresses")]
     TooManyDnsAnswers,
 }
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_public_ipv4(ip),
-        IpAddr::V6(ip) => is_public_ipv6(ip),
-    }
-}
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !matches!(
-        (a, b, c),
-        (0, _, _)
-            | (10, _, _)
-            | (127, _, _)
-            | (169, 254, _)
-            | (192, 0, 0)
-            | (192, 0, 2)
-            | (192, 88, 99)
-            | (192, 168, _)
-            | (198, 18 | 19, _)
-            | (198, 51, 100)
-            | (203, 0, 113)
-            | (224..=255, _, _)
-            | (100, 64..=127, _)
-            | (172, 16..=31, _)
-    )
-}
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(mapped);
-    }
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
-        return false;
-    }
-    let segments = ip.segments();
-    if segments[0] & 0xe000 != 0x2000
-        || segments[0] & 0xfe00 == 0xfc00
-        || segments[0] & 0xffc0 == 0xfe80
-        || segments[0] == 0x2002
-        || (segments[0] == 0x0064 && segments[1] == 0xff9b)
-        || (segments[0] == 0x0100 && segments[1] == 0)
-        || (segments[0] == 0x2001 && (segments[1] <= 0x01ff || segments[1] == 0x0db8))
-        || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0)
-    {
-        return false;
-    }
-    true
-}
 fn validate_public_dns_name(host: &str) -> Result<(), OutboundTargetError> {
     if host.is_empty()
         || host.len() > 253
@@ -239,7 +192,7 @@ fn validate_outbound_url(
         }
         Host::Ipv6(ip) => {
             let ip = IpAddr::V6(ip);
-            if !policy.allow_non_public && !is_public_ip(ip) {
+            if !policy.allow_non_public && !is_public_ip(ip.to_canonical()) {
                 return Err(OutboundTargetError::UnsafeIp(ip));
             }
             ip.to_string()
@@ -271,7 +224,7 @@ fn validate_resolved_addresses(
     }
     if !policy.allow_non_public {
         for address in &addresses {
-            if !is_public_ip(address.ip()) {
+            if !is_public_ip(address.ip().to_canonical()) {
                 return Err(OutboundTargetError::UnsafeIp(address.ip()));
             }
         }
@@ -371,6 +324,10 @@ pub struct CircuitRefreshReport {
     pub rotation_history: Vec<CircuitRotationSummary>,
 }
 /// Configuration describing how the orchestrator reacts to handshake downgrades.
+///
+/// A relay reports a downgrade when a client offers too little, so any client can cause these
+/// reports. Whoever enables this lets every client of the watched relays switch the local proxy
+/// to `target_mode`.
 #[derive(Debug, Clone)]
 pub struct DowngradeRemediationConfig {
     /// Enable or disable remediation.
@@ -689,7 +646,8 @@ pub struct OrchestratorConfig {
     /// Optional local QUIC proxy configuration used by browser integrations.
     /// Runtime spawning requires the `local-quic-proxy` crate feature.
     pub local_proxy: Option<LocalQuicProxyConfig>,
-    /// Optional downgrade remediation policy triggered by telemetry.
+    /// Optional downgrade remediation policy triggered by telemetry. `None` by default, because
+    /// any client of the watched relays can trigger it.
     pub downgrade_remediation: Option<DowngradeRemediationConfig>,
     /// Optional overrides forcing specific transport/anonymity stages.
     pub policy_override: PolicyOverride,
@@ -708,7 +666,7 @@ impl OrchestratorConfig {
     }
 
     // HTTPS and generic callbacks cannot bind all reads to an authenticated route.
-    // DirectoryChain::fetch_private owns circuit establishment for public pinned reads.
+    // soranet::circuit::fetch_private owns circuit establishment for public pinned reads.
     fn admit_fetch_transport(
         &self,
         plan: &CarBuildPlan,
@@ -852,7 +810,7 @@ impl Default for OrchestratorConfig {
             guard_set: None,
             circuit_manager: Some(CircuitManagerConfig::default()),
             local_proxy: None,
-            downgrade_remediation: Some(DowngradeRemediationConfig::default()),
+            downgrade_remediation: None,
             policy_override: PolicyOverride::default(),
             write_mode: WriteModeHint::default(),
             privacy_events: None,
@@ -2417,8 +2375,7 @@ impl Orchestrator {
                         ))))
                     }
                     Err(err) => {
-                        let reason = err.to_string();
-                        record_proxy_metric(&label, "spawn_error", &reason);
+                        record_proxy_metric(&label, "spawn_error", err.reason());
                         warn!(
                             target: "soranet.proxy",
                             ?err,
@@ -5044,24 +5001,32 @@ impl From<ManifestVerificationError> for GatewayOrchestratorError {
 /// # Errors
 ///
 /// Strict SoraNet requests fail before gateway access. For public pinned reads
-/// over an admitted stream, use [`soranet::DirectoryChain::fetch_private`].
+/// over an admitted stream, use [`soranet::circuit::fetch_private`].
 ///
-/// Returns [`GatewayOrchestratorError::Build`] if provider descriptors are malformed,
+/// A provider that cannot serve now, because its host name has no usable address or its token
+/// is outside its lifetime, is left out with a warning.
+///
+/// Returns [`GatewayOrchestratorError::Build`] if provider descriptors are malformed or none can
+/// serve,
 /// [`GatewayOrchestratorError::NoEligibleProviders`] when every provider is filtered out by the
 /// scoreboard, or [`GatewayOrchestratorError::Orchestrator`] when the underlying orchestrator
 /// fails (either while building the scoreboard or during the fetch loop).
 pub async fn fetch_via_gateway(
-    config: OrchestratorConfig,
+    mut config: OrchestratorConfig,
     plan: &CarBuildPlan,
     gateway_config: GatewayFetchConfig,
     providers: impl IntoIterator<Item = GatewayProviderInput>,
     telemetry: Option<&TelemetrySnapshot>,
     max_peers: Option<usize>,
 ) -> Result<FetchSession, GatewayOrchestratorError> {
+    config.compliance.extend_manifest_opt_out(
+        &gateway_config.manifest_id_hex,
+        plan.payload_digest.as_bytes(),
+    );
     fetch_via_gateway_using(
         config,
         plan,
-        || GatewayFetchContext::new(gateway_config, providers),
+        |deadline| open_gateway_context(gateway_config, providers, deadline),
         telemetry,
         max_peers,
     )
@@ -5081,22 +5046,36 @@ pub async fn fetch_via_gateway(
 /// Returns the same build, resource, manifest and retrieval refusals as
 /// [`fetch_via_gateway`].
 pub async fn fetch_via_gateway_with_context(
-    config: OrchestratorConfig,
+    mut config: OrchestratorConfig,
     plan: &CarBuildPlan,
     context: GatewayFetchContext,
     telemetry: Option<&TelemetrySnapshot>,
     max_peers: Option<usize>,
 ) -> Result<FetchSession, GatewayOrchestratorError> {
-    fetch_via_gateway_using(config, plan, || Ok(context), telemetry, max_peers).await
+    config.compliance.extend_manifest_opt_out(
+        context.fetcher().manifest_id_hex(),
+        plan.payload_digest.as_bytes(),
+    );
+    fetch_via_gateway_using(
+        config,
+        plan,
+        |_| std::future::ready(Ok(context)),
+        telemetry,
+        max_peers,
+    )
+    .await
 }
 
-async fn fetch_via_gateway_using(
+async fn fetch_via_gateway_using<C>(
     config: OrchestratorConfig,
     plan: &CarBuildPlan,
-    make_context: impl FnOnce() -> Result<GatewayFetchContext, GatewayBuildError>,
+    make_context: impl FnOnce(tokio::time::Instant) -> C,
     telemetry: Option<&TelemetrySnapshot>,
     max_peers: Option<usize>,
-) -> Result<FetchSession, GatewayOrchestratorError> {
+) -> Result<FetchSession, GatewayOrchestratorError>
+where
+    C: Future<Output = Result<GatewayFetchContext, GatewayOrchestratorError>>,
+{
     if !config.fetch.verify_lengths || !config.fetch.verify_digests {
         return Err(GatewayOrchestratorError::IntegrityVerificationDisabled);
     }
@@ -5109,8 +5088,14 @@ async fn fetch_via_gateway_using(
             )),
         ));
     }
-    let (context, mut orchestrator, scoreboard) =
-        prepare_gateway_fetch_using(config, plan, make_context, telemetry, max_peers)?;
+    let (context, mut orchestrator, scoreboard) = prepare_gateway_fetch(
+        config,
+        plan,
+        || make_context(deadline),
+        telemetry,
+        max_peers,
+    )
+    .await?;
     let gateway_manifest = tokio::time::timeout_at(deadline, context.fetch_manifest())
         .await
         .map_err(|_| OrchestratorError::from(multi_fetch::MultiSourceError::DeadlineExceeded))??;
@@ -5135,30 +5120,50 @@ async fn fetch_via_gateway_using(
     Ok(session)
 }
 
-fn prepare_gateway_fetch(
-    config: OrchestratorConfig,
-    plan: &CarBuildPlan,
-    gateway_config: GatewayFetchConfig,
+/// Build a gateway context within the session deadline.
+///
+/// The builder looks up host names with the blocking system resolver, so it must not run on
+/// the thread that drives the session.
+fn open_gateway_context(
+    config: GatewayFetchConfig,
     providers: impl IntoIterator<Item = GatewayProviderInput>,
-    telemetry: Option<&TelemetrySnapshot>,
-    max_peers: Option<usize>,
-) -> Result<(GatewayFetchContext, Orchestrator, Scoreboard), GatewayOrchestratorError> {
-    prepare_gateway_fetch_using(
-        config,
-        plan,
-        || GatewayFetchContext::new(gateway_config, providers),
-        telemetry,
-        max_peers,
-    )
+    deadline: tokio::time::Instant,
+) -> impl Future<Output = Result<GatewayFetchContext, GatewayOrchestratorError>> {
+    // One more than the limit, so that the builder can refuse an oversized list.
+    let providers: Vec<_> = providers
+        .into_iter()
+        .take(MAX_GATEWAY_PROVIDERS + 1)
+        .collect();
+    async move {
+        let expired = || OrchestratorError::from(multi_fetch::MultiSourceError::DeadlineExceeded);
+        let build =
+            tokio::task::spawn_blocking(move || GatewayFetchContext::new(config, providers));
+        let context = match tokio::time::timeout_at(deadline, build).await {
+            Ok(Ok(context)) => context?,
+            Ok(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Ok(Err(_)) | Err(_) => return Err(expired().into()),
+        };
+        for skipped in context.skipped_providers() {
+            warn!(
+                provider = %skipped.name,
+                reason = %skipped.reason,
+                "SoraFS fetch continues without a provider that cannot serve now"
+            );
+        }
+        Ok(context)
+    }
 }
 
-fn prepare_gateway_fetch_using(
+async fn prepare_gateway_fetch<C>(
     mut config: OrchestratorConfig,
     plan: &CarBuildPlan,
-    make_context: impl FnOnce() -> Result<GatewayFetchContext, GatewayBuildError>,
+    make_context: impl FnOnce() -> C,
     telemetry: Option<&TelemetrySnapshot>,
     max_peers: Option<usize>,
-) -> Result<(GatewayFetchContext, Orchestrator, Scoreboard), GatewayOrchestratorError> {
+) -> Result<(GatewayFetchContext, Orchestrator, Scoreboard), GatewayOrchestratorError>
+where
+    C: Future<Output = Result<GatewayFetchContext, GatewayOrchestratorError>>,
+{
     bounded_fetch_options(&config.fetch)?;
     config
         .fetch
@@ -5168,7 +5173,7 @@ fn prepare_gateway_fetch_using(
     // No provider lookup, manifest request, retry or collector may precede it.
     config.admit_fetch_transport(plan)?;
     config.fetch.coalesce_car_ranges = true;
-    let context = make_context()?;
+    let context = make_context().await?;
     let metadata: Vec<ProviderMetadata> = context
         .providers()
         .into_iter()
@@ -5760,6 +5765,8 @@ mod tests {
             "https://[fc00::1]/events",
             "https://[3fff::1]/events",
             "https://[4000::1]/events",
+            "https://[64:ff9b::a00:1]/events",
+            "https://[2002:a00:1::]/events",
         ] {
             let url = Url::parse(raw).expect("URL fixture parses");
             assert!(
@@ -5799,9 +5806,8 @@ mod tests {
             .as_slice(),
             &[public]
         );
-        let excessive = (1..=HARD_MAX_DNS_ANSWERS + 1).map(|suffix| {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, suffix as u8)), 443)
-        });
+        let excessive = (1..=HARD_MAX_DNS_ANSWERS + 1)
+            .map(|suffix| SocketAddr::from(([93, 184, 216, suffix as u8], 443)));
         assert!(matches!(
             validate_resolved_addresses(
                 "privacy.example.org",
@@ -7635,7 +7641,9 @@ mod tests {
             let error = fetch_via_gateway_using(
                 config.with_transport_policy(TransportPolicy::SoranetStrict),
                 &plan,
-                || panic!("gateway setup must follow strict admission"),
+                |_| -> std::future::Ready<_> {
+                    panic!("gateway setup must follow strict admission")
+                },
                 None,
                 None,
             )
@@ -7648,6 +7656,49 @@ mod tests {
                 ) if reason == expected
             ));
         }
+    }
+    #[tokio::test]
+    async fn a_manifest_opt_out_applies_to_ordinary_gateway_fetches() {
+        let plan = CarBuildPlan::single_file(b"opted out").unwrap();
+        let mut compliance = CompliancePolicy::default();
+        compliance.set_blinded_cid_opt_outs([[0xAB; 32]].into());
+        let mut ordinary = compliance.clone();
+        ordinary.extend_manifest_opt_out(&"cd".repeat(32), plan.payload_digest.as_bytes());
+        assert_eq!(ordinary, compliance);
+        ordinary.extend_manifest_opt_out(&"AB".repeat(32), plan.payload_digest.as_bytes());
+        assert_eq!(
+            OrchestratorConfig::default()
+                .with_compliance_policy(ordinary)
+                .admit_fetch_transport(&plan)
+                .unwrap(),
+            (
+                TransportPolicy::DirectOnly,
+                Some(ComplianceReason::BlindedCidOptOut)
+            )
+        );
+        // The public entry point reports the conflict without reaching a provider.
+        let strict = OrchestratorConfig::default()
+            .with_transport_policy(TransportPolicy::SoranetStrict)
+            .with_compliance_policy(compliance);
+        let gateway = GatewayFetchConfig {
+            manifest_id_hex: "ab".repeat(32),
+            chunker_handle: "sorafs.sf1@1.0.0".into(),
+            manifest_envelope_b64: None,
+            client_id: None,
+            expected_manifest_cid_hex: None,
+            blinded_cid_b64: None,
+            salt_epoch: None,
+            expected_cache_version: None,
+        };
+        let error = fetch_via_gateway(strict, &plan, gateway, Vec::new(), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GatewayOrchestratorError::Orchestrator(OrchestratorError::TransportComplianceConflict(
+                ComplianceReason::BlindedCidOptOut
+            ))
+        ));
     }
     #[test]
     fn anonymity_policy_guard_requires_pq_presence() {

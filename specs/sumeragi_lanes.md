@@ -894,7 +894,10 @@ keeps its own scan and rescue policy (§5.1). These local cursors confer no cons
 
 After sizing, the lane builder and its asynchronous first-signature task share the
 same funded admission table. A refused allocation leaves the original builder and
-encoded bytes available for retry. Before signing a fresh proposal the signer checks
+encoded bytes available for retry. Before reserving a fresh view, Core probes that
+same lease without blocking. A busy Queue sends Core back to the bounded build wait.
+The builder retains the original admission, encoded bytes and charge while they
+remain current. Before signing a fresh proposal the signer independently rechecks
 the original Queue rows, their expiry and the State publication that authorized that
 incarnation. Re-admission of identical bytes cannot revive a withdrawn selection.
 A certified reproposal or recovery of an authenticated reservation remains bound to

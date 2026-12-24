@@ -35,6 +35,13 @@ extern "C" {
 #define CONNECT_NORITO_ERR_INSTRUCTION_UNREGISTERED -516
 #define CONNECT_NORITO_ERR_INSTRUCTION_PAYLOAD -517
 #define CONNECT_NORITO_ERR_TRANSACTION_ARCHIVE -518
+#define CONNECT_NORITO_ERR_KAIGI_INVALID_INPUT -701
+#define CONNECT_NORITO_ERR_KAIGI_INVALID_STATEMENT -702
+#define CONNECT_NORITO_ERR_KAIGI_BLINDING_MISMATCH -703
+#define CONNECT_NORITO_ERR_KAIGI_PROOF_REJECTED -704
+#define CONNECT_NORITO_ERR_KAIGI_KEY_MISMATCH -705
+#define CONNECT_NORITO_ERR_KAIGI_UNAVAILABLE -706
+#define CONNECT_NORITO_ERR_KAIGI_INTERNAL -707
 
 /* Explicit Norito layout selectors; nothing infers a layout from payload bytes. */
 #define CONNECT_NORITO_LAYOUT_CURRENT 0
@@ -146,6 +153,47 @@ int64_t connect_norito_parliament_wallet_vote_v1(
 int32_t connect_norito_parliament_wallet_finish_v1(int64_t job, uint8_t** out, size_t* out_len);
 int32_t connect_norito_parliament_wallet_cancel_v1(int64_t job);
 void connect_norito_parliament_wallet_close_v1(int64_t job);
+
+// Private Kaigi proofs. Import the ABI-34 bridge and require proof revision 1.
+// A statement is one canonical KaigiStatementV1 Norito frame built from certified
+// call state. The blinding is exactly 32 canonical nonzero Pasta Fp bytes; it is
+// borrowed for the call and every native copy is cleared. Artifacts are the
+// commitment, the nullifier (or usage commitment) and the pre-state digest, 32
+// bytes each, followed by the canonical proof envelope. Calls with output slots
+// return zero and the result, or a CONNECT_NORITO_ERR_KAIGI_* code and its UTF-8
+// text. Release every non-null buffer with connect_norito_free. A verified proof
+// does not establish call state, nullifier freshness or ledger acceptance.
+uint32_t connect_norito_kaigi_proof_revision_v1(void);
+// Fills exactly 32 caller-owned bytes; reports only a code.
+int32_t connect_norito_kaigi_blinding_generate_v1(uint8_t* out, size_t out_len);
+// Authorization hash then usage hash of the keys this build proves with, 64 bytes.
+int32_t connect_norito_kaigi_verifying_key_hashes_v1(uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_derive_v1(
+    const uint8_t* statement, size_t statement_len, const uint8_t* blinding, size_t blinding_len,
+    uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_prove_v1(
+    const uint8_t* statement, size_t statement_len, const uint8_t* blinding, size_t blinding_len,
+    uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_verify_v1(
+    const uint8_t* statement, size_t statement_len, const uint8_t* artifacts, size_t artifacts_len,
+    const uint8_t* verifying_key_hash, size_t verifying_key_hash_len,
+    uint8_t** out, size_t* out_len);
+// Media key IDs and usage vouchers of typed Kaigi calls, with the same codes and
+// buffers. A public key is its canonical multihash text, a body or voucher one
+// canonical KaigiUsageVoucherBodyV1 or KaigiUsageVoucherV1 Norito frame, and a seed
+// a 32-byte Ed25519 private key whose native copies are cleared.
+int32_t connect_norito_kaigi_media_key_id_v1(
+    const uint8_t* public_key, size_t public_key_len, uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_voucher_key_v1(
+    const uint8_t* seed, size_t seed_len, uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_voucher_digest_v1(
+    const uint8_t* body, size_t body_len, uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_voucher_sign_v1(
+    const uint8_t* body, size_t body_len, const uint8_t* seed, size_t seed_len,
+    uint8_t** out, size_t* out_len);
+int32_t connect_norito_kaigi_voucher_verify_v1(
+    const uint8_t* voucher, size_t voucher_len, const uint8_t* voucher_key, size_t voucher_key_len,
+    uint8_t** out, size_t* out_len);
 
 // Independently signed runtime selects all six inputs. Authenticates historical Global tip only.
 // Output is bounded JSON {height:decimal-string,context_id:hex,block_hash:hex}; free with connect_norito_free.

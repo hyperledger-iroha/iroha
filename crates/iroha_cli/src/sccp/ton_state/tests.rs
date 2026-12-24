@@ -7,6 +7,8 @@ use iroha_sccp::{
 
 fn state() -> TonMinterStateV1 {
     TonMinterStateV1 {
+        as_of_s: 1_000,
+        last_lt: 5,
         initialized: true,
         network: [1; 32],
         instance: [2; 32],
@@ -43,8 +45,28 @@ fn state() -> TonMinterStateV1 {
             stage: 2,
             phase: 2,
             attempt: 1,
+            nonce: 19,
+            count: 1,
             row_boc: vec![],
         }],
+    }
+}
+
+#[test]
+fn an_operation_in_the_recovery_book_keeps_its_nonce_open() {
+    let state = state();
+    for since_s in [0, 1_000, 1_001] {
+        let flows::TonEffect::Open(reason) = book_effect(&state, 19, since_s) else {
+            panic!("the minter still works on nonce 19");
+        };
+        assert!(reason.contains("ton-retry --operation-id 1"), "{reason}");
+    }
+    for nonce in [0, 18, 20] {
+        let effect = book_effect(&state, nonce, 1_000);
+        assert!(matches!(effect, flows::TonEffect::Absent));
+        // The operation of a message that arrived later is not in this book.
+        let effect = book_effect(&state, nonce, 1_001);
+        assert!(matches!(effect, flows::TonEffect::Open(_)));
     }
 }
 

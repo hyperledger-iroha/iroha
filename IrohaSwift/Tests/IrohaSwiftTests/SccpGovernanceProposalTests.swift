@@ -376,6 +376,10 @@ final class SccpGovernanceProposalTests: XCTestCase {
         try accepted(proposal(action, replacing(body, ["expected", "expected"], "unusable")))
         try rejected(proposal(action, replacing(body, ["params", "max_proof_bytes"], UInt64(UInt32.max) + 1)))
         try rejected(proposal(action, replacing(body, ["params", "set_retention_ms"], safeMaximum + 1)))
+        // A set must stay as long as a proof may use it.
+        let longer = replacing(body, ["params", "ws_bound_ms"], 2)
+        try rejected(proposal(action, longer))
+        try accepted(proposal(action, replacing(longer, ["params", "set_retention_ms"], 2)))
     }
 
     func testCheckpointAndDeploymentProgress() throws {

@@ -15,24 +15,32 @@ use iroha_data_model::{
         GlobalThresholdBeaconDkgRecipientKeyV1, GlobalThresholdBeaconDkgSessionV1,
         GlobalThresholdBeaconDkgShareAcceptanceV1, GlobalThresholdBeaconDkgTranscriptV1,
     },
-    isi::staking::{PublicLanePeerBindingAuthorization, RebindPublicLaneValidatorPeer},
+    isi::{
+        InstructionBox,
+        staking::{
+            BondPublicLaneStake, ClaimPublicLaneRewards, FinalizePublicLaneUnbond,
+            PublicLanePeerBindingAuthorization, RebindPublicLaneValidatorPeer,
+            RegisterPublicLaneValidator,
+        },
+    },
     nexus::{
-        PublicLaneFeeRewardClaimV1, PublicLaneMonetaryBondV1, PublicLaneMonetaryPlanV1,
-        PublicLaneMonetaryPreconditionV1, PublicLaneMonetaryRegistrationV1,
-        PublicLaneMonetaryScopeV1, PublicLaneMonetarySlashV1, PublicLaneMonetaryUnbondV1,
-        PublicLanePreparationBalanceV1, PublicLanePreparationOperationV1,
-        PublicLanePreparationRequestV1, PublicLanePreparationV1, PublicLanePrepareBondV1,
-        PublicLanePrepareClaimV1, PublicLanePrepareRegistrationV1, PublicLanePrepareUnbondV1,
-        PublicLanePreparedPlanV1, PublicLaneRewardClaimPlanV1, ValidatorCommitteeCredentialsV1,
-        ValidatorCommitteePreparationV1, ValidatorCommitteeTransitionV1,
+        DelegationTerms, PublicLaneFeeRewardClaimV1, PublicLaneMonetaryBondV1,
+        PublicLaneMonetaryPlanV1, PublicLaneMonetaryPreconditionV1,
+        PublicLaneMonetaryRegistrationV1, PublicLaneMonetaryScopeV1, PublicLaneMonetarySlashV1,
+        PublicLaneMonetaryUnbondV1, PublicLanePreparationBalanceV1,
+        PublicLanePreparationOperationV1, PublicLanePreparationRequestV1, PublicLanePreparationV1,
+        PublicLanePrepareBondV1, PublicLanePrepareClaimV1, PublicLanePrepareRegistrationV1,
+        PublicLanePrepareUnbondV1, PublicLanePreparedPlanV1, PublicLaneRewardClaimPlanV1,
+        ValidatorCommitteeCredentialsV1, ValidatorCommitteePreparationV1,
+        ValidatorCommitteeTransitionV1,
     },
     parameter::system::SumeragiNposParameters,
     sumeragi::epoch::{
-        BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorEpochAuthorizationV1,
-        ValidatorEpochDecisionV1, ValidatorGenerationV1,
+        BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, VOTING_UPGRADE_VERSION,
+        ValidatorEpochAuthorizationV1, ValidatorEpochDecisionV1, ValidatorGenerationV1,
     },
 };
-use iroha_model_base::{peer::PeerId, topology::LaneId};
+use iroha_model_base::{metadata::Metadata, peer::PeerId, topology::LaneId};
 use iroha_primitives::numeric::Quantity;
 use norito::codec::{DecodeAll, Encode};
 
@@ -46,9 +54,9 @@ fn network() -> NetworkId {
     )))
 }
 
-fn peers() -> Vec<PeerId> {
+fn peers(algorithm: Algorithm) -> Vec<PeerId> {
     let mut peers = (1_u8..=4)
-        .map(|seed| PeerId::new(key(seed, Algorithm::BlsNormal).public_key().clone()))
+        .map(|seed| PeerId::new(key(seed, algorithm).public_key().clone()))
         .collect::<Vec<_>>();
     peers.sort();
     peers
@@ -149,7 +157,7 @@ fn dkg_transcript(
 
 fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
     let network_id = network();
-    let peers = peers();
+    let peers = peers(Algorithm::BlsNormal);
     let genesis_generation = generation(network_id, &peers, 0);
     let successor_generation = generation(network_id, &peers, 1);
     let genesis_authorization = ValidatorEpochAuthorizationV1 {
@@ -234,6 +242,7 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
     let xor = SumeragiNposParameters::default()
         .xor_asset_definition_id()
         .clone();
+    let [pq_generation, pq_authorization, voting_upgrade] = pq_epoch_rows(network_id, installed);
     let plan = PublicLaneMonetaryPlanV1 {
         network_scope: PublicLaneMonetaryScopeV1::Network(network_id),
         valid_until_height: 210,
@@ -315,7 +324,20 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
         ("monetary_slash_plan", slash_plan.encode()),
         ("fee_reward_claim_plan", fee_reward_plan.encode()),
         ("rebind_peer", rebind.encode()),
+        pq_generation,
+        pq_authorization,
+        voting_upgrade,
     ];
+    let withdrawal_request = Hash::new(b"sdk-withdrawal-request");
+    let instructions = instruction_rows(
+        &staker,
+        &peers[0],
+        &plan,
+        &bond_plan,
+        &unbond_plan,
+        &fee_reward_plan,
+        withdrawal_request,
+    );
     let requests = [
         (
             "prepare_registration_request",
@@ -344,7 +366,7 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
             PublicLanePreparationOperationV1::FinalizeUnbond(PublicLanePrepareUnbondV1 {
                 validator: staker.clone(),
                 staker: staker.clone(),
-                request_id: Hash::new(b"sdk-withdrawal-request"),
+                request_id: withdrawal_request,
             }),
             PublicLanePreparedPlanV1::Monetary(unbond_plan),
         ),
@@ -352,9 +374,21 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
             "prepare_claim_request",
             "prepare_claim_response",
             PublicLanePreparationOperationV1::ClaimRewards(PublicLanePrepareClaimV1 {
-                recipient: staker,
+                recipient: staker.clone(),
             }),
             PublicLanePreparedPlanV1::Claim(fee_reward_plan),
+        ),
+        // A direct registration has no fresh-peer key activation lead.
+        (
+            "prepare_direct_registration_request",
+            "prepare_direct_registration_response",
+            PublicLanePreparationOperationV1::Registration(PublicLanePrepareRegistrationV1 {
+                validator: staker,
+                peer_id: peers[0].clone(),
+                amount: plan.amount.clone(),
+                candidate: false,
+            }),
+            PublicLanePreparedPlanV1::Monetary(plan.clone()),
         ),
     ];
     for (request_name, response_name, operation, prepared_plan) in requests {
@@ -389,23 +423,247 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
         rows.push((request_name, norito::encode_canonical(&request).unwrap()));
         rows.push((response_name, norito::encode_canonical(&response).unwrap()));
     }
+    rows.extend(instructions);
     rows
 }
 
-// Bare DTO payload fixtures stay separate from full request/response frames.
+/// ML-DSA-65 generation, signed-genesis PQ beacon and voting-upgrade authorizations.
+fn pq_epoch_rows(
+    network_id: NetworkId,
+    installed: InstalledBeaconEpochBindingV1,
+) -> [(&'static str, Vec<u8>); 3] {
+    let peers = peers(Algorithm::MlDsa);
+    let genesis = generation(network_id, &peers, 0);
+    genesis.validate().expect("ordered ML-DSA generation");
+    let genesis_authorization = ValidatorEpochAuthorizationV1 {
+        version: 1,
+        network_id,
+        epoch: 0,
+        first_height: 1,
+        last_height: 100,
+        authority_generation: 0,
+        authority_id: genesis.generation_id().unwrap(),
+        beacon: BeaconEpochBindingV1::PqV1,
+        previous_authorization_id: [0; 32],
+        transition_id: [0; 32],
+        decision: ValidatorEpochDecisionV1::Genesis,
+    };
+    genesis_authorization
+        .validate_against_generation(&genesis)
+        .expect("signed PQ genesis authorization");
+    // The voting handoff activates ML-DSA seats and retains the installed threshold beacon.
+    let upgraded = generation(network_id, &peers, 1);
+    let voting_upgrade = ValidatorEpochAuthorizationV1 {
+        version: VOTING_UPGRADE_VERSION,
+        network_id,
+        epoch: 3,
+        first_height: 301,
+        last_height: 400,
+        authority_generation: 1,
+        authority_id: upgraded.generation_id().unwrap(),
+        beacon: BeaconEpochBindingV1::Installed(installed),
+        previous_authorization_id: [0x5b; 32],
+        transition_id: [0x5c; 32],
+        decision: ValidatorEpochDecisionV1::Activate,
+    };
+    voting_upgrade
+        .validate_against_generation(&upgraded)
+        .expect("voting upgrade authorization");
+    [
+        ("pq_validator_generation", genesis.encode()),
+        ("pq_epoch_authorization", genesis_authorization.encode()),
+        ("voting_upgrade_authorization", voting_upgrade.encode()),
+    ]
+}
+
+/// Delegation terms at the full `u64` capacity, which no JavaScript number represents.
+fn delegation_metadata() -> Metadata {
+    let mut metadata = Metadata::default();
+    metadata.insert(DelegationTerms::LIMIT.parse().unwrap(), u64::MAX);
+    metadata.insert(DelegationTerms::COMMISSION.parse().unwrap(), 525_u32);
+    metadata.insert("purpose".parse().unwrap(), "sdk-fixture");
+    metadata
+}
+
+/// Canonical `InstructionBox` frames each SDK builder reproduces from its preparation.
+fn instruction_rows(
+    staker: &AccountId,
+    peer: &PeerId,
+    registration_plan: &PublicLaneMonetaryPlanV1,
+    bond_plan: &PublicLaneMonetaryPlanV1,
+    unbond_plan: &PublicLaneMonetaryPlanV1,
+    claim_plan: &PublicLaneRewardClaimPlanV1,
+    request_id: Hash,
+) -> Vec<(&'static str, Vec<u8>)> {
+    let lane_id = LaneId::SINGLE;
+    let instructions: [(&'static str, InstructionBox); 4] = [
+        (
+            "register_validator_instruction",
+            RegisterPublicLaneValidator::new(
+                lane_id,
+                staker.clone(),
+                peer.clone(),
+                staker.clone(),
+                registration_plan.amount.clone(),
+                delegation_metadata(),
+                registration_plan.clone(),
+            )
+            .into(),
+        ),
+        (
+            "bond_stake_instruction",
+            BondPublicLaneStake {
+                lane_id,
+                validator: staker.clone(),
+                staker: staker.clone(),
+                amount: bond_plan.amount.clone(),
+                metadata: Metadata::default(),
+                monetary_plan: bond_plan.clone(),
+            }
+            .into(),
+        ),
+        (
+            "finalize_unbond_instruction",
+            FinalizePublicLaneUnbond {
+                lane_id,
+                validator: staker.clone(),
+                staker: staker.clone(),
+                request_id,
+                monetary_plan: unbond_plan.clone(),
+            }
+            .into(),
+        ),
+        (
+            "claim_rewards_instruction",
+            ClaimPublicLaneRewards {
+                lane_id,
+                account: staker.clone(),
+                claim_plan: claim_plan.clone(),
+            }
+            .into(),
+        ),
+    ];
+    instructions
+        .into_iter()
+        .map(|(name, instruction)| (name, norito::encode_canonical(&instruction).unwrap()))
+        .collect()
+}
+
+// `preparation_v1.tsv` holds complete frames: the preparation exchanges and the
+// instructions built from them. Bare DTO payloads stay in `norito_v1.tsv`.
+fn is_preparation_row(name: &str) -> bool {
+    name.starts_with("prepare_") || name.ends_with("_instruction")
+}
+
 // SDK consumers decode only the current first-release DTO identities.
 fn fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
     all_fixture_rows()
         .into_iter()
-        .filter(|(name, _)| !name.starts_with("prepare_"))
+        .filter(|(name, _)| !is_preparation_row(name))
         .collect()
 }
 
 fn preparation_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
     all_fixture_rows()
         .into_iter()
-        .filter(|(name, _)| name.starts_with("prepare_"))
+        .filter(|(name, _)| is_preparation_row(name))
         .collect()
+}
+
+#[test]
+fn pq_rows_carry_the_exact_authority_variants() {
+    let rows = fixture_rows();
+    let row = |name: &str| {
+        let (_, bytes) = rows.iter().find(|(kind, _)| *kind == name).unwrap();
+        bytes.as_slice()
+    };
+    let genesis = ValidatorGenerationV1::decode_all(&mut row("pq_validator_generation")).unwrap();
+    genesis.validate().unwrap();
+    assert!(
+        genesis
+            .validators
+            .iter()
+            .all(|peer| peer.public_key().try_algorithm() == Ok(Algorithm::MlDsa))
+    );
+    let authorization =
+        ValidatorEpochAuthorizationV1::decode_all(&mut row("pq_epoch_authorization")).unwrap();
+    authorization.validate_against_generation(&genesis).unwrap();
+    assert_eq!(authorization.version, 1);
+    assert_eq!(authorization.beacon, BeaconEpochBindingV1::PqV1);
+    let upgrade =
+        ValidatorEpochAuthorizationV1::decode_all(&mut row("voting_upgrade_authorization"))
+            .unwrap();
+    upgrade
+        .validate_against_generation(&generation(network(), &genesis.validators, 1))
+        .unwrap();
+    assert_eq!(upgrade.version, VOTING_UPGRADE_VERSION);
+    assert!(matches!(upgrade.beacon, BeaconEpochBindingV1::Installed(_)));
+}
+
+#[test]
+fn instruction_rows_sign_the_exact_prepared_plans() {
+    let rows = preparation_fixture_rows();
+    let row = |name: &str| &rows.iter().find(|(kind, _)| *kind == name).unwrap().1;
+    let instruction = |name: &str| {
+        let bytes = row(name);
+        let decoded = norito::decode_canonical::<InstructionBox>(bytes).unwrap();
+        assert_eq!(
+            norito::encode_canonical(&decoded).unwrap(),
+            *bytes,
+            "{name}"
+        );
+        decoded
+    };
+    let prepared = |name: &str| {
+        norito::decode_canonical::<PublicLanePreparationV1>(row(name))
+            .unwrap()
+            .plan
+    };
+    let register = instruction("register_validator_instruction");
+    let register = register
+        .as_any()
+        .downcast_ref::<RegisterPublicLaneValidator>()
+        .unwrap();
+    assert_eq!(register.stake_account(), register.validator());
+    assert_eq!(register.initial_stake(), &register.monetary_plan().amount);
+    assert_eq!(
+        DelegationTerms::read(register.metadata()).unwrap(),
+        Some(DelegationTerms {
+            limit_xor_minor: u64::MAX,
+            commission_bps: 525,
+        })
+    );
+    assert_eq!(
+        prepared("prepare_direct_registration_response"),
+        PublicLanePreparedPlanV1::Monetary(register.monetary_plan().clone())
+    );
+    let bond = instruction("bond_stake_instruction");
+    let bond = bond.as_any().downcast_ref::<BondPublicLaneStake>().unwrap();
+    assert_eq!(bond.metadata(), &Metadata::default());
+    assert_eq!(
+        prepared("prepare_bond_response"),
+        PublicLanePreparedPlanV1::Monetary(bond.monetary_plan().clone())
+    );
+    let unbond = instruction("finalize_unbond_instruction");
+    let unbond = unbond
+        .as_any()
+        .downcast_ref::<FinalizePublicLaneUnbond>()
+        .unwrap();
+    assert_eq!(unbond.request_id(), &Hash::new(b"sdk-withdrawal-request"));
+    assert_eq!(
+        prepared("prepare_unbond_response"),
+        PublicLanePreparedPlanV1::Monetary(unbond.monetary_plan().clone())
+    );
+    let claim = instruction("claim_rewards_instruction");
+    let claim = claim
+        .as_any()
+        .downcast_ref::<ClaimPublicLaneRewards>()
+        .unwrap();
+    assert!(claim.claim_plan().has_canonical_shape(claim.account()));
+    assert_eq!(
+        prepared("prepare_claim_response"),
+        PublicLanePreparedPlanV1::Claim(claim.claim_plan().clone())
+    );
 }
 
 #[test]
@@ -444,7 +702,7 @@ fn operation_specific_monetary_fixtures_roundtrip_exact_bindings_and_network_xor
             PublicLaneMonetaryPreconditionV1::Bond(value) => {
                 assert_eq!(*kind, "monetary_bond_plan");
                 assert_eq!(value.activation_height, 201);
-                assert_eq!(value.peer_id, peers()[0]);
+                assert_eq!(value.peer_id, peers(Algorithm::BlsNormal)[0]);
                 assert_eq!(plan.source_asset, registration.source_asset);
                 assert_eq!(plan.destination_asset, registration.destination_asset);
             }
@@ -469,8 +727,11 @@ fn operation_specific_monetary_fixtures_roundtrip_exact_bindings_and_network_xor
 #[test]
 fn staking_preparation_frames_keep_schema_alignment_and_exact_native_intent() {
     let rows = preparation_fixture_rows();
-    let frames = rows.iter().collect::<Vec<_>>();
-    assert_eq!(frames.len(), 8);
+    let frames = rows
+        .iter()
+        .filter(|(name, _)| name.starts_with("prepare_"))
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 10);
     for (name, bytes) in frames {
         assert_eq!(&bytes[..4], b"NRT0");
         if name.ends_with("_request") {

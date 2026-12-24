@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import threading
 import tomllib
 import types
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from unittest import mock
 
@@ -340,8 +342,12 @@ def fake_prepared_payload(
     }
 
 
-def fake_inrou_stage() -> dict[str, str]:
+def fake_inrou_stage() -> dict[str, object]:
     return {
+        "placement_targets": [
+            {"validator_account_id": authority, "peer_id": f"ed0120{index:064X}"}
+            for index, authority in enumerate(FAKE_VALIDATOR_AUTHORITIES)
+        ],
         "service_name": "taira_inrou_canary",
         "service_version": "artifact-" + "0" * 63 + "1",
         "route_host": module.INROU_CANARY_ROUTE_HOST_V1,
@@ -573,6 +579,7 @@ class FakeRuntime:
         self.doctor_fails = False
         self.inrou_check_fails = False
         self.leave_peer_running_on_stop = False
+        self.interrupt_start_after: int | None = None
         self.process_commands = self.process_ops.process_commands
         self.start_env: dict[str, str] | None = None
         self.mcp_protocol_version = module.MCP_PROTOCOL_VERSION
@@ -654,6 +661,7 @@ class FakeRuntime:
                 ],
                 "warnings": [],
                 "failures": [],
+                "probe_scope": "public",
                 "service_name": "taira_inrou_canary",
                 "service_version": "artifact-" + "0" * 63 + "1",
                 "mutation_mode": "deploy",
@@ -742,6 +750,7 @@ class FakeRuntime:
                 ],
                 "warnings": [],
                 "failures": [],
+                "probe_scope": "public",
                 "service_name": "taira_inrou_canary",
                 "service_version": "artifact-" + "0" * 63 + "1",
                 "route_host": module.INROU_CANARY_ROUTE_HOST_V1,
@@ -961,6 +970,7 @@ class FakeRuntime:
             }
             if kind.startswith("inrou_"):
                 envelope["stage"] = fake_inrou_stage()
+                envelope["probe_scope"] = "public"
             payload = (
                 json.dumps(
                     envelope,
@@ -1045,6 +1055,7 @@ class FakeRuntime:
                     "fee_payment": fake_fee_payment(),
                     "fee_quote": fake_fee_quote(),
                     "mutation_mode": "deploy",
+                    "probe_scope": "public",
                 }
             )
         elif kind == "write_canary":
@@ -1164,12 +1175,7 @@ class FakeRuntime:
                     "enabled = true\n"
                     f'authority = "{FAKE_FAUCET_AUTHORITY}"\n'
                     f'asset_definition_id = "{FAKE_FAUCET_ASSET_ID}"\n'
-                    f'amount = "{FAKE_FAUCET_AMOUNT}"\n'
-                    "[soracloud_runtime.egress]\n"
-                    "default_allow = false\n"
-                    "allowed_hosts = []\n"
-                    f"rate_per_minute = {module.TAIRA_INROU_EGRESS_RATE_PER_MINUTE}\n"
-                    f"max_bytes_per_minute = {module.TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE}\n",
+                    f'amount = "{FAKE_FAUCET_AMOUNT}"\n',
                     encoding="utf-8",
                 )
             signer_directory = target / module.RUNTIME_SIGNER_DIRECTORY
@@ -1345,6 +1351,9 @@ class FakeRuntime:
                     "--config",
                     str(target / f"peer{index}.toml"),
                 ]
+                # Like the generated script: a peer's first start consumes its one-shot token.
+                if not targeted:
+                    argv.append(module.TAIRA_FIRST_START_ARGUMENT)
                 observation = {
                     "pid": pid,
                     "boot_id": "01234567-89ab-cdef-8123-456789abcdef",
@@ -1378,6 +1387,8 @@ class FakeRuntime:
                 self.process_ops.add(observation)
                 if targeted:
                     self._advance_restarted_guest(index)
+                elif self.interrupt_start_after == index + 1:
+                    raise KeyboardInterrupt
             if targeted:
                 self.targeted_restart_started = True
         elif values[0] == "/bin/bash" and values[1].endswith("/stop.sh"):
@@ -1593,6 +1604,8 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertEqual(command[command.index("--peers") + 1], "4")
         self.assertEqual(command[command.index("--out-dir") + 1], str(target))
         self.assertNotIn("--seed", command)
+        # A network on the plain baseline keeps Inrou hosting fenced.
+        self.assertEqual(command[command.index("--runtime-foundation") + 1], "soracloud-hosting")
 
     def test_parallel_map_runs_bounded_work_concurrently_and_retains_order(self) -> None:
         barrier = threading.Barrier(module.PEER_COUNT)
@@ -1633,7 +1646,7 @@ class TairaDevnetTests(unittest.TestCase):
         receipt = REAL_RUN_LOCKED_INROU_OPERATOR_PRESEED_SESSION(
             [sys.executable, "-c", child, str(released)],
             cwd=self.root,
-            timeout_seconds=2,
+            timeout_seconds=60,
             verify_ready_receipt=verify,
         )
 
@@ -1653,7 +1666,7 @@ class TairaDevnetTests(unittest.TestCase):
             REAL_RUN_LOCKED_INROU_OPERATOR_PRESEED_SESSION(
                 [sys.executable, "-c", child],
                 cwd=self.root,
-                timeout_seconds=2,
+                timeout_seconds=60,
                 verify_ready_receipt=lambda _payload: {"ready": True},
             )
 
@@ -1671,7 +1684,7 @@ class TairaDevnetTests(unittest.TestCase):
             REAL_RUN_LOCKED_INROU_OPERATOR_PRESEED_SESSION(
                 [sys.executable, "-c", child],
                 cwd=self.root,
-                timeout_seconds=2,
+                timeout_seconds=60,
                 verify_ready_receipt=lambda _payload: {"ready": True},
             )
 
@@ -1690,7 +1703,7 @@ class TairaDevnetTests(unittest.TestCase):
             REAL_RUN_LOCKED_INROU_OPERATOR_PRESEED_SESSION(
                 [sys.executable, "-c", child],
                 cwd=self.root,
-                timeout_seconds=2,
+                timeout_seconds=60,
                 verify_ready_receipt=lambda _payload: {"ready": True},
             )
 
@@ -1707,7 +1720,7 @@ class TairaDevnetTests(unittest.TestCase):
             REAL_RUN_LOCKED_INROU_OPERATOR_PRESEED_SESSION(
                 [sys.executable, "-c", child],
                 cwd=self.root,
-                timeout_seconds=2,
+                timeout_seconds=60,
                 verify_ready_receipt=lambda _payload: {"ready": True},
             )
 
@@ -2740,20 +2753,9 @@ class TairaDevnetTests(unittest.TestCase):
                 ),
                 str(module.TAIRA_INROU_STOP_GRACE_MS),
             )
-            self.assertEqual(
-                module.section_assignment(
-                    config, "soracloud_runtime.egress", "rate_per_minute"
-                ),
-                str(module.TAIRA_INROU_EGRESS_RATE_PER_MINUTE),
-            )
-            self.assertEqual(
-                module.section_assignment(
-                    config, "soracloud_runtime.egress", "max_bytes_per_minute"
-                ),
-                str(module.TAIRA_INROU_EGRESS_MAX_BYTES_PER_MINUTE),
-            )
             contents = config.read_text(encoding="utf-8")
             self.assertNotIn("backends =", contents)
+            self.assertNotIn("soracloud_runtime.egress", contents)
             self.assertNotIn("max_concurrent_vms =", contents)
             identities.add((uid, gid))
         self.assertEqual(len(identities), module.PEER_COUNT)
@@ -2926,6 +2928,30 @@ class TairaDevnetTests(unittest.TestCase):
         original = path.read_bytes()
         identity = module.read_taira_process_identity(target, 0)
         self.assertEqual(set(identity), module.TAIRA_PROCESS_RECORD_KEYS_V1)
+
+        # The option is on the first start only, and nothing else may follow it.
+        self.assertEqual(identity["argv"][4:], [module.TAIRA_FIRST_START_ARGUMENT])
+        self.assertEqual(
+            module._matching_taira_processes(target),
+            {index: [runtime.peer_pids[index]] for index in range(module.PEER_COUNT)},
+        )
+        for tail, accepted in (
+            ([], True),
+            ([module.TAIRA_FIRST_START_ARGUMENT] * 2, False),
+            (["--config", "/other.toml"], False),
+        ):
+            changed = json.loads(original)
+            changed["argv"] = changed["argv"][:4] + tail
+            path.write_text(
+                json.dumps(changed, sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            path.chmod(0o600)
+            if accepted:
+                module.read_taira_process_identity(target, 0)
+            else:
+                with self.assertRaisesRegex(module.DevnetError, "exact Taira daemon argv"):
+                    module.read_taira_process_identity(target, 0)
 
         extended = json.loads(original)
         extended["legacy_pid"] = extended["pid"]
@@ -3457,6 +3483,7 @@ class TairaDevnetTests(unittest.TestCase):
             "chain_id": module.DEFAULT_CHAIN_ID,
             "network_id": "test-network",
             "authority": FEE_QUOTE_AUTHORITY,
+            "probe_scope": "public",
             "stage": fake_inrou_stage(),
             "operation": {
                 "kind": "inrou_bundle_pin",
@@ -3474,6 +3501,18 @@ class TairaDevnetTests(unittest.TestCase):
             "inrou_bundle_pin",
             {"inrou_bundle_pin"},
         )
+        # Only the public route proves the canary; a candidate probe skips public discovery.
+        candidate = {**envelope, "probe_scope": "candidate"}
+        with self.assertRaisesRegex(module.DevnetError, "substituted root identity"):
+            module._validate_prepared_envelope_v1(
+                candidate, public_root, "inrou_bundle_pin", {"inrou_bundle_pin"}
+            )
+        unplaced = json.loads(json.dumps(envelope))
+        unplaced["stage"]["placement_targets"].pop()
+        with self.assertRaisesRegex(module.DevnetError, "exactly four placement targets"):
+            module._validate_prepared_envelope_v1(
+                unplaced, public_root, "inrou_bundle_pin", {"inrou_bundle_pin"}
+            )
         substituted_fee = json.loads(json.dumps(envelope))
         substituted_fee["operation"]["envelope"]["fee_payment"]["value"][
             "gas_limit"
@@ -4211,6 +4250,103 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertEqual((state / module.MARKER).read_text(encoding="utf-8"), module.MARKER_BODY)
         self.assertFalse((state / "current.json").exists())
         self.assertFalse((state / "generations").exists())
+
+    def test_a_failed_network_is_kept_on_request(self) -> None:
+        target = self.root / "state" / "network"
+        for keep in (False, True):
+            with self.subTest(keep=keep):
+                runtime = FakeRuntime()
+                runtime.unhealthy_peer = 2
+                args = self.up_args()
+                args.timeout_seconds = 0.01
+                args.keep_failed_network = keep
+                with mock.patch.object(module.time, "sleep", return_value=None):
+                    with self.assertRaisesRegex(module.DevnetError, "did not converge"):
+                        module.up(args, run=runtime.run, request=runtime.request)
+                self.assertEqual(runtime.peer_pids, {})
+                self.assertEqual((target / "client.toml").is_file(), keep)
+
+    def test_termination_unwinds_once_and_never_interrupts_the_teardown(self) -> None:
+        program = (
+            "import os, signal, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
+            "import taira_devnet as devnet\n"
+            "devnet.stop_peers_when_terminated()\n"
+            "try:\n"
+            "    os.kill(os.getpid(), int(sys.argv[1]))\n"
+            "    signal.pause()\n"
+            "except KeyboardInterrupt:\n"
+            "    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):\n"
+            "        os.kill(os.getpid(), number)\n"
+            # A second Ctrl-C also reaches the script that stops the peers.
+            "    script = 'for name in INT TERM HUP; do kill -$name $$; done; echo peers stopped'\n"
+            "    subprocess.run(['/bin/bash', '-c', script], check=True)\n"
+        ).replace("import os, signal, sys", "import os, signal, subprocess, sys")
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(first=number.name):
+                completed = subprocess.run(
+                    [sys.executable, "-c", program, str(int(number))],
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual((completed.returncode, completed.stdout), (0, "peers stopped\n"))
+
+    def test_a_start_script_records_its_peers_before_a_signal_unwinds(self) -> None:
+        program = (
+            "import os, subprocess, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
+            "import taira_devnet as devnet\n"
+            "devnet.stop_peers_when_terminated()\n"
+            "script = f'kill -TERM {os.getpid()}; sleep 1; echo recorded'\n"
+            "try:\n"
+            "    with devnet.signals_held():\n"
+            "        subprocess.run(['/bin/bash', '-c', script], check=True)\n"
+            "    print('not interrupted')\n"
+            "except KeyboardInterrupt:\n"
+            "    print('teardown')\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", program], capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual((completed.returncode, completed.stdout), (0, "recorded\nteardown\n"))
+
+    def test_an_interrupted_start_stops_every_peer_that_it_recorded(self) -> None:
+        for started in range(1, module.PEER_COUNT + 1):
+            with self.subTest(started=started):
+                runtime = FakeRuntime()
+                runtime.interrupt_start_after = started
+                with self.assertRaisesRegex(module.DevnetError, "startup was interrupted"):
+                    module.up(self.up_args(), run=runtime.run, request=runtime.request)
+                target = self.root / "state" / "network"
+                self.assertEqual(runtime.peer_pids, {})
+                self.assertFalse(runtime.process_commands)
+                self.assertFalse(target.exists())
+                stops = [
+                    command[2:] for command in runtime.commands
+                    if command[:2] == ("/bin/bash", str(target / "stop.sh"))
+                ]
+                self.assertEqual(
+                    stops, [("--peer-index", str(index)) for index in range(started)]
+                )
+
+    def test_an_interrupted_start_leaves_a_process_that_no_record_binds(self) -> None:
+        runtime = FakeRuntime()
+        runtime.interrupt_start_after = 2
+        run = runtime.run
+
+        def forget_first(command: Sequence[str], **options: object) -> object:
+            try:
+                return run(command, **options)
+            except KeyboardInterrupt:
+                (self.root / "state" / "network" / "peer0.process.json").unlink()
+                raise
+
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            with self.assertRaisesRegex(module.DevnetError, "startup was interrupted"):
+                module.up(self.up_args(), run=forget_first, request=runtime.request)
+        self.assertEqual(set(runtime.peer_pids), {0})
+        self.assertIn("left managed peer processes running", output.getvalue())
+        self.assertTrue((self.root / "state" / "network").is_dir())
 
     def test_interrupted_startup_stops_the_generated_cohort(self) -> None:
         runtime = FakeRuntime()

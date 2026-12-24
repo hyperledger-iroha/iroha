@@ -1,24 +1,25 @@
-//! Outbound ordered QUIC for a single private-read hop.
+//! Ordered QUIC for a single private-read hop.
 //!
 //! The caller owns the UDP endpoint, a trust store and DNS policy. Each dial
-//! consumes one signed destination. This module opens no listener, uses no
-//! ambient resolver and never tries a different address after failure.
-use super::{MAX_LIFETIME, ReadDeadline, RelayTarget};
+//! consumes one signed destination and never tries a different address after
+//! failure. [`client_endpoint`], [`tls_roots`] and [`resolve`] are the choices
+//! of the shipped programs.
+use super::{MAX_LIFETIME, PRIVATE_READ_ALPN, ReadDeadline, RelayTarget};
 use futures::future::BoxFuture;
-use iroha_crypto::soranet::{
-    certificate::{is_public_relay_ip, validate_quic_multiaddr},
-    handshake::SORANET_QUIC_ALPN,
-};
+use iroha_crypto::soranet::certificate::{is_public_relay_ip, validate_quic_multiaddr};
 use quinn::{
-    ClientConfig, Connection, Dir, Endpoint, RecvStream, SendStream, Side, StreamId,
-    TransportConfig,
+    ClientConfig, Connection, ConnectionError, Dir, Endpoint, RecvStream, SendStream, Side,
+    StoppedError, StreamId, TransportConfig,
     crypto::rustls::{HandshakeData, QuicClientConfig},
-    rustls::{self, RootCertStore, pki_types::CertificateDer},
+    rustls::{
+        self, RootCertStore,
+        pki_types::{CertificateDer, pem::PemObject as _},
+    },
 };
 use std::{
     future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
@@ -27,15 +28,85 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::{Sleep, sleep_until, timeout_at},
+    time::{Instant, Sleep, sleep_until, timeout_at},
 };
+#[cfg(any(test, feature = "loopback-testing"))]
+pub mod local;
+mod server;
+pub use server::{ReadIdentity, accept};
 
 /// Maximum number of addresses accepted in a single DNS response.
 pub const MAX_ANSWERS: usize = 32;
 const CREDIT: u32 = 2 * (u16::MAX as u32 + 2);
 
+/// Largest PEM file for [`tls_roots`].
+pub const MAX_ROOTS_BYTES: usize = 1024 * 1024;
+const MAX_ROOTS: usize = 512;
+const QUIC_DEPENDENCY_BLOCK_REASON: &str = "SoraNet private-read QUIC is unavailable pending transport requalification of locked quinn-proto";
+
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
+}
+
+// The resolver's own message may name the relay.
+fn no_answer(_: io::Error) -> io::Error {
+    io::ErrorKind::HostUnreachable.into()
+}
+
+fn validate_shipping_quinn_dependency() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        QUIC_DEPENDENCY_BLOCK_REASON,
+    ))
+}
+
+/// Bind a UDP endpoint for outgoing private reads.
+///
+/// # Errors
+/// Refuses while the QUIC transport awaits qualification, before anything is bound.
+pub fn client_endpoint() -> io::Result<Endpoint> {
+    validate_shipping_quinn_dependency()?;
+    // The IPv6 socket also reaches IPv4. A host may lack IPv6.
+    Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into())
+        .or_else(|_| Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into()))
+}
+
+/// Parse the PEM certificates of the authorities that certify relay TLS names.
+///
+/// # Errors
+/// Refuses oversized, malformed and empty input.
+pub fn tls_roots(pem: &[u8]) -> io::Result<RootCertStore> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    if pem.len() > MAX_ROOTS_BYTES {
+        return Err(invalid("too many TLS authorities".into()));
+    }
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(pem) {
+        if roots.len() == MAX_ROOTS {
+            return Err(invalid("too many TLS authorities".into()));
+        }
+        let certificate = certificate.map_err(|error| invalid(error.to_string()))?;
+        roots
+            .add(certificate)
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    if roots.is_empty() {
+        return Err(invalid("no TLS authority certificate".into()));
+    }
+    Ok(roots)
+}
+
+/// Look `name` up with the resolver of the operating system.
+///
+/// # Errors
+/// Reports a failed lookup.
+pub async fn resolve(name: String) -> io::Result<Vec<IpAddr>> {
+    // One more than the connector accepts, so that it sees an excess.
+    Ok(tokio::net::lookup_host((name, 0))
+        .await?
+        .take(MAX_ANSWERS + 1)
+        .map(|address| address.ip())
+        .collect())
 }
 
 // SRCv2 validates canonical host syntax, transport, port and literal IP policy.
@@ -64,7 +135,7 @@ where
             ip
         }
         "dns" | "dns4" | "dns6" => {
-            let addresses = resolve(host.to_owned()).await.map_err(|_| denied())?;
+            let addresses = resolve(host.to_owned()).await.map_err(no_answer)?;
             if addresses.len() > MAX_ANSWERS
                 || addresses.iter().any(|&ip| {
                     !is_public_relay_ip(ip)
@@ -80,6 +151,22 @@ where
         _ => return Err(denied()),
     };
     Ok(SocketAddr::new(ip, port))
+}
+
+// Bounds buffered data in both directions to a few records per connection.
+fn transport(inbound_streams: u32) -> io::Result<Arc<TransportConfig>> {
+    let mut config = TransportConfig::default();
+    config
+        .allow_spin(false)
+        .max_concurrent_bidi_streams(inbound_streams.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .datagram_receive_buffer_size(None)
+        .datagram_send_buffer_size(0)
+        .stream_receive_window(CREDIT.into())
+        .receive_window(CREDIT.into())
+        .send_window(u64::from(CREDIT))
+        .max_idle_timeout(Some(MAX_LIFETIME.try_into().map_err(|_| denied())?));
+    Ok(Arc::new(config))
 }
 
 /// An outbound endpoint with separate limits on live operations and open
@@ -117,25 +204,14 @@ impl ReadConnector {
         .map_err(|_| denied())?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
+        tls.alpn_protocols = vec![PRIVATE_READ_ALPN.to_vec()];
         tls.enable_early_data = false;
         tls.resumption = rustls::client::Resumption::disabled();
-        let mut transport = TransportConfig::default();
-        transport
-            .allow_spin(false)
-            .max_concurrent_bidi_streams(0u32.into())
-            .max_concurrent_uni_streams(0u32.into())
-            .datagram_receive_buffer_size(None)
-            .datagram_send_buffer_size(0)
-            .stream_receive_window(CREDIT.into())
-            .receive_window(CREDIT.into())
-            .send_window(u64::from(CREDIT))
-            .max_idle_timeout(Some(MAX_LIFETIME.try_into().map_err(|_| denied())?));
         let crypto = QuicClientConfig::try_from(tls).map_err(|_| denied())?;
         let mut config = ClientConfig::new(Arc::new(crypto));
         config
             .token_store(Arc::new(quinn::NoneTokenStore))
-            .transport_config(Arc::new(transport));
+            .transport_config(transport(0)?);
         Ok(Self {
             endpoint: Arc::new(Mutex::new(endpoint)),
             max_open: max_open.get(),
@@ -159,7 +235,8 @@ impl ReadConnector {
     ///
     /// # Errors
     /// Fails without queueing when full. Rejects expired targets, unusable DNS
-    /// answers, a failed handshake or any mismatch before opening a stream.
+    /// answers, a failed handshake or any mismatch before opening a stream. Only
+    /// a failed lookup is `HostUnreachable`, and only silence is `TimedOut`.
     pub async fn connect<F, U>(&self, target: RelayTarget, resolve: F) -> io::Result<ReadStream>
     where
         F: FnOnce(String) -> U,
@@ -190,11 +267,7 @@ impl ReadConnector {
             };
             // Quinn implicitly closes with code zero on last handle drop.
             // Arm a failure close before checking the peer or awaiting credit.
-            let transport = ReadConnection {
-                connection: connecting.await.map_err(|_| denied())?,
-                acknowledged: false,
-                read: ReceiveState::Open,
-            };
+            let transport = ReadConnection::new(connecting.await.map_err(|_| denied())?);
             let connection = &transport.connection;
             let remote = connection.remote_address();
             let handshake = connection
@@ -213,24 +286,9 @@ impl ReadConnector {
                 peer.first().ok_or_else(denied)?.as_ref(),
             )?;
             target.check_deadline()?;
-            let (send, recv) = connection.open_bi().await.map_err(|_| denied())?;
+            let streams = connection.open_bi().await.map_err(|_| denied())?;
             target.check_deadline()?;
-            if recv.is_0rtt()
-                || send.id() != StreamId::new(Side::Client, Dir::Bi, 0)
-                || recv.id() != send.id()
-            {
-                return Err(denied());
-            }
-            Ok(ReadStream {
-                transport,
-                deadline: target.deadline,
-                read_timer: Box::pin(sleep_until(target.deadline.at)),
-                write_timer: Box::pin(sleep_until(target.deadline.at)),
-                send,
-                recv,
-                fin: None,
-                _slot: slot,
-            })
+            ReadStream::new(transport, streams, target.deadline, Some(slot))
         })
         .await?
     }
@@ -250,6 +308,16 @@ struct ReadConnection {
     read: ReceiveState,
 }
 
+impl ReadConnection {
+    fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            acknowledged: false,
+            read: ReceiveState::Open,
+        }
+    }
+}
+
 impl Drop for ReadConnection {
     fn drop(&mut self) {
         let completed = self.acknowledged && matches!(self.read, ReceiveState::Eof);
@@ -257,8 +325,8 @@ impl Drop for ReadConnection {
     }
 }
 
-/// A single ordered stream. Shutdown waits for the request FIN to be
-/// acknowledged. Dropping the stream closes its dedicated connection and
+/// A single ordered stream. Shutdown waits until the peer has received
+/// everything sent. Dropping the stream closes its dedicated connection and
 /// releases admission capacity even on cancellation or error.
 pub struct ReadStream {
     transport: ReadConnection,
@@ -270,10 +338,35 @@ pub struct ReadStream {
     send: SendStream,
     recv: RecvStream,
     fin: Option<BoxFuture<'static, io::Result<()>>>,
-    _slot: OwnedSemaphorePermit,
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
 impl ReadStream {
+    // Only client stream zero, and never early data.
+    fn new(
+        transport: ReadConnection,
+        (send, recv): (SendStream, RecvStream),
+        deadline: ReadDeadline,
+        slot: Option<OwnedSemaphorePermit>,
+    ) -> io::Result<Self> {
+        if recv.is_0rtt()
+            || send.id() != StreamId::new(Side::Client, Dir::Bi, 0)
+            || recv.id() != send.id()
+        {
+            return Err(denied());
+        }
+        Ok(Self {
+            transport,
+            deadline,
+            read_timer: Box::pin(sleep_until(deadline.at)),
+            write_timer: Box::pin(sleep_until(deadline.at)),
+            send,
+            recv,
+            fin: None,
+            _slot: slot,
+        })
+    }
+
     // Keep the absolute deadline when a record adapter issues several
     // transport operations in one poll, or a peer never acknowledges FIN.
     fn check(
@@ -361,6 +454,10 @@ impl AsyncWrite for ReadStream {
             self.fin = Some(Box::pin(async move {
                 match stopped.await {
                     Ok(None) => Ok(()),
+                    // The peer's completion can overtake its last acknowledgement.
+                    Err(StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(
+                        close,
+                    ))) if close.error_code == 0u32.into() => Ok(()),
                     _ => Err(io::ErrorKind::BrokenPipe.into()),
                 }
             }));

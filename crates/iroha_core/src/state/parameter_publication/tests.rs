@@ -777,3 +777,41 @@ fn native_fx_install_rejects_foreign_original_pool_without_mutation() {
     drop(tx);
     assert!(original.same_version(target_block.world.parameters.get()));
 }
+
+#[test]
+fn staking_policy_change_requires_registered_custody() {
+    use crate::smartcontracts::isi::domain::monetary_test_support;
+    use iroha_data_model::{
+        Registrable as _,
+        account::{Account, AccountId},
+    };
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+    let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+    monetary_test_support::install(&mut world);
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut block = state.block(header());
+    let tx = block.transaction();
+    let before = tx.world.parameters.get().clone();
+    let policy = |escrow: &AccountId, sink: &AccountId| {
+        let mut policy = monetary_test_support::staking();
+        policy.unbonding_delay_ms += 1;
+        policy.stake_escrow_account_id = escrow.clone();
+        policy.slash_sink_account_id = sink.clone();
+        Parameter::Custom(policy.into_custom_parameter().unwrap())
+    };
+    for (escrow, sink) in [(&*ALICE_ID, &*BOB_ID), (&*BOB_ID, &*ALICE_ID)] {
+        assert!(matches!(
+            tx.prepare_parameter_change(&policy(escrow, sink), None, None),
+            Err(ParameterChangeError::Invalid(
+                "staking policy names an unregistered escrow or slash sink"
+            ))
+        ));
+    }
+    tx.prepare_parameter_change(&policy(&ALICE_ID, &ALICE_ID), None, None)
+        .expect("registered custody may change its terms");
+    assert!(before.same_version(tx.world.parameters.get()));
+}

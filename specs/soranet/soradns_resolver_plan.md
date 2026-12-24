@@ -4,6 +4,10 @@
 
 # SoraDNS Resolver & Authoritative Plan (SNNet-15B)
 
+> **Mostly not implemented.** The [prototype](../../tools/soradns-resolver/README.md)
+> verifies resolver attestations and serves DoH and DoT for integration tests. DoQ, ODoH,
+> the authoritative service, the admin API and all `soranet_dns_*` metrics do not exist.
+
 Roadmap item **SNNet-15B – SoraDNS resolver & authoritative layer** extends the
 SoraGlobal gateway program with a privacy-first recursive resolver, managed
 authoritative DNS surfaces, and auditable telemetry so browser and SDK traffic

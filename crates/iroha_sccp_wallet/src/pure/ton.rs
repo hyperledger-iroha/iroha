@@ -544,6 +544,21 @@ pub fn internal_message(
     Ok(message.build())
 }
 
+/// Nanotons that an [`internal_message`] carries.
+///
+/// # Errors
+///
+/// Returns [`TonError::BadStack`] for a cell that ends before the value.
+pub fn message_value(message: &Cell) -> Result<u128, TonError> {
+    // Four flags, an empty source and a standard destination without anycast come first.
+    let mut bits = Bits {
+        cell: message,
+        offset: 4 + 2 + (2 + 1 + 8 + 256),
+    };
+    let bytes = usize::try_from(bits.read(4)?).map_err(|_| TonError::BadStack)?;
+    bits.read(8 * bytes)
+}
+
 /// An Ed25519 key of a `v5r1` wallet; the seed is zeroized on drop and never printed.
 pub struct TonWalletKeyV1 {
     key: SigningKey,
@@ -1204,6 +1219,24 @@ mod tests {
                 .is_err()
         );
         assert!(wallet_v5_transfer(&[2; 32], 1, 3, 1, &[], &key).is_err());
+    }
+
+    #[test]
+    fn a_message_value_reads_back_at_every_width() {
+        for value in [0, 1, 255, 256, 1_250_000_000, (1 << 120) - 1] {
+            for state_init in [None, Some(CellBuilder::new().build())] {
+                let message = internal_message(
+                    &[7; 32],
+                    value,
+                    true,
+                    CellBuilder::new().build(),
+                    state_init,
+                )
+                .unwrap();
+                assert_eq!(message_value(&message).unwrap(), value);
+            }
+        }
+        assert!(message_value(&CellBuilder::new().build()).is_err());
     }
 
     #[test]

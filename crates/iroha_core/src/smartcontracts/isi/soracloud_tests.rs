@@ -16466,9 +16466,11 @@ fn inrou_host_advertise_provenance_for(
 fn inrou_host_withdraw_provenance_for(
     key_pair: &KeyPair,
     validator_account_id: &AccountId,
+    advertised_at_ms: u64,
 ) -> ManifestProvenance {
-    let payload = encode_inrou_host_withdraw_provenance_payload(validator_account_id)
-        .expect("Inrou host withdraw payload");
+    let payload =
+        encode_inrou_host_withdraw_provenance_payload(validator_account_id, advertised_at_ms)
+            .expect("Inrou host withdraw payload");
     ManifestProvenance {
         signer: key_pair.public_key().clone(),
         signature: checked_signature(key_pair.private_key(), &payload),
@@ -16479,7 +16481,8 @@ fn prorated_window_fee_preserves_subnano_decimal_scale() {
     let fee = "0.000000000002"
         .parse::<Quantity>()
         .expect("valid high-scale quantity");
-    let prorated = prorated_window_fee(&fee, 1, 2).expect("exact half fee");
+    let scale = hf_shared_lease_fee_scale(&fee, NumericSpec::unconstrained());
+    let prorated = prorated_window_fee(&fee, 1, 2, scale).expect("exact half fee");
     assert_eq!(
         prorated,
         "0.000000000001"
@@ -16489,7 +16492,7 @@ fn prorated_window_fee_preserves_subnano_decimal_scale() {
 }
 #[test]
 fn prorated_window_fee_rejects_zero_lease_term() {
-    let error = prorated_window_fee(&Quantity::one(), 1, 0)
+    let error = prorated_window_fee(&Quantity::one(), 1, 0, 9)
         .expect_err("a zero lease term must be rejected");
     assert_invalid_parameter_contains(&(error), "zero lease term");
 }
@@ -16498,16 +16501,37 @@ fn prorated_window_fee_rejects_decimal_domain_overflow() {
     let maximum = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047"
             .parse::<Quantity>()
             .expect("maximum positive 512-bit quantity");
-    let error = prorated_window_fee(&maximum, u64::MAX, 1)
+    let error = prorated_window_fee(&maximum, u64::MAX, 1, 9)
         .expect_err("intermediate multiplication must not saturate");
     assert_invalid_parameter_contains(&(error), "prorated fee calculation failed");
 }
 #[test]
 fn divide_quantity_by_member_count_rejects_zero_members() {
-    let error =
-        divide_quantity_by_member_count(&Quantity::one(), 0, "adversarial shared-lease division")
-            .expect_err("zero members must not be accepted as a divisor");
+    let error = divide_quantity_by_member_count(
+        &Quantity::one(),
+        0,
+        9,
+        "adversarial shared-lease division",
+    )
+    .expect_err("zero members must not be accepted as a divisor");
     assert_invalid_parameter_contains(&(error), "must be greater than zero");
+}
+#[test]
+fn shared_lease_fee_scale_never_exceeds_the_settlement_asset() {
+    let whole: Quantity = "100".parse().expect("whole fee");
+    let fine: Quantity = "0.000000000002".parse().expect("fine fee");
+    for (fee, asset, scale) in [
+        (&whole, NumericSpec::unconstrained(), 9),
+        (&fine, NumericSpec::unconstrained(), 12),
+        (&whole, NumericSpec::integer(), 0),
+        (&whole, NumericSpec::fractional(2), 2),
+        (&whole, NumericSpec::fractional(18), 9),
+        (&fine, NumericSpec::fractional(18), 12),
+        // A fee paid to oneself never reached the ledger's own scale check.
+        (&fine, NumericSpec::fractional(2), 2),
+    ] {
+        assert_eq!(hf_shared_lease_fee_scale(fee, asset), scale);
+    }
 }
 #[test]
 fn next_soracloud_audit_sequence_includes_hf_shared_lease_events() -> Result<(), eyre::Report> {
@@ -17606,7 +17630,12 @@ fn seed_active_inrou_replica_runtime_fixture(
         provenance: bundle_provenance(&bundle),
     }
     .execute(&ALICE_ID, state_transaction)?;
-    let mut capability = sample_inrou_host_capability(ALICE_ID.clone(), 1, u64::MAX);
+    let now_ms = state_transaction.block_unix_timestamp_ms().max(1);
+    let mut capability = sample_inrou_host_capability(
+        ALICE_ID.clone(),
+        now_ms,
+        now_ms + iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
+    );
     capability.supported_guest_isas = BTreeSet::from([SoraInrouGuestIsaV1::Aarch64]);
     isi::AdvertiseSoracloudInrouHost {
         capability: capability.clone(),
@@ -17987,7 +18016,11 @@ fn inrou_reconciliation_keeps_same_lease_host_sticky_and_reassigns_only_new_leas
     }
     .execute(&ALICE_ID, &mut stx)?;
 
-    let alice_capability = sample_inrou_host_capability(ALICE_ID.clone(), 1, u64::MAX);
+    let alice_capability = sample_inrou_host_capability(
+        ALICE_ID.clone(),
+        1,
+        iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
+    );
     isi::AdvertiseSoracloudInrouHost {
         capability: alice_capability.clone(),
         provenance: inrou_host_advertise_provenance(&alice_capability),
@@ -18017,7 +18050,11 @@ fn inrou_reconciliation_keeps_same_lease_host_sticky_and_reassigns_only_new_leas
         "the second slot remains sparse until another eligible validator appears"
     );
 
-    let bob_capability = sample_inrou_host_capability(BOB_ID.clone(), 1, u64::MAX);
+    let bob_capability = sample_inrou_host_capability(
+        BOB_ID.clone(),
+        1,
+        iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
+    );
     isi::AdvertiseSoracloudInrouHost {
         capability: bob_capability.clone(),
         provenance: inrou_host_advertise_provenance_for(&BOB_KEYPAIR, &bob_capability),
@@ -18046,7 +18083,12 @@ fn inrou_reconciliation_keeps_same_lease_host_sticky_and_reassigns_only_new_leas
 
     isi::WithdrawSoracloudInrouHost {
         validator_account_id: ALICE_ID.clone(),
-        provenance: inrou_host_withdraw_provenance_for(&ALICE_KEYPAIR, &ALICE_ID),
+        advertised_at_ms: alice_capability.advertised_at_ms,
+        provenance: inrou_host_withdraw_provenance_for(
+            &ALICE_KEYPAIR,
+            &ALICE_ID,
+            alice_capability.advertised_at_ms,
+        ),
     }
     .execute(&ALICE_ID, &mut stx)?;
     let unavailable = stx
@@ -18066,9 +18108,11 @@ fn inrou_reconciliation_keeps_same_lease_host_sticky_and_reassigns_only_new_leas
         SoraInrouReplicaHostAvailabilityV1::Unavailable
     );
 
+    let mut returned_capability = alice_capability.clone();
+    returned_capability.advertised_at_ms += 1;
     isi::AdvertiseSoracloudInrouHost {
-        capability: alice_capability.clone(),
-        provenance: inrou_host_advertise_provenance(&alice_capability),
+        capability: returned_capability.clone(),
+        provenance: inrou_host_advertise_provenance(&returned_capability),
     }
     .execute(&ALICE_ID, &mut stx)?;
     let recovered = stx
@@ -18087,7 +18131,12 @@ fn inrou_reconciliation_keeps_same_lease_host_sticky_and_reassigns_only_new_leas
 
     isi::WithdrawSoracloudInrouHost {
         validator_account_id: ALICE_ID.clone(),
-        provenance: inrou_host_withdraw_provenance_for(&ALICE_KEYPAIR, &ALICE_ID),
+        advertised_at_ms: returned_capability.advertised_at_ms,
+        provenance: inrou_host_withdraw_provenance_for(
+            &ALICE_KEYPAIR,
+            &ALICE_ID,
+            returned_capability.advertised_at_ms,
+        ),
     }
     .execute(&ALICE_ID, &mut stx)?;
     let deployment = stx
@@ -18188,6 +18237,8 @@ fn clear_inrou_replica_runtime_state_removes_exact_stale_state_without_placement
         service_version: service_version.to_string(),
         replica_slot: 1,
         expected_placement_incarnation: runtime_state.placement_incarnation,
+        expected_process_generation: runtime_state.process_generation,
+        expected_updated_at_ms: runtime_state.updated_at_ms,
     }
     .execute(&ALICE_ID, &mut stx)?;
     assert!(
@@ -18263,8 +18314,10 @@ fn terminal_usage_retires_health_before_the_same_host_renews_its_advert() -> Res
         .soracloud_inrou_host_capabilities
         .get_mut(&ALICE_ID)
         .expect("host advert");
-    let capability = advert.clone();
+    let mut capability = advert.clone();
+    advert.advertised_at_ms = 4_000;
     advert.heartbeat_expires_at_ms = 5_000;
+    capability.advertised_at_ms = 5_000;
     report.clone().execute(&ALICE_ID, &mut stx)?;
     assert!(
         stx.world
@@ -18529,6 +18582,8 @@ fn clear_inrou_replica_runtime_state_rejects_non_assigned_validator() -> Result<
         service_name: assigned_runtime_state.service_name.clone(),
         service_version: service_version.to_string(),
         expected_placement_incarnation: assigned_runtime_state.placement_incarnation,
+        expected_process_generation: assigned_runtime_state.process_generation,
+        expected_updated_at_ms: assigned_runtime_state.updated_at_ms,
         replica_slot: assigned_runtime_state.replica_slot,
     }
     .execute(&BOB_ID, &mut stx)
@@ -18765,17 +18820,7 @@ fn runtime_receipt_sequence_is_ledger_owned_and_cannot_be_poisoned() -> Result<(
         provenance: bundle_provenance(&bundle),
     }
     .execute(&ALICE_ID, &mut stx)?;
-    isi::SetSoracloudRuntimeState {
-        state: SoraServiceRuntimeStateV1 {
-            schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
-            service_name: service_name.clone(),
-            active_service_version: bundle.service.service_version.clone(),
-            health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
-            load_factor_bps: 0,
-            materialized_bundle_hash: bundle.container.bundle_hash,
-        },
-    }
-    .execute(&ALICE_ID, &mut stx)?;
+    publish_healthy_service(&mut stx, &bundle)?;
     let forged_runtime_state = SoraServiceRuntimeStateV1 {
         schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
         service_name: service_name.clone(),
@@ -18784,11 +18829,8 @@ fn runtime_receipt_sequence_is_ledger_owned_and_cannot_be_poisoned() -> Result<(
         load_factor_bps: 0,
         materialized_bundle_hash: Hash::new(b"unadmitted-generic-runtime-bundle"),
     };
-    let error = isi::SetSoracloudRuntimeState {
-        state: forged_runtime_state,
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect_err("generic runtime state must not report an unadmitted materialized bundle");
+    let error = write_soracloud_runtime_state(&mut stx, forged_runtime_state)
+        .expect_err("runtime state must not report an unadmitted materialized bundle");
     assert_invalid_parameter_contains(&(error), "active admitted bundle hash");
     assert_eq!(
         stx.world
@@ -19804,13 +19846,15 @@ fn inrou_reconciliation_excludes_inactive_validator_with_live_capability()
         "fixture must retain an otherwise-live host advert"
     );
     isi::ReconcileSoracloudInrouPlacements.execute(&ALICE_ID, &mut reconcile_tx)?;
+    let ended = reconcile_tx
+        .world
+        .soracloud_inrou_host_capabilities
+        .get(&ALICE_ID)
+        .expect("the ended advert stays as the watermark for delayed adverts");
+    assert_eq!(ended.advertised_at_ms, capability.advertised_at_ms);
     assert!(
-        reconcile_tx
-            .world
-            .soracloud_inrou_host_capabilities
-            .get(&ALICE_ID)
-            .is_none(),
-        "inactive validator capability must be evicted during reconciliation"
+        !ended.can_host_replicas_at(200),
+        "an inactive validator capability must end during reconciliation"
     );
     let placement = reconcile_tx
         .world
@@ -19882,13 +19926,15 @@ fn inrou_peer_rotation_prunes_stale_capability_and_stops_sticky_placement_immedi
         "stale placement must stop serving before a reconcile transaction is committed"
     );
     isi::ReconcileSoracloudInrouPlacements.execute(&ALICE_ID, &mut reconcile_tx)?;
+    let ended = reconcile_tx
+        .world
+        .soracloud_inrou_host_capabilities
+        .get(&ALICE_ID)
+        .expect("the ended advert stays as the watermark for delayed adverts");
+    assert_eq!(ended.advertised_at_ms, capability.advertised_at_ms);
     assert!(
-        reconcile_tx
-            .world
-            .soracloud_inrou_host_capabilities
-            .get(&ALICE_ID)
-            .is_none(),
-        "a capability stale after peer rotation must be pruned"
+        !ended.can_host_replicas_at(200),
+        "a capability stale after peer rotation must end"
     );
     let placement = reconcile_tx
         .world
@@ -19939,13 +19985,15 @@ fn inrou_reconciliation_prunes_expired_host_capability() -> Result<(), eyre::Rep
 
     soracloud_transaction_at!(state, reconcile_header, reconcile_block, reconcile_tx, 200);
     isi::ReconcileSoracloudInrouPlacements.execute(&ALICE_ID, &mut reconcile_tx)?;
+    let ended = reconcile_tx
+        .world
+        .soracloud_inrou_host_capabilities
+        .get(&ALICE_ID)
+        .expect("the ended advert stays as the watermark for delayed adverts");
+    assert_eq!(ended.advertised_at_ms, capability.advertised_at_ms);
     assert!(
-        reconcile_tx
-            .world
-            .soracloud_inrou_host_capabilities
-            .get(&ALICE_ID)
-            .is_none(),
-        "expired Inrou capability must be pruned authoritatively"
+        !ended.can_host_replicas_at(200),
+        "an expired Inrou capability must not host replicas"
     );
     let placement = reconcile_tx
         .world
@@ -20151,13 +20199,21 @@ fn initial_executor_soracloud_lease_usage_and_runtime_preserve_exact_assignment(
         service_version: runtime_state.service_version.clone(),
         replica_slot: runtime_state.replica_slot,
         expected_placement_incarnation: runtime_state.placement_incarnation,
+        expected_process_generation: runtime_state.process_generation,
+        expected_updated_at_ms: runtime_state.updated_at_ms,
     };
-    let mut stale_clear = clear.clone();
-    stale_clear.expected_placement_incarnation = Hash::new(b"stale-incarnation");
-    assert_initial_soracloud_core_denial(
-        execute_initial_soracloud(stale_clear, &ALICE_ID, &mut stx).unwrap_err(),
-        "compare-and-swap incarnation is stale",
-    );
+    let mut other_incarnation = clear.clone();
+    other_incarnation.expected_placement_incarnation = Hash::new(b"stale-incarnation");
+    let mut other_process = clear.clone();
+    other_process.expected_process_generation += 1;
+    let mut older_observation = clear.clone();
+    older_observation.expected_updated_at_ms -= 1;
+    for stale_clear in [other_incarnation, other_process, older_observation] {
+        assert_initial_soracloud_core_denial(
+            execute_initial_soracloud(stale_clear, &ALICE_ID, &mut stx).unwrap_err(),
+            "does not name the retained observation",
+        );
+    }
     assert_eq!(
         stx.world.soracloud_inrou_replica_runtime.get(&runtime_key),
         Some(&recorded_runtime)
@@ -20331,6 +20387,8 @@ fn lease_volume_mutation_fails_before_revision_admission() -> Result<(), eyre::R
 mod service_lease_rollover_tests;
 #[path = "soracloud_service_lease_usage_tests.rs"]
 mod service_lease_usage_tests;
+#[path = "soracloud_stale_write_tests.rs"]
+mod stale_write_tests;
 #[test]
 fn service_lease_usage_is_reporter_scoped_exact_and_replay_safe() -> Result<(), eyre::Report> {
     let fixture = service_lease_usage_tests::prepare_service_lease_usage()?;
@@ -20599,8 +20657,9 @@ fn publish_healthy_service(
     stx: &mut StateTransaction<'_, '_>,
     bundle: &SoraDeploymentBundleV1,
 ) -> Result<(), InstructionExecutionError> {
-    isi::SetSoracloudRuntimeState {
-        state: SoraServiceRuntimeStateV1 {
+    write_soracloud_runtime_state(
+        stx,
+        SoraServiceRuntimeStateV1 {
             schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
             service_name: bundle.service.service_name.clone(),
             active_service_version: bundle.service.service_version.clone(),
@@ -20608,8 +20667,7 @@ fn publish_healthy_service(
             load_factor_bps: 0,
             materialized_bundle_hash: bundle.container.bundle_hash,
         },
-    }
-    .execute(&ALICE_ID, stx)
+    )
 }
 
 #[test]
@@ -21153,11 +21211,7 @@ fn atomic_inrou_upgrade_preserves_the_exact_same_lease_placement() -> Result<(),
     );
     publish_healthy_service(&mut stx, &candidate_bundle)?;
     let service = baseline_bundle.service.service_name.clone();
-    let rollback = || isi::RollbackSoracloudService {
-        service_name: service.clone(),
-        target_version: baseline_version.to_owned(),
-        provenance: rollback_provenance(&service, baseline_version),
-    };
+    let rollback = rollback_from_current(&stx, &service, baseline_version);
     let host = stx
         .world
         .soracloud_inrou_host_capabilities
@@ -21169,7 +21223,8 @@ fn atomic_inrou_upgrade_preserves_the_exact_same_lease_placement() -> Result<(),
     stx.world
         .soracloud_inrou_host_capabilities
         .insert(ALICE_ID.clone(), untrusted);
-    let error = rollback()
+    let error = rollback
+        .clone()
         .execute(&ALICE_ID, &mut stx)
         .expect_err("rollback must check the pinned guest");
     assert_invalid_parameter_contains(&error, "reserved host");
@@ -21185,7 +21240,7 @@ fn atomic_inrou_upgrade_preserves_the_exact_same_lease_placement() -> Result<(),
     stx.world
         .soracloud_inrou_host_capabilities
         .insert(ALICE_ID.clone(), host);
-    rollback().execute(&ALICE_ID, &mut stx)?;
+    rollback.execute(&ALICE_ID, &mut stx)?;
     assert!(stx.world.soracloud_service_runtime.get(&service).is_none());
     assert!(
         stx.world
@@ -21294,22 +21349,9 @@ fn advance_rollout_rejects_inrou_even_if_active_rollout_state_is_present()
     deployment.active_rollout = Some(rollout.clone());
     deployment.last_rollout = Some(rollout);
     let governance_tx_hash = Hash::new(b"retired-inrou-rollout-governance");
-    let error = isi::AdvanceSoracloudRollout {
-        service_name: service_name.clone(),
-        rollout_handle: rollout_handle.clone(),
-        healthy: true,
-        promote_to_percent: Some(100),
-        governance_tx_hash,
-        provenance: rollout_provenance(
-            &service_name,
-            &rollout_handle,
-            true,
-            Some(100),
-            governance_tx_hash,
-        ),
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect_err("Inrou must reject the retired staged rollout transition path");
+    let error = next_rollout_step(&stx, &service_name, true, Some(100), governance_tx_hash)
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("Inrou must reject the retired staged rollout transition path");
     assert_invariant_contains(&(error), "does not support staged rollout transitions");
     assert_eq!(
         stx.world
@@ -21374,20 +21416,13 @@ fn rollout_step_requires_branch_specific_explicit_promotion_target() -> Result<(
             "unhealthy rollout steps require promote_to_percent to be null",
         ),
     ] {
-        let error = isi::AdvanceSoracloudRollout {
-            service_name: service_name.clone(),
-            rollout_handle: rollout_handle.clone(),
+        let error = next_rollout_step(
+            &stx,
+            &service_name,
             healthy,
             promote_to_percent,
             governance_tx_hash,
-            provenance: rollout_provenance(
-                &service_name,
-                &rollout_handle,
-                healthy,
-                promote_to_percent,
-                governance_tx_hash,
-            ),
-        }
+        )
         .execute(&ALICE_ID, &mut stx)
         .expect_err("rollout branch/target mismatch must fail");
         assert_invalid_parameter_contains(&(error), expected);
@@ -21425,21 +21460,8 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
         .and_then(|event| event.rollout_state.map(|rollout| rollout.rollout_handle))
         .expect("rollout handle");
     let governance_tx_hash = Hash::new(b"gov-hash");
-    isi::AdvanceSoracloudRollout {
-        service_name: service_name.clone(),
-        rollout_handle: rollout_handle.clone(),
-        healthy: false,
-        promote_to_percent: None,
-        governance_tx_hash,
-        provenance: rollout_provenance(
-            &service_name,
-            &rollout_handle,
-            false,
-            None,
-            governance_tx_hash,
-        ),
-    }
-    .execute(&ALICE_ID, &mut stx)?;
+    next_rollout_step(&stx, &service_name, false, None, governance_tx_hash)
+        .execute(&ALICE_ID, &mut stx)?;
     assert!(
         stx.world
             .soracloud_service_runtime
@@ -21456,22 +21478,9 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
     stx.world
         .soracloud_service_deployments
         .insert(service_name.clone(), exhausted_deployment);
-    let exhausted_error = isi::AdvanceSoracloudRollout {
-        service_name: service_name.clone(),
-        rollout_handle: rollout_handle.clone(),
-        healthy: false,
-        promote_to_percent: None,
-        governance_tx_hash,
-        provenance: rollout_provenance(
-            &service_name,
-            &rollout_handle,
-            false,
-            None,
-            governance_tx_hash,
-        ),
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect_err("automatic rollback must fail when process generation is exhausted");
+    let exhausted_error = next_rollout_step(&stx, &service_name, false, None, governance_tx_hash)
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("automatic rollback must fail when process generation is exhausted");
     assert_invariant_contains(&(exhausted_error), "process generation is exhausted");
     let exhausted_state = stx
         .world
@@ -21493,21 +21502,8 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
     stx.world
         .soracloud_service_deployments
         .insert(service_name.clone(), restored_deployment);
-    isi::AdvanceSoracloudRollout {
-        service_name: service_name.clone(),
-        rollout_handle: rollout_handle.clone(),
-        healthy: false,
-        promote_to_percent: None,
-        governance_tx_hash,
-        provenance: rollout_provenance(
-            &service_name,
-            &rollout_handle,
-            false,
-            None,
-            governance_tx_hash,
-        ),
-    }
-    .execute(&ALICE_ID, &mut stx)?;
+    next_rollout_step(&stx, &service_name, false, None, governance_tx_hash)
+        .execute(&ALICE_ID, &mut stx)?;
     assert!(
         stx.world
             .soracloud_service_runtime
@@ -21633,13 +21629,9 @@ fn rollback_soracloud_service_reuses_admitted_revision() -> Result<(), eyre::Rep
     stx.world
         .soracloud_service_deployments
         .insert(service_name.clone(), exhausted_deployment);
-    let exhausted_error = isi::RollbackSoracloudService {
-        service_name: service_name.clone(),
-        target_version: "1.0.0".to_string(),
-        provenance: rollback_provenance(&service_name, "1.0.0"),
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect_err("explicit rollback must fail when process generation is exhausted");
+    let exhausted_error = rollback_from_current(&stx, &service_name, "1.0.0")
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("explicit rollback must fail when process generation is exhausted");
     assert_invariant_contains(&(exhausted_error), "process generation is exhausted");
     let exhausted_state = stx
         .world
@@ -21652,12 +21644,7 @@ fn rollback_soracloud_service_reuses_admitted_revision() -> Result<(), eyre::Rep
     stx.world
         .soracloud_service_deployments
         .insert(service_name.clone(), restored_deployment);
-    isi::RollbackSoracloudService {
-        service_name: service_name.clone(),
-        target_version: "1.0.0".to_string(),
-        provenance: rollback_provenance(&service_name, "1.0.0"),
-    }
-    .execute(&ALICE_ID, &mut stx)?;
+    rollback_from_current(&stx, &service_name, "1.0.0").execute(&ALICE_ID, &mut stx)?;
     stx.apply();
     state_block.commit_world_overlay_for_testing()?;
     crate::state::deserialize::decode_world_component_for_testing(&state.world)
@@ -21730,13 +21717,11 @@ fn rollback_soracloud_service_rejects_retained_revision_with_changed_identity()
         .insert(service_name.clone(), deployment_before.clone());
     let audit_count_before = stx.world.soracloud_service_audit_events.len();
 
-    let error = isi::RollbackSoracloudService {
-        service_name: service_name.clone(),
-        target_version: "0.9.0".to_owned(),
-        provenance: rollback_provenance(&service_name, "0.9.0"),
-    }
-    .execute(&ALICE_ID, &mut stx)
-    .expect_err("rollback must not activate a retained revision with a distinct route identity");
+    let error = rollback_from_current(&stx, &service_name, "0.9.0")
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err(
+            "rollback must not activate a retained revision with a distinct route identity",
+        );
     assert_invariant_contains(&(error), "cannot change route identity");
     assert_eq!(
         stx.world.soracloud_service_deployments.get(&service_name),
@@ -21911,13 +21896,9 @@ fn fhe_rollback_refusal_preserves_current_deployment_and_audit() -> Result<(), e
         .insert(service_name.clone(), deployment.clone());
     let audit_count = stx.world.soracloud_service_audit_events.len();
     assert_invalid_parameter_contains(
-        &(isi::RollbackSoracloudService {
-            service_name: service_name.clone(),
-            target_version: "retired".to_owned(),
-            provenance: rollback_provenance(&service_name, "retired"),
-        }
-        .execute(&ALICE_ID, &mut stx)
-        .expect_err("rollback cannot activate an FHE revision")),
+        &(rollback_from_current(&stx, &service_name, "retired")
+            .execute(&ALICE_ID, &mut stx)
+            .expect_err("rollback cannot activate an FHE revision")),
         "soracloud_fhe_unavailable",
     );
     assert_eq!(

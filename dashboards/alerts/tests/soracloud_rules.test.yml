@@ -1,0 +1,414 @@
+rule_files:
+  - ../soracloud_rules.yml
+evaluation_interval: 1m
+tests:
+  - name: a fenced node alerts after ten minutes
+    interval: 1m
+    input_series:
+      - series: 'soracloud_hosting_state{job="iroha",instance="n1",state="fenced"}'
+        values: '1x20'
+      - series: 'soracloud_hosting_state{job="iroha",instance="n1",state="hosting"}'
+        values: '0x20'
+    alert_rule_test:
+      - alertname: SoracloudHostingFenced
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoracloudHostingFenced
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: iroha
+              instance: n1
+              state: fenced
+            exp_annotations:
+              summary: "SoraCloud hosting is fenced"
+              description: |
+                This node is configured to host Inrou guests but cannot prove that
+                hosting is safe, so it runs none. Read `last_error` in the runtime
+                snapshot on the host, repair the cause and restart the node.
+  - name: a hosting node is not fenced
+    interval: 1m
+    input_series:
+      - series: 'soracloud_hosting_state{job="iroha",instance="n1",state="fenced"}'
+        values: '0x20'
+      - series: 'soracloud_hosting_state{job="iroha",instance="n1",state="hosting"}'
+        values: '1x20'
+    alert_rule_test:
+      - alertname: SoracloudHostingFenced
+        eval_time: 15m
+        exp_alerts: []
+  - name: a runtime that stops finishing passes alerts
+    interval: 1m
+    input_series:
+      - series: 'soracloud_last_clean_pass_timestamp_seconds{job="iroha",instance="n1"}'
+        values: '0+60x10 600x40'
+      - series: 'soracloud_hosting_state{job="iroha",instance="n1",state="hosting"}'
+        values: '1x50'
+      - series: 'soracloud_hosting_state{job="iroha",instance="n1",state="fenced"}'
+        values: '0x50'
+    alert_rule_test:
+      - alertname: SoracloudRuntimeStalled
+        eval_time: 10m
+        exp_alerts: []
+      - alertname: SoracloudRuntimeStalled
+        eval_time: 28m
+        exp_alerts: []
+      - alertname: SoracloudRuntimeStalled
+        eval_time: 32m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: iroha
+              instance: n1
+            exp_annotations:
+              summary: "The SoraCloud runtime has stopped making progress"
+              description: |
+                No runtime pass has ended cleanly for 15 minutes, which is longer
+                than the slowest permitted guest start. Health reports and usage
+                checkpoints of this node are out of date. Check the node's log.
+  - name: a node without a SoraCloud runtime does not alert
+    interval: 1m
+    input_series:
+      - series: 'soracloud_last_clean_pass_timestamp_seconds{job="iroha",instance="n1"}'
+        values: '0x60'
+    alert_rule_test:
+      - alertname: SoracloudRuntimeStalled
+        eval_time: 50m
+        exp_alerts: []
+  - name: a workload that recovers does not alert
+    interval: 1m
+    input_series:
+      - series: 'soracloud_failed_workloads{job="iroha",instance="n1",kind="service"}'
+        values: '1x5 0x15'
+    alert_rule_test:
+      - alertname: SoracloudWorkloadFailed
+        eval_time: 8m
+        exp_alerts: []
+      - alertname: SoracloudWorkloadFailed
+        eval_time: 15m
+        exp_alerts: []
+  - name: a workload that stays failed alerts
+    interval: 1m
+    input_series:
+      - series: 'soracloud_failed_workloads{job="iroha",instance="n1",kind="service"}'
+        values: '1x20'
+    alert_rule_test:
+      - alertname: SoracloudWorkloadFailed
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoracloudWorkloadFailed
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+              instance: n1
+              kind: service
+            exp_annotations:
+              summary: "This node cannot run some SoraCloud workloads"
+              description: |
+                Services or apartments that the ledger assigns to this node failed.
+                The status route names them. The runtime snapshot on the host holds
+                the reasons.
+  - name: a replica that does not become healthy alerts
+    interval: 1m
+    input_series:
+      - series: 'soracloud_local_replicas{job="iroha",instance="n1",health="hydrating"}'
+        values: '1x20'
+      - series: 'soracloud_local_replicas{job="iroha",instance="n1",health="healthy"}'
+        values: '3x20'
+    alert_rule_test:
+      - alertname: SoracloudReplicaUnhealthy
+        eval_time: 14m
+        exp_alerts: []
+      - alertname: SoracloudReplicaUnhealthy
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+              instance: n1
+              health: hydrating
+            exp_annotations:
+              summary: "A local SoraCloud replica is not healthy"
+              description: |
+                A replica on this node has not become healthy for 15 minutes. Read
+                its state in the service's readiness report.
+  - name: three replacements for different reasons alert
+    interval: 1m
+    input_series:
+      - series: 'soracloud_guest_replacements_total{job="iroha",instance="n1",reason="exit"}'
+        values: '0x5 2x40'
+      - series: 'soracloud_guest_replacements_total{job="iroha",instance="n1",reason="probes"}'
+        values: '0x9 1x40'
+    alert_rule_test:
+      - alertname: SoracloudGuestReplaced
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: SoracloudGuestReplaced
+        eval_time: 45m
+        exp_alerts: []
+      - alertname: SoracloudGuestReplaced
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+              instance: n1
+            exp_annotations:
+              summary: "Inrou guests are being replaced repeatedly"
+              description: |
+                More than two running guests exited, lost their bridge or failed
+                their health probes within 30 minutes. Read the guest log.
+  - name: failed starts alert and successful ones do not
+    interval: 1m
+    input_series:
+      - series: 'soracloud_guest_starts_total{job="iroha",instance="n1",result="failure"}'
+        values: '0x5 4x40'
+      - series: 'soracloud_guest_starts_total{job="iroha",instance="n1",result="success"}'
+        values: '0+1x45'
+    alert_rule_test:
+      - alertname: SoracloudGuestStartFailing
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: SoracloudGuestStartFailing
+        eval_time: 42m
+        exp_alerts: []
+      - alertname: SoracloudGuestStartFailing
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+              instance: n1
+              result: failure
+            exp_annotations:
+              summary: "Inrou guests do not start"
+              description: |
+                More than two guest starts failed within 30 minutes. The node keeps
+                trying with a growing delay. Check the node's log.
+  - name: a replica without a response allowance alerts
+    interval: 1m
+    input_series:
+      - series: 'soracloud_local_replicas_without_egress{job="iroha",instance="n1"}'
+        values: '1x20'
+    alert_rule_test:
+      - alertname: SoracloudEgressBlocked
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoracloudEgressBlocked
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+              instance: n1
+            exp_annotations:
+              summary: "A SoraCloud replica has used its response allowance"
+              description: |
+                The replica answers no request until the ledger commits its next
+                egress checkpoint. If this persists, this node's usage reports do
+                not reach the ledger, this replica has used its share of the
+                allowance, or the node cannot write its egress counter. Read
+                `last_error` and the replica's state on the host.
+  - name: a lease alerts while it can still be extended
+    interval: 1m
+    input_series:
+      - series: 'soracloud_local_lease_remaining_blocks{job="iroha",instance="n1"}'
+        values: '14700-60x20'
+      - series: 'soracloud_local_lease_remaining_blocks{job="iroha",instance="n2"}'
+        values: '0x20'
+      - series: 'soracloud_local_lease_remaining_blocks{job="iroha",instance="n3"}'
+        values: '14400x20'
+    alert_rule_test:
+      - alertname: SoracloudLeaseEnding
+        eval_time: 10m
+        exp_alerts: []
+      - alertname: SoracloudLeaseEnding
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: iroha
+              instance: n1
+            exp_annotations:
+              summary: "A SoraCloud service lease is about to end"
+              description: |
+                A service with a replica on this node has fewer than 14400 blocks of
+                lease left, about four hours at one block a second. Before it ends,
+                upgrade the service to a revision with a longer `lease_duration_blocks`.
+                After it ends the service stops for good and its name stays occupied.
+  - name: a service that stops at the end of its lease alerts when its own series are gone
+    interval: 1m
+    input_series:
+      - series: 'soracloud_local_lease_remaining_blocks{job="iroha",instance="n1"}'
+        values: '600-60x9 0x2000'
+      - series: 'soracloud_service_leases{job="iroha",instance="n1",status="expired"}'
+        values: '4x9 5x2000'
+      - series: 'soracloud_service_leases{job="iroha",instance="n2",status="expired"}'
+        values: '4x9 5x2000'
+      - series: 'soracloud_service_leases{job="iroha",instance="n3",status="expired"}'
+        values: '4x9 5x2000'
+    alert_rule_test:
+      - alertname: SoracloudServiceExpired
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoracloudLeaseEnding
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: SoracloudServiceExpired
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+            exp_annotations:
+              summary: "The lease of a SoraCloud service has ended"
+              description: |
+                Within the last day the lease of a service ended. The service has
+                stopped for good and its name stays occupied. If it is still needed,
+                deploy it under a new name.
+      - alertname: SoracloudServiceExpired
+        eval_time: 23h
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+            exp_annotations:
+              summary: "The lease of a SoraCloud service has ended"
+              description: |
+                Within the last day the lease of a service ended. The service has
+                stopped for good and its name stays occupied. If it is still needed,
+                deploy it under a new name.
+      - alertname: SoracloudServiceExpired
+        eval_time: 25h
+        exp_alerts: []
+  - name: a new node that replays old leases does not alert
+    interval: 1m
+    input_series:
+      - series: 'soracloud_service_leases{job="iroha",instance="n1",status="expired"}'
+        values: '5x60'
+      - series: 'soracloud_service_leases{job="iroha",instance="n2",status="expired"}'
+        values: '5x60'
+      - series: 'soracloud_service_leases{job="iroha",instance="n3",status="expired"}'
+        values: '0+1x5 5x55'
+    alert_rule_test:
+      - alertname: SoracloudServiceExpired
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: SoracloudServiceExpired
+        eval_time: 50m
+        exp_alerts: []
+  - name: an exhausted service alerts until an upgrade restores it
+    interval: 1m
+    input_series:
+      - series: 'soracloud_service_leases{job="iroha",instance="n1",status="exhausted"}'
+        values: '0x5 1x20 0x20'
+      - series: 'soracloud_service_leases{job="iroha",instance="n2",status="exhausted"}'
+        values: '0x5 1x20 0x20'
+      - series: 'soracloud_service_leases{job="iroha",instance="n1",status="active"}'
+        values: '2x5 1x20 2x20'
+    alert_rule_test:
+      - alertname: SoracloudServiceExhausted
+        eval_time: 8m
+        exp_alerts: []
+      - alertname: SoracloudServiceExhausted
+        eval_time: 14m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: iroha
+            exp_annotations:
+              summary: "A SoraCloud service has used its whole egress allowance"
+              description: |
+                The service answers 503 everywhere. An upgrade to a revision with a
+                higher `prepaid_runtime_balance` restores it while its lease runs.
+                The status route names the service.
+      - alertname: SoracloudServiceExhausted
+        eval_time: 30m
+        exp_alerts: []
+  - name: an allowance alerts before it is used up
+    interval: 1m
+    input_series:
+      - series: 'soracloud_service_egress_remaining_percent{job="iroha",instance="n1"}'
+        values: '20-1x18 100x20'
+      - series: 'soracloud_service_egress_remaining_percent{job="iroha",instance="n2"}'
+        values: '20-1x18 100x20'
+    alert_rule_test:
+      - alertname: SoracloudAllowanceEnding
+        eval_time: 14m
+        exp_alerts: []
+      - alertname: SoracloudAllowanceEnding
+        eval_time: 17m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+            exp_annotations:
+              summary: "A SoraCloud service has almost used its egress allowance"
+              description: |
+                A service has less than a tenth of its egress allowance left. When it
+                is used up, the service stops. Before that, upgrade it to a revision
+                with a higher `prepaid_runtime_balance`. The status route names the
+                remaining bytes of each replica.
+      - alertname: SoracloudAllowanceEnding
+        eval_time: 25m
+        exp_alerts: []
+  - name: refused hosted requests alert, other errors do not
+    interval: 1m
+    input_series:
+      - series: 'torii_http_requests_total{job="iroha",instance="n1",error_code="hosted_http_not_dispatched"}'
+        values: '0+5x40'
+      - series: 'torii_http_requests_total{job="iroha",instance="n1",error_code="soracloud_public_busy"}'
+        values: '0+5x40'
+    alert_rule_test:
+      - alertname: SoracloudRequestsRefused
+        eval_time: 8m
+        exp_alerts: []
+      - alertname: SoracloudRequestsRefused
+        eval_time: 25m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+              instance: n1
+            exp_annotations:
+              summary: "Torii refuses hosted SoraCloud requests"
+              description: |
+                Torii refused more than six hosted requests a minute because no
+                replica qualified or its lanes were full. No refused request
+                reached a tenant.
+  - name: other errors are not refusals
+    interval: 1m
+    input_series:
+      - series: 'torii_http_requests_total{job="iroha",instance="n1",error_code="hosted_http_request_invalid"}'
+        values: '0+50x40'
+    alert_rule_test:
+      - alertname: SoracloudRequestsRefused
+        eval_time: 30m
+        exp_alerts: []
+  - name: requests with an unknown outcome alert
+    interval: 1m
+    input_series:
+      - series: 'torii_http_requests_total{job="iroha",instance="n1",error_code="hosted_http_outcome_unknown"}'
+        values: '1x5 5x30'
+    alert_rule_test:
+      - alertname: SoracloudRequestOutcomeUnknown
+        eval_time: 4m
+        exp_alerts: []
+      - alertname: SoracloudRequestOutcomeUnknown
+        eval_time: 30m
+        exp_alerts: []
+      - alertname: SoracloudRequestOutcomeUnknown
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: iroha
+              instance: n1
+            exp_annotations:
+              summary: "Hosted SoraCloud requests end without a known outcome"
+              description: |
+                Tenants received requests but gave no complete answer in time. They
+                may have executed them, and Torii did not repeat them.

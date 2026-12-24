@@ -69,6 +69,43 @@ fn check_deposit_lane(
     }
 }
 
+/// Refuse a registration that the validator tenures of this lane already exclude.
+///
+/// Execution first retires released exits and settled custody. Records that this can free
+/// do not count here, so execution can still refuse what this check admits.
+fn check_registration_slot(
+    state: &impl StateReadOnly,
+    lane: LaneId,
+    validator: &AccountId,
+    peer_id: &PeerId,
+) -> Result<(), Error> {
+    let mut occupied = 0_u32;
+    for (key, record) in state.world().public_lane_validators().iter() {
+        if key.0 != lane
+            || !public_lane_validator_record_matches_key(key, record)
+            || !matches!(
+                record.status,
+                PublicLaneValidatorStatus::PendingActivation(_)
+                    | PublicLaneValidatorStatus::Active
+                    | PublicLaneValidatorStatus::AwaitingReadiness(_)
+            )
+        {
+            continue;
+        }
+        if key.1 == *validator {
+            return Err(invalid("validator already registered for lane"));
+        }
+        if record.peer_id == *peer_id {
+            return Err(invalid("validator peer is already retained for lane"));
+        }
+        occupied = occupied.saturating_add(1);
+    }
+    if occupied >= state.nexus().staking.max_validators.get() {
+        return Err(invalid("lane reached maximum validator capacity"));
+    }
+    Ok(())
+}
+
 fn check_deposit(
     world: &impl WorldReadOnly,
     lane: LaneId,
@@ -109,7 +146,8 @@ fn check_deposit(
 /// Defers when the original local read cannot complete. Rejects absent committed
 /// state, malformed bounds, deposits outside the active staking owner lane,
 /// noncanonical custody, unavailable records, insufficient unreserved deposit
-/// funds, closed or over-capacity nominations and stale inputs.
+/// funds, a registered validator or bound peer, a full lane, closed or
+/// over-capacity nominations and stale inputs.
 pub fn prepare_public_lane_plan(
     state: &impl StateReadOnly,
     request: PublicLanePreparationRequestV1,
@@ -168,6 +206,7 @@ pub fn prepare_public_lane_plan(
                 &policy.min_validator_stake,
                 (lane == LaneId::SINGLE).then_some(&parameters.min_self_bond),
             )?;
+            check_registration_slot(state, lane, &intent.validator, &intent.peer_id)?;
             let context = stake_context(world, policy, &intent.validator)?;
             check_deposit(world, lane, &intent.validator, &context, &intent.amount)?;
             let lead =

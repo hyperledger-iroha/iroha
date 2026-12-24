@@ -1,24 +1,45 @@
-//! Pairwise and group encrypted Kaigi media over an application-supplied transport.
+//! Kaigi calls: certified membership, encrypted media and payment for service.
 //!
-//! Both endpoints must independently authenticate the latest committed roster,
-//! signer lineages and membership epoch before a handshake and throughout the
-//! call. Never take these inputs from a peer. A public call summary alone is
-//! insufficient. Drop sessions whenever trusted state becomes unavailable.
-//! On keyed State networks, [`certified::CertifiedKaigiMediaRoster`] checks
-//! private rosters with original single-key signers against certified rows.
+//! - [`certified`] reads who is in a call from proven ledger rows.
+//! - [`room`] runs the media of a whole call for one member. Start here.
+//! - This module sets up an encrypted channel between two members, and [`group`] one encrypted
+//!   stream from a speaker to everyone else. Any transport can carry the bytes.
+//! - [`route`] lets a call host admit members to a Kaigi hub behind a `SoraNet` relay.
+//! - [`usage`] lets a member acknowledge the service it received, and a host claim payment for it.
 //!
-//! The account key (including ML-DSA) certifies a one-use Ed25519 streaming
-//! update. Streaming derives directional keys from ephemeral X25519. This gives
-//! classical confidentiality, even with post-quantum account signatures.
-//! A new handshake is mandatory after any membership or signing-key change.
-//! Media frames and session secrets stay off the ledger. The ledger exposes
-//! original participant account IDs in either proof mode.
+//! # Who a peer is
+//!
+//! A member is named by the *owner* of its seat, the account that first joined. That name stays
+//! the same when the account's ID is rekeyed. What speaks for the member in media is its *media
+//! key*, which the member's signing account put on the ledger for this call
+//! ([`SetKaigiMediaKeyV1`]). No account key is needed while a call runs, so an account behind a
+//! hardware wallet or a multisig can take part.
+//!
+//! The ledger stores the hash of a media key and no proof that the member holds it. A handshake
+//! therefore signs both owners along with both keys. A member who names somebody else's key
+//! cannot answer for it, and harms nobody but itself.
+//!
+//! # What keeps a channel valid
+//!
+//! Every operation takes a [`KaigiMediaView`], the membership at current committed time. Both
+//! endpoints must authenticate it themselves and never take it from a peer. A join, a departure
+//! or a changed media key starts a new roster epoch, and an old channel answers
+//! [`KaigiMediaError::Rekey`]. Drop all channels when trusted state is no longer available.
+//!
+//! The media key signs a one-use Ed25519 key, which signs an ephemeral X25519 key. This gives
+//! classical confidentiality, also with a post-quantum media key. Media and session secrets stay
+//! off the ledger. The ledger shows which accounts are in a call, in either privacy mode.
 
 pub mod certified;
 pub mod group;
-pub mod receipt;
+pub mod live;
+pub mod room;
+pub mod route;
+#[cfg(feature = "kaigi-soranet")]
+pub mod soranet;
+pub mod usage;
 
-use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use iroha_crypto::{
     Algorithm, KeyPair, PublicKey, Signature,
@@ -28,10 +49,12 @@ use iroha_crypto::{
 use iroha_data_model::{
     NetworkId,
     account::AccountId,
+    isi::kaigi_session::SetKaigiMediaKeyV1,
     kaigi::{
-        KAIGI_MAX_PARTICIPANTS_V1, KaigiPrivacyMode, KaigiRecord, KaigiStatus,
-        authorization::{KaigiAuthorizationIdentitiesV1, kaigi_account_identity_v1},
+        KaigiId, KaigiPrivacyMode, KaigiStatus,
+        session::{KaigiCallV1, KaigiMediaKeyIdV1, KaigiRosterPageV1},
     },
+    soranet::kaigi_route::KaigiRouteError,
 };
 use norito::{
     derive::{Decode, Encode},
@@ -51,9 +74,13 @@ pub enum KaigiMediaError {
     /// The call is outside its active interval or has ended.
     #[error("inactive Kaigi call")]
     Inactive,
-    /// A party is absent, a signer is ambiguous, or the roster is inconsistent.
+    /// A party is absent, or the roster is inconsistent.
     #[error("unresolved Kaigi membership")]
     Membership,
+    /// The member's seat names no media key, or this endpoint holds another one. The member puts
+    /// a key on the ledger with [`KaigiMediaIdentity::install`].
+    #[error("the Kaigi seat does not name this media key")]
+    MediaKey,
     /// An invalidated channel requires fresh authenticated key exchange.
     #[error("Kaigi session must be rekeyed")]
     Rekey,
@@ -66,15 +93,18 @@ pub enum KaigiMediaError {
     /// The sequence number is stale or repeated.
     #[error("stale Kaigi media sequence")]
     Replay,
-    /// A usage interval or previous meter is inconsistent with committed state.
-    #[error("invalid Kaigi usage interval")]
+    /// A voucher or deposit does not belong to this call, member or tariff.
+    #[error("invalid Kaigi usage")]
     Usage,
-    /// The cumulative amount exceeds a local spending limit.
+    /// The service exceeds a local spending limit or what the deposit can pay.
     #[error("Kaigi usage budget exceeded")]
     Budget,
     /// A Norito frame is malformed or exceeds the media bounds.
     #[error("invalid Kaigi media frame")]
     Frame,
+    /// A route credential is invalid.
+    #[error(transparent)]
+    Route(#[from] KaigiRouteError),
 }
 
 type Result<T> = std::result::Result<T, KaigiMediaError>;
@@ -96,166 +126,174 @@ fn commit(role: &'static [u8], fields: &[&[u8]]) -> Result<Digest> {
     .map_err(|_| KaigiMediaError::Frame)
 }
 
-fn identity(account: &AccountId) -> Result<Digest> {
-    kaigi_account_identity_v1(account)
-        .map(|id| id.into_bytes())
-        .map_err(|_| KaigiMediaError::Membership)
+/// This endpoint's own place in one call: the owner of its seat and the media key it uses.
+///
+/// Make a new identity for every call, and a new one after the account was rekeyed. Someone who
+/// held the old account key could have named a media key of their own.
+#[derive(Clone)]
+pub struct KaigiMediaIdentity {
+    owner: AccountId,
+    key: KeyPair,
+}
+
+impl KaigiMediaIdentity {
+    /// Make an identity with a fresh Ed25519 media key.
+    ///
+    /// # Errors
+    /// Fails when the operating system provides no randomness.
+    pub fn generate(owner: AccountId) -> Result<Self> {
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .map(|key| Self { owner, key })
+            .map_err(|_| KaigiMediaError::Authentication)
+    }
+
+    /// Use a media key the application keeps. Every signature algorithm works.
+    #[must_use]
+    pub const fn new(owner: AccountId, key: KeyPair) -> Self {
+        Self { owner, key }
+    }
+
+    /// Account that first took the seat, or the host that created the call.
+    #[must_use]
+    pub const fn owner(&self) -> &AccountId {
+        &self.owner
+    }
+
+    /// Public half of the media key.
+    #[must_use]
+    pub fn media_key(&self) -> &PublicKey {
+        self.key.public_key()
+    }
+
+    /// Instruction that puts the media key on the ledger. The seat's current signing account
+    /// submits it. A member can do so in the same transaction as the join.
+    #[must_use]
+    pub fn install(&self, call: KaigiId) -> SetKaigiMediaKeyV1 {
+        SetKaigiMediaKeyV1::install(call, self.media_key())
+    }
+
+    fn seal(&self, digest: &Digest) -> Result<Seal> {
+        let signature = Signature::try_new(self.key.private_key(), digest)
+            .map_err(|_| KaigiMediaError::Authentication)?;
+        let (algorithm, media_key) = self.media_key().to_bytes();
+        Ok(Seal {
+            algorithm: algorithm as u8,
+            media_key: media_key.to_vec(),
+            signature: signature.payload().to_vec(),
+        })
+    }
+}
+
+/// A media key and its signature over one digest, as plain bytes. Norito frames each byte of the
+/// ledger's own key and signature types, which would double every post-quantum handshake.
+#[derive(Clone, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha::kaigi::SealV1")]
+struct Seal {
+    algorithm: u8,
+    media_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl Seal {
+    fn key(&self) -> Result<PublicKey> {
+        Algorithm::try_from(self.algorithm)
+            .ok()
+            .and_then(|algorithm| PublicKey::from_bytes(algorithm, &self.media_key).ok())
+            .ok_or(KaigiMediaError::Authentication)
+    }
+
+    /// Check that the media key a seat names made the signature.
+    fn verify(&self, signer: &KaigiMediaKeyIdV1, digest: &Digest) -> Result<()> {
+        let key = self.key()?;
+        if KaigiMediaKeyIdV1::new(&key) != *signer {
+            return Err(KaigiMediaError::Authentication);
+        }
+        Signature::from_bytes(&self.signature)
+            .verify(&key, digest)
+            .map_err(|_| KaigiMediaError::Authentication)
+    }
+}
+
+/// The media key of one seat, and the roster epoch in which the seat last changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Place {
+    key: KaigiMediaKeyIdV1,
+    since: u64,
 }
 
 /// Cached binding of one authenticated membership snapshot. Rebuild this
-/// snapshot whenever the roster, account lineages, or call status changes.
+/// snapshot whenever the call or its roster changes.
 pub struct KaigiMediaRoster {
     digest: Digest,
+    epoch: u64,
     // Local to one uninterrupted series of certified reads. Never transmitted
     // or mixed into the digest shared by independent endpoints.
     continuity: Option<Arc<()>>,
-    host_signer: AccountId,
-    meter: receipt::Meter,
-    signers: BTreeMap<AccountId, Digest>,
+    instance: Digest,
+    host: AccountId,
+    members: BTreeMap<AccountId, Option<Place>>,
+    parties: usize,
     created_at_ms: u64,
     expires_at_ms: u64,
     live: bool,
 }
 
 impl KaigiMediaRoster {
-    /// Derive a private call's membership epoch from its committed participation history.
+    /// Bind the header of a call and all its roster pages.
     ///
-    /// Each completed seat counts one join and one departure, including host
-    /// evictions. Each currently occupied seat contributes its last join.
-    /// Invitations, billing updates and unrelated blocks leave the epoch intact.
-    /// Resolve each original owner to its trusted current account as for
-    /// [`Self::from_committed`]. Never supply an unverified record or resolver.
+    /// The SDK does not verify where the rows come from. Use
+    /// [`certified::CertifiedKaigiMediaRoster`], unless the application has its own proof of
+    /// committed state. Both privacy modes work the same way.
     ///
     /// # Errors
-    /// Rejects transparent calls (which do not retain seat history), impossible
-    /// counters, inconsistent rosters and unresolved or ambiguous signers.
-    pub fn from_private_record(
-        network: NetworkId,
-        call: &KaigiRecord,
-        resolve: impl FnMut(&AccountId) -> Option<AccountId>,
+    /// Rejects a header or page that breaks its own bounds, a missing or extra page, and an owner
+    /// with two seats.
+    pub fn from_call(
+        network: &NetworkId,
+        call: &KaigiCallV1,
+        pages: &BTreeMap<u16, KaigiRosterPageV1>,
     ) -> Result<Self> {
-        if call.privacy_mode != KaigiPrivacyMode::ZkRosterV1 {
+        call.check(network)
+            .map_err(|_| KaigiMediaError::Membership)?;
+        if pages.len() != call.pages.iter().filter(|seats| **seats != 0).count() {
             return Err(KaigiMediaError::Membership);
         }
-        let epoch = call
-            .private_participation
-            .entries()
-            .iter()
-            .try_fold(1_u64, |count, seat| {
-                let completed = seat.sequence().checked_sub(1)?.checked_mul(2)?;
-                count
-                    .checked_add(completed)?
-                    .checked_add(u64::from(seat.active_commitment().is_some()))
-            })
-            .and_then(NonZeroU64::new)
-            .ok_or(KaigiMediaError::Membership)?;
-        Self::from_committed(network, call, epoch, resolve)
-    }
-
-    /// Bind a verified ledger record and its current signing accounts.
-    ///
-    /// Prefer [`Self::from_private_record`] for private calls. Otherwise
-    /// supply the same trusted, strictly increasing membership change counter
-    /// on all peers, including after leave/rejoin with an unchanged final set.
-    /// The resolver must return the unique active account for each original
-    /// owner, or `None` on uncertainty. Neither source is verified by the SDK.
-    ///
-    /// # Errors
-    /// Rejects inconsistent rosters, missing or colliding lineages and accounts
-    /// that cannot be authenticated with a single public key.
-    pub fn from_committed(
-        network: NetworkId,
-        call: &KaigiRecord,
-        epoch: NonZeroU64,
-        mut resolve: impl FnMut(&AccountId) -> Option<AccountId>,
-    ) -> Result<Self> {
-        let private = call.privacy_mode == KaigiPrivacyMode::ZkRosterV1;
-        let entries = call.private_participation.entries();
-        let limit = call
-            .max_participants
-            .map_or(KAIGI_MAX_PARTICIPANTS_V1, |n| n as usize);
-        if !(1..=KAIGI_MAX_PARTICIPANTS_V1).contains(&limit)
-            || call.participants.len() > limit
-            || call.roster_commitments.len() > limit
-            || call
-                .host_commitment
-                .as_ref()
-                .is_some_and(|host| call.roster_commitments.contains(host))
-            || call.participants.windows(2).any(|pair| pair[0] >= pair[1])
-            || call.host_commitment.is_some() != private
-            || (private && !call.participants.is_empty())
-            || (!private && !entries.is_empty())
-            || call.roster_root != KaigiRecord::compute_roster_root(&call.roster_commitments)
-        {
-            return Err(KaigiMediaError::Membership);
-        }
-        let commitments = call
-            .roster_commitments
-            .iter()
-            .map(|c| c.commitment)
-            .collect::<Vec<_>>();
-        call.private_participation
-            .validate_against_roster(&commitments)
-            .map_err(|_| KaigiMediaError::Membership)?;
-        let ids = KaigiAuthorizationIdentitiesV1::new(network, &call.id, &call.host, &call.host)
-            .map_err(|_| KaigiMediaError::Membership)?;
-        let mut signers = BTreeMap::new();
-        let mut bindings = Vec::new();
-        let mut bind = |owner: &AccountId| -> Result<AccountId> {
-            let signer = resolve(owner).ok_or(KaigiMediaError::Membership)?;
-            signer
-                .single_key_algorithm()
+        let place = |key: Option<KaigiMediaKeyIdV1>, since| key.map(|key| Place { key, since });
+        let mut members = BTreeMap::from([(call.host.clone(), place(call.host_media_key, 0))]);
+        for (number, page) in pages {
+            page.check(call, *number)
                 .map_err(|_| KaigiMediaError::Membership)?;
-            let signer_id = identity(&signer)?;
-            if signers.insert(signer.clone(), signer_id).is_some() {
-                return Err(KaigiMediaError::Membership);
-            }
-            bindings.extend_from_slice(&identity(owner)?);
-            bindings.extend_from_slice(&signer_id);
-            Ok(signer)
-        };
-        let host_signer = bind(&call.host)?;
-        for owner in &call.participants {
-            if owner == &call.host {
-                return Err(KaigiMediaError::Membership);
-            }
-            bind(owner)?;
-        }
-        for entry in entries {
-            if entry.original_account() == &call.host {
-                return Err(KaigiMediaError::Membership);
-            }
-            if entry.active_commitment().is_some() {
-                bind(entry.original_account())?;
+            for seat in &page.seats {
+                let entry = place(seat.media_key, seat.epoch);
+                if members.insert(seat.owner.clone(), entry).is_some() {
+                    return Err(KaigiMediaError::Membership);
+                }
             }
         }
+        // The epoch alone names one exact roster of this instance. The seats are bound as well,
+        // so that two endpoints with different rows can never agree on a channel.
+        let mut seats = Vec::with_capacity(members.len() * SEAT_BYTES);
+        for (owner, place) in &members {
+            bind_seat(&mut seats, owner, place.as_ref());
+        }
+        let instance = *call.instance.as_ref();
         let digest = commit(
             b"roster",
             &[
-                network.as_bytes(),
-                ids.call_id.as_bytes(),
-                ids.host_id.as_bytes(),
-                &call.created_at_ms.to_le_bytes(),
-                &epoch.get().to_le_bytes(),
-                &[u8::from(private)],
-                call.roster_root.as_ref(),
-                &norito::encode_canonical(
-                    &call
-                        .host_commitment
-                        .map(|value| value.commitment.to_le_bytes()),
-                )
-                .map_err(|_| KaigiMediaError::Frame)?,
-                &norito::encode_canonical(&call.private_participation)
-                    .map_err(|_| KaigiMediaError::Frame)?,
-                &bindings,
+                &instance,
+                &call.epoch.to_le_bytes(),
+                &[u8::from(call.privacy_mode == KaigiPrivacyMode::ZkRosterV1)],
+                &seats,
             ],
         )?;
         Ok(Self {
             digest,
+            epoch: call.epoch,
             continuity: None,
-            host_signer,
-            meter: receipt::Meter::from(call),
-            signers,
+            instance,
+            host: call.host.clone(),
+            parties: members.values().flatten().count(),
+            members,
             created_at_ms: call.created_at_ms,
             expires_at_ms: call.expires_at_ms(),
             live: call.status == KaigiStatus::Active && call.ended_at_ms.is_none(),
@@ -272,6 +310,15 @@ impl KaigiMediaRoster {
     }
 }
 
+const SEAT_BYTES: usize = 50 + 1 + 32 + 8;
+
+fn bind_seat(out: &mut Vec<u8>, owner: &AccountId, place: Option<&Place>) {
+    out.extend_from_slice(owner.id_bytes().as_bytes());
+    out.push(u8::from(place.is_some()));
+    out.extend_from_slice(place.map_or(&[0; 32], |place| place.key.as_ref()));
+    out.extend_from_slice(&place.map_or(0, |place| place.since).to_le_bytes());
+}
+
 /// Trusted authorization input for each handshake step and media frame.
 #[derive(Clone, Copy)]
 pub struct KaigiMediaView<'a> {
@@ -280,17 +327,29 @@ pub struct KaigiMediaView<'a> {
 }
 
 impl<'a> KaigiMediaView<'a> {
-    /// Active signing accounts, including the host. The handshake checks the
-    /// supplied public keys against these commitments before verifying signatures.
-    pub fn signers(self) -> impl ExactSizeIterator<Item = &'a AccountId> {
-        self.roster.signers.keys()
+    /// Owners of all seats, including the host, in account order.
+    pub fn members(self) -> impl ExactSizeIterator<Item = &'a AccountId> {
+        self.roster.members.keys()
     }
 
-    /// Current signing account of the host. To authenticate a host-specific
-    /// operation, check the supplied key with [`AccountId::bind_signer_key`].
+    /// Members that can take part in media, because their seat names a media key.
+    pub fn parties(self) -> impl Iterator<Item = &'a AccountId> {
+        self.roster
+            .members
+            .iter()
+            .filter_map(|(owner, place)| place.is_some().then_some(owner))
+    }
+
+    /// Account that created the call.
     #[must_use]
-    pub fn host_signer(self) -> &'a AccountId {
-        &self.roster.host_signer
+    pub fn host(self) -> &'a AccountId {
+        &self.roster.host
+    }
+
+    /// Committed time of the snapshot.
+    #[must_use]
+    pub const fn ledger_ms(self) -> u64 {
+        self.ledger_ms
     }
 
     fn validate(self) -> Result<()> {
@@ -302,49 +361,97 @@ impl<'a> KaigiMediaView<'a> {
         Ok(())
     }
 
-    fn pair(self, publisher: &PublicKey, viewer: &PublicKey) -> Result<Digest> {
-        self.validate()?;
-        self.account_pair(
-            &AccountId::new(publisher.clone()),
-            &AccountId::new(viewer.clone()),
-        )
+    fn place(self, owner: &AccountId) -> Result<&'a Place> {
+        self.roster
+            .members
+            .get(owner)
+            .ok_or(KaigiMediaError::Membership)?
+            .as_ref()
+            .ok_or(KaigiMediaError::MediaKey)
     }
 
-    fn account_pair(self, publisher: &AccountId, viewer: &AccountId) -> Result<Digest> {
-        let signers = &self.roster.signers;
-        let (Some(sender), Some(receiver)) = (signers.get(publisher), signers.get(viewer)) else {
-            return Err(KaigiMediaError::Membership);
-        };
-        if sender == receiver {
+    /// Check that this endpoint holds the key its own seat names.
+    fn local(self, identity: &KaigiMediaIdentity) -> Result<()> {
+        self.validate()?;
+        if self.place(&identity.owner)?.key != KaigiMediaKeyIdV1::new(identity.media_key()) {
+            return Err(KaigiMediaError::MediaKey);
+        }
+        Ok(())
+    }
+
+    fn pair(self, publisher: &AccountId, viewer: &AccountId) -> Result<Digest> {
+        self.ordered(b"ordered-peers", &self.roster.digest, publisher, viewer)
+    }
+
+    /// Identity of two seats that other members' comings and goings do not change.
+    fn seats(self, publisher: &AccountId, viewer: &AccountId) -> Result<Digest> {
+        self.ordered(b"ordered-seats", &self.roster.instance, publisher, viewer)
+    }
+
+    /// Name of one present seat that tells an outsider neither the call nor the owner.
+    fn seat_tag(self, owner: &AccountId) -> Result<Digest> {
+        let mut seat = Vec::with_capacity(SEAT_BYTES);
+        bind_seat(&mut seat, owner, Some(self.place(owner)?));
+        commit(b"seat-tag", &[&self.roster.instance, &seat])
+    }
+
+    fn ordered(
+        self,
+        role: &'static [u8],
+        scope: &Digest,
+        publisher: &AccountId,
+        viewer: &AccountId,
+    ) -> Result<Digest> {
+        if publisher == viewer {
             return Err(KaigiMediaError::Membership);
         }
-        commit(b"ordered-peers", &[&self.roster.digest, sender, receiver])
+        let mut seats = Vec::with_capacity(2 * SEAT_BYTES);
+        bind_seat(&mut seats, publisher, Some(self.place(publisher)?));
+        bind_seat(&mut seats, viewer, Some(self.place(viewer)?));
+        commit(role, &[scope, &seats])
     }
 }
 
-// A proof gap must break a channel even when the next certified roster
-// contains exactly the same accounts. Pointer identity is process-local.
+/// A gap in the certified reads must break a channel, even when the next roster contains exactly
+/// the same members. Pointer identity is process-local.
+#[derive(Clone)]
+struct Continuity(Option<Arc<()>>);
+
+impl Continuity {
+    fn new(view: KaigiMediaView<'_>) -> Self {
+        Self(view.roster.continuity.clone())
+    }
+
+    /// A series that no view continues.
+    fn ended() -> Self {
+        Self(Some(Arc::new(())))
+    }
+
+    fn holds(&self, view: KaigiMediaView<'_>) -> bool {
+        match (&self.0, &view.roster.continuity) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 struct MediaBinding {
     digest: Digest,
-    continuity: Option<Arc<()>>,
+    continuity: Continuity,
 }
 
 impl MediaBinding {
     fn new(view: KaigiMediaView<'_>) -> Self {
         Self {
             digest: view.roster.digest,
-            continuity: view.roster.continuity.clone(),
+            continuity: Continuity::new(view),
         }
     }
 
     fn check(&self, view: KaigiMediaView<'_>) -> Result<()> {
         view.validate()?;
-        let continuous = match (&self.continuity, &view.roster.continuity) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
-        if !continuous || self.digest != view.roster.digest {
+        if !self.continuity.holds(view) || self.digest != view.roster.digest {
             return Err(KaigiMediaError::Rekey);
         }
         Ok(())
@@ -356,7 +463,7 @@ impl MediaBinding {
 struct SignedUpdate {
     update: KeyUpdate,
     signing_key: PublicKey,
-    signature: Signature,
+    seal: Seal,
 }
 
 fn encode<T: norito::core::NoritoSerialize>(value: &T) -> Result<Vec<u8>> {
@@ -377,15 +484,16 @@ impl SignedUpdate {
     }
 
     fn certificate(key: &PublicKey, update: &KeyUpdate) -> Result<Digest> {
-        commit(b"account-update", &[&encode(key)?, &encode(update)?])
+        commit(b"media-key-update", &[&encode(key)?, &encode(update)?])
     }
 
+    /// Also returns the one-use key that the media key signed.
     fn issue(
         stream: &mut StreamingSession,
-        signer: &KeyPair,
+        signer: &KaigiMediaIdentity,
         id: Digest,
         counter: u64,
-    ) -> Result<Self> {
+    ) -> Result<(Self, KeyPair)> {
         let ephemeral = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
             .map_err(|_| KaigiMediaError::Authentication)?;
         let update = stream
@@ -398,22 +506,18 @@ impl SignedUpdate {
             )
             .map_err(|_| KaigiMediaError::Authentication)?;
         let signing_key = ephemeral.public_key().clone();
-        let signature = Signature::try_new(
-            signer.private_key(),
-            &Self::certificate(&signing_key, &update)?,
-        )
-        .map_err(|_| KaigiMediaError::Authentication)?;
-        Ok(Self {
+        let update = Self {
+            seal: signer.seal(&Self::certificate(&signing_key, &update)?)?,
             update,
             signing_key,
-            signature,
-        })
+        };
+        Ok((update, ephemeral))
     }
 
     fn verify(
         &self,
         stream: &mut StreamingSession,
-        signer: &PublicKey,
+        signer: &KaigiMediaKeyIdV1,
         id: Digest,
         counter: u64,
     ) -> Result<()> {
@@ -425,9 +529,8 @@ impl SignedUpdate {
         {
             return Err(KaigiMediaError::Authentication);
         }
-        self.signature
-            .verify(signer, &Self::certificate(&self.signing_key, &self.update)?)
-            .map_err(|_| KaigiMediaError::Authentication)?;
+        self.seal
+            .verify(signer, &Self::certificate(&self.signing_key, &self.update)?)?;
         stream
             .process_remote_key_update(&self.update, &self.signing_key)
             .map_err(|_| KaigiMediaError::Authentication)?;
@@ -437,25 +540,34 @@ impl SignedUpdate {
 
 /// A single-use publisher handshake. Dropping it discards the ephemeral key.
 pub struct KaigiMediaOffer {
-    pair: Digest,
     stream: StreamingSession,
     binding: MediaBinding,
     ledger_ms: u64,
     id: Digest,
-    viewer: PublicKey,
+    ends: Ends,
+    signer: KeyPair,
+}
+
+/// The two ends of a channel, as this endpoint sees them.
+struct Ends {
+    local: AccountId,
+    peer: AccountId,
+    peer_key: KaigiMediaKeyIdV1,
 }
 
 impl KaigiMediaOffer {
     /// Start a fresh bidirectional channel and return the offer bytes to send.
     ///
     /// # Errors
-    /// Rejects inactive calls, invalid parties, and key generation or signing failures.
+    /// Rejects inactive calls, a peer that is not in the call or names no media key, an identity
+    /// that differs from this endpoint's seat, and key generation or signing failures.
     pub fn start(
         view: KaigiMediaView<'_>,
-        publisher: &KeyPair,
-        viewer: &PublicKey,
+        publisher: &KaigiMediaIdentity,
+        viewer: &AccountId,
     ) -> Result<(Self, Vec<u8>)> {
-        let pair = view.pair(publisher.public_key(), viewer)?;
+        view.local(publisher)?;
+        let pair = view.pair(&publisher.owner, viewer)?;
         let mut stream = StreamingSession::new(CapabilityRole::Publisher);
         // Only the mechanism matters for generation. Use the resulting fresh
         // offer ID as the wire fingerprint to avoid a stable peer-pair tag.
@@ -463,18 +575,29 @@ impl KaigiMediaOffer {
             .local_ephemeral_public(&EncryptionSuite::X25519ChaCha20Poly1305([0; 32]))
             .map_err(|_| KaigiMediaError::Authentication)?;
         let id = commit(b"offer", &[&pair, &public])?;
-        let wire = encode(&SignedUpdate::issue(&mut stream, publisher, id, 1)?)?;
+        let (offer, signer) = SignedUpdate::issue(&mut stream, publisher, id, 1)?;
+        let wire = encode(&offer)?;
         Ok((
             Self {
                 stream,
-                pair,
                 binding: MediaBinding::new(view),
                 ledger_ms: view.ledger_ms,
                 id,
-                viewer: viewer.clone(),
+                ends: Ends {
+                    local: publisher.owner.clone(),
+                    peer: viewer.clone(),
+                    peer_key: view.place(viewer)?.key,
+                },
+                signer,
             },
             wire,
         ))
+    }
+
+    /// Owner of the seat the offer addresses.
+    #[must_use]
+    pub const fn peer(&self) -> &AccountId {
+        &self.ends.peer
     }
 
     /// Consume the outstanding offer and verify the intended viewer's response.
@@ -487,8 +610,14 @@ impl KaigiMediaOffer {
             return Err(KaigiMediaError::Rekey);
         }
         let answer = SignedUpdate::decode(answer)?;
-        answer.verify(&mut self.stream, &self.viewer, self.id, 2)?;
-        KaigiMediaSession::establish(&self.stream, view, &answer.update, self.pair)
+        answer.verify(&mut self.stream, &self.ends.peer_key, self.id, 2)?;
+        KaigiMediaSession::establish(
+            &self.stream,
+            view,
+            &answer.update,
+            self.ends,
+            Certifier::Own(self.signer),
+        )
     }
 }
 
@@ -499,12 +628,22 @@ struct MediaFrame {
     ciphertext: Vec<u8>,
 }
 
+/// What vouches for the group keys that a channel carries: the publisher's one-use key, which its
+/// media key signed in the handshake. So a group key needs no post-quantum signature of its own.
+#[derive(Clone)]
+enum Certifier {
+    /// This endpoint is the publisher.
+    Own(KeyPair),
+    /// The other endpoint is.
+    Peer(PublicKey),
+}
+
 /// Bidirectional, in-memory channel for two authenticated Kaigi participants.
 /// Sequence numbers and transport keys cannot be cloned or restored.
 pub struct KaigiMediaSession {
-    pair: Digest,
-    receipts: receipt::Progress,
-    publisher: bool,
+    local: AccountId,
+    peer: AccountId,
+    certifier: Certifier,
     epoch: MediaEpoch<Zeroizing<[Digest; 2]>>,
 }
 
@@ -532,37 +671,46 @@ impl KaigiMediaSession {
     /// Rejects inactive, malformed, wrongly addressed or unauthenticated offers.
     pub fn accept(
         view: KaigiMediaView<'_>,
-        viewer: &KeyPair,
-        publisher: &PublicKey,
+        viewer: &KaigiMediaIdentity,
+        publisher: &AccountId,
         wire: &[u8],
     ) -> Result<(Self, Vec<u8>)> {
-        let pair = view.pair(publisher, viewer.public_key())?;
+        view.local(viewer)?;
+        let pair = view.pair(publisher, &viewer.owner)?;
         let offer = SignedUpdate::decode(wire)?;
         let id = commit(b"offer", &[&pair, &offer.update.pub_ephemeral])?;
         let mut stream = StreamingSession::new(CapabilityRole::Viewer);
         stream
             .local_ephemeral_public(&EncryptionSuite::X25519ChaCha20Poly1305(id))
             .map_err(|_| KaigiMediaError::Authentication)?;
-        offer.verify(&mut stream, publisher, id, 1)?;
-        let answer = SignedUpdate::issue(&mut stream, viewer, id, 2)?;
-        let session = Self::establish(&stream, view, &answer.update, pair)?;
-        Ok((session, encode(&answer)?))
+        let ends = Ends {
+            local: viewer.owner.clone(),
+            peer: publisher.clone(),
+            peer_key: view.place(publisher)?.key,
+        };
+        offer.verify(&mut stream, &ends.peer_key, id, 1)?;
+        let (answer, _) = SignedUpdate::issue(&mut stream, viewer, id, 2)?;
+        let wire = encode(&answer)?;
+        let certifier = Certifier::Peer(offer.signing_key);
+        let session = Self::establish(&stream, view, &answer.update, ends, certifier)?;
+        Ok((session, wire))
     }
 
     fn establish(
         stream: &StreamingSession,
         view: KaigiMediaView<'_>,
         answer: &KeyUpdate,
-        pair: Digest,
+        ends: Ends,
+        certifier: Certifier,
     ) -> Result<Self> {
         let keys = stream
             .transport_keys()
             .ok_or(KaigiMediaError::Authentication)?;
         let channel = commit(b"channel", &[&answer.session_id, &answer.pub_ephemeral])?;
         Ok(Self {
-            pair,
-            receipts: receipt::Progress::default(),
-            publisher: stream.role() == CapabilityRole::Publisher,
+            local: ends.local,
+            peer: ends.peer,
+            certifier,
             epoch: MediaEpoch::new(
                 view,
                 channel,
@@ -570,6 +718,17 @@ impl KaigiMediaSession {
                 Zeroizing::new([keys.send, keys.recv]),
             ),
         })
+    }
+
+    /// Owner of the seat at the other end. The handshake proved its media key.
+    #[must_use]
+    pub const fn peer(&self) -> &AccountId {
+        &self.peer
+    }
+
+    /// Whether this endpoint made the offer.
+    const fn publishes(&self) -> bool {
+        matches!(self.certifier, Certifier::Own(_))
     }
 
     /// Irrevocably discard both directional keys, including on loss of trusted state.
@@ -584,7 +743,7 @@ impl KaigiMediaSession {
     /// exhausted counters and crypto failures.
     pub fn seal(&mut self, view: KaigiMediaView<'_>, plaintext: &[u8]) -> Result<Vec<u8>> {
         self.epoch.authorize(view)?;
-        if !self.publisher && self.epoch.received == 0 {
+        if !self.publishes() && self.epoch.received == 0 {
             return Err(KaigiMediaError::AwaitingPublisher);
         }
         encode(&self.epoch.encrypt(plaintext, |keys| &keys[0])?)

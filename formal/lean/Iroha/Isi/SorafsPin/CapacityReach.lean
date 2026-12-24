@@ -52,6 +52,10 @@ inductive Step : World State → World State → Prop
   | declare {a d w w'} (h : (Declare.exec a d).run w = .ok ((), w')) : Step w w'
   | telemetry {a r w w'} (h : (Telemetry.exec a r).run w = .ok ((), w')) : Step w w'
   | metered {a r w w'} (h : (Reliability.recordTelemetry a r).run w = .ok ((), w')) : Step w w'
+  /-- A renewal under the reliability rules after the first window keeps the totals. -/
+  | renewed {p t} {w w' : World State}
+      (h : w'.fam.ledgers = Pin.upd w.fam.ledgers p (some { w.fam.ledger p with updated := t })) :
+      Step w w'
   /-- Any write outside the fee ledgers: credit, reserve, owners, orders, pricing, time. -/
   | other {w w' : World State} (h : w'.fam.ledgers = w.fam.ledgers) : Step w w'
 
@@ -67,9 +71,28 @@ theorem Step.preserves {w w' : World State} (h : Step w w') (ok : Ok w.fam) : Ok
   | declare h => exact Declare.preserves h ok
   | telemetry h => exact Telemetry.preserves h ok
   | metered h =>
-    obtain ⟨_, _, _, _, _, _, paid, rfl⟩ := (Reliability.recordTelemetry_ok_iff ..).1 h
-    have preserved := recorded_preserves (s := Reliability.meteringState w.fam) paid ok
-    exact preserved
+    rename_i r
+    obtain ⟨_, _, _, k, x, _, paid, rfl⟩ := (Reliability.recordTelemetry_ok_iff ..).1 h
+    have before : Ok (Reliability.meteringState w.fam k r) := by
+      intro p
+      by_cases hp : p = r.provider
+      · subst hp
+        rw [Reliability.metering_ledger]
+        exact ok r.provider
+      · have := ok p
+        simpa [Reliability.meteringState, State.ledger, hp] using this
+    intro p
+    have after := recorded_preserves paid before p
+    rwa [Reliability.recorded_ledger] at after
+  | renewed h =>
+    rename_i q t
+    intro p
+    have := ok p
+    unfold State.ledger at this ⊢
+    rw [h]
+    by_cases hp : p = q
+    · subst hp; simpa [State.ledger, LedgerOk] using this
+    · simpa [hp] using this
   | other h => intro p; have := ok p; unfold State.ledger at this ⊢; rw [h]; exact this
 
 inductive Reachable (init : World State) : World State → Prop
@@ -117,8 +140,24 @@ theorem Step.later {w w' : World State} (h : Step w w') (p : Nat) :
     · exact ⟨Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _⟩
     · exact recorded_later f.settled p
   | metered h =>
-    obtain ⟨_, _, _, _, _, _, paid, rfl⟩ := (Reliability.recordTelemetry_ok_iff ..).1 h
-    exact recorded_later paid p
+    rename_i r
+    obtain ⟨_, _, _, k, x, _, paid, rfl⟩ := (Reliability.recordTelemetry_ok_iff ..).1 h
+    have after := recorded_later paid p
+    rw [Reliability.recorded_ledger] at after
+    by_cases hp : p = r.provider
+    · subst hp
+      rw [Reliability.metering_ledger] at after
+      exact ⟨after.cursor, after.accrued, after.utilised, after.penalty⟩
+    · have same : (Reliability.meteringState w.fam k r).ledger p = w.fam.ledger p := by
+        simp [Reliability.meteringState, State.ledger, hp]
+      rwa [same] at after
+  | renewed h =>
+    rename_i q t
+    unfold State.ledger
+    rw [h]
+    by_cases hp : p = q
+    · subst hp; constructor <;> simp [State.ledger]
+    · constructor <;> simp [hp]
   | other h => unfold State.ledger; rw [h]; constructor <;> exact Nat.le_refl _
 
 theorem Reachable.later {init w : World State} (h : Reachable init w) (p : Nat) :

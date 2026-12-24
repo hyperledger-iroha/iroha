@@ -180,7 +180,7 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
     let rpc = super::evm::connect_chain_config(&context.sccp_config()?, &args.rpc_url, network)?;
     let now = super::wall_clock_ms();
     let advance = iroha_sccp_rpc::builders::build_verified(
-        rpc.transport().endpoints().len(),
+        rpc.transport().endpoints(),
         || {
             let headers = evm_headers_at(&rpc, &heights)?;
             let segment = match network {
@@ -194,7 +194,6 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
             backfill_bytes(segment)
         },
         |advance| view.replay().advance(advance, now).map(|_| ()),
-        || rpc.transport().rotate_preferred(),
     )?;
     context.finish(vec![InstructionBox::from(AdvanceSccpLightClientV1 {
         network,

@@ -5,7 +5,7 @@ fn columnar_json_keys_present() {
     // Trigger one encode on the small-N path to touch counters
     let rows: Vec<(u64, &str, bool)> = vec![(1, "a", true), (2, "b", false)];
     let _ = norito::columnar::encode_rows_u64_str_bool_adaptive(&rows);
-    let v = norito::columnar::adaptive_metrics_json_value();
+    let v = norito::telemetry::columnar::json_value();
     // Ensure object with required keys
     let obj = v.as_object().expect("object");
     assert!(obj.contains_key("aos_selected"));

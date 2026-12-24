@@ -183,6 +183,7 @@ import {
   NumericV1,
   NumericV1Error,
 } from "./numericV1.js";
+import { readKaigiTariffV1 } from "./kaigiSessionCallsV1.js";
 import {
   getCurveEntryByPublicKeyMulticodec,
 } from "./curveRegistry.js";
@@ -657,8 +658,21 @@ const KAIGI_CALL_VIEW_FIELDS = new Set([
   "max_participants",
   "scheduled_start_ms",
   "relay_manifest",
+  "instance_hex",
+  "tariff",
   "participant_count",
   "ended_at_ms",
+]);
+const KAIGI_TARIFF_FIELDS = new Set(["asset", "price_per_minute", "claim_window_ms"]);
+const KAIGI_DEPOSIT_FIELDS = new Set([
+  "serial",
+  "voucher_key",
+  "funded",
+  "paid",
+  "claimed_ms",
+  "metered_ms",
+  "present_since_ms",
+  "departed_at_ms",
 ]);
 const KAIGI_CALL_SIGNAL_REQUIRED_FIELDS = new Set([
   "entrypoint_hash",
@@ -1018,6 +1032,8 @@ const KAIGI_CALL_PARTICIPATION_FIELDS = new Set([
   "host_account_id",
   "sequence",
   "active_commitment_hex",
+  "instance_hex",
+  "deposit",
 ]);
 const SORAFS_REPLICATION_STATUS_VALUES = new Set(["pending", "completed", "cancelled", "expired"]);
 const SORAFS_PIN_STATUS_VALUES = new Set(["pending", "approved", "retired"]);
@@ -7942,6 +7958,9 @@ export class ToriiClient {
 
   /**
    * Fetch the current Kaigi call view (`GET /v1/kaigi/calls/{call_id}`).
+   *
+   * A typed call has `instance_hex` and, once the host has set it, the `tariff` that a member
+   * agrees to pay.
    * @param {string} callId
    * @param {{signal?: AbortSignal}} [options]
    * @returns {Promise<KaigiCallView | null>}
@@ -7962,7 +7981,7 @@ export class ToriiClient {
       response,
       JSON_RESPONSE_MAX_BYTES,
       "kaigi call endpoint",
-      { signal },
+      { signal, floatingPointPaths: [["metadata"]] },
     );
     return normalizeKaigiCallView(payload, normalizedCallId);
   }
@@ -7972,9 +7991,15 @@ export class ToriiClient {
    * (`GET /v1/kaigi/calls/{call_id}/participation`).
    *
    * Sequence, retained subject and roster root come from one committed state, so
-   * they can be passed directly to `buildKaigiAuthorizationProofV1`.
+   * they can be passed directly to `buildKaigiAuthorizationProofV1`. In a typed call
+   * `deposit` is the account's own open deposit; its vouchers name `deposit.serial`.
+   *
+   * `originalAccountId` is the identity that the ledger keeps across rekeys and defaults
+   * to the signer. Pass it when the signing account was rekeyed or signs under an alias.
+   * An answer for another account is refused with `code` `"INVALID_STATEMENT"`. The error
+   * names that account as `namedAccountId`: pass it if it is a former ID of yours.
    * @param {string} callId
-   * @param {{signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth}} [options]
+   * @param {{signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth, originalAccountId?: string}} [options]
    * @returns {Promise<KaigiCallParticipation | null>} `null` when the call does not exist.
    */
   async getKaigiCallParticipation(callId, options = {}) {
@@ -7982,8 +8007,16 @@ export class ToriiClient {
     const normalizedCallId = requireExactNonEmptyString(callId, "callId");
     const record = requirePlainObjectOption(options, `${context} options`);
     const { signal } = normalizeSignalOption(record, context);
-    assertSupportedOptionKeys(record, new Set(["signal", "canonicalAuth"]), `${context} options`);
+    assertSupportedOptionKeys(
+      record,
+      new Set(["signal", "canonicalAuth", "originalAccountId"]),
+      `${context} options`,
+    );
     const canonicalAuth = this.#requireKaigiCanonicalAuth(record.canonicalAuth, context);
+    const originalAccount = requireKaigiAccount(
+      record.originalAccountId === undefined ? canonicalAuth.accountId : record.originalAccountId,
+      `${context}.originalAccountId`,
+    );
     const response = await this._request(
       "GET",
       `/v1/kaigi/calls/${encodeURIComponent(normalizedCallId)}/participation`,
@@ -7999,7 +8032,9 @@ export class ToriiClient {
       "kaigi call participation endpoint",
       { signal },
     );
-    return normalizeKaigiCallParticipation(payload, normalizedCallId);
+    const standing = normalizeKaigiCallParticipation(payload, normalizedCallId);
+    requireKaigiParticipationAccount(standing.original_account_id, originalAccount);
+    return standing;
   }
 
   /**
@@ -25797,6 +25832,37 @@ function requireKaigiMarkedHash(value, context) {
   return literal;
 }
 
+/** Only a typed call has an instance. */
+function normalizeKaigiInstance(record, context) {
+  return objectHasOwn(record, "instance_hex")
+    ? requireKaigiMarkedHash(record.instance_hex, `${context}.instance_hex`)
+    : undefined;
+}
+
+function normalizeKaigiTariff(value, context) {
+  const record = requireKaigiResponseObject(value, KAIGI_TARIFF_FIELDS, KAIGI_TARIFF_FIELDS, context);
+  return readKaigiTariffV1({
+    asset: record.asset,
+    pricePerMinute: requireExactString(record.price_per_minute, `${context}.price_per_minute`),
+    claimWindowMs: record.claim_window_ms,
+  }, context).json;
+}
+
+function normalizeKaigiDeposit(value, context) {
+  const record = requireKaigiResponseObject(value, KAIGI_DEPOSIT_FIELDS, KAIGI_DEPOSIT_FIELDS, context);
+  const u64 = (name) => normalizeKaigiU64(record[name], `${context}.${name}`);
+  return {
+    serial: u64("serial"),
+    voucher_key: requireExactLowerHex32String(record.voucher_key, `${context}.voucher_key`),
+    funded: requireCanonicalQuantity(record.funded, `${context}.funded`),
+    paid: requireCanonicalQuantity(record.paid, `${context}.paid`),
+    claimed_ms: u64("claimed_ms"),
+    metered_ms: u64("metered_ms"),
+    present_since_ms: record.present_since_ms === null ? null : u64("present_since_ms"),
+    departed_at_ms: record.departed_at_ms === null ? null : u64("departed_at_ms"),
+  };
+}
+
 function parseKaigiSseEventPayload(event, context) {
   if (typeof event?.raw !== JS_TYPE_STRING || event.raw.length === 0) {
     rejectType(`${context}.data must be a JSON object`);
@@ -26221,6 +26287,10 @@ function normalizeKaigiCallView(payload, expectedCallId) {
       record.roster_root_hex,
       "kaigi call.roster_root_hex",
     ),
+    instance_hex: normalizeKaigiInstance(record, context),
+    tariff: objectHasOwn(record, "tariff")
+      ? normalizeKaigiTariff(record.tariff, `${context}.tariff`)
+      : undefined,
     participant_count: hasParticipantCount
       ? normalizeKaigiBoundedUnsignedInteger(
             record.participant_count,
@@ -26376,6 +26446,35 @@ function normalizeKaigiCallSignalsCursor(value, context) {
   return cursor;
 }
 
+/** Canonical payload of one exact I105 account, without its chain prefix. */
+function requireKaigiAccount(value, context) {
+  try {
+    return parseCanonicalI105AccountLiteral(value).canonicalHex;
+  } catch (cause) {
+    if (!(cause instanceof AccountAddressError || cause instanceof TypeError)) throw cause;
+    throw createValidationError(
+      ValidationErrorCode.INVALID_ACCOUNT_ID,
+      `${context} must be an exact canonical I105 account`,
+      context,
+      cause,
+    );
+  }
+}
+
+/** Refuse a participation of another account, naming the account that the answer named. */
+function requireKaigiParticipationAccount(named, originalAccount) {
+  if (requireKaigiAccount(named, "kaigi call participation.original_account_id") === originalAccount) {
+    return;
+  }
+  const error = new TypeError(
+    `the call knows this member as ${named}; `
+      + "pass it as the original account if it is a former ID of yours",
+  );
+  error.code = "INVALID_STATEMENT";
+  error.namedAccountId = named;
+  throw error;
+}
+
 function normalizeKaigiCallParticipation(payload, expectedCallId) {
   const context = "kaigi call participation";
   const record = requireKaigiResponseObject(
@@ -26435,6 +26534,10 @@ function normalizeKaigiCallParticipation(payload, expectedCallId) {
         )
       : undefined,
     roster_root_hex: requireKaigiMarkedHash(record.roster_root_hex, `${context}.roster_root_hex`),
+    instance_hex: normalizeKaigiInstance(record, context),
+    deposit: objectHasOwn(record, "deposit")
+      ? normalizeKaigiDeposit(record.deposit, `${context}.deposit`)
+      : undefined,
     segments_recorded: normalizeKaigiBoundedUnsignedInteger(
       record.segments_recorded,
       `${context}.segments_recorded`,

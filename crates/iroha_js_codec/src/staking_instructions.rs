@@ -2,42 +2,16 @@
 //!
 //! The model owns quantities, hashes, signatures, and canonical account strings.
 //! Core separately verifies consent, custody, election readiness, and authority.
+//!
+//! Heights, revisions and signed metadata such as `delegation_limit_xor_minor` are full
+//! `u64` values. They are raw JSON integer tokens here, as in
+//! `RegisterDataspaceAssetDefinition`. JavaScript reads and writes those tokens as `BigInt`
+//! and refuses an unsafe `number` before it reaches this boundary.
 
 use iroha_data_model::isi::{InstructionBox, staking::*};
 use norito::json::{self, Value};
 
-use crate::{CodecError, CodecErrorKind, CodecResult};
-
-fn safe_json_numbers(value: &Value) -> CodecResult<()> {
-    match value {
-        Value::Number(number) => {
-            if number
-                .as_u64()
-                .is_some_and(|value| value > crate::json_u64::MAX_SAFE_INTEGER)
-                || number
-                    .as_i64()
-                    .is_some_and(|value| value < crate::json_u64::MIN_SAFE_INTEGER)
-            {
-                return Err(CodecError::new(
-                    CodecErrorKind::InvalidArgument,
-                    "staking JSON integer exceeds the JavaScript safe-integer range",
-                ));
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                safe_json_numbers(value)?;
-            }
-        }
-        Value::Object(fields) => {
-            for value in fields.values() {
-                safe_json_numbers(value)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
+use crate::{CodecError, CodecResult};
 
 macro_rules! staking_codec {
     ($($ty:ident),+ $(,)?) => {
@@ -46,7 +20,6 @@ macro_rules! staking_codec {
             $(if let Some(payload) = fields.get(stringify!($ty)) {
                 return Some((|| {
                     crate::exact_json_object_fields(value, &[stringify!($ty)], "staking instruction envelope")?;
-                    safe_json_numbers(payload)?;
                     let instruction: $ty = crate::strict_typed_instruction(payload, stringify!($ty))?;
                     Ok(instruction.into())
                 })());
@@ -57,7 +30,6 @@ macro_rules! staking_codec {
             $(if let Some(typed) = instruction.as_any().downcast_ref::<$ty>() {
                 return Some((|| {
                     let payload = json::to_value(typed).map_err(crate::codec_error)?;
-                    safe_json_numbers(&payload)?;
                     let decoded: $ty = crate::strict_typed_instruction(&payload, stringify!($ty))?;
                     if norito::encode_canonical(typed).map_err(crate::codec_error)?
                         != norito::encode_canonical(&decoded).map_err(crate::codec_error)? {
@@ -95,7 +67,7 @@ mod tests {
         account::AccountId,
         asset::{AssetDefinitionId, AssetId},
         nexus::{
-            PublicLaneMonetaryPlanV1, PublicLaneMonetaryPreconditionV1,
+            DelegationTerms, PublicLaneMonetaryPlanV1, PublicLaneMonetaryPreconditionV1,
             PublicLaneMonetaryRegistrationV1, PublicLaneMonetaryScopeV1,
         },
     };
@@ -170,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn staking_json_rejects_unknown_fields_and_unsafe_integer_values() {
+    fn staking_json_rejects_unknown_fields() {
         let original: InstructionBox = candidate().into();
         let mut value = crate::instruction_to_json_value(&original).unwrap();
         let Value::Object(fields) = &mut value else {
@@ -181,8 +153,68 @@ mod tests {
         };
         payload.insert("unexpected".into(), Value::Bool(true));
         assert!(crate::value_to_instruction(value).is_err());
-        assert!(safe_json_numbers(&Value::from(crate::json_u64::MAX_SAFE_INTEGER + 1)).is_err());
-        assert!(safe_json_numbers(&Value::from(crate::json_u64::MIN_SAFE_INTEGER - 1)).is_err());
+    }
+
+    #[test]
+    fn staking_json_preserves_every_u64_as_an_exact_integer_token() {
+        let registration = |limit: u64, height: u64| {
+            let mut registration = candidate().registration;
+            registration
+                .metadata
+                .insert(DelegationTerms::LIMIT.parse().unwrap(), limit);
+            registration
+                .metadata
+                .insert(DelegationTerms::COMMISSION.parse().unwrap(), 9_999_u32);
+            registration.monetary_plan.valid_until_height = height;
+            registration
+        };
+        for value in [
+            1,
+            crate::json_u64::MAX_SAFE_INTEGER,
+            crate::json_u64::MAX_SAFE_INTEGER + 2,
+            u64::MAX,
+        ] {
+            let typed = registration(value, value);
+            let original: InstructionBox = typed.clone().into();
+            let frame = norito::encode_canonical(&original).unwrap();
+            let text = crate::decode_instruction_frame(&frame, 753).unwrap();
+            assert!(text.contains(&format!(r#""delegation_limit_xor_minor":{value}"#)));
+            assert!(text.contains(&format!(r#""valid_until_height":{value}"#)));
+            assert_eq!(crate::encode_instruction_frame(&text, 753).unwrap(), frame);
+            let restored = crate::instruction_from_json(&text).unwrap();
+            let restored = restored
+                .as_any()
+                .downcast_ref::<RegisterPublicLaneValidator>()
+                .unwrap();
+            assert_eq!(*restored, typed);
+            assert_eq!(
+                DelegationTerms::read(&restored.metadata)
+                    .unwrap()
+                    .unwrap()
+                    .limit_xor_minor,
+                value
+            );
+        }
+
+        // A height has one spelling: an unsigned 64-bit integer token.
+        let original: InstructionBox = registration(1, u64::MAX).into();
+        let text =
+            norito::json::to_json(&crate::instruction_to_json_value(&original).unwrap()).unwrap();
+        let height = format!(r#""valid_until_height":{}"#, u64::MAX);
+        assert_eq!(text.matches(&height).count(), 1);
+        for invalid in [
+            "18446744073709551616",
+            "-1",
+            "1.0",
+            "1e3",
+            r#""18446744073709551615""#,
+        ] {
+            let altered = text.replace(&height, &format!(r#""valid_until_height":{invalid}"#));
+            assert!(
+                crate::encode_instruction_frame(&altered, 753).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

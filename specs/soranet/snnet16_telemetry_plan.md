@@ -32,7 +32,7 @@ Q2 2027 gate has concrete evidence attached.
 | `sn16_handshake_bytes_total{mode}` | Total bytes transferred per relay mode during handshakes. | `tools/soranet-relay/src/metrics.rs` | Used to correlate PQ suite adoption with bandwidth impact. |
 | `sn16_handshake_downgrade_total{mode,reason}` | Count of downgrade detections grouped by a canonical slug (see `normalize_downgrade_reason` in `tools/soranet-relay/src/metrics.rs`). | Relay runtime (`runtime.rs` emits structured privacy events; `metrics.rs` exposes counters). | Reasons include `suite_no_overlap`, `relay_suite_list_missing`, `pow_classical_only`, etc. |
 | `sn16_puzzle_verify_seconds_{count,sum}{mode}` | Summary pair representing Argon2 ticket verification cost at each relay mode. | `tools/soranet-relay/src/metrics.rs` | Surfaces ticket solve regressions during PQ ratchets. |
-| `soranet_abuse_*` gauges | Active cooldown/quota buckets enforced by the relay (remote/descriptor/emergency scopes). | `tools/soranet-relay/src/metrics.rs` | Needed to prove throttles engage when downgrade floods occur. |
+| `soranet_abuse_remote_cooldowns{mode}`, `soranet_handshake_throttled_*_total{mode}`, `soranet_handshake_untracked_remote_total{mode}` | Client networks in a cooldown, refused attempts by cause, and attempts admitted without a quota because the table was full. | `tools/soranet-relay/src/metrics.rs` | Needed to prove throttles engage when downgrade floods occur. |
 | `soranet_padding_*` counters | Global padding budget: `soranet_padding_cells_sent_total`, `soranet_padding_bytes_sent_total`, and `soranet_padding_cells_throttled_total` grouped by relay mode. | `tools/soranet-relay/src/metrics.rs` | Evidence for the SNNet-4 congestion-aware scheduler; dashboards track how much cover traffic is emitted versus throttled per relay profile. |
 | `/privacy/events` NDJSON stream (`SoranetPrivacyEventV1`) | Structured log of handshake success/failure, throttles, verified bytes, GAR categories. | `tools/soranet-relay/src/privacy.rs`, Torii ingestors in `crates/iroha_torii/src/lib.rs` | Downgrade events surface as `SoranetPrivacyEventKindV1::HandshakeFailure` with `reason="Downgrade"`. |
 | `/policy/proxy-toggle` NDJSON stream | Minimal buffer of downgrade events for orchestrator-driven proxy flips. | `ProxyPolicyEventBuffer` in `tools/soranet-relay/src/privacy.rs` and HTTP handler in `tools/soranet-relay/src/runtime.rs`. | Enables the “automatic metadata-only” hook cited in the roadmap. |
@@ -71,10 +71,13 @@ downgrade reason, and ticket cost without bespoke parsing.
        `ProxyPolicyEventBuffer` via the `soranet_proxy_policy_queue_depth`
        Prometheus gauge.
 2. **Alert rules (`dashboards/alerts/soranet_handshake_rules.yml`).**
-   - Existing rules `SoranetSn16MixedMode` and `SoranetSn16DowngradeSpike`
-     stay, with thresholds documented inline.
-   - Add `SoranetSn16PuzzleSlow` (puzzle median > 750 ms for 10 minutes) and
-     `SoranetSn16ProxyToggleStuck` (proxy buffer not drained for > 5 minutes).
+   - `SoranetSn16MixedMode` fires when both hybrid suites are in use, and
+     `SoranetSn16DowngradeSpike` when clients offer a relay too little.
+   - `SoranetSn16PuzzleSlow` is a warning (average verification > 350 ms for 10
+     minutes) and `SoranetSn16PuzzleLatencyCritical` is critical (> 750 ms for 3
+     minutes). `SoranetHandshakeQuotaTableFull` reports clients without a quota,
+     and `SoranetSn16ProxyToggleStuck` an unread proxy feed
+     (proxy buffer not drained for > 5 minutes).
    - Keep tests in `dashboards/alerts/tests/soranet_handshake_rules.test.yml`
      plus new fixtures for the added rules.
 3. **Privacy dashboard cross-links.** The privacy board described in

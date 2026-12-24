@@ -762,31 +762,6 @@ fn transparent(
     Ok(elapsed)
 }
 
-// Direct registration of the matched assets requires a public home data space.
-// Use the same visibility for both controls. Keep the mixed profile for scaling.
-fn topology(participants: usize, basis: &WorkloadBasis) -> TopologyShape {
-    TopologyShape {
-        public_only: matches!(basis, WorkloadBasis::Matched(_)),
-        ..TopologyShape::new(participants)
-    }
-}
-
-#[test]
-fn matched_visibility_differs_from_mixed_scale_topology() -> Result<()> {
-    for private in [false, true] {
-        let work = matrix(3, 1)?;
-        let basis = WorkloadBasis::select(&work, private)?;
-        assert_eq!(
-            topology(3, &basis).p2p_process_counts_by_visibility(),
-            (16, 0)
-        );
-    }
-    let work = matrix(3, 2)?;
-    let basis = WorkloadBasis::select(&work, true)?;
-    assert_eq!(topology(3, &basis), TopologyShape::new(3));
-    Ok(())
-}
-
 enum Profile {
     Private,
     Transparent,
@@ -800,7 +775,7 @@ fn run(participants: usize, bundles: usize, profile: Profile) -> Result<()> {
     let global = matches!(profile, Profile::SingleRoute)
         .then(|| GlobalControl::new(&workloads[0]))
         .transpose()?;
-    let shape = topology(participants, &basis);
+    let shape = TopologyShape::new(participants);
     shape.validate()?;
     let seed = format!("aps-latency-{participants}-{bundles}-{SEED}");
     let builder = match &basis {

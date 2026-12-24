@@ -1,5 +1,9 @@
 //! Real four-validator final Kaigi authorization/usage lifecycle and persisted replay rejection.
 //!
+//! This leaf runs the baseline call record, which every root starts with.
+//! `taira_keyed_state_campaign/parliament/kaigi.rs` has Parliament activate typed calls and
+//! tests certified membership, media and settlement on them.
+//!
 //! Genesis installs the governed keys: post-genesis signers cannot register verifying keys under
 //! the default executor. Two participants prove independently from the same snapshot
 //! and submit through different peers after a host grants one-use invitations.
@@ -22,16 +26,12 @@ use integration_tests::sandbox;
 use iroha::{
     blocking::Client,
     client::{AccountTransactionDraft, FeeQuoteRequest, TransactionFinalityFailure},
-    kaigi::{
-        KaigiMediaError, KaigiMediaOffer, KaigiMediaRoster, KaigiMediaSession,
-        group::{KaigiGroupPublisher, KaigiGroupReceiver},
-    },
 };
 use iroha_core::privacy_release_evidence::kaigi::{
     KaigiAuthorizationActionV1, build_kaigi_release_authorization_v1, build_kaigi_release_usage_v1,
     kaigi_release_verifier_references_v1, kaigi_release_verifier_registrations_v1,
 };
-use iroha_crypto::{HashOf, KeyPair};
+use iroha_crypto::HashOf;
 use iroha_data_model::{
     Level, NetworkId, ValidationFail,
     account::{Account, AccountId},
@@ -56,7 +56,7 @@ use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use iroha_primitives::json::Json;
 use iroha_test_network::{NetworkBuilder, init_instruction_registry, read_on_dedicated_thread};
-use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in};
+use iroha_test_samples::{ALICE_ID, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -417,60 +417,6 @@ fn invitation(call: &KaigiId, participant: &AccountId) -> InstructionBox {
     .into()
 }
 
-/// This fixture has no account rekeys. Check the actual three-party encrypted
-/// stream using the full record all four validators agreed upon.
-fn open_group(
-    network: NetworkId,
-    record: &KaigiRecord,
-    ledger_ms: u64,
-    listeners: [&KeyPair; 2],
-) -> Result<(KaigiGroupPublisher, Vec<KaigiGroupReceiver>)> {
-    let roster = KaigiMediaRoster::from_private_record(network, record, |id| Some(id.clone()))?;
-    let view = roster.at(ledger_ms);
-    let mut senders = Vec::new();
-    let mut viewers = Vec::new();
-    for listener in listeners {
-        let (pending, offer) = KaigiMediaOffer::start(view, &ALICE_KEYPAIR, listener.public_key())?;
-        let (viewer, answer) =
-            KaigiMediaSession::accept(view, listener, ALICE_KEYPAIR.public_key(), &offer)?;
-        senders.push((
-            listener.public_key().clone(),
-            pending.finish(view, &answer)?,
-        ));
-        viewers.push(viewer);
-    }
-    let (mut sender, deliveries) = KaigiGroupPublisher::start(view, &ALICE_KEYPAIR, senders)?;
-    ensure!(
-        deliveries.len() == listeners.len(),
-        "incomplete group distribution"
-    );
-    let frame = sender.seal(view, b"before eviction")?;
-    let mut receivers = Vec::new();
-    for ((listener, mut channel), delivery) in listeners.into_iter().zip(viewers).zip(deliveries) {
-        ensure!(
-            &delivery.recipient == listener.public_key(),
-            "swapped delivery"
-        );
-        let mut receiver = KaigiGroupReceiver::accept(
-            view,
-            ALICE_KEYPAIR.public_key(),
-            listener.public_key(),
-            &mut channel,
-            &delivery.wire,
-        )?;
-        ensure!(
-            receiver.open(view, &frame)? == b"before eviction",
-            "wrong group payload"
-        );
-        ensure!(
-            receiver.open(view, &frame) == Err(KaigiMediaError::Replay),
-            "group replay accepted"
-        );
-        receivers.push(receiver);
-    }
-    Ok((sender, receivers))
-}
-
 /// Keep a second call live across the same restart that tests voluntary departure.
 /// One peer will have a live commitment, the other a host-revoked sequence.
 async fn authenticated_admission(
@@ -478,8 +424,6 @@ async fn authenticated_admission(
     member: &Client,
     other_member: &Client,
     domain: &DomainId,
-    clock: &LedgerClock,
-    listeners: [&KeyPair; 2],
 ) -> Result<(KaigiRecord, JoinKaigi)> {
     let host = &clients[0];
     let network_id = *host.client().network_id();
@@ -645,7 +589,6 @@ async fn authenticated_admission(
         )?;
     }
 
-    let (mut sender, mut receivers) = open_group(network_id, &both, clock.now().await?, listeners)?;
     let eviction = LeaveKaigi {
         call_id: call.clone(),
         participant: participant.clone(),
@@ -664,26 +607,6 @@ async fn authenticated_admission(
     );
     // A host moderation action advances the sequence without a participant nullifier.
     identical_records(clients, &call, Some(&expected)).await?;
-    let remaining =
-        KaigiMediaRoster::from_private_record(network_id, &expected, |id| Some(id.clone()))?;
-    let view = remaining.at(clock.now().await?);
-    ensure!(
-        sender.seal(view, b"after eviction") == Err(KaigiMediaError::Rekey),
-        "sender retained the old group key"
-    );
-    for receiver in &mut receivers {
-        ensure!(
-            receiver.open(view, &[]) == Err(KaigiMediaError::Rekey),
-            "listener retained the old group key"
-        );
-    }
-    ensure!(
-        matches!(
-            KaigiMediaOffer::start(view, &ALICE_KEYPAIR, listeners[0].public_key()),
-            Err(KaigiMediaError::Membership)
-        ),
-        "removed participant can negotiate a new channel"
-    );
     ensure_standing(
         &standing(member, &call).await?,
         false,
@@ -1176,7 +1099,7 @@ async fn lifecycle() -> Result<()> {
         ensure_standing(&standing(&other_member, call.id()).await?, false, true, 2, None, &departed)?;
         ensure_standing(&standing(&member, call.id()).await?, false, true, 2, None, &departed)?;
         let (evicted, previous_join) =
-            authenticated_admission(&clients, &member, &other_member, &domain, &clock, [&participant_key, &other_key]).await?;
+            authenticated_admission(&clients, &member, &other_member, &domain).await?;
         route.retire(&clock, &clients).await?;
         restart_persisted(&network, &clients, call.id(), &departed, "departed-restart").await?;
         route.verify_after_restart(&clients).await?;

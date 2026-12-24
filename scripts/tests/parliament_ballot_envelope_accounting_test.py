@@ -171,7 +171,9 @@ def test_prefix_transitions_context_extrema_and_caps():
 def test_source_change_and_cap_shortfall_fail_closed(monkeypatch):
     original = Path.read_bytes
     for name in ("ballot.rs", "digests.rs", "board.rs", "core.rs", "byte_sequence.rs",
-                 "encoder.rs", "binary_decode.rs", "encode_frames.rs"):
+                 "encoder.rs", "binary_decode.rs", "encode_frames.rs", "decode_validation.rs",
+                 "field_destination.rs", "enum_destination.rs", "slice_decode.rs",
+                 "attributes.rs", "enum_index.rs", "rename.rs"):
         with monkeypatch.context() as patch:
             def altered(path):
                 return original(path) + (b"\n" if path.name == name else b"")

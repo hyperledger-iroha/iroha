@@ -281,6 +281,26 @@ capture_world_table_once!(
     private_swap_pools,
     "world.private_swap_pools"
 );
+capture_world_table_once!(
+    capture_kaigi_calls_once,
+    kaigi_calls,
+    "world.kaigi_calls"
+);
+capture_world_table_once!(
+    capture_kaigi_roster_pages_once,
+    kaigi_roster_pages,
+    "world.kaigi_roster_pages"
+);
+capture_world_table_once!(
+    capture_kaigi_seats_once,
+    kaigi_seats,
+    "world.kaigi_seats"
+);
+capture_world_table_once!(
+    capture_kaigi_deposits_once,
+    kaigi_deposits,
+    "world.kaigi_deposits"
+);
 capture_world_table_once!(capture_sccp_risk_once, sccp_risk, "world.sccp_risk");
 capture_world_table_once!(
     capture_sccp_release_at_once,
@@ -1035,6 +1055,10 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_account_signing_keys_once::MATERIALIZER,
     capture_account_signing_key_reservations_once::MATERIALIZER,
     capture_private_swap_pools_once::MATERIALIZER,
+    capture_kaigi_calls_once::MATERIALIZER,
+    capture_kaigi_roster_pages_once::MATERIALIZER,
+    capture_kaigi_seats_once::MATERIALIZER,
+    capture_kaigi_deposits_once::MATERIALIZER,
     capture_sccp_risk_once::MATERIALIZER,
     capture_sccp_release_at_once::MATERIALIZER,
     capture_priced_settlement_bundles_once::MATERIALIZER,
@@ -1531,6 +1555,10 @@ mod tests {
             "world.account_signing_keys",
             "world.account_signing_key_reservations",
             "world.private_swap_pools",
+            "world.kaigi_calls",
+            "world.kaigi_roster_pages",
+            "world.kaigi_seats",
+            "world.kaigi_deposits",
             "world.sccp_risk",
             "world.sccp_release_at",
             "world.priced_settlement_bundles",

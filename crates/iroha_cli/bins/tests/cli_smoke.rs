@@ -34,13 +34,10 @@ use iroha_data_model::{
 use iroha_model_base::metadata::Metadata;
 use iroha_primitives::numeric::{Quantity, XorQuantity};
 use norito::{
-    decode_from_bytes,
-    derive::NoritoSerialize,
-    json,
+    decode_from_bytes, json,
     json::{Map, Value},
     to_bytes,
 };
-use sorafs_orchestrator::treasury::{LedgerTransferRecord, TransferKind};
 use std::{
     ffi::OsStr,
     fs,
@@ -127,9 +124,7 @@ fn sample_reward_config_json() -> Value {
         "policy": {
             "minimum_exit_bond": "1000",
             "bond_asset_id": bond_asset_id,
-            "uptime_floor_per_mille": 900,
-            "slash_penalty_basis_points": 250,
-            "activation_grace_epochs": 0
+            "uptime_floor_per_mille": 900
         },
         "base_reward": "100",
         "uptime_weight_per_mille": 500,
@@ -216,45 +211,6 @@ fn sample_bond_entry() -> RelayBondLedgerEntryV1 {
         bonded_since_unix: 1,
         exit_capable: true,
     }
-}
-#[derive(Debug, NoritoSerialize, norito::NoritoSchema)]
-#[norito_schema(
-    name = "cli_smoke::TestLedgerExport",
-    frame = "iroha::commands::sorafs::LedgerExportFile"
-)]
-struct TestLedgerExport {
-    version: u16,
-    transfers: Vec<LedgerTransferRecord>,
-}
-fn encode_ledger_export(export: &TestLedgerExport) -> Vec<u8> {
-    to_bytes(export).expect("encode ledger export")
-}
-
-#[test]
-fn ledger_export_fixture_declares_its_shared_frame_without_header_rewriting() {
-    use norito::NoritoSchema as _;
-    let export = TestLedgerExport {
-        version: 1,
-        transfers: Vec::new(),
-    };
-    let bytes = encode_ledger_export(&export);
-    assert_eq!(
-        TestLedgerExport::nominal_name(),
-        "cli_smoke::TestLedgerExport"
-    );
-    assert_eq!(
-        TestLedgerExport::frame_name(),
-        "iroha::commands::sorafs::LedgerExportFile"
-    );
-    assert_ne!(
-        TestLedgerExport::nominal_name(),
-        TestLedgerExport::frame_name()
-    );
-    assert_eq!(
-        &bytes[6..22],
-        &norito::schema::identity::frame_hash::<TestLedgerExport>()
-    );
-    assert_eq!(bytes, to_bytes(&export).expect("canonical fixture frame"));
 }
 fn parse_instruction_stdout(stdout: &str) -> Vec<InstructionBox> {
     norito::json::from_str(stdout.trim()).expect("instruction output JSON")
@@ -386,6 +342,10 @@ fn write_daemon_config(
     root.insert(
         "relays".to_string(),
         Value::Array(vec![Value::Object(relay_entry)]),
+    );
+    root.insert(
+        "metrics_textfile".to_string(),
+        Value::String("rewards.prom".to_string()),
     );
     let config_json = Value::Object(root);
     let bytes = norito::json::to_vec(&config_json).expect("encode daemon config");
@@ -1901,13 +1861,15 @@ fn sorafs_incentives_service_cli_roundtrip() {
     );
     assert!(state_path.exists(), "state file not created");
     let state_json = read_state(&state_path);
-    assert_eq!(state_json["version"].as_u64(), Some(1));
+    assert_eq!(state_json["version"].as_u64(), Some(2));
     let treasury_json_literal = treasury.canonical_i105().expect("treasury i105");
     assert_eq!(
-        state_json["treasury_account"].as_str(),
+        state_json["budgets"][0]["treasury_account"].as_str(),
         Some(treasury_json_literal.as_str())
     );
-    let metrics = sample_metrics();
+    let mut metrics = sample_metrics();
+    // Half of the bandwidth target pays 75 of 100 and leaves room for the credit below.
+    metrics.verified_bandwidth_bytes = 500;
     let metrics_path = write_metrics_file(&temp_dir, &metrics);
     let bond = sample_bond_entry();
     let bond_path = write_bond_file(&temp_dir, &bond);
@@ -1932,6 +1894,8 @@ fn sorafs_incentives_service_cli_roundtrip() {
             beneficiary_literal.as_str(),
             "--instruction-out",
             instruction_out.to_str().unwrap(),
+            "--transfer-out",
+            temp_dir.path().join("payout.to").to_str().unwrap(),
             "--pretty",
         ])
         .output()
@@ -2071,7 +2035,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
 }
 #[test]
 #[allow(clippy::too_many_lines)]
-fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
+fn sorafs_incentives_service_cli_process_and_shadow_run() {
     use torii_mock_support::TempDir;
     let temp_dir = TempDir::new("incentives_service_cli_process_batch").expect("temp dir");
     let state_path = state_path(&temp_dir, "payout_state.json");
@@ -2112,39 +2076,47 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
     let bond_path = write_bond_file(&temp_dir, &sample_bond_entry());
     let initial_beneficiary_literal = account_literal_for("beneficiary-a");
     let next_epoch_recipient = account_literal_for("beneficiary-b");
-    let output = command()
-        .args([
-            "app",
-            "sorafs",
-            "incentives",
-            "service",
-            "process",
-            "--approved-budget",
-            &fixture_budget_id(),
-            "--state",
-            state_str,
-            "--metrics",
-            metrics_a_path.to_str().unwrap(),
-            "--metrics",
-            metrics_b_path.to_str().unwrap(),
-            "--bond",
-            bond_path.to_str().unwrap(),
-            "--beneficiary",
-            initial_beneficiary_literal.as_str(),
-            "--beneficiary",
-            next_epoch_recipient.as_str(),
-            "--pretty",
-        ])
-        .output()
-        .expect("execute incentives service process batch");
-    assert!(
-        output.status.success(),
-        "batch process failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let summary: Value = norito::json::from_slice(&output.stdout).expect("parse batch summary");
-    let payouts = summary.as_array().expect("batch summary must be an array");
-    assert_eq!(payouts.len(), 2);
+    let process = |arguments: &[&str]| {
+        command()
+            .args(["app", "sorafs", "incentives", "service", "process"])
+            .args(["--approved-budget", &fixture_budget_id()])
+            .args(["--state", state_str])
+            .args(["--bond", bond_path.to_str().unwrap()])
+            .args(arguments)
+            .output()
+            .expect("execute incentives service process")
+    };
+    let first = [
+        "--metrics",
+        metrics_a_path.to_str().unwrap(),
+        "--beneficiary",
+        initial_beneficiary_literal.as_str(),
+    ];
+    let second = [
+        "--metrics",
+        metrics_b_path.to_str().unwrap(),
+        "--beneficiary",
+        next_epoch_recipient.as_str(),
+    ];
+    // Without a payment the ledger would close both epochs, and nobody would pay the relays.
+    let untouched = fs::read(&state_path).expect("read ledger");
+    let output = process(&[first, second].concat());
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--transfer-out"), "unexpected: {stderr}");
+    assert_eq!(fs::read(&state_path).unwrap(), untouched);
+    for (name, epoch) in [("first.to", first), ("second.to", second)] {
+        let transfer = temp_dir.path().join(name);
+        let export = ["--transfer-out", transfer.to_str().unwrap()];
+        let output = process(&[&epoch[..], &export].concat());
+        assert!(
+            output.status.success(),
+            "process failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = fs::read(&transfer).expect("read transfer");
+        let _transfer: InstructionBox = decode_from_bytes(&bytes).expect("decode transfer");
+    }
     let state_json = read_state(&state_path);
     assert_eq!(
         state_json["payouts"]
@@ -2153,72 +2125,61 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
             .len(),
         2
     );
-    let treasury_account = treasury.clone();
-    let treasury_json_literal = treasury.canonical_i105().expect("treasury i105");
-    assert_eq!(
-        state_json["treasury_account"]
-            .as_str()
-            .expect("treasury account string"),
-        treasury_json_literal.as_str()
-    );
-    let payout_values = state_json["payouts"].as_array().expect("payouts array");
-    let mut expected_transfers = Vec::new();
-    for payout in payout_values {
-        let bytes = norito::json::to_vec(payout).expect("encode payout json");
-        let instruction: RelayRewardInstructionV1 =
-            norito::json::from_slice(&bytes).expect("decode instruction json");
-        if instruction.is_zero_amount() {
-            continue;
-        }
-        expected_transfers.push(LedgerTransferRecord {
-            relay_id: instruction.relay_id,
-            epoch: instruction.epoch,
-            kind: TransferKind::Payout,
-            dispute_id: None,
-            amount: instruction.payout_amount.clone(),
-            source_asset: AssetId::new(
-                instruction.payout_asset_id.clone(),
-                treasury_account.clone(),
-            ),
-            destination: instruction.beneficiary.clone(),
-        });
-    }
-    let export_file = temp_dir.path().join("ledger_export.to");
-    let export_bytes = encode_ledger_export(&TestLedgerExport {
-        version: 1,
-        transfers: expected_transfers.clone(),
-    });
-    fs::write(&export_file, export_bytes).expect("write export");
-    let output = command()
-        .args([
-            "app",
-            "sorafs",
-            "incentives",
-            "service",
-            "reconcile",
-            "--state",
-            state_str,
-            "--ledger-export",
-            export_file.to_str().unwrap(),
-        ])
-        .output()
-        .expect("execute incentives service reconcile");
+
+    // The same signed epochs pass a shadow run, which never touches the ledger.
+    let closed = temp_dir.path().join("closed");
+    fs::create_dir(&closed).expect("create closed epoch directory");
+    let first = write_metrics_snapshot(&closed, &metrics_a);
+    write_metrics_snapshot(&closed, &metrics_b);
+    let ledger = fs::read(&state_path).expect("read ledger");
+    let shadow_run = |report: &Path| {
+        command()
+            .args(["app", "sorafs", "incentives", "service", "shadow-run"])
+            .args(["--approved-budget", &fixture_budget_id()])
+            .args(["--config", config_str])
+            .args(["--first-epoch", "7", "--last-epoch", "8"])
+            .arg("--metrics-dir")
+            .arg(&closed)
+            .arg("--report-out")
+            .arg(report)
+            .output()
+            .expect("execute incentives shadow run")
+    };
+    let report_path = temp_dir.path().join("shadow.json");
+    let output = shadow_run(&report_path);
     assert!(
         output.status.success(),
-        "reconcile failed: {}",
+        "shadow run failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let reconcile_summary: Value =
-        norito::json::from_slice(&output.stdout).expect("parse reconcile summary");
-    assert_eq!(reconcile_summary["clean"].as_bool(), Some(true));
-    assert_eq!(
-        reconcile_summary["matched_transfers"].as_u64(),
-        Some(expected_transfers.len() as u64)
-    );
-    assert_eq!(
-        reconcile_summary["total_expected_transfers"].as_u64(),
-        Some(expected_transfers.len() as u64)
-    );
+    let report: Value = norito::json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+    assert_eq!(report["clean"].as_bool(), Some(true));
+    assert_eq!(report["expected_epochs"].as_u64(), Some(2));
+    assert_eq!(report["total_payout_nanos"].as_u64(), Some(200_000_000_000));
+    fs::remove_file(first).unwrap();
+    let gap_path = temp_dir.path().join("gap.json");
+    let output = shadow_run(&gap_path);
+    assert!(!output.status.success());
+    assert!(!gap_path.exists());
+    let report: Value = norito::json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["missing"][0]["epoch"].as_u64(), Some(7));
+    assert_eq!(fs::read(&state_path).unwrap(), ledger);
+
+    // Reconciliation takes no asserted transfer list, only independently pinned finality.
+    for (arguments, message) in [
+        (vec![], "--trusted-checkpoint"),
+        (vec!["--ledger-export", "export.to"], "--ledger-export"),
+    ] {
+        let output = command()
+            .args(["app", "sorafs", "incentives", "service", "reconcile"])
+            .args(["--state", state_str])
+            .args(arguments)
+            .output()
+            .expect("execute incentives service reconcile");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "unexpected error: {stderr}");
+    }
 }
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -3910,32 +3871,35 @@ fn incentives_daemon_processes_metrics_spool() {
     metrics_b.epoch = 43;
     metrics_b.verified_bandwidth_bytes = 7_500;
     write_metrics_snapshot(&metrics_dir, &metrics_b);
-    let daemon_output = command()
-        .args([
-            "app",
-            "sorafs",
-            "incentives",
-            "service",
-            "daemon",
-            "--approved-budget",
-            &fixture_budget_id(),
-            "--state",
-            state_path.to_str().unwrap(),
-            "--config",
-            config_path.to_str().unwrap(),
-            "--metrics-dir",
-            metrics_dir.to_str().unwrap(),
-            "--instruction-out-dir",
-            instruction_dir.to_str().unwrap(),
-            "--transfer-out-dir",
-            transfer_dir.to_str().unwrap(),
-            "--archive-dir",
-            archive_dir.to_str().unwrap(),
-            "--once",
-            "--pretty",
-        ])
-        .output()
-        .expect("run incentives daemon");
+    let run_daemon = || {
+        command()
+            .args([
+                "app",
+                "sorafs",
+                "incentives",
+                "service",
+                "daemon",
+                "--approved-budget",
+                &fixture_budget_id(),
+                "--state",
+                state_path.to_str().unwrap(),
+                "--config",
+                config_path.to_str().unwrap(),
+                "--metrics-dir",
+                metrics_dir.to_str().unwrap(),
+                "--instruction-out-dir",
+                instruction_dir.to_str().unwrap(),
+                "--transfer-out-dir",
+                transfer_dir.to_str().unwrap(),
+                "--archive-dir",
+                archive_dir.to_str().unwrap(),
+                "--once",
+                "--pretty",
+            ])
+            .output()
+            .expect("run incentives daemon")
+    };
+    let daemon_output = run_daemon();
     assert!(
         daemon_output.status.success(),
         "incentives daemon failed: {}",
@@ -3992,75 +3956,27 @@ fn incentives_daemon_processes_metrics_spool() {
         .collect::<Result<Vec<_>, _>>()
         .expect("collect archive dir");
     assert_eq!(archived_files.len(), 2, "expected archived metrics files");
-    let instructions = instruction_files
-        .iter()
-        .map(|path| {
-            let bytes = fs::read(path).expect("read instruction file");
-            norito::decode_from_bytes::<RelayRewardInstructionV1>(&bytes)
-                .expect("decode reward instruction")
-        })
-        .collect::<Vec<_>>();
-    let treasury_account = account_id("treasury");
-    let transfers = instructions
-        .iter()
-        .map(|instruction| LedgerTransferRecord {
-            relay_id: instruction.relay_id,
-            epoch: instruction.epoch,
-            kind: TransferKind::Payout,
-            dispute_id: None,
-            amount: instruction.payout_amount.clone(),
-            source_asset: AssetId::new(
-                instruction.payout_asset_id.clone(),
-                treasury_account.clone(),
-            ),
-            destination: instruction.beneficiary.clone(),
-        })
-        .collect();
-    let export = TestLedgerExport {
-        version: 1,
-        transfers,
-    };
-    let export_bytes = encode_ledger_export(&export);
-    let ledger_export_path = temp_dir.path().join("ledger_export.to");
-    fs::write(&ledger_export_path, export_bytes).expect("write ledger export");
-    let reconcile_output = command()
-        .args([
-            "app",
-            "sorafs",
-            "incentives",
-            "service",
-            "reconcile",
-            "--state",
-            state_path.to_str().unwrap(),
-            "--ledger-export",
-            ledger_export_path.to_str().unwrap(),
-            "--pretty",
-        ])
+    let textfile = temp_dir.path().join("rewards.prom");
+    let metrics = fs::read_to_string(&textfile).expect("read metrics textfile");
+    let rewarded =
+        format!("soranet_reward_events_total{{relay=\"{relay_hex}\",result=\"rewarded\"}} 2\n");
+    assert!(metrics.contains(&rewarded), "unexpected metrics: {metrics}");
+    assert!(metrics.contains("soranet_reward_halted 0\n"));
+    assert!(metrics.contains("soranet_reward_refused_inputs{reason=\"unconfigured_relay\"} 0\n"));
+
+    let output = command()
+        .args(["app", "sorafs", "incentives", "service", "halt"])
+        .args(["--state", state_path.to_str().unwrap()])
+        .args(["--reason", "rehearsal"])
         .output()
-        .expect("run incentives reconcile");
-    assert!(
-        reconcile_output.status.success(),
-        "reconcile failed: {}",
-        String::from_utf8_lossy(&reconcile_output.stderr)
-    );
-    let reconcile_summary: Value =
-        norito::json::from_slice(&reconcile_output.stdout).expect("reconcile summary json");
-    assert!(
-        reconcile_summary["clean"].as_bool().unwrap_or(false),
-        "expected clean reconciliation, summary: {reconcile_summary:?}"
-    );
-    assert_eq!(
-        reconcile_summary["total_expected_transfers"]
-            .as_u64()
-            .unwrap_or_default(),
-        2
-    );
-    assert!(
-        reconcile_summary["missing_transfers"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+        .expect("run incentives halt");
+    assert!(output.status.success());
+    let halted = run_daemon();
+    assert!(!halted.status.success());
+    assert!(String::from_utf8_lossy(&halted.stderr).contains("rehearsal"));
+    let metrics = fs::read_to_string(&textfile).expect("read metrics textfile");
+    assert!(metrics.contains(&rewarded));
+    assert!(metrics.contains("soranet_reward_halted 1\n"));
 }
 #[test]
 fn tx_status_command_against_torii_mock() {

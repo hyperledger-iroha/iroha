@@ -432,6 +432,8 @@ def test_sixteen_distinct_subjects_follow_rust_declaration_order():
         ],
         ("initialize_light_client", ("params", "max_proof_bytes"), 1 << 32),
         ("initialize_light_client", ("params", "set_retention_ms"), SAFE_MAX + 1),
+        # Shorter than the time for which a proof may use a set.
+        ("initialize_light_client", ("params", "ws_bound_ms"), 2),
     ],
 )
 def test_rejects_invalid_static_action_values(action, path, invalid):

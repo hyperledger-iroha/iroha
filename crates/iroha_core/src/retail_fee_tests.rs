@@ -733,6 +733,56 @@ fn finalized_parent_quote_remains_usable_in_later_block_within_original_expiry()
     }
 }
 
+// An idle chain creates no blocks, so only the quoting node's clock can price the next one.
+#[test]
+fn quote_on_an_idle_chain_covers_the_next_block_within_the_clock_margin() {
+    let now = START + 700_000;
+    let idle_since = now - 600_000;
+    // The quoting clock may trail the proposer's by the usable lifetime or lead it by the margin.
+    for (clock, admitted) in [
+        (now, true),
+        (now - 49_999, true),
+        (now - 50_000, false),
+        (now + QUOTE_CLOCK_MARGIN_MS, true),
+        (now + QUOTE_CLOCK_MARGIN_MS + 1, false),
+    ] {
+        fixture(now, |stx, policy| {
+            let owner = account(3);
+            seed(stx, &policy, &owner, 1000, 50, START);
+            let req = request(&policy, &owner, 1);
+            let height = stx.block_height() - 1;
+            let last_block = quote(&stx.world, height, idle_since, &req).unwrap();
+            assert!(bind_assessment(stx, last_block).is_err());
+            let (evaluated_ms, assessment) =
+                quote_at_clock(&stx.world, height, idle_since, clock, &req).unwrap();
+            assert_eq!(evaluated_ms, clock);
+            assert_eq!(bind_assessment(stx, assessment.clone()).is_ok(), admitted);
+            if admitted {
+                stx.world.retail_fee_source_transaction_hash =
+                    Some(*Hash::new(b"idle chain payment").as_ref());
+                pay(stx, &req);
+                finalize(stx).unwrap();
+                let receipt = receipts(&stx.world, &owner, None, 10).unwrap().remove(0);
+                assert_eq!(receipt.assessment, Some(assessment));
+            }
+        });
+    }
+    // A policy that starts while the chain is idle is quoted before the next block exists.
+    fixture(START + 1_000, |stx, policy| {
+        let owner = account(3);
+        seed(stx, &policy, &owner, 1000, 0, START);
+        let req = request(&policy, &owner, 1);
+        let height = stx.block_height();
+        let before = policy.effective_from_ms - 1;
+        assert!(quote(&stx.world, height, before, &req).is_err());
+        assert!(quote_at_clock(&stx.world, height, before, START + 500, &req).is_ok());
+        // A ledger ahead of this node's clock keeps its own later time.
+        let (evaluated_ms, _) =
+            quote_at_clock(&stx.world, height, START + 1_000, before, &req).unwrap();
+        assert_eq!(evaluated_ms, START + 1_000);
+    });
+}
+
 fn assessment_marker(assessment: &RetailFeeAssessmentV1) -> Log {
     Log::new(
         Level::TRACE,

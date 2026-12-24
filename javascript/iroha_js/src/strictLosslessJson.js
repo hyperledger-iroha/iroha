@@ -15,11 +15,42 @@ const STRICT_JSON_MAX_NODES = 2_000_000;
  * @returns {string} lossless JSON text.
  */
 export function stringifyStrictLosslessIntegerJson(value, context) {
+  return stringifyStrictLosslessJsonValue(value, context, []);
+}
+
+/**
+ * Serialize exact integer tokens while admitting finite JSON floats only inside
+ * named metadata subtrees. This is the writer for {@link parseStrictLosslessJson}.
+ * An integer outside the safe `number` range must be a bigint everywhere.
+ */
+export function stringifyStrictLosslessJson(value, context, { floatingPointPaths = [] } = {}) {
+  assertFloatingPointPaths(floatingPointPaths);
+  return stringifyStrictLosslessJsonValue(value, context, floatingPointPaths);
+}
+
+function assertFloatingPointPaths(floatingPointPaths) {
+  if (!Array.isArray(floatingPointPaths) || floatingPointPaths.some(
+    (path) => !Array.isArray(path) || path.length === 0
+      || path.some((key) => typeof key !== "string"),
+  )) {
+    throw new TypeError("floatingPointPaths must contain non-empty string paths");
+  }
+}
+
+function insideFloatingPointPath(floatingPointPaths, path) {
+  return floatingPointPaths.some(
+    (prefix) => prefix.length <= path.length
+      && prefix.every((key, index) => path[index] === key),
+  );
+}
+
+function stringifyStrictLosslessJsonValue(value, context, floatingPointPaths) {
   if (typeof context !== "string" || context.length === 0) {
     throw new TypeError("strict lossless JSON context must be a non-empty string");
   }
 
   let nodes = 0;
+  const keys = [];
   const ancestors = new Set();
   const fail = (path, message, ErrorType = TypeError) => {
     throw new ErrorType(`${context} cannot encode ${path}: ${message}`);
@@ -58,6 +89,12 @@ export function stringifyStrictLosslessIntegerJson(value, context) {
       case "boolean":
         return current ? "true" : "false";
       case "number":
+        if (floatingPointPaths.length !== 0 && insideFloatingPointPath(floatingPointPaths, keys)) {
+          if (!Number.isFinite(current) || (Number.isInteger(current) && !Number.isSafeInteger(current))) {
+            fail(path, "number values must be finite and integers must be safe");
+          }
+          return JSON.stringify(current);
+        }
         if (!Number.isSafeInteger(current) || Object.is(current, -0)) {
           fail(path, "number values must be canonical safe integers");
         }
@@ -82,7 +119,9 @@ export function stringifyStrictLosslessIntegerJson(value, context) {
               if (!("value" in descriptor)) {
                 fail(`${path}[${index}]`, "accessor properties are forbidden");
               }
+              keys.push(index);
               items.push(encode(descriptor.value, depth + 1, `${path}[${index}]`));
+              keys.pop();
             }
             return `[${items.join(",")}]`;
           }
@@ -97,9 +136,11 @@ export function stringifyStrictLosslessIntegerJson(value, context) {
             if (!("value" in descriptor)) {
               fail(`${path}.${key}`, "accessor properties are forbidden");
             }
+            keys.push(key);
             fields.push(
               `${encodeString(key, path)}:${encode(descriptor.value, depth + 1, `${path}.${key}`)}`,
             );
+            keys.pop();
           }
           return `{${fields.join(",")}}`;
         } finally {
@@ -147,12 +188,7 @@ export function parseStrictIntegerJsonWithBoundedString(text, context, field, ma
  * metadata subtrees. Numeric spellings elsewhere remain canonical integers.
  */
 export function parseStrictLosslessJson(text, context, { floatingPointPaths = [] } = {}) {
-  if (!Array.isArray(floatingPointPaths) || floatingPointPaths.some(
-    (path) => !Array.isArray(path) || path.length === 0
-      || path.some((key) => typeof key !== "string"),
-  )) {
-    throw new TypeError("floatingPointPaths must contain non-empty string paths");
-  }
+  assertFloatingPointPaths(floatingPointPaths);
   return parseStrictLosslessJsonValue(text, context, floatingPointPaths);
 }
 
@@ -289,10 +325,7 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths, bounded
     fail("unterminated string");
   };
   const parseInteger = () => {
-    const allowFloatingPoint = path !== null && floatingPointPaths.some(
-      (prefix) => prefix.length <= path.length
-        && prefix.every((key, index) => path[index] === key),
-    );
+    const allowFloatingPoint = path !== null && insideFloatingPointPath(floatingPointPaths, path);
     const start = index;
     if (text[index] === "-") index += 1;
     if (index >= text.length) fail("incomplete number");

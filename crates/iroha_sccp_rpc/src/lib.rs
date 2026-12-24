@@ -8,9 +8,10 @@
 //!   secret headers;
 //! - blocking HTTP over rustls with one wall-clock deadline per attempt, and
 //!   `norito::json` parsing under per-route byte caps and decode limits
-//!   ([`limits`]). Single transaction receipts stream under the attempt deadline
-//!   and any explicit wire limit. Discovery keeps a bounded event page and proof
-//!   construction uses one bounded RLP spool, retaining unrelated leaf hashes;
+//!   ([`limits`]). Receipts are streamed instead: an answer has no size limit
+//!   of its own and keeps its connection for as long as it arrives fast enough.
+//!   Discovery keeps a bounded event page. Proof construction keeps the hash of
+//!   every unrelated receipt and the encoding of the one it proves;
 //! - EVM JSON-RPC, the beacon light-client API and a TON ADNL-TCP liteclient;
 //! - builders for light-client advances, backfills, bootstraps, inbound
 //!   proofs and void proofs.
@@ -29,11 +30,13 @@ pub mod limits;
 pub mod ton;
 
 pub use beacon::BeaconClient;
-pub use endpoints::{Backoff, EndpointSet, FailoverPolicy, HttpEndpointKind, PollBudget};
+pub use endpoints::{
+    Backoff, EndpointSet, FailoverPolicy, HttpEndpointKind, PollBudget, SourceSelection,
+};
 pub use evm::EvmClient;
 pub use http::{HttpConfig, HttpTransport, RpcError};
 
 mod receipt_stream;
 mod receipt_trie;
 
-mod transaction_proof;
+mod block_proof;

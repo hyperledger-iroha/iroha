@@ -103,8 +103,6 @@ mod soranet_pop;
 mod soranet_privacy;
 mod soranet_rollout;
 mod soranet_testnet;
-#[cfg(test)]
-mod soranet_vpn;
 mod stage1_bench;
 mod streaming_bench;
 mod taikai;
@@ -225,8 +223,8 @@ enum CommandKind {
     SorafsGatewayProbe {
         options: Box<sorafs::GatewayProbeOptions>,
     },
-    SoracloudInrouSmoke {
-        mode: soracloud_inrou::CommandMode,
+    InrouGuestQualification {
+        arguments: Vec<String>,
     },
     SorafsGatewayCli {
         command: Box<sorafs::GatewayCliCommand>,
@@ -1265,8 +1263,8 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
         CommandKind::SorafsGatewayProbe { options } => {
             sorafs::run_gateway_probe(*options)?;
         }
-        CommandKind::SoracloudInrouSmoke { mode } => {
-            soracloud_inrou::run(mode)?;
+        CommandKind::InrouGuestQualification { arguments } => {
+            soracloud_inrou::run(&arguments)?;
         }
         CommandKind::SorafsGatewayCli { command } => {
             sorafs::run_gateway_cli(*command)?;
@@ -1863,20 +1861,9 @@ where
     };
     match cmd.as_str() {
         "-h" | "--help" => Ok(CommandKind::Help),
-        "soracloud-inrou-smoke" => {
-            let Some(mode) = args.next() else {
-                return Err("soracloud-inrou-smoke requires mode `portable`".into());
-            };
-            match mode.as_str() {
-                "portable" => Ok(CommandKind::SoracloudInrouSmoke {
-                    mode: soracloud_inrou::CommandMode::Portable,
-                }),
-                other => Err(format!(
-                    "unknown soracloud-inrou-smoke mode `{other}` (expected `portable`)"
-                )
-                .into()),
-            }
-        }
+        "inrou-guest-qualification" => Ok(CommandKind::InrouGuestQualification {
+            arguments: args.collect(),
+        }),
         "openapi" => {
             let mut outputs = Vec::new();
             let mut output_root: Option<PathBuf> = None;

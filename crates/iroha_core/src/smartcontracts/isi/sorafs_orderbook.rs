@@ -56,13 +56,14 @@ use norito::DecodeLimits;
 use sorafs_manifest::{
     XorQuantity,
     orderbook::{
-        BYTES_PER_GIB, ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1, OrderCancelReasonV1, OrderRequestV1,
-        OrderSideV1, OrderTierV1, OrderbookPayloadDecodeError, OrderbookSignatureV1, TradeEventV1,
-        bid_order_escrow_requirement_v1, decode_order_cancel_v1_with_limits,
-        decode_order_request_v1_with_limits, decode_settlement_receipt_v1_with_limits,
-        decode_trade_event_v1_with_limits, derive_orderbook_settlement_channel_id_v1,
-        derive_orderbook_trade_id_v1, deterministic_settlement_split_v1, match_orders_v1,
-        trade_escrow_requirement_v1, trade_fee_requirement_v1, verify_order_cancel_signature_v1,
+        BYTES_PER_GIB, ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1, OrderCancelReasonV1, OrderFillOutcomeV1,
+        OrderRequestV1, OrderSideV1, OrderTierV1, OrderbookPayloadDecodeError,
+        OrderbookSignatureV1, TradeEventV1, bid_order_escrow_requirement_v1,
+        decode_order_cancel_v1_with_limits, decode_order_request_v1_with_limits,
+        decode_settlement_receipt_v1_with_limits, decode_trade_event_v1_with_limits,
+        derive_orderbook_settlement_channel_id_v1, derive_orderbook_trade_id_v1,
+        deterministic_settlement_split_v1, match_orders_v1, trade_escrow_requirement_v1,
+        trade_fee_requirement_v1, verify_order_cancel_signature_v1,
         verify_order_request_signature_v1, verify_settlement_receipt_signature_v1,
     },
     provider_advert::SignatureAlgorithm,
@@ -72,6 +73,7 @@ use std::{
     str::FromStr,
     sync::OnceLock,
 };
+mod active;
 mod delivery;
 pub(crate) use delivery::{DirectOrderbookAck, capture_delivery_ack, ensure_settlement_drained};
 mod orderbook_current_memory;
@@ -1484,12 +1486,53 @@ struct PlannedFill {
     bid_order_id: [u8; 32],
     escrow_amount: Quantity,
 }
+/// Collects the orders a matching or maintenance pass works on.
+#[derive(Default)]
+struct ActiveOrders {
+    orders: Vec<WorkingLedgerOrder>,
+    sequences: BTreeSet<u64>,
+}
+impl ActiveOrders {
+    fn push(&mut self, record: OrderbookOrderRecord) -> Result<(), InstructionExecutionError> {
+        if !self.sequences.insert(record.admission_sequence) {
+            return Err(corrupt_state(
+                "authoritative orderbook contains duplicate admission sequences",
+            ));
+        }
+        let mut order = decode_orderbook_payload(
+            &record.canonical_order,
+            decode_order_request_v1_with_limits,
+            |error| corrupt_state(format!("invalid stored order: {error}")),
+        )?;
+        order.remaining_gib = record.remaining_gib;
+        self.orders.push(WorkingLedgerOrder { record, order });
+        if self.orders.len() > ORDERBOOK_MAX_OPEN_ORDERS_V1 as usize {
+            return Err(corrupt_state(
+                "authoritative orderbook exceeds its open-order ceiling",
+            ));
+        }
+        Ok(())
+    }
+}
 fn load_active_orders(
     world: &impl WorldReadOnly,
 ) -> Result<Vec<WorkingLedgerOrder>, InstructionExecutionError> {
+    let mut active = ActiveOrders::default();
+    if active::selected(world)? {
+        for order_id in active::orders(world)? {
+            let record = read_order(world, order_id)?
+                .filter(|record| {
+                    matches!(
+                        record.status,
+                        OrderbookOrderStatusV1::Open | OrderbookOrderStatusV1::PartiallyFilled
+                    )
+                })
+                .ok_or_else(|| corrupt_state("active order index names a closed order"))?;
+            active.push(record)?;
+        }
+        return Ok(active.orders);
+    }
     let start = StatePath::from_str(ORDER_STATE_KEY_PREFIX).expect("static state prefix is valid");
-    let mut active = Vec::new();
-    let mut sequences = BTreeSet::new();
     for (key, payload) in world.smart_contract_state().range(start..) {
         if !key.to_string().starts_with(ORDER_STATE_KEY_PREFIX) {
             break;
@@ -1509,25 +1552,50 @@ fn load_active_orders(
         ) {
             continue;
         }
-        if !sequences.insert(record.admission_sequence) {
-            return Err(corrupt_state(
-                "authoritative orderbook contains duplicate admission sequences",
-            ));
-        }
-        let mut order = decode_orderbook_payload(
-            &record.canonical_order,
-            decode_order_request_v1_with_limits,
-            |error| corrupt_state(format!("invalid stored order: {error}")),
-        )?;
-        order.remaining_gib = record.remaining_gib;
-        active.push(WorkingLedgerOrder { record, order });
-        if active.len() > ORDERBOOK_MAX_OPEN_ORDERS_V1 as usize {
-            return Err(corrupt_state(
-                "authoritative orderbook exceeds its open-order ceiling",
-            ));
-        }
+        active.push(record)?;
     }
-    Ok(active)
+    Ok(active.orders)
+}
+/// Keep a trade within what its buyer locked.
+///
+/// A bid locks the fee ceilings in force at its admission. An ask admitted under a later policy
+/// can sign a higher fee, and refusing that pair would stop every other pair behind it. The ask's
+/// fee gives way first, and the rest of the bid stays funded at its limit price. Trades whose fees
+/// fit the lock are unchanged.
+fn fit_trade_fees(
+    outcome: &mut OrderFillOutcomeV1,
+    bid: &OrderRequestV1,
+    bid_is_maker: bool,
+    unspent: &Quantity,
+) -> Result<(), InstructionExecutionError> {
+    let unfunded = || corrupt_state("bid custody no longer covers its remaining quantity");
+    let remaining_gib = if bid_is_maker {
+        outcome.maker_remaining_gib
+    } else {
+        outcome.taker_remaining_gib
+    };
+    let reserved = bid
+        .price_per_gib
+        .checked_mul_u64(remaining_gib)
+        .and_then(|rest| rest.checked_add(&outcome.gross_value))
+        .map_err(|_| unfunded())?;
+    let budget = XorQuantity::try_from(unspent.clone())
+        .and_then(|unspent| unspent.checked_sub(&reserved))
+        .map_err(|_| unfunded())?;
+    let trade = &mut outcome.trade;
+    let (bid_fee, ask_fee) = if bid_is_maker {
+        (&mut trade.maker_fee, &mut trade.taker_fee)
+    } else {
+        (&mut trade.taker_fee, &mut trade.maker_fee)
+    };
+    if *bid_fee > budget {
+        *bid_fee = budget.clone();
+    }
+    let left = budget.checked_sub(bid_fee).map_err(|_| unfunded())?;
+    if *ask_fee > left {
+        *ask_fee = left;
+    }
+    Ok(())
 }
 fn best_crossing_pair(
     orders: &[WorkingLedgerOrder],
@@ -2058,6 +2126,7 @@ impl Execute for SubmitSorafsOrderbookOrder {
             .world
             .smart_contract_state
             .insert(order_key(order.order_id), encoded);
+        active::add_order(state_transaction, &order.order_id)?;
         state_transaction
             .world
             .smart_contract_state
@@ -2185,6 +2254,7 @@ impl Execute for CancelSorafsOrderbookOrder {
             .world
             .smart_contract_state
             .insert(order_key(cancel.order_id), encoded);
+        active::remove_order(state_transaction, &cancel.order_id)?;
         state_transaction
             .world
             .smart_contract_state
@@ -2246,6 +2316,7 @@ impl Execute for MatchSorafsOrderbook {
             ));
         }
         validate_active_order_bindings(state_transaction, &orders)?;
+        let fit_fees = active::selected(state_transaction.world())?;
         let mut fills = Vec::new();
         let mut changed_orders = BTreeSet::new();
         let excluded_order_ids = BTreeSet::new();
@@ -2274,11 +2345,29 @@ impl Execute for MatchSorafsOrderbook {
                     "derived authoritative orderbook trade id already exists",
                 ));
             }
-            let outcome = match_orders_v1(maker, taker, trade_id, now).map_err(|error| {
+            let mut outcome = match_orders_v1(maker, taker, trade_id, now).map_err(|error| {
                 corrupt_state(format!(
                     "validated authoritative orders failed deterministic matching: {error}"
                 ))
             })?;
+            let parent_id = orderbook_order_escrow_id(bid_before.record.order_id);
+            if fit_fees {
+                let remaining = state_transaction
+                    .world
+                    .asset_escrows
+                    .get(&parent_id)
+                    .map(|parent| &parent.remaining_amount)
+                    .ok_or_else(|| {
+                        corrupt_state("validated bid custody disappeared during match")
+                    })?;
+                let unspent = match reserved_custody.get(&parent_id) {
+                    Some(reserved) => remaining
+                        .checked_sub(reserved)
+                        .map_err(|_| corrupt_state("planned fills exceed bid custody"))?,
+                    None => remaining.clone(),
+                };
+                fit_trade_fees(&mut outcome, &bid_before.order, maker_is_bid, &unspent)?;
+            }
             let channel_id =
                 derive_orderbook_settlement_channel_id_v1(&outcome.trade).map_err(|error| {
                     corrupt_state(format!("failed to derive settlement channel: {error}"))
@@ -2328,7 +2417,6 @@ impl Execute for MatchSorafsOrderbook {
                 ));
             }
             let escrow_amount = escrow.clone().into_quantity();
-            let parent_id = orderbook_order_escrow_id(bid_before.record.order_id);
             let next_reserved = reserved_custody
                 .get(&parent_id)
                 .cloned()
@@ -2534,6 +2622,15 @@ impl Execute for MatchSorafsOrderbook {
                 .smart_contract_state
                 .insert(key, encoded);
         }
+        for entry in orders
+            .iter()
+            .filter(|entry| entry.record.status == OrderbookOrderStatusV1::Filled)
+        {
+            active::remove_order(state_transaction, &entry.record.order_id)?;
+        }
+        for fill in &fills {
+            active::add_channel(state_transaction, &fill.channel)?;
+        }
         state_transaction
             .world
             .smart_contract_state
@@ -2554,6 +2651,51 @@ impl Execute for MatchSorafsOrderbook {
         }
         Ok(())
     }
+}
+/// Channels maintenance has to look at. The original rules visit every stored channel. The
+/// reliability rules visit the open ones that are due, which their index lists by expiry.
+#[allow(clippy::type_complexity)]
+fn maintenance_channels<'world, W: WorldReadOnly>(
+    world: &'world W,
+    now: u64,
+    limit: usize,
+) -> Result<
+    Box<
+        dyn Iterator<
+                Item = Result<Option<OrderbookSettlementChannelRecord>, InstructionExecutionError>,
+            > + 'world,
+    >,
+    InstructionExecutionError,
+> {
+    let read = move |channel_id| {
+        read_channel(world, channel_id)?.ok_or_else(|| {
+            corrupt_state("authoritative settlement channel disappeared during maintenance")
+        })
+    };
+    if active::selected(world)? {
+        let due = active::expired_channels(world, now, limit)?;
+        return Ok(Box::new(due.into_iter().map(move |id| {
+            let channel = read(id)?;
+            if channel.status != OrderbookSettlementChannelStatusV1::Open {
+                return Err(corrupt_state("open channel index names a closed channel"));
+            }
+            Ok(Some(channel))
+        })));
+    }
+    let start =
+        StatePath::from_str(CHANNEL_STATE_KEY_PREFIX).expect("static state prefix is valid");
+    Ok(Box::new(
+        world
+            .smart_contract_state()
+            .range(start..)
+            .take_while(|(key, _)| key.as_ref().starts_with(CHANNEL_STATE_KEY_PREFIX))
+            .map(move |(key, payload)| {
+                let candidate: OrderbookSettlementChannelRecord =
+                    decode_state(payload, "orderbook settlement channel")?;
+                let channel = read(candidate.channel_id)?;
+                Ok((channel_key(channel.channel_id) == *key).then_some(channel))
+            }),
+    ))
 }
 impl Execute for MaintainSorafsOrderbook {
     fn execute(
@@ -2634,28 +2776,14 @@ impl Execute for MaintainSorafsOrderbook {
             }
             remaining_budget -= 1;
         }
-        let channel_start =
-            StatePath::from_str(CHANNEL_STATE_KEY_PREFIX).expect("static state prefix is valid");
         let mut expired_channels = Vec::new();
         if remaining_budget > 0 {
-            for (key, payload) in state_transaction
-                .world
-                .smart_contract_state()
-                .range(channel_start..)
+            for candidate in maintenance_channels(state_transaction.world(), now, remaining_budget)?
             {
-                if !key.to_string().starts_with(CHANNEL_STATE_KEY_PREFIX) {
-                    break;
-                }
-                let candidate: OrderbookSettlementChannelRecord =
-                    decode_state(payload, "orderbook settlement channel")?;
-                let mut channel = read_channel(state_transaction.world(), candidate.channel_id)?
-                    .ok_or_else(|| {
-                        corrupt_state(
-                            "authoritative settlement channel disappeared during maintenance",
-                        )
-                    })?;
-                if channel_key(channel.channel_id) != *key
-                    || channel.status != OrderbookSettlementChannelStatusV1::Open
+                let Some(mut channel) = candidate? else {
+                    continue;
+                };
+                if channel.status != OrderbookSettlementChannelStatusV1::Open
                     || now < channel.expires_at_unix
                 {
                     continue;
@@ -2781,6 +2909,12 @@ impl Execute for MaintainSorafsOrderbook {
                 .world
                 .smart_contract_state
                 .insert(key, encoded);
+        }
+        for record in expired_orders.iter().chain(&provider_revoked_orders) {
+            active::remove_order(state_transaction, &record.order_id)?;
+        }
+        for channel in &expired_channels {
+            active::remove_channel(state_transaction, channel)?;
         }
         state_transaction
             .world
@@ -3095,6 +3229,9 @@ impl Execute for RecordSorafsOrderbookSettlementReceipt {
             .world
             .smart_contract_state
             .insert(channel_key(receipt.channel_id), encoded_channel);
+        if channel.status == OrderbookSettlementChannelStatusV1::Closed {
+            active::remove_channel(state_transaction, &channel)?;
+        }
         state_transaction
             .world
             .smart_contract_state
@@ -4048,6 +4185,7 @@ impl ValidSingularQuery for FindSorafsOrderbookEvents {
 #[cfg(test)]
 mod tests {
     mod delivery_tests;
+    mod reliability_tests;
     include!("sorafs_orderbook/schema_identity_tests.rs");
     use super::*;
     use crate::{
@@ -4567,6 +4705,7 @@ mod tests {
             .world
             .smart_contract_state
             .insert(channel_key(receipt.channel_id), encode(&channel));
+        active::add_channel(state_transaction, &channel).expect("index the fixture channel");
         let mut status = read_status(state_transaction.world())
             .expect("read orderbook status")
             .expect("active policy status");

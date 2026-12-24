@@ -40,6 +40,29 @@ const STAKING_PLAN_DECODE_LIMITS: norito::DecodeLimits = norito::DecodeLimits::n
     4 * MAX_STAKING_PLAN_BYTES,
     32,
 );
+/// Longest release horizon accepted without an explicit override.
+const MAX_RELEASE_HORIZON_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+
+/// Core applies no upper bound when a validator schedules its own withdrawal or exit, and a
+/// committed release time cannot be moved earlier. Refuse a value in the wrong unit, such as
+/// microseconds, before it can lock the stake for thousands of years.
+fn checked_release(release_at_ms: u64, allow_distant: bool, now_ms: u64) -> Result<u64> {
+    eyre::ensure!(
+        allow_distant || release_at_ms <= now_ms.saturating_add(MAX_RELEASE_HORIZON_MS),
+        "--release-at-ms {release_at_ms} is more than 366 days after the local clock ({now_ms} ms); \
+         the committed time cannot be moved earlier. Check that it is in milliseconds, or pass \
+         --allow-distant-release"
+    );
+    Ok(release_at_ms)
+}
+
+fn local_clock_ms() -> Result<u64> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .wrap_err("local clock precedes the Unix epoch")?;
+    u64::try_from(elapsed.as_millis()).wrap_err("local clock exceeds the protocol clock")
+}
+
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Collect original history pages and authenticate committee preparation evidence offline
@@ -378,15 +401,23 @@ pub struct ExitArgs {
     /// Release timestamp in milliseconds (must not precede current block timestamp)
     #[arg(long, value_name = "MILLIS")]
     pub release_at_ms: u64,
+    /// Accept a release more than 366 days away, which cannot be shortened later
+    #[arg(long)]
+    pub allow_distant_release: bool,
 }
 impl Run for ExitArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let lane_id = LaneId::new(self.lane_id);
         let validator = parse_account_id(context, &self.validator, "--validator")?;
+        let release_at_ms = checked_release(
+            self.release_at_ms,
+            self.allow_distant_release,
+            local_clock_ms()?,
+        )?;
         let instruction: InstructionBox = ExitPublicLaneValidator {
             lane_id,
             validator,
-            release_at_ms: self.release_at_ms,
+            release_at_ms,
         }
         .into();
         context.finish(vec![instruction])
@@ -479,10 +510,18 @@ pub struct ScheduleUnbondArgs {
     /// Unix timestamp in milliseconds respecting the configured unbonding delay
     #[arg(long, value_name = "MILLIS")]
     pub release_at_ms: u64,
+    /// Accept a release more than 366 days away, which cannot be shortened later
+    #[arg(long)]
+    pub allow_distant_release: bool,
 }
 impl Run for ScheduleUnbondArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         eyre::ensure!(!self.amount.is_zero(), "--amount must be positive");
+        let release_at_ms = checked_release(
+            self.release_at_ms,
+            self.allow_distant_release,
+            local_clock_ms()?,
+        )?;
         let validator = parse_account_id(context, &self.validator, "--validator")?;
         let staker = parse_account_or_authority(context, self.staker.as_deref(), "--staker")?;
         let instruction: InstructionBox = SchedulePublicLaneUnbond {
@@ -491,7 +530,7 @@ impl Run for ScheduleUnbondArgs {
             staker,
             request_id: self.request_id,
             amount: self.amount,
-            release_at_ms: self.release_at_ms,
+            release_at_ms,
         }
         .into();
         context.finish(vec![instruction])
@@ -1218,7 +1257,42 @@ mod tests {
         assert_eq!(context.submitted, Some(vec![expected]));
     }
     #[test]
+    fn release_times_in_the_wrong_unit_are_refused_before_signing() {
+        let now = 1_798_000_000_000;
+        for release in [0, now, now + MAX_RELEASE_HORIZON_MS] {
+            assert_eq!(checked_release(release, false, now).unwrap(), release);
+        }
+        for release in [now + MAX_RELEASE_HORIZON_MS + 1, now * 1_000, u64::MAX] {
+            let error = checked_release(release, false, now)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("milliseconds"), "{error}");
+            assert_eq!(checked_release(release, true, now).unwrap(), release);
+        }
+        let microseconds = (local_clock_ms().unwrap() * 1_000).to_string();
+        let request = Hash::new(b"wrong-unit").to_string();
+        let validator = alice_literal();
+        let release = ["--release-at-ms", microseconds.as_str()];
+        let target = ["--lane-id", "0", "--validator", validator.as_str()];
+        let unbond = ["--request-id", request.as_str(), "--amount", "1"];
+        for command in [
+            [&["exit"][..], &target, &release].concat(),
+            [&["schedule-unbond"][..], &target, &unbond, &release].concat(),
+        ] {
+            let mut context = TestContext::new();
+            parse_command(&command)
+                .unwrap()
+                .run(&mut context)
+                .expect_err("a release thousands of years away needs an explicit override");
+            assert!(context.submitted.is_none());
+            let explicit = [command.as_slice(), &["--allow-distant-release"]].concat();
+            parse_command(&explicit).unwrap().run(&mut context).unwrap();
+            assert_eq!(context.submitted.map(|sent| sent.len()), Some(1));
+        }
+    }
+    #[test]
     fn schedule_unbond_preserves_request_amount_and_release() {
+        let release_at_ms = local_clock_ms().unwrap() + 1_814_400_000;
         let request_id = Hash::new(b"staking-cli-unbond");
         let command = parse_command(&[
             "schedule-unbond",
@@ -1233,7 +1307,7 @@ mod tests {
             "--amount",
             "0.000000001",
             "--release-at-ms",
-            "2000000000000",
+            &release_at_ms.to_string(),
         ])
         .expect("schedule-unbond command should parse");
         let mut context = TestContext::new();
@@ -1243,7 +1317,7 @@ mod tests {
             staker: ALICE_ID.clone(),
             request_id,
             amount: "0.000000001".parse().expect("exact amount"),
-            release_at_ms: 2_000_000_000_000,
+            release_at_ms,
         }
         .into();
         command.run(&mut context).expect("unbond should succeed");

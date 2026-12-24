@@ -2,7 +2,10 @@
 use crate::{
     execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
     smartcontracts::limits,
-    state::{StateReadOnly, StateTransaction, World, WorldReadOnly},
+    state::{
+        StateReadOnly, StateTransaction, World, WorldReadOnly,
+        range_bounds::{index_contains, index_members},
+    },
 };
 use iroha_core_zk::kaigi_client_v1::KaigiAuthorizationStateV1;
 use iroha_crypto::Hash;
@@ -60,17 +63,28 @@ mod relay_lifecycle_guard_v1;
 mod relay_restore_key_tests;
 #[cfg(test)]
 mod relay_typed_deferral_tests;
+pub(super) mod session;
+pub use session::{
+    readers::{KaigiReader, KaigiRow},
+    view::KaigiSessionView,
+};
+pub(crate) mod settlement;
+pub use settlement::kaigi_usage_custody_account_id;
 mod storage_reservation_v1;
 #[cfg(test)]
 mod typed_deferral_tests;
 
 type KaigiAccountDependencyLocator = (u8, DomainId, Name);
+/// Rows of the reverse index, collected by account.
+type KaigiAccountDependencies = BTreeMap<AccountId, BTreeSet<KaigiAccountDependencyLocator>>;
 
 // Relay-state kinds must sort before active-call references so relay-home checks remain bounded
 // even when one account participates in many active calls.
 const KAIGI_DEPENDENCY_RELAY_REGISTRATION: u8 = 0;
 const KAIGI_DEPENDENCY_RELAY_FEEDBACK: u8 = 1;
 const KAIGI_DEPENDENCY_ACTIVE_CALL: u8 = 2;
+/// A call in the typed tables. The locator holds its domain and name, and no metadata key.
+const KAIGI_DEPENDENCY_TYPED_CALL: u8 = 3;
 const KAIGI_RELAY_HEALTH_NOTES_MAX_CHARS_V1: usize = 512;
 
 /// Signature-authenticated account authorizing a Kaigi state transition.
@@ -572,11 +586,20 @@ impl Execute for RecordKaigiUsage {
                         if record.usage_commitments.contains(&commitment) {
                             return Err(usage_error("Kaigi usage commitment already recorded"));
                         }
+                        let host_commitment = record.host_commitment.as_ref().ok_or_else(|| {
+                            privacy_error("private usage requires its original host commitment")
+                        })?;
                         privacy::verify_usage_commitment(
                             stx,
-                            record,
-                            duration_ms,
-                            billed_gas,
+                            &privacy::UsageStatement {
+                                call: &record.id,
+                                host: &record.host,
+                                host_commitment,
+                                pre_roster_root: record.roster_root(),
+                                segment_index: record.segments_recorded,
+                                duration_ms,
+                                billed_gas,
+                            },
                             proof.as_deref(),
                             &commitment,
                         )?;
@@ -1030,23 +1053,10 @@ impl Execute for ReportKaigiRelayHealth {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let ReportKaigiRelayHealth {
-            call_id,
-            relay_id,
-            status,
-            reported_at_ms,
-            notes,
-        } = self;
-        if let Some(ref text) = notes
-            && text.chars().count() > KAIGI_RELAY_HEALTH_NOTES_MAX_CHARS_V1
-        {
-            return Err(relay_error(format!(
-                "relay health notes must not exceed {KAIGI_RELAY_HEALTH_NOTES_MAX_CHARS_V1} characters"
-            )));
-        }
+        check_relay_health_notes(&self)?;
         apply_with_record(
             state_transaction,
-            &call_id,
+            &self.call_id,
             authority,
             false,
             RecordUpdateEffect::None,
@@ -1056,56 +1066,78 @@ impl Execute for ReportKaigiRelayHealth {
                 }
                 ensure_kaigi_active(record)?;
                 let manifest = record.relay_manifest.as_ref().filter(|manifest|
-                    manifest.hops.iter().any(|hop| hop.relay_id == relay_id)
+                    manifest.hops.iter().any(|hop| hop.relay_id == self.relay_id)
                 ).ok_or_else(|| relay_error(
                     "relay health updates require the relay to appear in the active manifest",
                 ))?;
                 // Expired manifests are historical. A report must never recreate
                 // feedback or account dependencies after a relay has retired.
                 ensure_manifest_relays_registered(stx, manifest)?;
-                if reported_at_ms < record.created_at_ms {
-                    return Err(relay_error(
-                        "relay health report timestamp precedes Kaigi creation",
-                    ));
-                }
-                if reported_at_ms > stx.block_unix_timestamp_ms() {
-                    return Err(relay_error(
-                        "relay health report timestamp exceeds the current block time",
-                    ));
-                }
-                let feedback = KaigiRelayFeedback {
-                    relay_id: relay_id.clone(),
-                    call: record.id.clone(),
-                    reported_by: authority.clone(),
-                    status,
-                    reported_at_ms,
-                    notes: notes.clone(),
-                };
-                if let Some(current) = load_relay_feedback(stx, &relay_id)? {
-                    if feedback.reported_at_ms < current.reported_at_ms {
-                        return Err(relay_error(
-                            "relay health report is older than the latest stored feedback",
-                        ));
-                    }
-                    if feedback.reported_at_ms == current.reported_at_ms {
-                        if feedback == current {
-                            return Ok(AccessGrant::NoRecordUpdate);
-                        }
-                        return Err(relay_error(
-                            "relay health report conflicts with stored feedback at the same timestamp",
-                        ));
-                    }
-                }
-                let relay_domain = store_relay_feedback(stx, &feedback)?;
-                emit_relay_health_summary(stx, &relay_domain, &feedback);
-                #[cfg(feature = "telemetry")]
-                stx.telemetry
-                    .record_kaigi_relay_health(&relay_domain, &relay_id, status);
+                store_relay_health(stx, &self, authority, record.created_at_ms)?;
                 Ok(AccessGrant::NoRecordUpdate)
             },
         )?;
         Ok(())
     }
+}
+fn check_relay_health_notes(report: &ReportKaigiRelayHealth) -> Result<(), Error> {
+    if report
+        .notes
+        .as_ref()
+        .is_some_and(|notes| notes.chars().count() > KAIGI_RELAY_HEALTH_NOTES_MAX_CHARS_V1)
+    {
+        return Err(relay_error(format!(
+            "relay health notes must not exceed {KAIGI_RELAY_HEALTH_NOTES_MAX_CHARS_V1} characters"
+        )));
+    }
+    Ok(())
+}
+/// Keep a host's report about a relay of its live route, if it is newer than the stored one.
+fn store_relay_health(
+    stx: &mut StateTransaction<'_, '_>,
+    report: &ReportKaigiRelayHealth,
+    authority: &AccountId,
+    call_created_at_ms: u64,
+) -> Result<(), Error> {
+    if report.reported_at_ms < call_created_at_ms {
+        return Err(relay_error(
+            "relay health report timestamp precedes Kaigi creation",
+        ));
+    }
+    if report.reported_at_ms > stx.block_unix_timestamp_ms() {
+        return Err(relay_error(
+            "relay health report timestamp exceeds the current block time",
+        ));
+    }
+    let feedback = KaigiRelayFeedback {
+        relay_id: report.relay_id.clone(),
+        call: report.call_id.clone(),
+        reported_by: authority.clone(),
+        status: report.status,
+        reported_at_ms: report.reported_at_ms,
+        notes: report.notes.clone(),
+    };
+    if let Some(current) = load_relay_feedback(stx, &report.relay_id)? {
+        if feedback.reported_at_ms < current.reported_at_ms {
+            return Err(relay_error(
+                "relay health report is older than the latest stored feedback",
+            ));
+        }
+        if feedback.reported_at_ms == current.reported_at_ms {
+            if feedback == current {
+                return Ok(());
+            }
+            return Err(relay_error(
+                "relay health report conflicts with stored feedback at the same timestamp",
+            ));
+        }
+    }
+    let relay_domain = store_relay_feedback(stx, &feedback)?;
+    emit_relay_health_summary(stx, &relay_domain, &feedback);
+    #[cfg(feature = "telemetry")]
+    stx.telemetry
+        .record_kaigi_relay_health(&relay_domain, &report.relay_id, report.status);
+    Ok(())
 }
 fn apply_with_record<F>(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1224,23 +1256,26 @@ where
                         (Some(previous), Some(current)) if previous == current => "set",
                         (Some(_), Some(_)) => "rotate",
                     };
-                state_transaction.telemetry.record_kaigi_manifest_update(
-                    &record.id.domain_id,
-                    action_label,
-                    hop_count,
-                );
-                if action_label == "rotate" {
-                    state_transaction.telemetry.record_kaigi_failover(
-                        &record.id.domain_id,
-                        &record.id.call_name,
-                        hop_count,
-                    );
-                }
+                record_manifest_telemetry(state_transaction, &record.id, action_label, hop_count);
             }
         }
         RecordUpdateEffect::Status => emit_status_summary(state_transaction, &record),
     }
     Ok(())
+}
+#[cfg(feature = "telemetry")]
+fn record_manifest_telemetry(
+    stx: &StateTransaction<'_, '_>,
+    call: &KaigiId,
+    action: &'static str,
+    hop_count: u32,
+) {
+    stx.telemetry
+        .record_kaigi_manifest_update(&call.domain_id, action, hop_count);
+    if action == "rotate" {
+        stx.telemetry
+            .record_kaigi_failover(&call.domain_id, &call.call_name, hop_count);
+    }
 }
 fn store_record(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1710,11 +1745,11 @@ fn ensure_kaigi_account_dependency_replacement<'a>(
         } else if !was_indexed {
             changes.added.push(account);
         }
-        let indexed = state_transaction
-            .world
-            .kaigi_account_dependencies
-            .get(account)
-            .is_some_and(|dependencies| dependencies.contains(dependency));
+        let indexed = index_contains(
+            &state_transaction.world.kaigi_account_dependencies,
+            account,
+            dependency,
+        );
         if indexed != was_indexed {
             return Err(Error::InvariantViolation(
                 "Kaigi account-dependency index disagrees with authoritative metadata".into(),
@@ -1724,45 +1759,26 @@ fn ensure_kaigi_account_dependency_replacement<'a>(
     Ok(changes)
 }
 
+/// Everything that needs one account.
+#[cfg(test)]
+pub(crate) fn dependencies_of(
+    index: &impl StorageReadOnly<(AccountId, KaigiAccountDependencyLocator), ()>,
+    account: &AccountId,
+) -> BTreeSet<KaigiAccountDependencyLocator> {
+    index_members(index, account).cloned().collect()
+}
+
 fn apply_kaigi_account_dependency_replacement(
     state_transaction: &mut StateTransaction<'_, '_>,
     dependency: &KaigiAccountDependencyLocator,
     changes: KaigiDependencyChanges<'_>,
 ) {
+    let index = &mut state_transaction.world.kaigi_account_dependencies;
     for account in changes.removed {
-        let remove_account = state_transaction
-            .world
-            .kaigi_account_dependencies
-            .get_mut(account)
-            .is_some_and(|dependencies| {
-                dependencies.remove(dependency);
-                dependencies.is_empty()
-            });
-        if remove_account {
-            state_transaction
-                .world
-                .kaigi_account_dependencies
-                .remove(account.clone());
-        }
+        index.remove((account.clone(), dependency.clone()));
     }
     for account in changes.added {
-        if state_transaction
-            .world
-            .kaigi_account_dependencies
-            .get(account)
-            .is_none()
-        {
-            state_transaction
-                .world
-                .kaigi_account_dependencies
-                .insert(account.clone(), BTreeSet::new());
-        }
-        state_transaction
-            .world
-            .kaigi_account_dependencies
-            .get_mut(account)
-            .expect("Kaigi dependency account was just inserted")
-            .insert(dependency.clone());
+        index.insert((account.clone(), dependency.clone()), ());
     }
 }
 fn metadata_key(call_id: &KaigiId) -> Result<Name, Error> {
@@ -1788,6 +1804,7 @@ pub(crate) fn is_reserved_kaigi_metadata_key(key: &Name) -> bool {
 )]
 enum IndexedKaigiDependency {
     ActiveCall(KaigiRecord),
+    TypedCall(iroha_data_model::kaigi::session::KaigiCallV1),
     RelayRegistration,
     RelayFeedback,
 }
@@ -1798,6 +1815,19 @@ fn validate_indexed_kaigi_dependency(
     dependency: &KaigiAccountDependencyLocator,
 ) -> Result<IndexedKaigiDependency, ExecutionAttemptError<Error>> {
     let (kind, domain_id, key) = dependency;
+    if *kind == KAIGI_DEPENDENCY_TYPED_CALL {
+        return world
+            .kaigi_calls()
+            .get(&KaigiId::new(domain_id.clone(), key.clone()))
+            .filter(|call| session::rows::depends_on(world, call, indexed_account))
+            .map(|call| IndexedKaigiDependency::TypedCall(call.clone()))
+            .ok_or_else(|| {
+                Error::InvariantViolation(
+                    "Kaigi account-dependency index disagrees with the typed call".into(),
+                )
+                .into()
+            });
+    }
     let domain = world.domain(domain_id).map_err(Error::from)?;
     let value = domain.metadata().get(key).ok_or_else(|| {
         Error::InvariantViolation(
@@ -1860,16 +1890,11 @@ pub(crate) fn ensure_kaigi_relay_home_change_allowed(
     let rekey_graph = persisted_kaigi_rekey_graph(&state_transaction.world, [account.clone()])?;
     let component = persisted_kaigi_rekey_component(&rekey_graph.neighbours, account);
     for identity in component {
-        let Some(dependencies) = state_transaction
-            .world
-            .kaigi_account_dependencies
-            .get(&identity)
-        else {
-            continue;
-        };
-        for dependency in dependencies
-            .iter()
-            .take_while(|(kind, _, _)| *kind < KAIGI_DEPENDENCY_ACTIVE_CALL)
+        for dependency in index_members(
+            &state_transaction.world.kaigi_account_dependencies,
+            &identity,
+        )
+        .take_while(|(kind, _, _)| *kind < KAIGI_DEPENDENCY_ACTIVE_CALL)
         {
             validate_indexed_kaigi_dependency(&state_transaction.world, &identity, dependency)
                 .map_err(|error| {
@@ -1949,12 +1974,11 @@ fn ensure_kaigi_rekey_component_has_no_stranded_dependencies(
     // A validated connected component has one persisted terminal, so one representative
     // preserves the lineage check while the dependency bucket is inspected only once.
     for identity in component {
-        let Some(dependency) = state_transaction
-            .world
-            .kaigi_account_dependencies
-            .get(identity)
-            .and_then(|dependencies| dependencies.iter().next())
-        else {
+        let Some(dependency) = index_members(
+            &state_transaction.world.kaigi_account_dependencies,
+            identity,
+        )
+        .next() else {
             continue;
         };
         let indexed =
@@ -1976,6 +2000,10 @@ fn ensure_kaigi_rekey_component_has_no_stranded_dependencies(
             IndexedKaigiDependency::ActiveCall(record) => format!(
                 "cannot {operation} account {representative}: it is referenced by active Kaigi {}",
                 record.id
+            ),
+            IndexedKaigiDependency::TypedCall(call) => format!(
+                "cannot {operation} account {representative}: Kaigi {} still counts on it as a host, member, payer or relay",
+                call.id
             ),
             IndexedKaigiDependency::RelayRegistration => format!(
                 "cannot {operation} account {representative}: it owns retained Kaigi relay registration"
@@ -2083,6 +2111,41 @@ pub(crate) fn ensure_account_id_is_not_retired_rekey_predecessor(
     }
     Ok(())
 }
+/// Refuse to register an ID again that was given up in a rekey, when somebody sends something to it.
+///
+/// Whoever holds the old key would sign for that account, and the lineage would have two registered
+/// IDs. Registration by instruction refuses such an ID everywhere. The frozen baseline lets a
+/// transfer through, so this rule begins when a root selects typed calls.
+pub(crate) fn ensure_receiving_id_was_not_given_up(
+    state_transaction: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> Result<(), Error> {
+    if typed_calls_selected(&state_transaction.world)? {
+        ensure_account_id_is_not_retired_rekey_predecessor(state_transaction, account)?;
+    }
+    Ok(())
+}
+/// Refuse to rekey an ID that an earlier rekey gave up, and that came back before the root selected
+/// typed calls.
+///
+/// It would then have two successors, and whoever holds the old key could end the first one's part
+/// in every call. An account whose history is too long to follow can still replace its key.
+pub(crate) fn ensure_rekeyed_id_was_not_given_up(
+    state_transaction: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> Result<(), Error> {
+    let world = &state_transaction.world;
+    if typed_calls_selected(world)?
+        && kaigi_rekey_history(world, [account.clone()])?
+            .followed()
+            .is_some_and(|graph| graph.forward.contains_key(account))
+    {
+        return Err(Error::InvariantViolation(
+            format!("cannot rekey account {account}: an earlier rekey gave up this ID").into(),
+        ));
+    }
+    Ok(())
+}
 /// Reject domain removal while it contains protected native Kaigi state.
 pub(crate) fn ensure_kaigi_domain_can_unregister(
     state_transaction: &StateTransaction<'_, '_>,
@@ -2097,6 +2160,14 @@ pub(crate) fn ensure_kaigi_domain_can_unregister(
         return Err(Error::InvariantViolation(
             format!(
                 "cannot unregister domain {domain_id}: it contains protected native Kaigi state at metadata key {key}"
+            )
+            .into(),
+        ));
+    }
+    if let Some(call) = session::rows::first_call_in_domain(&state_transaction.world, domain_id) {
+        return Err(Error::InvariantViolation(
+            format!(
+                "cannot unregister domain {domain_id}: Kaigi {call} is still stored; end it, settle its deposits and remove it with PruneKaigi first"
             )
             .into(),
         ));
@@ -2238,15 +2309,79 @@ fn resolve_persisted_kaigi_rekey_successor(
     }
     Ok(Some(terminal))
 }
+/// The ID at the end of `account`'s rekey history, if it is registered.
+///
+/// An ID that was given up stays given up. Under the frozen baseline somebody can register it again
+/// by sending something to it. That account is a newcomer and inherits nothing.
+fn registered_kaigi_successor(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+    graph: &PersistedKaigiRekeyGraph,
+) -> Option<AccountId> {
+    let mut last = account;
+    while let Some(successor) = graph.forward.get(last) {
+        last = successor;
+    }
+    world.accounts().get(last).is_some().then(|| last.clone())
+}
 #[derive(Default)]
 struct PersistedKaigiRekeyGraph {
     forward: BTreeMap<AccountId, AccountId>,
     neighbours: BTreeMap<AccountId, BTreeSet<AccountId>>,
 }
+/// What well-formed rekey history says about some accounts.
+///
+/// Owners decide how long their histories get, and an ID that was given up, registered again and
+/// rekeyed again has two successors. No instruction acts for the last two kinds of lineage. Valid
+/// State can contain them, so a restore accepts them.
+enum KaigiRekeyHistory {
+    Followed(PersistedKaigiRekeyGraph),
+    /// Longer than one request reads.
+    TooLong,
+    /// One ID has two successors or two predecessors.
+    Ambiguous,
+}
+impl KaigiRekeyHistory {
+    fn followed(self) -> Option<PersistedKaigiRekeyGraph> {
+        match self {
+            Self::Followed(graph) => Some(graph),
+            Self::TooLong | Self::Ambiguous => None,
+        }
+    }
+
+    fn into_result(self) -> Result<PersistedKaigiRekeyGraph, Error> {
+        let message = match self {
+            Self::Followed(graph) => return Ok(graph),
+            Self::TooLong => format!(
+                "account-id rekey lineage exceeds the deterministic {}-occurrence work limit",
+                crate::sns::ACCOUNT_REKEY_LINEAGE_WORK_LIMIT
+            ),
+            Self::Ambiguous => {
+                "ambiguous account-id rekey history while resolving Kaigi continuity".to_owned()
+            }
+        };
+        Err(Error::InvariantViolation(message.into()))
+    }
+}
+/// Everything the rekey history says about `accounts` and the accounts linked to them.
+///
+/// # Errors
+/// Fails on malformed history, and on history that cannot be followed.
 fn persisted_kaigi_rekey_graph(
     world: &impl WorldReadOnly,
     accounts: impl IntoIterator<Item = AccountId>,
 ) -> Result<PersistedKaigiRekeyGraph, Error> {
+    kaigi_rekey_history(world, accounts)?.into_result()
+}
+
+/// The same, with the two ways in which well-formed history cannot be followed kept apart.
+///
+/// # Errors
+/// Fails on malformed history only.
+fn kaigi_rekey_history(
+    world: &impl WorldReadOnly,
+    accounts: impl IntoIterator<Item = AccountId>,
+) -> Result<KaigiRekeyHistory, Error> {
     let mut graph = PersistedKaigiRekeyGraph::default();
     let mut reverse = BTreeMap::<AccountId, AccountId>::new();
     let mut covered_accounts = BTreeSet::new();
@@ -2273,18 +2408,13 @@ fn persisted_kaigi_rekey_graph(
                                 .into(),
                         )
                     })?;
-                    work = work
+                    let Some(charged) = work
                         .checked_add(record.previous_account_ids.len().saturating_add(1))
                         .filter(|work| *work <= crate::sns::ACCOUNT_REKEY_LINEAGE_WORK_LIMIT)
-                        .ok_or_else(|| {
-                            Error::InvariantViolation(
-                                format!(
-                                    "account-id rekey lineage exceeds the deterministic {}-occurrence work limit",
-                                    crate::sns::ACCOUNT_REKEY_LINEAGE_WORK_LIMIT
-                                )
-                                .into(),
-                            )
-                        })?;
+                    else {
+                        return Ok(KaigiRekeyHistory::TooLong);
+                    };
+                    work = charged;
                     expanded_aliases.insert(label.clone());
                     if label != &record.label {
                         return Err(Error::InvariantViolation(
@@ -2352,19 +2482,20 @@ fn persisted_kaigi_rekey_graph(
                         if !record_component.contains(&predecessor) {
                             continue;
                         }
-                        if predecessor == successor
-                            || graph
-                                .forward
-                                .get(&predecessor)
-                                .is_some_and(|existing| existing != &successor)
+                        if predecessor == successor {
+                            return KaigiRekeyHistory::Ambiguous
+                                .into_result()
+                                .map(KaigiRekeyHistory::Followed);
+                        }
+                        if graph
+                            .forward
+                            .get(&predecessor)
+                            .is_some_and(|existing| existing != &successor)
                             || reverse
                                 .get(&successor)
                                 .is_some_and(|existing| existing != &predecessor)
                         {
-                            return Err(Error::InvariantViolation(
-                                "ambiguous account-id rekey history while resolving Kaigi continuity"
-                                    .into(),
-                            ));
+                            return Ok(KaigiRekeyHistory::Ambiguous);
                         }
                         graph.forward.insert(predecessor.clone(), successor.clone());
                         reverse.insert(successor.clone(), predecessor.clone());
@@ -2407,7 +2538,7 @@ fn persisted_kaigi_rekey_graph(
         }
         completed.extend(path);
     }
-    Ok(graph)
+    Ok(KaigiRekeyHistory::Followed(graph))
 }
 fn persisted_kaigi_rekey_component(
     neighbours: &BTreeMap<AccountId, BTreeSet<AccountId>>,
@@ -2815,15 +2946,21 @@ where
 fn collect_kaigi_account_dependencies_at(
     world: &impl WorldReadOnly,
     max_retained_timestamp_ms: Option<u64>,
-) -> Result<
-    BTreeMap<AccountId, BTreeSet<KaigiAccountDependencyLocator>>,
-    ExecutionAttemptError<Error>,
-> {
+) -> Result<KaigiAccountDependencies, ExecutionAttemptError<Error>> {
+    session::restore::check_distinct_members(world)?;
     collect_kaigi_account_dependencies_from_domains(
         world.domains_iter(),
+        &session::rows::Current(world),
+        typed_calls_selected(world)?,
         RelayClock::Final(max_retained_timestamp_ms),
         |record| validate_private_participation_lineages(world, record),
     )
+}
+
+/// Whether the root keeps new calls in the typed tables, where a closed call can be removed.
+fn typed_calls_selected(world: &impl WorldReadOnly) -> Result<bool, Error> {
+    crate::runtime::kaigi_sessions_enabled(world.runtime_selection())
+        .map_err(|error| Error::InvariantViolation(error.to_string().into()))
 }
 
 /// The snapshot's World is decoded before the authenticated native tip is
@@ -2837,12 +2974,11 @@ enum RelayClock {
 
 fn collect_kaigi_account_dependencies_from_domains<D>(
     domains: impl IntoIterator<Item = D>,
+    typed: &impl session::rows::CallTables,
+    typed_calls_selected: bool,
     clock: RelayClock,
     mut validate_call: impl FnMut(&KaigiRecord) -> Result<(), Error>,
-) -> Result<
-    BTreeMap<AccountId, BTreeSet<KaigiAccountDependencyLocator>>,
-    ExecutionAttemptError<Error>,
->
+) -> Result<KaigiAccountDependencies, ExecutionAttemptError<Error>>
 where
     D: Borrow<Domain>,
 {
@@ -2856,7 +2992,7 @@ where
             .id()
             .cmp(<D as Borrow<Domain>>::borrow(right).id())
     });
-    let mut rebuilt = BTreeMap::<AccountId, BTreeSet<KaigiAccountDependencyLocator>>::new();
+    let mut rebuilt = KaigiAccountDependencies::new();
     let mut relay_keys = BTreeMap::<AccountId, Vec<u8>>::new();
     let relay_registry = collect_kaigi_relay_registry_from_domains_with(
         domains
@@ -2898,11 +3034,11 @@ where
     }
     let mut lease_count = 0usize;
     let mut feedback_relays = BTreeSet::new();
-    // Feedback has one row per registered relay. Its earliest and latest
-    // timestamps suffice to check every report against a call's lifetime,
-    // even when its home sorts before the operator's domain. Keep at most
-    // one pair per relay, never the calls or a copy of their JSON.
-    let mut report_times = BTreeMap::<KaigiId, (u64, u64)>::new();
+    // Feedback has one row per registered relay, so this holds at most one
+    // timestamp per relay, never the calls or a copy of their JSON. Reports
+    // are checked against their call later, because a relay's home can sort
+    // before the call's domain.
+    let mut report_times = BTreeMap::<KaigiId, Vec<u64>>::new();
     for domain in &domains {
         let domain = <D as Borrow<Domain>>::borrow(domain);
         for (key, value) in domain.metadata().iter() {
@@ -2953,12 +3089,10 @@ where
                     .into(),
                 ).into());
             }
-            let reported = feedback.reported_at_ms;
-            let (first, last) = report_times
+            report_times
                 .entry(feedback.call)
-                .or_insert((reported, reported));
-            *first = (*first).min(reported);
-            *last = (*last).max(reported);
+                .or_default()
+                .push(feedback.reported_at_ms);
             rebuilt.entry(feedback.relay_id).or_default().insert((
                 KAIGI_DEPENDENCY_RELAY_FEEDBACK,
                 domain.id().clone(),
@@ -2985,38 +3119,12 @@ where
                 && let RelayClock::Final(now_ms) = clock
                 && now_ms.is_none_or(|now| manifest.expiry_ms > now)
             {
-                for hop in &manifest.hops {
-                    match relay_keys.get(&hop.relay_id) {
-                        None => {
-                            return Err(Error::InvariantViolation(
-                                    format!(
-                                        "active Kaigi {} manifest relay {} has no registered descriptor at restore",
-                                        record.id, hop.relay_id
-                                    )
-                                    .into(),
-                                ).into());
-                        }
-                        Some(registered_key) if registered_key != &hop.hpke_public_key => {
-                            return Err(Error::InvariantViolation(
-                                    format!(
-                                        "active Kaigi {} manifest relay {} HPKE key differs from its registered descriptor at restore",
-                                        record.id, hop.relay_id
-                                    )
-                                    .into(),
-                                ).into());
-                        }
-                        Some(_) => {}
-                    }
-                    if leases
-                        .get(&hop.relay_id)
-                        .is_none_or(|expiry| *expiry < manifest.expiry_ms)
-                    {
-                        return Err(Error::InvariantViolation(
-                            "active Kaigi manifest exceeds the operator's lease at restore".into(),
-                        )
-                        .into());
-                    }
-                }
+                check_restored_route(
+                    &record.id,
+                    &RouteRelays::from(manifest),
+                    &relay_keys,
+                    &leases,
+                )?;
             }
             if let Some(maximum) = max_retained_timestamp_ms {
                 if record.created_at_ms > maximum {
@@ -3045,37 +3153,14 @@ where
                     .into());
                 }
             }
-            if let Some((first, last)) = report_times.remove(&record.id) {
-                if first < record.created_at_ms {
-                    return Err(Error::InvariantViolation(
-                        format!(
-                            "retained Kaigi relay feedback for {} predates its creation",
-                            record.id
-                        )
-                        .into(),
-                    )
-                    .into());
-                }
-                if record.ended_at_ms.is_some_and(|ended| last > ended) {
-                    return Err(Error::InvariantViolation(
-                        format!(
-                            "retained Kaigi relay feedback for {} is later than its finalized end",
-                            record.id
-                        )
-                        .into(),
-                    )
-                    .into());
-                }
-                if last >= record.expires_at_ms() {
-                    return Err(Error::InvariantViolation(
-                        format!(
-                            "retained Kaigi relay feedback for {} falls at or after expiry",
-                            record.id
-                        )
-                        .into(),
-                    )
-                    .into());
-                }
+            for reported in report_times.remove(&record.id).into_iter().flatten() {
+                check_restored_report(
+                    &record.id,
+                    reported,
+                    record.created_at_ms,
+                    record.ended_at_ms,
+                    record.expires_at_ms(),
+                )?;
             }
             validate_call(&record)?;
             let dependency = (
@@ -3091,13 +3176,129 @@ where
             }
         }
     }
-    if let Some((call, _)) = report_times.first_key_value() {
-        return Err(Error::InvariantViolation(
-            format!("retained Kaigi relay feedback references missing call {call}").into(),
-        )
-        .into());
+    // A closed typed call goes away once its retention time has passed, and its name can then
+    // serve another call. A relay keeps its last report. So a report can outlive its call, but
+    // only by more than that time, and only where the ledger removes calls at all.
+    let removed_by = |reported: u64, later_ms: Option<u64>| {
+        typed_calls_selected
+            && match (clock, later_ms) {
+                (RelayClock::Pending, None) => true,
+                (_, Some(later_ms)) => reported
+                    .checked_add(iroha_data_model::kaigi::session::KAIGI_CLOSED_RETENTION_MS_V1)
+                    .is_some_and(|removable| removable <= later_ms),
+                (RelayClock::Final(_), None) => false,
+            }
+    };
+    for (id, call) in typed.calls().iter() {
+        for reported in report_times.remove(id).into_iter().flatten() {
+            if removed_by(reported, Some(call.created_at_ms)) {
+                continue;
+            }
+            check_restored_report(
+                id,
+                reported,
+                call.created_at_ms,
+                call.ended_at_ms,
+                call.expires_at_ms(),
+            )?;
+        }
     }
+    for (call, reports) in &report_times {
+        if reports
+            .iter()
+            .any(|reported| !removed_by(*reported, max_retained_timestamp_ms))
+        {
+            return Err(Error::InvariantViolation(
+                format!("retained Kaigi relay feedback references missing call {call}").into(),
+            )
+            .into());
+        }
+    }
+    session::restore::index_calls(
+        typed,
+        max_retained_timestamp_ms,
+        match clock {
+            RelayClock::Pending => session::restore::Routes::Unchecked,
+            RelayClock::Final(_) => session::restore::Routes::InUse,
+        },
+        &mut rebuilt,
+        |id| {
+            let domain = domains
+                .binary_search_by(|domain| {
+                    <D as Borrow<Domain>>::borrow(domain)
+                        .id()
+                        .cmp(&id.domain_id)
+                })
+                .map(|index| <D as Borrow<Domain>>::borrow(&domains[index]))
+                .map_err(|_| Error::Find(FindError::Domain(id.domain_id.clone())))?;
+            Ok(domain.metadata().contains(&metadata_key(id)?))
+        },
+        |id, route| check_restored_route(id, &RouteRelays::from(route), &relay_keys, &leases),
+    )?;
     Ok(rebuilt)
+}
+
+/// Check a stored route that is still in use against the restored relay descriptors.
+fn check_restored_route(
+    call: &KaigiId,
+    route: &RouteRelays<'_>,
+    relay_keys: &BTreeMap<AccountId, Vec<u8>>,
+    leases: &BTreeMap<AccountId, u64>,
+) -> Result<(), Error> {
+    for hop in &route.hops {
+        match relay_keys.get(hop.relay_id) {
+            None => {
+                return Err(Error::InvariantViolation(
+                    format!(
+                        "active Kaigi {call} manifest relay {} has no registered descriptor at restore",
+                        hop.relay_id
+                    )
+                    .into(),
+                ));
+            }
+            Some(registered_key) if !hop.key.names(registered_key) => {
+                return Err(Error::InvariantViolation(
+                    format!(
+                        "active Kaigi {call} manifest relay {} HPKE key differs from its registered descriptor at restore",
+                        hop.relay_id
+                    )
+                    .into(),
+                ));
+            }
+            Some(_) => {}
+        }
+        if leases
+            .get(hop.relay_id)
+            .is_none_or(|expiry| *expiry < route.expiry_ms)
+        {
+            return Err(Error::InvariantViolation(
+                "active Kaigi manifest exceeds the operator's lease at restore".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check that a retained relay report falls within the life of its call.
+fn check_restored_report(
+    call: &KaigiId,
+    reported_at_ms: u64,
+    created_at_ms: u64,
+    ended_at_ms: Option<u64>,
+    expires_at_ms: u64,
+) -> Result<(), Error> {
+    let reason = if reported_at_ms < created_at_ms {
+        "predates its creation"
+    } else if ended_at_ms.is_some_and(|ended| reported_at_ms > ended) {
+        "is later than its finalized end"
+    } else if reported_at_ms >= expires_at_ms {
+        "falls at or after expiry"
+    } else {
+        return Ok(());
+    };
+    Err(Error::InvariantViolation(
+        format!("retained Kaigi relay feedback for {call} {reason}").into(),
+    ))
 }
 
 /// Rebuild the skipped Kaigi account-dependency reverse index from domain metadata.
@@ -3133,16 +3334,26 @@ fn rebuild_kaigi_dependency_layers(
     current_clock: RelayClock,
     previous_clock: RelayClock,
 ) -> Result<(), ExecutionAttemptError<String>> {
-    let current = collect_kaigi_account_dependencies_from_domains(
-        world.view().domains_iter(),
-        current_clock,
-        |_| Ok(()),
-    )
-    .map_err(|error| error.map_rejection(|error| error.to_string()))?;
+    let (typed_calls_selected, current) = {
+        let view = world.view();
+        let typed_calls_selected =
+            typed_calls_selected(&view).map_err(|error| error.to_string())?;
+        let current = collect_kaigi_account_dependencies_from_domains(
+            view.domains_iter(),
+            &session::rows::Current(&view),
+            typed_calls_selected,
+            current_clock,
+            |_| Ok(()),
+        )
+        .map_err(|error| error.map_rejection(|error| error.to_string()))?;
+        (typed_calls_selected, current)
+    };
     let previous = {
         let reverted_domains = world.domains.block_and_revert();
         let rebuilt = collect_kaigi_account_dependencies_from_domains(
             reverted_domains.iter().map(|(_, domain)| domain),
+            &session::rows::Previous::of(world),
+            typed_calls_selected,
             previous_clock,
             |_| Ok(()),
         )
@@ -3152,8 +3363,18 @@ fn rebuild_kaigi_dependency_layers(
         drop(reverted_domains);
         rebuilt
     };
+    let rows = |dependencies: KaigiAccountDependencies| {
+        dependencies
+            .into_iter()
+            .flat_map(|(account, locators)| {
+                locators
+                    .into_iter()
+                    .map(move |locator| ((account.clone(), locator), ()))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
     world.kaigi_account_dependencies =
-        crate::state::rebuild_derived_storage_with_previous(current, previous);
+        crate::state::rebuild_derived_storage_with_previous(rows(current), rows(previous));
     Ok(())
 }
 
@@ -3164,12 +3385,14 @@ pub(crate) fn validate_rebuilt_kaigi_account_dependencies_at(
 ) -> Result<(), ExecutionAttemptError<String>> {
     let expected = collect_kaigi_account_dependencies_at(world, max_retained_timestamp_ms)
         .map_err(|error| error.map_rejection(|error| error.to_string()))?;
+    let expected = expected
+        .iter()
+        .flat_map(|(account, locators)| locators.iter().map(move |locator| (account, locator)));
     let actual = world
         .kaigi_account_dependencies()
         .iter()
-        .map(|(account, dependencies)| (account.clone(), dependencies.clone()))
-        .collect::<BTreeMap<_, _>>();
-    if actual != expected {
+        .map(|((account, locator), ())| (account, locator));
+    if !actual.eq(expected) {
         return Err("Kaigi account-dependency index disagrees with authoritative metadata".into());
     }
     Ok(())
@@ -3190,11 +3413,12 @@ fn validate_private_participation_lineages(
     {
         // Independent components get independent work bounds. Combining all
         // participants here would reject valid calls after unrelated rekeys.
-        let graph = persisted_kaigi_rekey_graph(world, [owner.clone()])?;
-        let endpoint =
-            resolve_persisted_kaigi_rekey_successor(world, owner, &graph)?.ok_or_else(|| {
-                privacy_error("active private Kaigi owner has no registered successor")
-            })?;
+        let Some(graph) = kaigi_rekey_history(world, [owner.clone()])?.followed() else {
+            continue;
+        };
+        let endpoint = registered_kaigi_successor(world, owner, &graph).ok_or_else(|| {
+            privacy_error("active private Kaigi owner has no registered successor")
+        })?;
         if !endpoints.insert(endpoint) {
             return Err(privacy_error(
                 "private Kaigi host or retained subjects share one rekey lineage",
@@ -3241,14 +3465,6 @@ pub(crate) fn rebuild_kaigi_relay_registry(
 pub(crate) fn validate_rebuilt_kaigi_relay_registry(
     world: &impl WorldReadOnly,
 ) -> Result<(), ExecutionAttemptError<String>> {
-    let graph = persisted_kaigi_rekey_graph(
-        world,
-        world
-            .kaigi_relay_registry()
-            .iter()
-            .map(|(relay_id, _)| relay_id.clone()),
-    )
-    .map_err(|error| error.to_string())?;
     for (relay_id, domain_id) in world.kaigi_relay_registry().iter() {
         let key = kaigi_relay_metadata_key(relay_id).map_err(|error| error.to_string())?;
         let value = world
@@ -3269,6 +3485,13 @@ pub(crate) fn validate_rebuilt_kaigi_relay_registry(
             )
             .into());
         }
+        // Every relay has its own work bound. One relay's long history must not reject the rest.
+        let Some(graph) = kaigi_rekey_history(world, [relay_id.clone()])
+            .map_err(|error| error.to_string())?
+            .followed()
+        else {
+            continue;
+        };
         let resolved_domain =
             persisted_relay_domain(world, relay_id, &graph).map_err(|error| error.to_string())?;
         if &resolved_domain != domain_id {
@@ -3345,24 +3568,87 @@ fn ensure_manifest_relays_registered(
     state_transaction: &StateTransaction<'_, '_>,
     manifest: &KaigiRelayManifest,
 ) -> Result<(), Error> {
+    ensure_route_relays_registered(state_transaction, &RouteRelays::from(manifest))
+}
+
+/// How a stored route names the HPKE key of a relay.
+enum RouteRelayKey<'a> {
+    /// The key itself, in a metadata record.
+    Complete(&'a [u8]),
+    /// The hash of the key, in a typed call.
+    Hashed(&'a Hash),
+}
+impl RouteRelayKey<'_> {
+    fn names(&self, registered: &[u8]) -> bool {
+        match self {
+            Self::Complete(key) => *key == registered,
+            Self::Hashed(hash) => **hash == Hash::new(registered),
+        }
+    }
+}
+
+struct RouteRelay<'a> {
+    relay_id: &'a AccountId,
+    key: RouteRelayKey<'a>,
+}
+
+/// What the relay checks need of a route, whichever store holds it.
+struct RouteRelays<'a> {
+    hops: Vec<RouteRelay<'a>>,
+    expiry_ms: u64,
+}
+impl<'a> From<&'a KaigiRelayManifest> for RouteRelays<'a> {
+    fn from(manifest: &'a KaigiRelayManifest) -> Self {
+        Self {
+            hops: manifest
+                .hops
+                .iter()
+                .map(|hop| RouteRelay {
+                    relay_id: &hop.relay_id,
+                    key: RouteRelayKey::Complete(&hop.hpke_public_key),
+                })
+                .collect(),
+            expiry_ms: manifest.expiry_ms,
+        }
+    }
+}
+impl<'a> From<&'a iroha_data_model::kaigi::session::KaigiRelayRouteV1> for RouteRelays<'a> {
+    fn from(route: &'a iroha_data_model::kaigi::session::KaigiRelayRouteV1) -> Self {
+        Self {
+            hops: route
+                .hops
+                .iter()
+                .map(|hop| RouteRelay {
+                    relay_id: &hop.relay_id,
+                    key: RouteRelayKey::Hashed(&hop.hpke_key),
+                })
+                .collect(),
+            expiry_ms: route.expiry_ms,
+        }
+    }
+}
+
+fn ensure_route_relays_registered(
+    state_transaction: &StateTransaction<'_, '_>,
+    route: &RouteRelays<'_>,
+) -> Result<(), Error> {
     let now_ms = state_transaction.block_unix_timestamp_ms();
-    if manifest.expiry_ms <= now_ms {
+    if route.expiry_ms <= now_ms {
         return Err(relay_error(
             "relay manifest expiry must be greater than the current block time",
         ));
     }
     let rekey_graph = persisted_kaigi_rekey_graph(
         &state_transaction.world,
-        manifest.hops.iter().map(|hop| hop.relay_id.clone()),
+        route.hops.iter().map(|hop| hop.relay_id.clone()),
     )?;
     let mut active_relays = BTreeSet::new();
-    for hop in &manifest.hops {
-        let active_relay = resolve_active_kaigi_account_with_graph(
-            state_transaction,
-            &hop.relay_id,
-            &rekey_graph,
-        )?
-        .ok_or_else(|| relay_error("relay manifest references an unregistered relay account"))?;
+    for hop in &route.hops {
+        let active_relay =
+            resolve_active_kaigi_account_with_graph(state_transaction, hop.relay_id, &rekey_graph)?
+                .ok_or_else(|| {
+                    relay_error("relay manifest references an unregistered relay account")
+                })?;
         if !active_relays.insert(active_relay) {
             return Err(relay_error(
                 "relay manifest must not contain multiple identities from the same active account-id rekey lineage",
@@ -3370,18 +3656,18 @@ fn ensure_manifest_relays_registered(
         }
     }
     let mut allowlists = BTreeMap::<DomainId, Option<KaigiRelayAllowlist>>::new();
-    for hop in &manifest.hops {
-        let key = kaigi_relay_metadata_key(&hop.relay_id).map_err(|err| {
+    for hop in &route.hops {
+        let key = kaigi_relay_metadata_key(hop.relay_id).map_err(|err| {
             Error::InvalidParameter(InvalidParameterError::SmartContract(err.to_string()))
         })?;
-        let domain_id = relay_domain_with_graph(state_transaction, &hop.relay_id, &rekey_graph)?;
+        let domain_id = relay_domain_with_graph(state_transaction, hop.relay_id, &rekey_graph)?;
         if !allowlists.contains_key(&domain_id) {
             let allowlist = load_allowlist(state_transaction, &domain_id)?;
             allowlists.insert(domain_id.clone(), allowlist);
         }
         ensure_relay_allowed_by_loaded_allowlist(
             state_transaction,
-            &hop.relay_id,
+            hop.relay_id,
             &rekey_graph,
             allowlists.get(&domain_id).and_then(Option::as_ref),
         )?;
@@ -3396,7 +3682,7 @@ fn ensure_manifest_relays_registered(
                     .world
                     .attempt_error_to_instruction_error(error)
             })?;
-        if registration.relay_id != hop.relay_id {
+        if &registration.relay_id != hop.relay_id {
             return Err(relay_error(
                 "stored relay registration identifier does not match its metadata key",
             ));
@@ -3406,7 +3692,7 @@ fn ensure_manifest_relays_registered(
                 "stored relay registration has an invalid zero bandwidth class",
             ));
         }
-        if registration.hpke_public_key != hop.hpke_public_key {
+        if !hop.key.names(&registration.hpke_public_key) {
             return Err(relay_error(
                 "relay HPKE public key does not match registered value",
             ));
@@ -3414,7 +3700,7 @@ fn ensure_manifest_relays_registered(
         if state_transaction
             .world
             .kaigi_relay_registry
-            .get(&hop.relay_id)
+            .get(hop.relay_id)
             != Some(&domain_id)
         {
             return Err(Error::InvariantViolation(
@@ -3422,7 +3708,7 @@ fn ensure_manifest_relays_registered(
             ));
         }
         let lease_key =
-            kaigi_relay_lease_key(&hop.relay_id).map_err(|error| relay_error(error.to_string()))?;
+            kaigi_relay_lease_key(hop.relay_id).map_err(|error| relay_error(error.to_string()))?;
         let lease = domain
             .metadata()
             .get(&lease_key)
@@ -3432,7 +3718,7 @@ fn ensure_manifest_relays_registered(
                 .world
                 .attempt_error_to_instruction_error(error)
         })?;
-        if manifest.expiry_ms > lease_ms {
+        if route.expiry_ms > lease_ms {
             return Err(relay_error("relay manifest exceeds the operator's lease"));
         }
     }
@@ -3708,7 +3994,7 @@ fn persisted_relay_domain(
     relay_id: &AccountId,
     graph: &PersistedKaigiRekeyGraph,
 ) -> Result<DomainId, Error> {
-    let relay_subject = resolve_persisted_kaigi_rekey_successor(world, relay_id, graph)?
+    let relay_subject = registered_kaigi_successor(world, relay_id, graph)
         .ok_or_else(|| relay_error("relay account is not registered or in a persisted lineage"))?;
     relay_subject_domain(world, &relay_subject)
 }
@@ -4034,6 +4320,7 @@ mod tests {
     };
     use core::num::NonZeroU64;
     use iroha_data_model::{
+        IntoKeyValue as _,
         events::{
             data::prelude::{
                 DataEvent, DomainEvent, KaigiRelayRegistrationSummary,
@@ -4487,6 +4774,19 @@ mod tests {
         let mut unknown_suite = valid;
         unknown_suite[..2].copy_from_slice(&0x7777_u16.to_le_bytes());
         assert!(validate_relay_hpke_public_key(&unknown_suite).is_err());
+    }
+    #[test]
+    fn a_stored_route_names_only_the_registered_relay_key() {
+        let registered = test_relay_hpke_key(0xAA);
+        let hash = Hash::new(&registered);
+        for key in [
+            RouteRelayKey::Complete(&registered),
+            RouteRelayKey::Hashed(&hash),
+        ] {
+            assert!(key.names(&registered));
+            assert!(!key.names(&test_relay_hpke_key(0xAB)));
+            assert!(!key.names(&registered[..registered.len() - 1]));
+        }
     }
     #[test]
     fn relay_manifest_validation_enforces_rules() {
@@ -5180,12 +5480,12 @@ mod tests {
             f(&mut stx);
         }
     }
-    pub(super) fn seed_active_account_id_rekey_lineage(
+    /// Give `active` an alias with its lease, its binding and its continuity record.
+    pub(super) fn seed_account_alias(
         stx: &mut StateTransaction<'_, '_>,
         label: &str,
-        retired: &AccountId,
         active: &AccountId,
-    ) {
+    ) -> iroha_data_model::account::rekey::AccountAlias {
         use iroha_data_model::{
             account::{
                 AccountAddress,
@@ -5217,13 +5517,46 @@ mod tests {
             crate::sns::record_storage_key(&selector),
             norito::codec::Encode::encode(&lease),
         );
+        stx.world
+            .replace_account_rekey_record(AccountRekeyRecord::new(alias.clone(), active.clone()));
+        stx.world
+            .insert_account_alias_binding(&(alias), &(active.clone()));
+        alias
+    }
+    pub(super) fn seed_active_account_id_rekey_lineage(
+        stx: &mut StateTransaction<'_, '_>,
+        label: &str,
+        retired: &AccountId,
+        active: &AccountId,
+    ) {
+        let alias = seed_account_alias(stx, label, active);
         stx.world.replace_account_rekey_record(
-            AccountRekeyRecord::new(alias.clone(), retired.clone())
+            iroha_data_model::account::rekey::AccountRekeyRecord::new(alias, retired.clone())
                 .repoint_for_account_id_rekey(active.clone())
                 .expect("canonical account-id rekey fixture"),
         );
-        stx.world
-            .insert_account_alias_binding(&(alias), &(active.clone()));
+    }
+    /// Give `active` a longer history than any instruction follows.
+    ///
+    /// Aliases that took part in many rekeys do this. Their new owner needs no rekey of its own.
+    pub(super) fn seed_untraceable_account_history(
+        stx: &mut StateTransaction<'_, '_>,
+        active: &AccountId,
+    ) {
+        use crate::sns::ACCOUNT_REKEY_LINEAGE_WORK_LIMIT as LIMIT;
+        use iroha_data_model::account::rekey::{
+            AccountAlias, AccountRekeyRecord, AccountRekeyTransitionProvenance,
+        };
+        let alias = AccountAlias::domainless(
+            "untraceable".parse().expect("alias label"),
+            iroha_model_base::topology::DataSpaceId::UNIVERSAL,
+        );
+        let (earlier, _) = gen_account_in("nexus");
+        let mut record = AccountRekeyRecord::new(alias, active.clone());
+        record.previous_account_ids = vec![earlier; LIMIT];
+        record.transition_provenance =
+            vec![AccountRekeyTransitionProvenance::AccountIdRekey; LIMIT];
+        stx.world.replace_account_rekey_record(record);
     }
     #[test]
     fn transparent_join_and_leave_updates_participants_only() {
@@ -5351,12 +5684,11 @@ mod tests {
         );
         with_seeded_kaigi_state_transaction(&domain, &[host.clone(), participant.clone()], |stx| {
             create_call(stx, &record, &host);
-            assert!(
-                stx.world
-                    .kaigi_account_dependencies
-                    .get(&host)
-                    .is_some_and(|dependencies| dependencies.contains(&dependency))
-            );
+            assert!(index_contains(
+                &stx.world.kaigi_account_dependencies,
+                &host,
+                &dependency
+            ));
             ensure_kaigi_relay_home_change_allowed(stx, &host, &domain, None)
                 .expect("an active-call host reference is not retained relay state");
             assert_invariant_error(
@@ -5385,12 +5717,11 @@ mod tests {
             }
             .execute(&participant, stx)
             .expect("join participant");
-            assert!(
-                stx.world
-                    .kaigi_account_dependencies
-                    .get(&participant)
-                    .is_some_and(|dependencies| dependencies.contains(&dependency))
-            );
+            assert!(index_contains(
+                &stx.world.kaigi_account_dependencies,
+                &participant,
+                &dependency
+            ));
 
             LeaveKaigi {
                 call_id: call.clone(),
@@ -5403,10 +5734,7 @@ mod tests {
             .execute(&host, stx)
             .expect("leave participant");
             assert!(
-                stx.world
-                    .kaigi_account_dependencies
-                    .get(&participant)
-                    .is_none()
+                dependencies_of(&stx.world.kaigi_account_dependencies, &participant).is_empty()
             );
             ensure_kaigi_account_can_unregister(stx, &participant)
                 .expect("a departed participant has no retained Kaigi dependency");
@@ -5421,7 +5749,7 @@ mod tests {
             }
             .execute(&host, stx)
             .expect("end Kaigi");
-            assert!(stx.world.kaigi_account_dependencies.get(&host).is_none());
+            assert!(dependencies_of(&stx.world.kaigi_account_dependencies, &host).is_empty());
             ensure_kaigi_account_can_unregister(stx, &host)
                 .expect("an ended Kaigi has no retained account dependency");
         });
@@ -5481,21 +5809,13 @@ mod tests {
             }
             .execute(&participant, &mut transaction)
             .expect("join participant in discarded transaction");
-            assert!(
-                transaction
-                    .world
-                    .kaigi_account_dependencies
-                    .get(&participant)
-                    .is_some_and(|dependencies| dependencies.contains(&dependency))
-            );
+            assert!(index_contains(
+                &transaction.world.kaigi_account_dependencies,
+                &participant,
+                &dependency
+            ));
         }
-        assert!(
-            block
-                .world
-                .kaigi_account_dependencies
-                .get(&participant)
-                .is_none()
-        );
+        assert!(dependencies_of(&block.world.kaigi_account_dependencies, &participant).is_empty());
         let stored: KaigiRecord = block
             .world
             .domain(&domain)
@@ -5507,13 +5827,11 @@ mod tests {
             .try_into_any_norito()
             .expect("decode Kaigi metadata");
         assert!(stored.participants.is_empty());
-        assert!(
-            block
-                .world
-                .kaigi_account_dependencies
-                .get(&host)
-                .is_some_and(|dependencies| dependencies.contains(&dependency))
-        );
+        assert!(index_contains(
+            &block.world.kaigi_account_dependencies,
+            &host,
+            &dependency
+        ));
     }
     #[test]
     fn record_storage_preserves_final_scalar_bytes_without_hint_slots() {
@@ -7682,13 +8000,11 @@ mod tests {
             [Account::new(host.clone()).build(&ALICE_ID)],
             std::iter::empty::<AssetDefinition>(),
         );
-        assert!(
-            world
-                .kaigi_account_dependencies
-                .view()
-                .get(&host)
-                .is_some_and(|dependencies| dependencies.contains(&dependency))
-        );
+        assert!(index_contains(
+            &world.kaigi_account_dependencies.view(),
+            &host,
+            &dependency
+        ));
         {
             let mut domains = world.domains.block();
             domains
@@ -7708,11 +8024,7 @@ mod tests {
             "dependency-index rebuild must preserve authoritative domain MV history"
         );
         let reverted = world.kaigi_account_dependencies.block_and_revert();
-        assert!(
-            reverted
-                .get(&host)
-                .is_some_and(|dependencies| dependencies.contains(&dependency))
-        );
+        assert!(index_contains(&reverted, &host, &dependency));
         reverted.commit();
     }
     #[test]
@@ -7756,6 +8068,13 @@ mod tests {
                 error.contains("outside its persisted home domain"),
                 "unexpected rebuild error: {error}"
             );
+
+            // The home of a relay with an endless history cannot be derived. That is no reason to
+            // refuse the State, because the relay cannot act either.
+            seed_untraceable_account_history(stx, &relay_id);
+            validate_rebuilt_kaigi_relay_registry(&stx.world)
+                .map_err(crate::execution_attempt::expect_completed_rejection)
+                .expect("one relay's history must not stop a restore");
         });
     }
     #[test]
@@ -7809,12 +8128,11 @@ mod tests {
                 domain.clone(),
                 kaigi_relay_metadata_key(&retired_relay).expect("registration key"),
             );
-            assert!(
-                stx.world
-                    .kaigi_account_dependencies
-                    .get(&retired_relay)
-                    .is_some_and(|dependencies| dependencies.contains(&registration_dependency))
-            );
+            assert!(index_contains(
+                &stx.world.kaigi_account_dependencies,
+                &retired_relay,
+                &registration_dependency
+            ));
             let mut template = NewKaigi::with_defaults(call_id.clone(), host.clone());
             template.relay_manifest = Some(manifest.clone());
             CreateKaigi {
@@ -7840,12 +8158,11 @@ mod tests {
                 domain.clone(),
                 kaigi_relay_feedback_key(&retired_relay).expect("feedback key"),
             );
-            assert!(
-                stx.world
-                    .kaigi_account_dependencies
-                    .get(&retired_relay)
-                    .is_some_and(|dependencies| dependencies.contains(&feedback_dependency))
-            );
+            assert!(index_contains(
+                &stx.world.kaigi_account_dependencies,
+                &retired_relay,
+                &feedback_dependency
+            ));
             stx.world.take_external_events();
             let internal_len = stx.world.internal_event_buf.len();
             let registration = load_relay_registration(stx, &domain, &retired_relay);
@@ -7900,12 +8217,8 @@ mod tests {
             assert_eq!(stx.world.internal_event_buf.len(), internal_len + 4);
             assert_eq!(load_relay_registration(stx, &domain, &retired_relay), None);
             assert!(stx.world.kaigi_relay_registry.get(&retired_relay).is_none());
-            let remaining_dependencies = stx
-                .world
-                .kaigi_account_dependencies
-                .get(&retired_relay)
-                .cloned()
-                .unwrap_or_default();
+            let remaining_dependencies =
+                dependencies_of(&stx.world.kaigi_account_dependencies, &retired_relay);
             assert!(!remaining_dependencies.contains(&registration_dependency));
             assert!(!remaining_dependencies.contains(&feedback_dependency));
             assert!(
@@ -9483,6 +9796,18 @@ mod tests {
                 record_has_participant_in_active_lineage(stx, &duplicate, &successor, &graph)
                     .is_err()
             );
+            // Somebody sends one unit to the ID that was given up, which registers it again. Neither
+            // this nor an endless history may keep a node from restoring everybody's State.
+            let (id, value) = Account::new(original.clone())
+                .build(&original)
+                .into_key_value();
+            stx.world.accounts.insert(id, value);
+            validate_private_participation_lineages(&stx.world, &record).unwrap();
+            assert!(validate_private_participation_lineages(&stx.world, &duplicate).is_err());
+            seed_untraceable_account_history(stx, &successor);
+            validate_private_participation_lineages(&stx.world, &record).unwrap();
+            assert!(persisted_kaigi_rekey_graph(&stx.world, [successor.clone()]).is_err());
+            assert!(persisted_kaigi_rekey_graph(&stx.world, [host.clone()]).is_ok());
             record.status = KaigiStatus::Ended;
             record.ended_at_ms = Some(record.created_at_ms);
             assert!(active_call_dependency_accounts(&record).is_empty());
@@ -9650,7 +9975,7 @@ mod tests {
         }
         stx.world.take_external_events();
     }
-    fn add_relay_to_allowlist(
+    pub(super) fn add_relay_to_allowlist(
         stx: &mut StateTransaction<'_, '_>,
         domain_id: &DomainId,
         relay_id: &AccountId,

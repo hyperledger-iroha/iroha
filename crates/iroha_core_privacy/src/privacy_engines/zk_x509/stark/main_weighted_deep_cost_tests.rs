@@ -212,3 +212,59 @@ fn widened_retained_weighted_accumulation_cost_preserves_scalar_batches() {
         }
     }
 }
+
+#[test]
+#[ignore = "full native19 and retained RFC opening validation cost with exact equality"]
+fn immutable_deep_batch_validation_matches_repeated_scans() {
+    use std::{hint::black_box, time::Instant};
+    assert!(!black_box(cfg!(debug_assertions)));
+    // Measure only the input check and both original claim evaluations.
+    // Source creation, weighted accumulation and quotient division are
+    // unchanged. The maximum prover still measures their entire lifetimes.
+    for (log, retained) in [(19, false), (19, true)] {
+        let points =
+            MainMixedDeepPointsV1::new_v1(log, scales(0)[0], retained, 310_494_720).unwrap();
+        let columns = boundary_columns((1 << log) + if retained { MASK_LENGTH } else { 0 });
+        let masks = boundary_columns(MASK_LENGTH);
+        let inputs: [_; BATCH] = core::array::from_fn(|i| {
+            if retained {
+                MainMixedInputV1::Retained(&columns[i])
+            } else {
+                MainMixedInputV1::Native(&columns[i], &masks[i])
+            }
+        });
+        let reference = |input| match input {
+            MainMixedInputV1::Native(native, mask) => points.native.evaluate_v1(native, mask),
+            MainMixedInputV1::Retained(column) => {
+                points.retained.as_ref().unwrap().evaluate_v1(column)
+            }
+        };
+        let expected = inputs.map(|input| reference(input).unwrap());
+        for round in 0..6 {
+            for repeated in [round % 2 == 0, round % 2 != 0] {
+                let start = Instant::now();
+                for _ in 0..4 {
+                    for &input in black_box(&inputs) {
+                        points.validate_input_v1(input).unwrap();
+                    }
+                    inputs
+                        .par_iter()
+                        .zip(&expected)
+                        .for_each(|(&input, values)| {
+                            let result = if repeated {
+                                points.validate_input_v1(input).unwrap();
+                                reference(input)
+                            } else {
+                                points.evaluate_validated_v1(input)
+                            };
+                            assert_eq!(result.unwrap(), *values);
+                        });
+                }
+                println!(
+                    "x509_deep_validation log={log} retained={retained} repeated={repeated} round={round} batches=4 elapsed_ns={}",
+                    start.elapsed().as_nanos()
+                );
+            }
+        }
+    }
+}

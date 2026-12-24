@@ -44,8 +44,6 @@
     "min_handshakes": 12,
     "flush_delay_buckets": 1,
     "force_flush_buckets": 6,
-    "max_completed_buckets": 60,
-    "expected_shares": 2,
     "event_buffer_capacity": 4096
   },
   "compliance": {

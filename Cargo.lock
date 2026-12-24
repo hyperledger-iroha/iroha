@@ -4113,6 +4113,7 @@ dependencies = [
  "iroha_config_base",
  "iroha_core",
  "iroha_core_privacy",
+ "iroha_core_timed_ovn",
  "iroha_core_zk",
  "iroha_crypto",
  "iroha_data_model",
@@ -4183,6 +4184,7 @@ dependencies = [
  "iroha_data_model",
  "iroha_executor_data_model",
  "iroha_fs",
+ "iroha_kaigi_route",
  "iroha_measurement",
  "iroha_model_base",
  "iroha_parliament_ballot",
@@ -4352,6 +4354,7 @@ dependencies = [
  "iroha_fs",
  "iroha_genesis",
  "iroha_i18n",
+ "iroha_inrou_owner",
  "iroha_model_base",
  "iroha_operation_journal",
  "iroha_petal",
@@ -4986,6 +4989,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroha_inrou_owner"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "eyre",
+ "iroha_config",
+ "rustix 1.1.6",
+ "tempfile",
+]
+
+[[package]]
 name = "iroha_js_codec"
 version = "2.0.0-rc.2.0"
 dependencies = [
@@ -5099,6 +5112,40 @@ dependencies = [
  "rayon",
  "rustix 1.1.6",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "iroha_kaigi_route"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "ed25519-dalek",
+ "eyre",
+ "futures",
+ "hex",
+ "iroha",
+ "iroha_allocation",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_fs",
+ "iroha_kaigi_route",
+ "iroha_model_base",
+ "norito",
+ "parking_lot 0.13.0",
+ "quinn",
+ "rand 0.10.3",
+ "rcgen",
+ "rustls",
+ "soranet-relay",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -5635,6 +5682,7 @@ version = "2.0.0-rc.2.0"
 dependencies = [
  "darling",
  "iroha_schema",
+ "norito_derive_syntax",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
@@ -6062,6 +6110,7 @@ dependencies = [
  "iroha_futures",
  "iroha_genesis",
  "iroha_i18n",
+ "iroha_inrou_owner",
  "iroha_logger",
  "iroha_managed_ipc",
  "iroha_model_base",
@@ -7286,10 +7335,20 @@ name = "norito_derive"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "norito",
+ "norito_derive_syntax",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
  "trybuild",
+]
+
+[[package]]
+name = "norito_derive_syntax"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -10064,6 +10123,7 @@ dependencies = [
  "blake3",
  "clap",
  "hex",
+ "iroha_data_model",
  "nix 0.31.3",
  "norito",
  "thiserror 2.0.21",
@@ -10082,9 +10142,11 @@ dependencies = [
  "norito",
  "quinn",
  "rand 0.10.3",
+ "rcgen",
  "rustls",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -10318,6 +10380,7 @@ dependencies = [
  "bytes",
  "clap",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "iroha_crypto",
  "iroha_data_model",
@@ -10329,12 +10392,17 @@ dependencies = [
  "rand 0.10.3",
  "rcgen",
  "rustls",
+ "rustls-platform-verifier",
  "sha2 0.11.1",
+ "sora-vpn-backend",
+ "sora-vpn-helper",
+ "sorafs_orchestrator",
  "soranet_pq",
  "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-subscriber",

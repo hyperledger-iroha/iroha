@@ -521,9 +521,10 @@ struct Args {
     /// By default, `iroha` reads `client.toml` from the current directory; relative paths are
     /// resolved against the current directory. Runtime commands require a readable configuration,
     /// while offline helpers (`tools address|crypto|ivm|version`) run without one. `taira doctor`,
-    /// `taira inrou-workspace` and the runtime-authorized `taira public-reset` surface never read
-    /// client configuration or ledger signing material. `dataspace` builds its runtime client
-    /// directly from its definition and explicitly selected public trust profile.
+    /// `taira inrou-workspace`, `taira inrou-guest-qualification` and the runtime-authorized
+    /// `taira public-reset` surface never read client configuration or ledger signing material.
+    /// `dataspace` builds its runtime client directly from its definition and explicitly selected
+    /// public trust profile.
     #[arg(short, long, value_name("PATH"))]
     config: Option<PathBuf>,
     /// Read an owner-private regular inherited configuration descriptor without environment overrides.
@@ -1283,9 +1284,15 @@ mod app {
                 | IncentivesServiceCommand::Dashboard(_)
                 | IncentivesServiceCommand::Audit(_)
                 | IncentivesServiceCommand::ShadowRun(_)
-                | IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::AdoptBudget(_)
+                | IncentivesServiceCommand::Halt(_)
+                | IncentivesServiceCommand::Resume(_)
                 | IncentivesServiceCommand::SubmissionStatus(_)
                 | IncentivesServiceCommand::Daemon(_) => true,
+                IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::OwedTransfers(_)
+                | IncentivesServiceCommand::ResolveSubmissions(_)
+                | IncentivesServiceCommand::SignReport(_) => false,
             },
             SorafsCommand::Incentives(IncentivesCommand::Finalize(_))
             | SorafsCommand::Pin(_)
@@ -1303,7 +1310,8 @@ mod app {
             | SorafsCommand::Billing(_)
             | SorafsCommand::Hedging(_)
             | SorafsCommand::Gc(_)
-            | SorafsCommand::Fetch(_) => false,
+            | SorafsCommand::Fetch(_)
+            | SorafsCommand::PrivateRead(_) => false,
         }
     }
 }
@@ -1644,6 +1652,11 @@ fn run(raw_args: &[std::ffi::OsString]) -> ReportResult<std::process::ExitCode, 
             workspace.run_without_client_config(effective_output_format(&args), io::stdout()),
         )
         .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    #[cfg(unix)]
+    if let Command::Taira(taira::Command::InrouGuestQualification(qualification)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira inrou-guest-qualification")?;
+        return map_command_result(qualification.exec()).map(|()| std::process::ExitCode::SUCCESS);
     }
     if let Some(result) = run_local_payment_credit(&args, io::stdout()) {
         return result.map(|()| std::process::ExitCode::SUCCESS);

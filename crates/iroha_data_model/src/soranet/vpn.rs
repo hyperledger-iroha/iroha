@@ -42,7 +42,7 @@ pub const VPN_HELPER_TICKET_MAGIC: &[u8; 8] = b"SVPNHT1\0";
 /// Each tariff quantity occupies a length byte plus a zero-padded canonical
 /// V1 quantity frame. Fixed slots retain constant-time framing while allowing
 /// the full bounded quantity domain without an integer nano-XOR side channel.
-pub const VPN_HELPER_TICKET_LEN: usize = 788;
+pub const VPN_HELPER_TICKET_LEN: usize = 789;
 /// Exact lowercase-hex length of a helper-authenticated VPN ticket.
 pub const VPN_HELPER_TICKET_HEX_LEN: usize = VPN_HELPER_TICKET_LEN * 2;
 const VPN_HELPER_TICKET_SIGNATURE_LEN: usize = 64;
@@ -267,6 +267,13 @@ impl VpnFlowLabelV1 {
         Ok(Self {
             bytes: [bytes[1], bytes[2], bytes[3]],
         })
+    }
+    /// Flow label that both ends of a paid circuit derive from its session.
+    #[must_use]
+    pub const fn for_session(session_id: &[u8; 16]) -> Self {
+        Self {
+            bytes: [session_id[0], session_id[1], session_id[2]],
+        }
     }
     /// Construct a new flow label bounded by `bits` (1–24).
     ///
@@ -589,7 +596,7 @@ impl core::ops::DerefMut for VpnHelperTicketFrameV1 {
 
 impl fmt::Debug for VpnHelperTicketFrameV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("VpnHelperTicketFrameV1(<redacted 788-byte bearer>)")
+        formatter.write_str("VpnHelperTicketFrameV1(<redacted 789-byte bearer>)")
     }
 }
 
@@ -908,11 +915,11 @@ pub struct VpnCoverPlanEntryV1 {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::soranet::vpn::VpnExitClassV1")]
 pub enum VpnExitClassV1 {
-    /// Standard exit class (balanced latency/bandwidth).
+    /// Standard exit class.
     Standard,
     /// Low-latency exit class.
     LowLatency,
-    /// High-security exit class (higher cover, slower).
+    /// High-security exit class.
     HighSecurity,
 }
 /// Errors returned when parsing exit-class labels from config/client inputs.
@@ -945,6 +952,22 @@ impl VpnExitClassV1 {
             Self::Standard => "standard",
             Self::LowLatency => "low-latency",
             Self::HighSecurity => "high-security",
+        }
+    }
+    /// Byte that names the class in a helper ticket. Zero is never valid.
+    const fn ticket_code(self) -> u8 {
+        match self {
+            Self::Standard => 1,
+            Self::LowLatency => 2,
+            Self::HighSecurity => 3,
+        }
+    }
+    const fn from_ticket_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Standard),
+            2 => Some(Self::LowLatency),
+            3 => Some(Self::HighSecurity),
+            _ => None,
         }
     }
 }
@@ -2065,6 +2088,9 @@ pub struct VpnHelperTicketV1 {
     pub client_ipv6_address: [u8; 16],
     /// Canonical digest of the complete relay trust, padding, route, DNS, address, and MTU policy.
     pub network_policy_hash: [u8; 32],
+    /// Exit class of the paid quote. The relay repeats it in the receipt, because consensus
+    /// refuses a receipt with another class.
+    pub exit_class: VpnExitClassV1,
     /// Earliest valid voucher issue time in milliseconds since the Unix epoch.
     pub valid_after_ms: u64,
     /// Absolute expiry time in milliseconds since the Unix epoch.
@@ -2155,6 +2181,8 @@ impl VpnHelperTicketV1 {
         bytes[cursor..cursor + self.network_policy_hash.len()]
             .copy_from_slice(&self.network_policy_hash);
         cursor += self.network_policy_hash.len();
+        bytes[cursor] = self.exit_class.ticket_code();
+        cursor += 1;
         bytes[cursor..cursor + 8].copy_from_slice(&self.valid_after_ms.to_be_bytes());
         cursor += 8;
         bytes[cursor..cursor + 8].copy_from_slice(&self.expires_at_ms.to_be_bytes());
@@ -2209,6 +2237,33 @@ impl VpnHelperTicketV1 {
         issuer_public_key: &PublicKey,
         now_ms: u64,
     ) -> Result<Self, VpnHelperTicketError> {
+        let ticket = Self::parse_at_any_time(bytes, issuer_public_key)?;
+        if now_ms < ticket.valid_after_ms {
+            return Err(VpnHelperTicketError::NotYetValid {
+                valid_after_ms: ticket.valid_after_ms,
+                now_ms,
+            });
+        }
+        if ticket.expires_at_ms <= now_ms {
+            return Err(VpnHelperTicketError::Expired {
+                expires_at_ms: ticket.expires_at_ms,
+                now_ms,
+            });
+        }
+        Ok(ticket)
+    }
+
+    /// Parse and verify an issuer-signed helper ticket without checking its validity window.
+    ///
+    /// Callers apply their own clock allowance, or need the ticket after it expired.
+    ///
+    /// # Errors
+    /// Returns an error when the frame length, magic prefix, issuer signature or decoded fields
+    /// are invalid.
+    pub fn parse_at_any_time(
+        bytes: &[u8],
+        issuer_public_key: &PublicKey,
+    ) -> Result<Self, VpnHelperTicketError> {
         validate_helper_ticket_frame(bytes)?;
         if issuer_public_key
             .try_algorithm()
@@ -2229,18 +2284,6 @@ impl VpnHelperTicketV1 {
             return Err(VpnHelperTicketError::InvalidValidityWindow {
                 valid_after_ms: ticket.valid_after_ms,
                 expires_at_ms: ticket.expires_at_ms,
-            });
-        }
-        if now_ms < ticket.valid_after_ms {
-            return Err(VpnHelperTicketError::NotYetValid {
-                valid_after_ms: ticket.valid_after_ms,
-                now_ms,
-            });
-        }
-        if ticket.expires_at_ms <= now_ms {
-            return Err(VpnHelperTicketError::Expired {
-                expires_at_ms: ticket.expires_at_ms,
-                now_ms,
             });
         }
         Ok(ticket)
@@ -2329,6 +2372,9 @@ fn decode_helper_ticket_fields(bytes: &[u8]) -> Result<VpnHelperTicketV1, VpnHel
     let mut network_policy_hash = [0u8; 32];
     network_policy_hash.copy_from_slice(&bytes[cursor..cursor + 32]);
     cursor += 32;
+    let exit_class = VpnExitClassV1::from_ticket_code(bytes[cursor])
+        .ok_or(VpnHelperTicketError::InvalidExitClass)?;
+    cursor += 1;
     let mut valid_after = [0u8; 8];
     valid_after.copy_from_slice(&bytes[cursor..cursor + 8]);
     cursor += 8;
@@ -2356,6 +2402,7 @@ fn decode_helper_ticket_fields(bytes: &[u8]) -> Result<VpnHelperTicketV1, VpnHel
         client_ipv4_address,
         client_ipv6_address,
         network_policy_hash,
+        exit_class,
         valid_after_ms: u64::from_be_bytes(valid_after),
         expires_at_ms: u64::from_be_bytes(expires),
     };
@@ -2505,6 +2552,8 @@ pub enum VpnHelperTicketError {
     InvalidTariffQuantity,
     /// Helper ticket client addresses do not match its canonical session allocation.
     InvalidClientAddresses,
+    /// Helper ticket names an unknown exit class.
+    InvalidExitClass,
     /// Helper-ticket validity bounds are empty or reversed.
     InvalidValidityWindow {
         /// Inclusive lower validity bound in milliseconds since the Unix epoch.
@@ -2570,6 +2619,7 @@ impl fmt::Display for VpnHelperTicketError {
             Self::InvalidClientAddresses => f.write_str(
                 "vpn helper ticket client addresses do not match its session allocation",
             ),
+            Self::InvalidExitClass => f.write_str("vpn helper ticket names an unknown exit class"),
             Self::InvalidValidityWindow {
                 valid_after_ms,
                 expires_at_ms,
@@ -2830,7 +2880,8 @@ mod tests {
         HELPER_TICKET_METERING_PUBLIC_KEY_OFFSET + 32 + (4 * VPN_HELPER_TICKET_QUANTITY_SLOT_LEN);
     const HELPER_TICKET_CLIENT_IPV6_OFFSET: usize = HELPER_TICKET_CLIENT_IPV4_OFFSET + 4;
     const HELPER_TICKET_POLICY_HASH_OFFSET: usize = HELPER_TICKET_CLIENT_IPV6_OFFSET + 16;
-    const HELPER_TICKET_VALID_AFTER_OFFSET: usize = HELPER_TICKET_POLICY_HASH_OFFSET + 32;
+    const HELPER_TICKET_EXIT_CLASS_OFFSET: usize = HELPER_TICKET_POLICY_HASH_OFFSET + 32;
+    const HELPER_TICKET_VALID_AFTER_OFFSET: usize = HELPER_TICKET_EXIT_CLASS_OFFSET + 1;
     const HELPER_TICKET_EXPIRES_AT_OFFSET: usize = HELPER_TICKET_VALID_AFTER_OFFSET + 8;
     const SMALL_ORDER_ED25519_POINT: [u8; 32] = [
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -3019,6 +3070,7 @@ mod tests {
             client_ipv4_address: address_plan.client_ipv4_address,
             client_ipv6_address: address_plan.client_ipv6_address,
             network_policy_hash: [0xF0; 32],
+            exit_class: VpnExitClassV1::Standard,
             valid_after_ms: 1,
             expires_at_ms,
         }
@@ -3174,7 +3226,7 @@ mod tests {
         assert!(std::mem::needs_drop::<VpnHelperTicketFrameV1>());
         assert_eq!(
             format!("{frame:?}"),
-            "VpnHelperTicketFrameV1(<redacted 788-byte bearer>)"
+            "VpnHelperTicketFrameV1(<redacted 789-byte bearer>)"
         );
         let expected = frame.as_ref().to_vec();
         let mut transferred = frame.into_bytes();
@@ -3239,6 +3291,14 @@ mod tests {
                 valid_after_ms: 1_000,
                 now_ms: 999,
             })
+        );
+        assert_eq!(
+            VpnHelperTicketV1::parse_at_any_time(&bytes, issuer.public_key()),
+            Ok(ticket)
+        );
+        assert_eq!(
+            VpnHelperTicketV1::parse_at_any_time(&bytes, helper_ticket_issuer(0x43).public_key()),
+            Err(VpnHelperTicketError::InvalidSignature)
         );
     }
     #[test]
@@ -3552,6 +3612,40 @@ mod tests {
             VpnHelperTicketV1::parse(&bytes, issuer.public_key(), 1),
             Err(VpnHelperTicketError::InvalidSignature)
         );
+    }
+    #[test]
+    fn helper_ticket_carries_every_exit_class_and_no_other_code() {
+        let issuer = helper_ticket_issuer(0x71);
+        for exit_class in [
+            VpnExitClassV1::Standard,
+            VpnExitClassV1::LowLatency,
+            VpnExitClassV1::HighSecurity,
+        ] {
+            let ticket = VpnHelperTicketV1 {
+                exit_class,
+                ..sample_helper_ticket(10_000)
+            };
+            let bytes = ticket.to_bytes(issuer.private_key());
+            let parsed = VpnHelperTicketV1::parse(bytes.as_ref(), issuer.public_key(), 9_000)
+                .expect("ticket parses");
+            assert_eq!(parsed, ticket);
+        }
+        for code in [0, 4, u8::MAX] {
+            let mut bytes = sample_helper_ticket(10_000)
+                .to_bytes(issuer.private_key())
+                .into_bytes();
+            bytes[HELPER_TICKET_EXIT_CLASS_OFFSET] = code;
+            assert_eq!(
+                VpnHelperTicketV1::parse(&bytes, issuer.public_key(), 9_000),
+                Err(VpnHelperTicketError::InvalidSignature),
+                "the issuer signature must cover the exit class"
+            );
+            resign_helper_ticket_fields(&mut bytes, issuer.private_key());
+            assert_eq!(
+                VpnHelperTicketV1::parse(&bytes, issuer.public_key(), 9_000),
+                Err(VpnHelperTicketError::InvalidExitClass)
+            );
+        }
     }
     #[test]
     fn helper_ticket_signature_covers_network_policy_hash() {

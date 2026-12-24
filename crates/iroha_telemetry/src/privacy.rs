@@ -2088,7 +2088,7 @@ impl CombinedShareTotals {
         let active_samples =
             ensure_non_negative_u64(self.active_samples, "active_circuits_samples")?;
         let verified_bytes = ensure_non_negative_u128(self.verified_bytes, "verified_bytes")?;
-        let rtt_counts = ensure_non_negative_histogram(&self.rtt_counts)?;
+        let rtt = ensure_non_negative_histogram(&self.rtt_counts)?;
         let mut gar_counts = BTreeMap::new();
         for (hash, count) in self.gar_counts {
             let value = ensure_non_negative_u64(count, "gar_abuse_counts")?;
@@ -2127,7 +2127,7 @@ impl CombinedShareTotals {
                 count: active_samples,
                 max: self.active_max.unwrap_or(0),
             },
-            rtt: LatencyHistogram::from_counts(&rtt_counts),
+            rtt,
             bytes_verified: verified_bytes,
             gar_counts,
         };
@@ -2151,12 +2151,14 @@ fn ensure_non_negative_u128(value: i128, field: &'static str) -> Result<u128, Pr
     }
     u128::try_from(value).map_err(|_| PrivacyShareError::AggregateOverflow { field })
 }
-fn ensure_non_negative_histogram(counts: &[i128]) -> Result<Vec<u64>, PrivacyShareError> {
-    let mut result = Vec::with_capacity(counts.len());
-    for value in counts {
-        result.push(ensure_non_negative_u64(*value, "rtt_bucket")?);
+fn ensure_non_negative_histogram(
+    counts: &[i128; RTT_BUCKET_COUNT],
+) -> Result<LatencyHistogram, PrivacyShareError> {
+    let mut histogram = LatencyHistogram::default();
+    for (slot, value) in histogram.buckets.iter_mut().zip(counts) {
+        *slot = ensure_non_negative_u64(*value, "rtt_bucket")?;
     }
-    Ok(result)
+    Ok(histogram)
 }
 #[derive(Debug, Clone, Copy, Default)]
 struct ActiveAccumulator {
@@ -2181,18 +2183,9 @@ impl ActiveAccumulator {
         (Some(avg), Some(self.max))
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct LatencyHistogram {
-    buckets: [u64; RTT_BUCKET_BOUNDS_MS.len() + 1],
-    total: u64,
-}
-impl Default for LatencyHistogram {
-    fn default() -> Self {
-        Self {
-            buckets: [0; RTT_BUCKET_BOUNDS_MS.len() + 1],
-            total: 0,
-        }
-    }
+    buckets: [u64; RTT_BUCKET_COUNT],
 }
 impl LatencyHistogram {
     fn observe(&mut self, millis: u64) {
@@ -2201,45 +2194,26 @@ impl LatencyHistogram {
             .position(|bound| millis <= *bound)
             .unwrap_or(RTT_BUCKET_BOUNDS_MS.len());
         self.buckets[idx] = self.buckets[idx].saturating_add(1);
-        self.total = self.total.saturating_add(1);
-    }
-    fn merge_counts(&mut self, counts: &[u64]) {
-        debug_assert_eq!(counts.len(), RTT_BUCKET_COUNT);
-        let added: u64 = counts.iter().sum();
-        self.total = self.total.saturating_add(added);
-        for (slot, addition) in self.buckets.iter_mut().zip(counts.iter()) {
-            *slot = slot.saturating_add(*addition);
-        }
-    }
-    fn from_counts(counts: &[u64]) -> Self {
-        let mut histogram = Self::default();
-        if !counts.is_empty() {
-            histogram.merge_counts(counts);
-        }
-        histogram
     }
     fn into_percentiles(self) -> Vec<(String, u64)> {
-        if self.total == 0 {
+        // One slot from hostile shares can fill a u64, so their sum needs more room.
+        let total: u128 = self.buckets.iter().copied().map(u128::from).sum();
+        if total == 0 {
             return Vec::new();
         }
         let mut result = Vec::with_capacity(RTT_PERCENTILES.len());
         for spec in RTT_PERCENTILES {
             let numerator = u128::from(spec.numerator);
             let denominator = u128::from(spec.denominator);
-            let total = u128::from(self.total);
-            let rank_raw = (total
-                .saturating_mul(numerator)
-                .saturating_add(denominator.saturating_sub(1)))
-                / denominator;
-            let rank = u64::try_from(rank_raw).unwrap_or(u64::MAX).max(1);
-            let mut cumulative = 0u64;
+            let rank = (total * numerator).div_ceil(denominator);
+            let mut cumulative = 0u128;
             let mut value = RTT_BUCKET_BOUNDS_MS
                 .last()
                 .copied()
                 .unwrap_or_default()
                 .max(1);
             for (idx, count) in self.buckets.iter().copied().enumerate() {
-                cumulative = cumulative.saturating_add(count);
+                cumulative += u128::from(count);
                 if cumulative >= rank {
                     value = if idx < RTT_BUCKET_BOUNDS_MS.len() {
                         RTT_BUCKET_BOUNDS_MS[idx]

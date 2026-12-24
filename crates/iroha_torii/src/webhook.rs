@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -1733,67 +1733,11 @@ fn webhook_entry_to_public_json(entry: &WebhookEntry) -> norito::json::Value {
     }
     norito::json::Value::Object(m)
 }
-fn is_public_ipv4(v4: Ipv4Addr) -> bool {
-    if v4.is_private()
-        || v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_multicast()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_unspecified()
-    {
-        return false;
-    }
-    let [a, b, ..] = v4.octets();
-    // 0.0.0.0/8 (\"this network\")
-    if a == 0 {
-        return false;
-    }
-    // 100.64.0.0/10 (carrier-grade NAT)
-    if a == 100 && (64..=127).contains(&b) {
-        return false;
-    }
-    // 198.18.0.0/15 (benchmarking)
-    if a == 198 && (b == 18 || b == 19) {
-        return false;
-    }
-    // 240.0.0.0/4 (reserved)
-    if a >= 240 {
-        return false;
-    }
-    true
-}
-fn is_documentation_ipv6(v6: Ipv6Addr) -> bool {
-    // 2001:db8::/32
-    let seg = v6.segments();
-    seg[0] == 0x2001 && seg[1] == 0x0db8
-}
-fn is_public_ipv6(v6: Ipv6Addr) -> bool {
-    if v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        || v6.is_unicast_link_local()
-        || v6.is_unique_local()
-        || is_documentation_ipv6(v6)
-    {
-        return false;
-    }
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_public_ipv4(v4);
-    }
-    true
-}
-fn is_public_destination_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
 fn is_destination_ip_allowed(ip: IpAddr, policy: &WebhookSecurityPolicy) -> bool {
     if crate::limits::cidr_contains(&policy.allow_nets, ip) {
         return true;
     }
-    is_public_destination_ip(ip)
+    iroha_crypto::is_public_ip(ip.to_canonical())
 }
 fn is_localhost_domain(domain: &str) -> bool {
     let domain = domain.trim_end_matches('.');

@@ -29,7 +29,6 @@ inductive Step : W → W → Prop
   | setReplica {a x w w'} : (Replica.SetRuntime.exec a x).run w = .ok ((), w') → Step w w'
   | clearReplica {a x w w'} : (Replica.ClearRuntime.exec a x).run w = .ok ((), w') → Step w w'
   | usage {a x w w'} : (LeaseUsage.exec a x).run w = .ok ((), w') → Step w w'
-  | setRuntime {a x w w'} : (Receipts.SetRuntime.exec a x).run w = .ok ((), w') → Step w w'
   | receipt {a x w w'} : (Receipts.RecordReceipt.exec a x).run w = .ok ((), w') → Step w w'
   | hf {w w'} : Hf.Step w w' → Step w w'
   | agent {w w'} : Agent.Step w w' → Step w w'

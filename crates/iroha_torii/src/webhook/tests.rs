@@ -1915,9 +1915,20 @@ fn webhook_url_validation_rejects_private_ip_literal_when_enabled() {
         enabled: true,
         allow_nets: Vec::new(),
     };
-    let err = super::validate_webhook_url_for_create("http://127.0.0.1:8080/callback", &policy)
-        .expect_err("loopback must be rejected");
-    assert_eq!(err.0, StatusCode::FORBIDDEN);
+    // Mapped, NAT64 and 6to4 forms of a private IPv4 address are private too.
+    for host in [
+        "127.0.0.1",
+        "[::ffff:10.0.0.1]",
+        "[64:ff9b::a00:1]",
+        "[2002:a00:1::]",
+    ] {
+        let url = format!("http://{host}:8080/callback");
+        let err = super::validate_webhook_url_for_create(&url, &policy)
+            .expect_err("a private address must be rejected");
+        assert_eq!(err.0, StatusCode::FORBIDDEN, "{host}");
+    }
+    super::validate_webhook_url_for_create("http://[2606:4700:4700::1111]/callback", &policy)
+        .expect("public IPv6 allowed");
 }
 #[test]
 fn webhook_url_validation_allows_allowlisted_ip_literal_when_enabled() {
@@ -1984,12 +1995,14 @@ fn webhook_delivery_guard_rejects_private_ip_literal_when_enabled() {
         enabled: true,
         allow_nets: Vec::new(),
     };
-    let url = Url::parse("http://127.0.0.1:1/callback").expect("valid url");
     let rt = Runtime::new().expect("tokio runtime");
-    let err = rt
-        .block_on(super::resolve_destination_addrs(&url, &policy))
-        .expect_err("private destination rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    for host in ["127.0.0.1", "[64:ff9b::a00:1]", "[2002:a00:1::]"] {
+        let url = Url::parse(&format!("http://{host}:1/callback")).expect("valid url");
+        let err = rt
+            .block_on(super::resolve_destination_addrs(&url, &policy))
+            .expect_err("private destination rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{host}");
+    }
 }
 #[cfg(feature = "app_api_https")]
 #[test]

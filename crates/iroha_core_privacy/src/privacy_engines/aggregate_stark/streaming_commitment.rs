@@ -97,8 +97,35 @@ fn append_tile_with_cut_v1(
     cut: Option<&mut retained_commitment::RetainedMerkleCutV1>,
 ) -> Result<(), AggregateStarkErrorV1> {
     let first = accumulator.next_leaf;
-    let level = reduce_tile_at_level_v1(accumulator, nodes, first, 0, cut)?;
+    let level = reduce_tile_at_level_v1(accumulator, nodes, first, 0, cut.map(TileCutV1::Rows))?;
     accumulator.append_subtree_v1(level, nodes[0])
+}
+
+/// A tile retains at most one cut. Both owners reserve the complete capacity
+/// before hashing. Capture copies directly from the existing clearing tile.
+pub(super) enum TileCutV1<'a> {
+    Rows(&'a mut retained_commitment::RetainedMerkleCutV1),
+    Scalar(&'a mut retained_scalar_commitment::RetainedScalarCutV1),
+}
+
+impl TileCutV1<'_> {
+    fn level_v1(&self) -> usize {
+        match self {
+            Self::Rows(_) => retained_commitment::CUT_LEVEL_V1,
+            Self::Scalar(_) => retained_scalar_commitment::CUT_LEVEL_V1,
+        }
+    }
+
+    fn capture_v1(
+        &mut self,
+        first: usize,
+        nodes: &[PrivacyOuterDigestV1],
+    ) -> Result<(), AggregateStarkErrorV1> {
+        match self {
+            Self::Rows(cut) => cut.capture_v1(first, nodes),
+            Self::Scalar(cut) => cut.capture_v1(first, nodes),
+        }
+    }
 }
 
 /// Reduce a bounded aligned tile at its original tree level, capturing every
@@ -108,7 +135,7 @@ pub(super) fn reduce_tile_at_level_v1(
     nodes: &mut [PrivacyOuterDigestV1],
     first: usize,
     initial_level: usize,
-    mut cut: Option<&mut retained_commitment::RetainedMerkleCutV1>,
+    mut cut: Option<TileCutV1<'_>>,
 ) -> Result<usize, AggregateStarkErrorV1> {
     let span = nodes
         .len()
@@ -130,10 +157,11 @@ pub(super) fn reduce_tile_at_level_v1(
     }
     let mut width = nodes.len();
     let mut level = initial_level;
+    let cut_level = cut.as_ref().map(TileCutV1::level_v1);
     while width > 1 {
         let global_start = first >> level;
-        if level == retained_commitment::CUT_LEVEL_V1
-            && let Some(cut) = cut.as_deref_mut()
+        if cut_level == Some(level)
+            && let Some(cut) = cut.as_mut()
         {
             cut.capture_v1(global_start, &nodes[..width])?;
         }
@@ -153,9 +181,9 @@ pub(super) fn reduce_tile_at_level_v1(
         }
         // Collapse six levels in one dispatch only when no intermediate
         // coordinate is needed. Every 64-node subtree stays in its existing
-        // tile slots. A pending cut is always reached one level at a time.
+        // tile slots. A group may end at the pending cut, never cross it.
         let depth = if width >= 1024
-            && (cut.is_none() || level >= retained_commitment::CUT_LEVEL_V1)
+            && cut_level.is_none_or(|target| target <= level || target >= level + 6)
             && (1..6).all(|delta| {
                 let start = global_start >> delta;
                 let at = level + delta;
@@ -223,8 +251,8 @@ pub(super) fn reduce_tile_at_level_v1(
         width /= group;
         level += depth;
     }
-    if level == retained_commitment::CUT_LEVEL_V1
-        && let Some(cut) = cut
+    if cut_level == Some(level)
+        && let Some(cut) = cut.as_mut()
     {
         cut.capture_v1(first >> level, &nodes[..1])?;
     }

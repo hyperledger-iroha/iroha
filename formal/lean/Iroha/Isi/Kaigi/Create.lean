@@ -142,6 +142,7 @@ theorem create_fresh {ctx : Ctx} {who : AccountId} {a : CreateArgs} {w w' : Worl
 isi "iroha.instruction.v1::kaigi::CreateKaigi" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl ExecuteKaigiAuthorized for CreateKaigi",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_route_relays_registered",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_record_with_previous_dependencies",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub fn validate_kaigi_record_v1",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::const PREFIX",

@@ -1419,12 +1419,12 @@ and process diagnostics remain test/evidence-only. Matching ordinary-build,
 full-proof and resource validation of this API remains required.
 
 The [macOS maximum diagnostics](../docs/validation/maximum_x509_macos.md)
-for `bcec5f69` on image `36a4b77e` each produced and independently
-replayed 9,436,144 bytes on a loaded M1 Ultra. Wrong genesis, all 32
-nonce-byte changes and corruption rejected. At four and sixteen workers
-respectively, proving took 1,272.221638 and 1,147.146707 s. Kernel child
-lifetimes were 1,279.827709 and 1,155.776672 s. Both stayed under 12 GiB
-RSS and failed the deadline and undivided-phase bound. Linux address-space
+for `bcec5f69` on image `5d439742` each produced and independently replayed
+9,436,144 bytes on a loaded M1 Ultra. The verifier rejected wrong genesis,
+all 32 individual nonce changes and corruption. At four and sixteen workers,
+proving took 1,747.57 and 1,477.78 s, including self-verification. Composition
+alone took 753.79 and 632.21 s. Both met the RSS and unattributed-time
+limits and failed the deadline and undivided-phase bound. Linux address-space
 and named-host qualification remain open.
 
 The retained Linux CPU maximum for `f5d2b994` uses q136 and produces 9,435,984 bytes under the
@@ -1442,8 +1442,10 @@ observation failures or qualify a signed release or named performance host.
 
 Retained-query replay reuses original masks and authenticated Merkle cuts while
 checking original roots and allocation capacities. The selected-coordinate
-transform is correct in the current native controls and complete proof, but its
-CPU performance needs repair. The new required 32-byte X509 instance nonce binds
+transform can gather from validated read-only Metal outputs for admitted
+eight-column batches at native logs 18 and 19. Mixed DEEP checks apply to
+each newly borrowed batch before individual claim comparison. The required
+32-byte X509 instance nonce binds
 dynamic MAIN/CA/joint hash contexts and consumes a separate checked RNG prefix.
 Fixed schedule metadata stays unchanged. The earlier nonce-change candidate
 produced 9,412,944 bytes, with every nonce-byte mutation rejected. Authentic profile/proof/pre-aux values are
@@ -1453,9 +1455,9 @@ The current MAIN verifier uses 192 endpoint, 26 key/digest and public CRL,
 and 39 RFC lookup relations. Their current profile pin and deterministic
 IO/Projection goldens bind the sole merged descriptor. Complete current-candidate
 qualification remains required; earlier descriptor passes do not qualify it.
-The ordinary RFC namespace has 206 passing controls. A separate release
-run exercises its six ignored cases, including both independent 280-column
-comparisons, key output multiplicity and full matrix replay. Remaining
+The RFC namespace registers 209 ordinary controls and six explicitly ignored
+release controls, including both independent 280-column comparisons, key
+output multiplicity and full matrix replay. Remaining
 accelerator coverage and a maximum proof within the time limit are required.
 
 The applied composition repair preserves public coefficient extents through

@@ -13433,3 +13433,7 @@ mod tests {
 
 #[path = "rfc5280_native_matrix.rs"]
 mod native_matrix;
+
+#[cfg(test)]
+#[path = "rfc5280_census_tests.rs"]
+mod census_tests;

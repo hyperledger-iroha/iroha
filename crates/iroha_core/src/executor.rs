@@ -10082,19 +10082,28 @@ fn extract_unregister_role(instruction: &InstructionBox) -> Option<Unregister<Ro
     }
     None
 }
+/// Account whose ordinary metadata requires ownership or an exact permission.
 fn extract_account_metadata_target(instruction: &InstructionBox) -> Option<AccountId> {
+    // The native handler authorizes retail enrollment through the wallet's account
+    // issuer, who is never the wallet itself. Removal stays an ordinary target.
+    fn ordinary_metadata_target(
+        set: &iroha_data_model::isi::SetKeyValue<iroha_data_model::account::Account>,
+    ) -> Option<AccountId> {
+        (set.key.as_ref() != iroha_data_model::validation_fee::RETAIL_FEE_ENROLLMENT_METADATA_KEY)
+            .then(|| set.object.clone())
+    }
     instruction
         .as_any()
         .downcast_ref::<SetKeyValueBox>()
         .and_then(|set| match set {
-            SetKeyValueBox::Account(set) => Some(set.object.clone()),
+            SetKeyValueBox::Account(set) => ordinary_metadata_target(set),
             _ => None,
         })
         .or_else(|| {
             instruction
                 .as_any()
                 .downcast_ref::<iroha_data_model::isi::SetKeyValue<iroha_data_model::account::Account>>()
-                .map(|set| set.object.clone())
+                .and_then(ordinary_metadata_target)
         })
         .or_else(|| {
             instruction

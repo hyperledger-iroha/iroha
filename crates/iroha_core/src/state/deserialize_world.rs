@@ -350,6 +350,40 @@ impl SoracloudInrouPersistedStateV1<'_> {
                         ),
                     )
                 })?;
+            if let Some(volume) = deployment
+                .lease_volume_states
+                .iter()
+                .find(|volume| volume.authoritative_generation != 1)
+            {
+                return Err(invalid_soracloud_state(
+                    "soracloud_service_deployments",
+                    format!(
+                        "service `{}` lease volume `{}` field `authoritative_generation` must equal 1",
+                        deployment.service_name, volume.volume_name
+                    ),
+                ));
+            }
+            if let Some(rollout) = deployment.active_rollout.as_ref()
+                && let Some(baseline) = service_revisions.get(&(
+                    deployment.service_name.as_ref().to_owned(),
+                    rollout.baseline_version.clone(),
+                ))
+            {
+                baseline
+                    .validate_required_service_materials(
+                        &deployment.service_configs,
+                        &deployment.service_secrets,
+                    )
+                    .map_err(|error| {
+                        invalid_soracloud_state(
+                            "soracloud_service_deployments",
+                            format!(
+                                "service `{}` materials do not satisfy its canary baseline `{}`: {error}",
+                                deployment.service_name, rollout.baseline_version
+                            ),
+                        )
+                    })?;
+            }
             for ((_service_name, _service_version), revision) in
                 service_revisions.iter().filter(|((service_name, _), _)| {
                     service_name.as_str() == deployment.service_name.as_ref()
@@ -701,6 +735,18 @@ impl SoracloudInrouPersistedStateV1<'_> {
                 return Err(invalid_soracloud_state(
                     "soracloud_inrou_replica_runtime",
                     "materialized bundle hash must equal the exact admitted Inrou bundle",
+                ));
+            }
+            if !service_deployments
+                .get(&state.service_name)
+                .is_some_and(|deployment| {
+                    state.process_generation == deployment.process_generation
+                        && state.config_generation <= deployment.config_generation
+                })
+            {
+                return Err(invalid_soracloud_state(
+                    "soracloud_inrou_replica_runtime",
+                    "replica observation must describe the current process and an admitted config generation",
                 ));
             }
             if matches!(
@@ -2211,7 +2257,8 @@ impl SoracloudInrouPersistedStateV1<'_> {
                                 "available Inrou assignment is missing its exact authoritative host capability",
                             )
                         })?;
-                    if capability.peer_id != assignment.peer_id
+                    if capability.is_withdrawn()
+                        || capability.peer_id != assignment.peer_id
                         || !capability
                             .supported_guest_isas
                             .contains(&assignment.selected_guest_isa)
@@ -2219,7 +2266,7 @@ impl SoracloudInrouPersistedStateV1<'_> {
                     {
                         return Err(invalid_soracloud_state(
                             "soracloud_inrou_service_placements",
-                            "available Inrou assignment must exactly match its retained capability peer, selected guest ISA, and trusted artifact",
+                            "available Inrou assignment must exactly match its retained live capability peer, selected guest ISA, and trusted artifact",
                         ));
                     }
                     if per_replica_cpu_millis > u64::from(capability.max_cpu_millis)
@@ -2593,6 +2640,8 @@ fn validate_soracloud_service_deployment_history(
         let mut process_started_sequence = 0_u64;
         let mut admitted_versions = std::collections::BTreeSet::new();
         let mut folded_rollout = None;
+        // Block time of the event that last updated `folded_rollout`.
+        let mut rollout_step_ms = 0_u64;
         let mut folded_service_lease = None;
         // Finalization closes a counter. The slot keeps its original disk even
         // when a new revision or reporting epoch replaces every checkpoint.
@@ -2773,6 +2822,7 @@ fn validate_soracloud_service_deployment_history(
                     }
                     active_version = Some(event.to_version.clone());
                     folded_rollout.clone_from(&event.rollout_state);
+                    rollout_step_ms = event.block_timestamp_ms;
                     if event.action == ServiceAction::Upgrade {
                         let rollout = folded_rollout.as_ref().expect(
                             "Upgrade action field validation requires an exact rollout state",
@@ -2831,7 +2881,9 @@ fn validate_soracloud_service_deployment_history(
                     let healthy_transition = next.traffic_percent >= previous.traffic_percent
                         && next.health_failures == 0;
                     let unhealthy_transition = next.traffic_percent == previous.traffic_percent
-                        && next.health_failures == previous.health_failures.saturating_add(1)
+                        && next.health_failures
+                            == previous
+                                .health_failures_after(rollout_step_ms, event.block_timestamp_ms)
                         && next.stage == SoraRolloutStageV1::Canary
                         && next.health_failures < next.max_health_failures;
                     if !healthy_transition && !unhealthy_transition {
@@ -2841,6 +2893,7 @@ fn validate_soracloud_service_deployment_history(
                         ));
                     }
                     folded_rollout = Some(next.clone());
+                    rollout_step_ms = event.block_timestamp_ms;
                 }
                 ServiceAction::Rollback => {
                     if let Some(next) = event.rollout_state.as_ref() {
@@ -2859,7 +2912,11 @@ fn validate_soracloud_service_deployment_history(
                             || previous.health_window_secs != next.health_window_secs
                             || previous.created_sequence != next.created_sequence
                             || next.traffic_percent != 0
-                            || next.health_failures != previous.health_failures.saturating_add(1)
+                            || next.health_failures
+                                != previous.health_failures_after(
+                                    rollout_step_ms,
+                                    event.block_timestamp_ms,
+                                )
                             || next.health_failures < next.max_health_failures
                         {
                             return Err(invalid_soracloud_state(
@@ -4325,9 +4382,6 @@ fn replay_soracloud_service_lease_usage(
         SoraServiceLeaseStatusV1,
     };
 
-    if prior.status == SoraServiceLeaseStatusV1::Suspended {
-        return Err("suspended hosted-service leases have no first-release writer".to_owned());
-    }
     if !usage.finalize_reporter
         && !prior
             .is_active_at(block_height, accounted_storage_bytes)
@@ -9382,6 +9436,22 @@ fn decode_world_fields_for_chain(
     let sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1> =
         take_required_table(&mut map, "sccp_risk")?;
     let sccp_release_at: Storage<String, u64> = take_required_table(&mut map, "sccp_release_at")?;
+    let kaigi_calls: Storage<
+        iroha_data_model::kaigi::KaigiId,
+        iroha_data_model::kaigi::session::KaigiCallV1,
+    > = take_required_table(&mut map, "kaigi_calls")?;
+    let kaigi_roster_pages: Storage<
+        iroha_data_model::kaigi::session::KaigiRosterPageKeyV1,
+        iroha_data_model::kaigi::session::KaigiRosterPageV1,
+    > = take_required_table(&mut map, "kaigi_roster_pages")?;
+    let kaigi_seats: Storage<
+        iroha_data_model::kaigi::session::KaigiSeatKeyV1,
+        iroha_data_model::kaigi::session::KaigiSeatV1,
+    > = take_required_table(&mut map, "kaigi_seats")?;
+    let kaigi_deposits: Storage<
+        iroha_data_model::kaigi::session::KaigiSeatKeyV1,
+        iroha_data_model::kaigi::session::KaigiDepositV1,
+    > = take_required_table(&mut map, "kaigi_deposits")?;
     let private_swap_pools: Storage<
         iroha_data_model::nexus::SwapPoolIdV1,
         iroha_data_model::nexus::SwapPoolRecordV1,
@@ -9866,6 +9936,10 @@ fn decode_world_fields_for_chain(
         account_signing_keys,
         account_signing_key_reservations,
         private_swap_pools,
+        kaigi_calls,
+        kaigi_roster_pages,
+        kaigi_seats,
+        kaigi_deposits,
         sccp_risk,
         sccp_release_at,
         priced_settlement_bundles,

@@ -359,10 +359,10 @@ impl Core {
         else {
             return;
         };
-        // A new Global publication can overtake lane authoring. Once we
-        // reserve this view, every retry must use the identical proposal.
-        // Discard only irrevocably superseded, still-unreserved work here.
-        if !cfg!(sumeragi_mutation = "ML42") && admission.superseded() {
+        // The original Queue may be busy or publication may have overtaken
+        // authoring. Let the builder recheck its paid selection before we
+        // reserve this view. After reservation only identical retries are safe.
+        if !cfg!(sumeragi_mutation = "ML42") && admission.defer_reservation() {
             self.wait_for_work(req, false, false);
             return;
         }

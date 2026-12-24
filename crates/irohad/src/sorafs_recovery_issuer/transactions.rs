@@ -1,8 +1,52 @@
 //! Bind the single signed instruction to its planning cut and verify actual execution.
 use super::*;
+use eyre::WrapErr as _;
 use iroha_data_model::sorafs::pin_registry::{
-    PinManifestRecord, PinStatus, ReplicationOrderRecord, ReplicationOrderStatus,
+    ManifestDigest, PinManifestRecord, PinStatus, ReplicationOrderRecord, ReplicationOrderStatus,
 };
+
+/// Why a signed attempt can no longer issue its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum End {
+    /// Its lifetime ended before this journal ever handed it to a queue.
+    Unsent,
+    /// No certified block includes it and every later block would refuse it as expired.
+    Lapsed,
+    /// A certified block includes it with a failed execution.
+    Rejected,
+    /// It issued its order, whose ingest window closed without a completion.
+    Expired,
+}
+
+/// Whether a fresh attempt could be signed.
+pub(super) enum Preparation {
+    Signed(Attempt),
+    /// No order is possible now, for the given reason.
+    Refused(String),
+    /// Nothing to sign on this tick, and nothing to report.
+    Skipped,
+}
+
+/// What certified state and the retained records say about the current attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// Nothing to decide on this tick.
+    Current(Outcome),
+    /// Signed and retained, but never handed to a queue.
+    Undispatched,
+    /// A fresh attempt is safe.
+    Ended(End),
+}
+
+/// Last millisecond at which consensus could still include this transaction.
+fn last_valid_ms(signed: &SignedTransaction) -> Result<u64> {
+    let ttl = signed
+        .time_to_live()
+        .ok_or_else(|| eyre!("missing recovery lifetime"))?;
+    Ok(u64::try_from(
+        signed.creation_time().saturating_add(ttl).as_millis(),
+    )?)
+}
 
 /// Leave the final millisecond outside the signed lifetime even on paths that
 /// accept equality at expiry. Neither a restart nor a slow queue extends it.
@@ -90,8 +134,11 @@ fn plan(
     ticket: &str,
     start: u64,
     planned_ms: u64,
-) -> Option<IssueReplicationOrder> {
-    view.world().accounts().get(&scope.authority)?;
+) -> Result<IssueReplicationOrder> {
+    ensure!(
+        view.world().accounts().get(&scope.authority).is_some(),
+        "the recovery issuer account is not registered"
+    );
     plan_automatic_replication_recovery(
         view,
         &scope.authority,
@@ -99,9 +146,20 @@ fn plan(
         (scope.manifest, scope.provider),
         start,
         planned_ms,
-        wall_ms().ok()? / 1_000,
+        wall_ms()? / 1_000,
     )
-    .ok()
+    .map_err(|error| eyre!("{error}"))
+}
+
+/// Whether the copy calls for no order: its pin ended, or another provider replaces it.
+pub(super) fn settled(view: &StateView<'_>, scope: &Scope) -> Result<bool> {
+    let digest = ManifestDigest::new(scope.manifest);
+    let Some(pin) = view.world().pin_manifests().get(&digest) else {
+        return Ok(true);
+    };
+    Ok(matches!(pin.status, PinStatus::Retired(_))
+        || lost_copy_is_covered(view.world(), pin, scope.provider)
+            .map_err(|error| eyre!("{error}"))?)
 }
 
 fn verify_origin(view: &StateView<'_>, attempt: &Attempt) -> Result<()> {
@@ -128,29 +186,32 @@ impl Worker {
                 .is_some_and(|hash| *hash.as_ref() == tip.block_hash))
     }
 
-    pub(super) fn prepare(&self, scope: &Scope, ticket_id: String) -> Result<Option<Attempt>> {
+    pub(super) fn prepare(&self, scope: &Scope, ticket_id: String) -> Result<Preparation> {
+        const CLOSED: &str = "outside the configured recovery authorization window";
         if !authorized(&self.policy, wall_ms()?) {
-            return Ok(None);
+            return Ok(Preparation::Refused(CLOSED.into()));
         }
         let (tip, planned_at_unix_ms, order) = {
             let view = self.state.view();
             let (tip, ms) = certified_tip(&view)?;
-            if !authorized(&self.policy, ms) {
-                return Ok(None);
+            if settled(&view, scope)? {
+                return Ok(Preparation::Skipped);
             }
-            let Some(order) = plan(&view, scope, &ticket_id, self.policy.valid_from_unix_ms, ms)
-            else {
-                return Ok(None);
-            };
-            (tip, ms, order)
+            if !authorized(&self.policy, ms) {
+                return Ok(Preparation::Refused(CLOSED.into()));
+            }
+            match plan(&view, scope, &ticket_id, self.policy.valid_from_unix_ms, ms) {
+                Ok(order) => (tip, ms, order),
+                Err(reason) => return Ok(Preparation::Refused(reason.to_string())),
+            }
         };
         let key = credential(&self.policy)?;
         let (builder, expires) = envelope(&self.policy, scope, &order, wall_ms()?)?;
         if planned_at_unix_ms >= expires || !self.ready(tip, expires)? {
-            return Ok(None);
+            return Ok(Preparation::Skipped);
         }
         let transaction = builder.try_sign(key.private_key())?;
-        Ok(Some(Attempt {
+        Ok(Preparation::Signed(Attempt {
             ticket_id,
             planned_at_unix_ms,
             height: tip.height,
@@ -190,7 +251,7 @@ impl Worker {
                     self.policy.valid_from_unix_ms,
                     attempt.planned_at_unix_ms,
                 )
-                .ok_or_else(|| eyre!("recovery no longer eligible"))?;
+                .wrap_err("recovery no longer eligible")?;
                 let expires = validate_envelope(&self.policy, scope, attempt, &order)?;
                 ensure!(ms < expires, "expired recovery");
                 (tip, expires)
@@ -232,23 +293,49 @@ impl Worker {
         Err(eyre!("recovery cut moved during dispatch"))
     }
 
-    pub(super) fn reconcile(
+    /// Decide what the current attempt still permits. Only certified state can end a
+    /// dispatched attempt. A local clock can end one that never left this journal.
+    pub(super) fn standing(
+        &mut self,
+        scope: &Scope,
+        slot: &Slot,
+        attempt: &Attempt,
+    ) -> Result<Standing> {
+        let now = wall_ms()?;
+        if let Some(application) = slot.application(attempt)? {
+            return self.observe_replacement(scope, attempt, application, now / 1_000);
+        }
+        let dispatched = slot.dispatched(attempt)?;
+        let expires = last_valid_ms(&attempt.transaction)?;
+        let hash = TransactionEntrypoint::External(attempt.transaction.clone()).hash();
+        let committed = {
+            // One view supplies both facts. Block times strictly increase and consensus
+            // refuses a transaction whose lifetime ended before its block. An absent
+            // transaction that expired before this certified tip can never be included.
+            let view = self.state.view();
+            let (_, ledger_ms) = certified_tip(&view)?;
+            match view.transactions().get(&hash) {
+                Some(height) => height,
+                None if !dispatched && expires <= now.max(ledger_ms) => {
+                    return Ok(Standing::Ended(End::Unsent));
+                }
+                None if !dispatched => return Ok(Standing::Undispatched),
+                None if expires < ledger_ms => return Ok(Standing::Ended(End::Lapsed)),
+                None => return Ok(Standing::Current(Outcome::Waiting)),
+            }
+        };
+        ensure!(dispatched, "undispatched recovery already committed");
+        self.reconcile(scope, slot, attempt, committed)
+    }
+
+    fn reconcile(
         &self,
         scope: &Scope,
         slot: &Slot,
         attempt: &Attempt,
-    ) -> Result<Outcome> {
+        height: std::num::NonZeroUsize,
+    ) -> Result<Standing> {
         let signed = &attempt.transaction;
-        let hash = TransactionEntrypoint::External(signed.clone()).hash();
-        let Some(height) = self.state.committed_entrypoint_height(&hash) else {
-            let ttl = signed
-                .time_to_live()
-                .ok_or_else(|| eyre!("missing recovery lifetime"))?;
-            if Duration::from_millis(wall_ms()?) >= signed.creation_time().saturating_add(ttl) {
-                iroha_logger::warn!(transaction = %hash, "SoraFS recovery expired without a certified result, operator reconciliation required");
-            }
-            return Ok(Outcome::Waiting);
-        };
         let order = signed_order(scope, attempt)?;
         let index = height.get() - 1;
         let height = u64::try_from(height.get())?;
@@ -271,12 +358,15 @@ impl Worker {
                 matches!(entry, TransactionEntrypoint::External(actual) if actual == signed))
                 .ok_or_else(|| eyre!("missing exact recovery transaction"))?;
             ensure!(
-                body.validate_output_merkle_cache().is_ok()
-                    && body
-                        .network_execution_output_at(u32::try_from(position)?)
-                        .is_some_and(|(_, output)| output.result().is_ok()),
-                "recovery execution failed"
+                body.validate_output_merkle_cache().is_ok(),
+                "invalid recovery execution commitment"
             );
+            let (_, output) = body
+                .network_execution_output_at(u32::try_from(position)?)
+                .ok_or_else(|| eyre!("missing recovery execution"))?;
+            if output.result().is_err() {
+                return Ok(Standing::Ended(End::Rejected));
+            }
             let (pin, record) = bound_order(&view, scope, order)?;
             ensure!(
                 routing_loss(view.world(), pin, record).ok() == Some(scope.provider),
@@ -285,7 +375,45 @@ impl Worker {
             block_hash
         };
         slot.mark_applied(attempt, height, block_hash)?;
-        Ok(Outcome::Applied)
+        Ok(Standing::Current(Outcome::Applied))
+    }
+
+    /// Whether the doubling pause after an unsuccessful attempt has passed. The policy
+    /// interval is its first step and an hour its last.
+    pub(super) fn may_retry(&self, attempt: &Attempt, attempts: usize) -> Result<bool> {
+        let steps = u32::try_from(attempts.saturating_sub(1))?;
+        let pause = 2_u64
+            .saturating_pow(steps)
+            .saturating_mul(self.policy.interval_secs)
+            .min(3_600);
+        let since = u64::try_from(attempt.transaction.creation_time().as_millis())?;
+        Ok(wall_ms()? >= since.saturating_add(pause.saturating_mul(1_000)))
+    }
+
+    /// Report a copy's outcome when it is new, and once an hour while it may need an operator.
+    /// Refusals of several tickets stay side by side until the copy moves on.
+    pub(super) fn notify(&mut self, scope: &Scope, outcome: Outcome) -> Outcome {
+        let now = Instant::now();
+        let known = self
+            .notices
+            .entry((scope.manifest, scope.provider))
+            .or_default();
+        if let Some((_, reported)) = known.iter_mut().find(|(last, _)| *last == outcome) {
+            if !outcome.may_need_operator()
+                || now.duration_since(*reported) < OPERATOR_NOTICE_INTERVAL
+            {
+                return Outcome::Idle;
+            }
+            *reported = now;
+            return outcome;
+        }
+        if !matches!(outcome, Outcome::Refused { .. }) {
+            known.clear();
+        } else if known.len() == MAX_COPY_NOTICES {
+            known.remove(0);
+        }
+        known.push((outcome.clone(), now));
+        outcome
     }
 }
 
@@ -326,14 +454,15 @@ fn has_anchor(view: &StateView<'_>, height: u64, hash: [u8; 32]) -> bool {
 impl Worker {
     // The persisted application receipt only proves that issuance was previously
     // observed. Bind it back to this chain and read the spare's actual status.
-    // This path never prepares, submits or updates a journal entry.
+    // This path never prepares, submits or updates a journal entry. Only a certified
+    // expiry ends the attempt. A local clock past the deadline merely warns.
     pub(super) fn observe_replacement(
         &mut self,
         scope: &Scope,
         attempt: &Attempt,
         application: RepairFinalizedCursorV1,
         local_secs: u64,
-    ) -> Result<Outcome> {
+    ) -> Result<Standing> {
         let view = self.state.view();
         let (tip, ledger_ms) = certified_tip(&view)?;
         ensure!(
@@ -343,7 +472,7 @@ impl Worker {
         let order = signed_order(scope, attempt)?;
         let (pin, record) = bound_order(&view, scope, order)?;
         if matches!(pin.status, PinStatus::Retired(_)) {
-            return Ok(Outcome::Idle);
+            return Ok(Standing::Current(Outcome::Idle));
         }
         // Core checks the original ticket and loss, the assigned provider,
         // completion signer, revision, epoch and the order's lifecycle.
@@ -371,22 +500,17 @@ impl Worker {
             ReplicationOrderStatus::Pending
                 if local_secs.max(ledger_ms / 1_000) <= record.deadline_epoch =>
             {
-                return Ok(Outcome::Idle);
+                return Ok(Standing::Current(Outcome::Idle));
             }
-            ReplicationOrderStatus::Pending | ReplicationOrderStatus::Expired(_) => {
-                Outcome::ReplicaOverdue(id)
-            }
+            ReplicationOrderStatus::Pending => Outcome::ReplicaOverdue(id),
+            ReplicationOrderStatus::Expired(_) => return Ok(Standing::Ended(End::Expired)),
             ReplicationOrderStatus::Cancelled(_) => {
                 return Err(eyre!("cancelled recovery on active pin"));
             }
         };
-        // At most one notification entry per configured copy. A late
-        // certified completion can follow a warning based on local time.
-        let key = (scope.manifest, scope.provider);
-        if self.notices.insert(key, outcome) == Some(outcome) {
-            return Ok(Outcome::Idle);
-        }
-        Ok(outcome)
+        // A late certified completion can follow a warning based on local time.
+        drop(view);
+        Ok(Standing::Current(self.notify(scope, outcome)))
     }
 }
 

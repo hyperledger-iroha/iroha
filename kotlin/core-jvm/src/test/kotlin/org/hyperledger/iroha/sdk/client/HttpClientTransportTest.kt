@@ -3625,7 +3625,7 @@ class HttpClientTransportTest {
         assertEquals(sessionId, session.sessionId)
         assertEquals("55".repeat(1_952), session.relayMldsa65PublicKeyHex)
         assertEquals(vpnHelperTicketHex(), session.helperTicketHex)
-        assertEquals(1_576, session.helperTicketHex.length)
+        assertEquals(1_578, session.helperTicketHex.length)
         assertTrue(fetched.isPresent)
         assertEquals(quoteId, fetched.get().quoteId)
         assertEquals("settlement_pending", submitted.status)
@@ -5275,7 +5275,7 @@ class HttpClientTransportTest {
             }
         """.trimIndent()
 
-    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(780)
+    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(781)
 
     private fun vpnSessionJson(sessionId: String, quoteId: String, paymentTxHash: String): String =
         """

@@ -424,6 +424,43 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
+        reason: "Module name of the iroha.kaigi.sessions.v1 addition and exact wire identities of its six added instructions (specs/kaigi_sessions.md): media key, tariff, deposit, claim, refund and removal of a closed call. Each selects a definition or an instruction layout; none computes a digest or grants authority",
+        literals: &[
+            r"iroha.kaigi.media_key.set.v1",
+            r"iroha.kaigi.prune.v1",
+            r"iroha.kaigi.sessions.v1",
+            r"iroha.kaigi.tariff.set.v1",
+            r"iroha.kaigi.usage.claim.v1",
+            r"iroha.kaigi.usage.fund.v1",
+            r"iroha.kaigi.usage.refund.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Identity of one run of a typed Kaigi call, and the signing preimage of a member's usage voucher (specs/kaigi_sessions.md). The identity frames the network, call, host and creation time; the voucher frames one off-ledger acknowledgement for a signature. Neither commits State content",
+        literals: &[
+            r"iroha:kaigi:instance:v1\0",
+            r"iroha:kaigi:usage-voucher:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Signing preimages and identifiers of the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md): the hub's grant, the host's ticket and revocation, the holder's opening and renewal proofs, the hub's challenge answers, the route identifier and the replay-record key. Relays and hubs check them; no transaction carries them and none commits State content",
+        literals: &[
+            r"iroha.soranet.kaigi.hub.hello.v1",
+            r"iroha.soranet.kaigi.hub.holder.v1",
+            r"iroha.soranet.kaigi.hub.relay.v1",
+            r"iroha.soranet.kaigi.route.grant.v1",
+            r"iroha.soranet.kaigi.route.id.v1",
+            r"iroha.soranet.kaigi.route.open.v1",
+            r"iroha.soranet.kaigi.route.renew.v1",
+            r"iroha.soranet.kaigi.route.replay.v1",
+            r"iroha.soranet.kaigi.route.revocation.v1",
+            r"iroha.soranet.kaigi.route.ticket.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "Exact wire identities of the five instructions of the iroha.private_swap.v1 addition (specs/private_swap.md), including their built-in dispatch entries and catalog bindings: swap-pool registration and update, priced Prepare registration, Commit recording and release after expiry. Each selects an instruction layout; none computes a digest or grants authority",
         literals: &[
             r"iroha.private_swap.record_priced_commit.v1",
@@ -728,6 +765,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "Consent message for keeping a direct deployment across a Taira opening. It frames the digest of one authenticated stopped source and the later genesis time; the four incumbent signers and the proven deployer sign it before the genesis review. It names that evidence and commits no State content.",
+        literals: &[r"iroha.taira.subject-consent.v1\0"],
+    },
+    OtherDomains {
         usage: Use::Seed,
         reason: "Temporary network ID for deriving network-independent genesis parameters. Execution rebuilds the keyed State profile with the signed network identity.",
         literals: &[r"iroha:keyed-state:genesis-draft:v1"],
@@ -954,6 +996,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Seed,
         reason: "Derived key-less bond vault account: a non-signing Ed25519 point derived from the bond identifier. It names protocol custody of funded payment assets; it commits no State content and grants no signing authority",
         literals: &[r"iroha:bond:vault:v1"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Derived key-less Kaigi deposit custody account: one protocol account identifier per network. It names protocol custody of the money that members deposited for calls; it commits no State content and grants no signing authority",
+        literals: &[r"iroha:kaigi:usage-custody:v1"],
     },
     OtherDomains {
         usage: Use::Seed,
@@ -1949,9 +1996,13 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.sorafs.v1.provider_admission.initialize",
             r"iroha.sorafs.v1.publication.assert",
             r"iroha.soranet.privacy.collector-id.v1\0",
+            r"iroha.soranet.relay-bandwidth-proof.v1",
             r"iroha.soranet.vpn.account-hash.v1",
+            r"iroha.soranet.vpn.helper-handshake-dual-auth.v1",
             r"iroha.soranet.vpn.helper-network-policy.v1",
+            r"iroha.soranet.vpn.helper-ticket-hash.v1",
             r"iroha.soranet.vpn.helper-ticket.signature.v1",
+            r"iroha.soranet.vpn.session-open.v1",
             r"iroha.soranet.vpn.signed-session-receipt-hash.v1",
             r"iroha.soranet.vpn.tariff-meter.v1",
             r"iroha.soranet.vpn.usage-voucher-hash.v1",

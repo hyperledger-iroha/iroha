@@ -662,6 +662,14 @@ impl TicketRevocationStore {
         let fingerprint = ticket.revocation_fingerprint();
         self.is_revoked_fingerprint(&fingerprint, now)
     }
+    /// How far the latest time that this store has seen lies ahead of `now`.
+    ///
+    /// The store never goes back in time, because it may have forgotten what expired until then. It
+    /// therefore refuses every ticket that expires before that time.
+    #[must_use]
+    pub fn clock_lead(&self, now: SystemTime) -> Duration {
+        self.high_watermark.duration_since(now).unwrap_or_default()
+    }
     /// Number of active (non-expired) fingerprints.
     ///
     /// # Errors
@@ -1896,6 +1904,23 @@ mod tests {
         drop(store);
         let mut reloaded = TicketRevocationStore::load(&path, limits, now).expect("reload ledger");
         assert_eq!(reloaded.len(now).expect("len"), 0);
+    }
+    #[test]
+    fn a_reopened_store_reports_a_clock_that_was_ahead() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("clock-lead.norito");
+        let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(60)).expect("limits");
+        let ahead = UNIX_EPOCH + Duration::from_secs(10_000);
+        let store = TicketRevocationStore::load(&path, limits, ahead).expect("create");
+        assert_eq!(store.clock_lead(ahead), Duration::ZERO);
+        assert_eq!(
+            store.clock_lead(ahead + Duration::from_secs(1)),
+            Duration::ZERO
+        );
+        drop(store);
+        let corrected = UNIX_EPOCH + Duration::from_secs(4_000);
+        let store = TicketRevocationStore::load(&path, limits, corrected).expect("reopen");
+        assert_eq!(store.clock_lead(corrected), Duration::from_secs(6_000));
     }
     #[test]
     fn revocation_store_high_watermark_prevents_clock_rollback_replay() {

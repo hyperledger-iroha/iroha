@@ -6,6 +6,9 @@ import Iroha.Isi.Amx.Veto
 The coordinator trace starts with zero AMX transactions and two registered data spaces.
 Only the vote and settlement examples rely on the fixture's permissive proof predicates. -/
 
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_pruning_retires_only_closed_records_and_preserves_late_delivery(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_full_receiver_votes_no_and_certified_abort_reserves_refund_capacity(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_commit_needs_every_yes_by_the_deadline(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_first_no_or_the_deadline_aborts(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_participant_escrows_once_and_applies_on_commit(
@@ -124,19 +127,72 @@ theorem delayed_after_three_handoffs (o : Outcome) :
     (settle (delayedCtx o) { decideArgs o with proof.block.id := 999 }).succeeds rotated = false := by
   cases o <;> decide +kernel
 
-/-- Repeatedly submitting the same authenticated decision cannot make a permanently vetoed
-delivery succeed. The participant keeps its open Yes and its original escrow on every retry. -/
-theorem policy_veto_retries (n : Nat) :
-    Nat.repeat (attempt Veto.ctx Veto.args) n Veto.world = Veto.world := by
-  have refused := Veto.commit_vetoed_counterexample.2.2
-  have stuck : attempt Veto.ctx Veto.args Veto.world = Veto.world := by
-    unfold attempt
-    split
-    · rename_i v hv
-      exact (refused v hv).elim
-    · rfl
-  induction n with
-  | zero => rfl
-  | succ n ih => simp [Nat.repeat, ih, stuck]
+/-- The watermark is past the deadline. The funded Yes survives all three handoffs.
+Its settlement reclaims the record in that same publication. Restoring the closed
+record without its vote would be an error. -/
+theorem late_settlement_reclaims (o : Outcome) :
+    let result := attempt (delayedCtx o) (decideArgs o) rotated
+    rotated.fam.participant.any (fun p =>
+      (Resident.rows p).length == 1 && Resident.validate pctx.effects p (Resident.rows p)) = true ∧
+    result.fam.participant.any (fun p =>
+      p.prepared.isEmpty && (Resident.rows p).isEmpty &&
+      Resident.validate pctx.effects p (Resident.rows p) &&
+      !(Resident.validate pctx.effects p p.escrows)) = true := by
+  cases o <;> decide +kernel
+
+/-- An open orphan reaches validation. A timely Commit must retain a row with
+exactly the certified outcome and the committed original payment. -/
+theorem resident_linkage :
+    prepared.fam.participant.any (fun p =>
+      let orphan := { p with prepared := [] }
+      (Resident.rows orphan).length == 1 &&
+      !(Resident.validate pctx.effects orphan (Resident.rows orphan))) = true ∧
+    (attempt pctx commitArgs prepared).fam.participant.any (fun p =>
+      let xs := Resident.rows p
+      Resident.validate pctx.effects p xs && !(Resident.validate pctx.effects p []) &&
+      !(Resident.validate pctx.effects p (xs.map fun s => { s with settled := some .abort })) &&
+      !(Resident.validate pctx.effects p (xs.map fun s => { s with leg.amount := 41 }))) = true := by
+  decide +kernel
+
+/-- The payment to the original payee is refused, while funding itself is allowed. -/
+private def denied : PCtx Unit :=
+  { pctx with kernel := { kernelOk with
+      delivery := fun _ _ payment => if payment = leg then some false else some true } }
+
+theorem denied_delivery_votes_no :
+    let instruction := prepare denied operator prepareArgs
+    let result := after instruction registered
+    instruction.succeeds registered = true ∧
+    result.fam.written = [.prepared ⟨3, 1, none⟩] ∧
+    escrowsOf result.fam = [] ∧ result.ledger.amount payerKey = 100 ∧
+    result.ledger.amount (custodyOf custody leg) = 0 := by decide +kernel
+
+/-- Neither an inconclusive preflight nor a failed custody debit publishes a vote. -/
+theorem admission_faults_stop_prepare :
+    let failed := { pctx with kernel := { kernelOk with delivery := fun _ _ _ => none } }
+    let unfunded := { pctx with kernel := { kernelOk with fundingAllowed := fun _ _ _ => false } }
+    (prepare failed operator prepareArgs).succeeds registered = false ∧
+    (prepare unfunded operator prepareArgs).succeeds registered = false := by decide +kernel
+
+/-- After the 40-unit Yes, the same incoming restriction and loss of the approval
+leave both certified outcomes executable exactly once. -/
+theorem policy_change_after_yes (o : Outcome) :
+    let w := { prepared with authz := noAuthz }
+    let result := attempt denied (decideArgs o) w
+    (settle denied (decideArgs o)).succeeds w = true ∧
+    result.ledger.amount payerKey = (if o = .commit then 60 else 100) ∧
+    result.ledger.amount { payerKey with account := payee } = (if o = .commit then 40 else 0) ∧
+    result.ledger.amount (custodyOf custody leg) = 0 ∧
+    (settle denied (decideArgs o)).succeeds result = false := by
+  cases o <;> decide +kernel
+
+/-- A certified decision still requires the exact account and the funded balance. -/
+theorem structural_failure_keeps_escrow :
+    let missing := { prepared with ledger := { prepared.ledger with
+      account := fun a => a != payee && prepared.ledger.account a } }
+    let empty := { prepared with ledger := prepared.ledger.setBal (custodyOf custody leg) none }
+    (settle denied commitArgs).succeeds missing = false ∧
+    (attempt denied commitArgs missing).ledger.amount (custodyOf custody leg) = 40 ∧
+    (settle denied commitArgs).succeeds empty = false := by decide +kernel
 
 end Amx.Examples

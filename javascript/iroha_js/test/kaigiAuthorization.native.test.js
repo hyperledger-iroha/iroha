@@ -18,14 +18,15 @@ const preRosterRoot = Buffer.from(KAIGI_EMPTY_ROSTER_ROOT_HEX_V1, "hex");
 
 function nativeArguments(blinding) {
   return [network.toBytes(), "wonderland.sora", "native-authorization", host,
-    host, 0n, "hostCreate", preRosterRoot, blinding];
+    host, 0n, "hostCreate", preRosterRoot, Buffer.alloc(0), blinding];
 }
 
 nativeTest("packaged Kaigi authorization rejects invalid context and wipes its native input view", () => {
   for (const [index, value] of [
     [0, new Uint8Array(31)], [1, " wonderland.sora"], [3, "invalid-account"],
     [4, "invalid-account"], [5, -1n], [5, 1n << 64n], [5, 1n],
-    [6, "join"], [6, "host-create"], [7, new Uint8Array(31)],
+    [6, "join"], [6, "host-create"], [6, "hostEnd"], [7, new Uint8Array(31)],
+    [8, new Uint8Array(31)], [8, new Uint8Array(32)],
   ]) {
     const owner = Buffer.alloc(40, 0x11);
     const blinding = owner.subarray(4, 36);
@@ -119,7 +120,22 @@ nativeTest("packaged Kaigi authorization and usage construct Core-verified final
   assert.notDeepEqual(leave.preRosterRoot, join.preRosterRoot);
   assert.throws(() => buildKaigiAuthorizationProofV1({
     ...membership, action: "leave", activeCommitment: join.commitment, blinding: Buffer.alloc(32, 0x12),
-  }), /does not open the stored activeCommitment/u);
+  }), { code: "BLINDING_MISMATCH", message: /does not open the stored activeCommitment/u });
+
+  const hostEnd = {
+    networkId: network, callId: membership.callId, hostId: host, subjectId: host,
+    participationSequence: 0n, action: "hostEnd", preRosterRoot: Buffer.alloc(32, 0x37),
+    hostCommitment: result.commitment,
+  };
+  const end = buildKaigiAuthorizationProofV1({...hostEnd, blinding: Buffer.alloc(32, 0x11)});
+  assert.deepEqual(end.commitment, result.commitment);
+  assert.deepEqual(end.preRosterRoot, hostEnd.preRosterRoot);
+  for (const change of [{blinding: Buffer.alloc(32, 0x12)}, {hostCommitment: join.commitment}]) {
+    const input = {...hostEnd, blinding: Buffer.alloc(32, 0x11), ...change};
+    assert.throws(() => buildKaigiAuthorizationProofV1(input),
+      { code: "BLINDING_MISMATCH", message: /does not open the stored hostCommitment/u });
+    assert.deepEqual(input.blinding, Buffer.alloc(32));
+  }
 
   const usageOptions = {
     networkId: network, callId: {domainId: "wonderland.sora", callName: "native-authorization"},
@@ -133,7 +149,8 @@ nativeTest("packaged Kaigi authorization and usage construct Core-verified final
     {callId: {...usageOptions.callId, callName: "different-call"}},
   ]) {
     const input = {...usageOptions, blinding: Buffer.alloc(32, 0x11), ...changed};
-    assert.throws(() => buildKaigiUsageProofV1(input), /does not open the stored hostCommitment/u);
+    assert.throws(() => buildKaigiUsageProofV1(input),
+      { code: "BLINDING_MISMATCH", message: /does not open the stored hostCommitment/u });
     assert.deepEqual(input.blinding, Buffer.alloc(32));
   }
   owner.fill(0x11);

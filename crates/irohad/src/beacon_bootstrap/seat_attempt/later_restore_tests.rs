@@ -93,6 +93,24 @@ pub(super) fn through_original_later_phase(
     iroha_core::sumeragi::test_chain::CertifiedTestChain,
     Instant,
 ) {
+    through_original_later_phase_with(root, budget, phase, |attempt, inherited| {
+        (attempt, inherited)
+    })
+}
+/// The same producers, with `before_final` owning the seat between its acceptances and
+/// the finalized session. A test may stop and reload the seat there.
+pub(super) fn through_original_later_phase_with(
+    root: &Path,
+    budget: &AllocationBudget,
+    phase: u16,
+    before_final: impl FnOnce(SeatDkgAttemptOwner, [File; 2]) -> (SeatDkgAttemptOwner, [File; 2]),
+) -> (
+    SeatDkgAttemptOwner,
+    [File; 2],
+    [File; 2],
+    iroha_core::sumeragi::test_chain::CertifiedTestChain,
+    Instant,
+) {
     use iroha_core::beacon::GlobalThresholdBeaconDkgSnapshotV1;
     assert!((2..=4).contains(&phase));
     let (mut attempt, writers, inherited) = prepare_restartable(root, budget).unwrap();
@@ -236,6 +254,7 @@ pub(super) fn through_original_later_phase(
     if phase == 3 {
         return (attempt, writers, inherited, chain, admitted_deadline);
     }
+    let (mut attempt, inherited) = before_final(attempt, inherited);
     let crypto = iroha_core::beacon::AdaptiveGlobalThresholdBeaconDkgCryptoV1;
     let mut reducer =
         iroha_core::beacon::GlobalThresholdBeaconDkgStateV1::new(session, &crypto, budget).unwrap();

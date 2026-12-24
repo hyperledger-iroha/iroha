@@ -195,7 +195,7 @@ pub mod isi {
             }
             // Retained protocol debits have the same outbound availability exception
             // as their blacklist/cap exception. Receiver controls remain independent;
-            // only finality-owned staking/moderation custody also exempts the credit.
+            // finality-owned staking, moderation and AMX custody also exempt the credit.
             // Custody, usage, privacy, and scope admission are separate gates.
             let (enforce_debit_controls, enforce_credit_controls) = match control_policy {
                 NumericAssetTransferControlPolicy::Enforce => (true, true),
@@ -209,6 +209,7 @@ pub mod isi {
                 | NumericAssetTransferControlPolicy::CitizenshipRelease
                 | NumericAssetTransferControlPolicy::BondVaultRelease => (false, true),
                 NumericAssetTransferControlPolicy::StakingSlash
+                | NumericAssetTransferControlPolicy::NativeAmxSettlement
                 | NumericAssetTransferControlPolicy::ModerationChallengeSettlement => {
                     (false, false)
                 }
@@ -599,11 +600,33 @@ pub mod isi {
             else {
                 return Ok(());
             };
-            if candidate > limit {
+            // A pending Yes reserves either possible credit. The payer freed
+            // the refund amount at funding. The validated resident graph has
+            // exactly one record per retained Yes, bounded by MAX_AMX_PENDING.
+            let mut committed =
+                iroha_primitives::numeric::QuantityAccumulator::from_quantity(candidate);
+            if !cfg!(all(test, sumeragi_core_mutation = "HC1062"))
+                && let Some(state) = self.sumeragi_amx_participant().canonical()
+                && asset_id.scope() == &AssetBalanceScope::Dataspace(state.participant.dataspace)
+            {
+                for record in &state.escrows {
+                    let leg = &record.leg;
+                    if record.settled.is_none()
+                        && leg.source.definition() == asset_id.definition()
+                        && (leg.source.account() == asset_id.account()
+                            || &leg.destination == asset_id.account())
+                    {
+                        committed
+                            .try_add(&leg.amount)
+                            .map_err(|_| MathError::Overflow)?;
+                    }
+                }
+            }
+            if committed.cmp_quantity(limit).is_gt() {
                 return Err(InstructionExecutionError::AssetTransferAdmission(
                     AssetTransferAdmissionError::HoldingLimitExceeded(
                         format!(
-                            "account {} balance for {} would be {}, above {}",
+                            "account {} balance for {} of {} plus pending AMX credits would exceed {}",
                             asset_id.account(),
                             asset_id.definition(),
                             candidate,
@@ -2049,6 +2072,8 @@ pub mod isi {
         GameSessionFunding,
         FxEscrowDeposit,
         NativeEscrowCustody,
+        /// Consume a certified original participant Yes, with a fixed sink for each outcome.
+        NativeAmxSettlement,
         /// Exact new escrow address authenticated by its funding capability.
         NativeEscrowFunding,
         /// Exact derived child address authenticated by retained parent custody.
@@ -2083,6 +2108,7 @@ pub mod isi {
         const fn uid_activity(self) -> asset_uid::MovementActivity {
             match self {
                 Self::NativeEscrowCustody
+                | Self::NativeAmxSettlement
                 | Self::NativeEscrowPartition
                 | Self::NativeEscrowReturn => asset_uid::MovementActivity::RetainedCustody,
                 Self::LinkedFi => asset_uid::MovementActivity::LinkedFi,
@@ -2121,6 +2147,8 @@ pub mod isi {
         Enforce,
         /// Exact retained-payer return ignores only ordinary receiver closure/cap.
         RetainedPayerReturn,
+        /// Transfer controls were checked and capacity reserved at Prepare.
+        NativeAmxSettlement,
         OraclePenalty,
         OracleDisputeResolution,
         StakingUnbond,
@@ -2461,6 +2489,8 @@ pub mod isi {
         GameSession(Vec<u8>),
         /// Fund a VPN lease retained record.
         VpnLease(Vec<u8>),
+        /// Pay a member's Kaigi deposit into custody.
+        KaigiUsage(Vec<u8>),
         /// Fund one exact owner-funded native FX reserve.
         FxCorridorEscrowDeposit(Vec<u8>),
         /// Charge one exact SNS auto-renewal quote.
@@ -2507,6 +2537,8 @@ pub mod isi {
         GameSession(Vec<u8>),
         /// Move value according to an exact VPN lease record.
         VpnLease(Vec<u8>),
+        /// Pay a Kaigi host from a member's deposit, or return the rest of it.
+        KaigiUsage(Vec<u8>),
         /// Release one exact approved `SoraFS` reserve withdrawal.
         SorafsReserve(Vec<u8>),
         /// Move value from verified fee-sponsor custody.
@@ -2702,6 +2734,11 @@ pub mod isi {
                     "vpn-lease-funding",
                     binding,
                 ),
+                EmbeddedNumericAssetMovementPurpose::KaigiUsage(binding) => (
+                    NumericMovementDebitAuthorization::ExactUser(submitting_authority.clone()),
+                    "kaigi-usage-funding",
+                    binding,
+                ),
                 EmbeddedNumericAssetMovementPurpose::FxCorridorEscrowDeposit(binding) => (
                     NumericMovementDebitAuthorization::ExactUser(submitting_authority.clone()),
                     "fx-corridor-owner-funding",
@@ -2838,8 +2875,12 @@ pub mod isi {
                 RetainedNumericAssetMovementPurpose::NativeAmx(binding) => (
                     "native-amx-certified-settlement",
                     binding,
-                    NumericAssetTransferSourcePolicy::NativeEscrowCustody,
-                    NumericAssetTransferControlPolicy::Enforce,
+                    NumericAssetTransferSourcePolicy::NativeAmxSettlement,
+                    if cfg!(all(test, sumeragi_core_mutation = "HC1063")) {
+                        NumericAssetTransferControlPolicy::Enforce
+                    } else {
+                        NumericAssetTransferControlPolicy::NativeAmxSettlement
+                    },
                 ),
                 RetainedNumericAssetMovementPurpose::GameSession(binding) => (
                     "game-proof-settlement",
@@ -2849,6 +2890,12 @@ pub mod isi {
                 ),
                 RetainedNumericAssetMovementPurpose::VpnLease(binding) => (
                     "vpn-lease-retained",
+                    binding,
+                    NumericAssetTransferSourcePolicy::NativeEscrowCustody,
+                    NumericAssetTransferControlPolicy::Enforce,
+                ),
+                RetainedNumericAssetMovementPurpose::KaigiUsage(binding) => (
+                    "kaigi-usage-retained",
                     binding,
                     NumericAssetTransferSourcePolicy::NativeEscrowCustody,
                     NumericAssetTransferControlPolicy::Enforce,
@@ -3081,6 +3128,9 @@ pub mod isi {
                 NumericAssetTransferSourcePolicy::NativeEscrowCustody => {
                     ("NativeEscrowCustody", SourceDetail::Empty)
                 }
+                NumericAssetTransferSourcePolicy::NativeAmxSettlement => {
+                    ("NativeAmxSettlement", SourceDetail::Empty)
+                }
                 NumericAssetTransferSourcePolicy::BondVaultFunding => {
                     ("BondVaultFunding", SourceDetail::Empty)
                 }
@@ -3156,6 +3206,7 @@ pub mod isi {
             };
             let control = match self.control_policy {
                 NumericAssetTransferControlPolicy::Enforce => "Enforce",
+                NumericAssetTransferControlPolicy::NativeAmxSettlement => "NativeAmxSettlement",
                 NumericAssetTransferControlPolicy::RetainedPayerReturn => "RetainedPayerReturn",
                 NumericAssetTransferControlPolicy::OraclePenalty => "OraclePenalty",
                 NumericAssetTransferControlPolicy::OracleDisputeResolution => {
@@ -3252,6 +3303,9 @@ pub mod isi {
                 NumericAssetTransferSourcePolicy::NativeEscrowCustody => {
                     ("NativeEscrowCustody", Vec::new())
                 }
+                NumericAssetTransferSourcePolicy::NativeAmxSettlement => {
+                    ("NativeAmxSettlement", Vec::new())
+                }
                 NumericAssetTransferSourcePolicy::BondVaultFunding => {
                     ("BondVaultFunding", Vec::new())
                 }
@@ -3313,6 +3367,7 @@ pub mod isi {
             };
             let control = match self.control_policy {
                 NumericAssetTransferControlPolicy::Enforce => "Enforce",
+                NumericAssetTransferControlPolicy::NativeAmxSettlement => "NativeAmxSettlement",
                 NumericAssetTransferControlPolicy::RetainedPayerReturn => "RetainedPayerReturn",
                 NumericAssetTransferControlPolicy::OraclePenalty => "OraclePenalty",
                 NumericAssetTransferControlPolicy::OracleDisputeResolution => {
@@ -6656,6 +6711,66 @@ pub mod isi {
             assert_eq!(budget.reserved_bytes(), baseline);
         }
     }
+    /// Check the actual beneficiary before funding. This read-only probe never
+    /// settles maintenance, spends an outbound allowance or publishes a credit.
+    /// A failed metadata read or budget admission must remain retryable.
+    pub(crate) fn admit_native_amx_delivery(
+        state: &mut StateTransaction<'_, '_>,
+        leg: &iroha_data_model::sumeragi_amx::AmxTransferLegV1,
+    ) -> Result<bool, Error> {
+        // The native host admits ordinary transfers only. A retail DAY debit
+        // cannot be made a second time under the custody account's identity.
+        if retail_state::has_policy_for_definition_in_transaction(
+            &state.world,
+            leg.source.definition(),
+        )? {
+            return Ok(false);
+        }
+        let receiver = AssetId::with_scope(
+            leg.source.definition().clone(),
+            leg.destination.clone(),
+            *leg.source.scope(),
+        );
+        let (source, destination) = ensure_numeric_asset_transfer_policies_with_scope(
+            state,
+            &leg.source,
+            &receiver,
+            &leg.amount,
+            NumericAssetTransferSourcePolicy::User,
+            NumericAssetTransferScopePolicy::ExplicitBilateral,
+        )?;
+        if source != leg.source || destination != receiver {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "native AMX delivery must preserve the signed balance scope".into(),
+            ));
+        }
+        match state
+            .world
+            .precheck_numeric_asset_transfer_delta_exact_with_control_policy(
+                &source,
+                &destination,
+                &leg.amount,
+                NumericAssetTransferControlPolicy::Enforce,
+            ) {
+            Err(InstructionExecutionError::AssetTransferAdmission(
+                AssetTransferAdmissionError::IncomingDisabled(_)
+                | AssetTransferAdmissionError::HoldingLimitExceeded(_),
+            )) => return Ok(false),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        asset_uid::precheck_movements(
+            state,
+            &[asset_uid::Movement {
+                source: &source,
+                destination: &destination,
+                amount: &leg.amount,
+                activity: NumericAssetTransferSourcePolicy::User.uid_activity(),
+            }],
+            state.block_unix_timestamp_ms(),
+        )?;
+        Ok(true)
+    }
     /// Consume one native AMX movement after independently rejoining exact canonical custody.
     /// The producer is the signed-root participant owner; generic escrow has no constructor.
     pub(crate) fn execute_verified_amx_movement(
@@ -7577,6 +7692,61 @@ pub mod isi {
         }
         Ok(())
     }
+    /// Consume the permission for one Kaigi deposit, claim or refund.
+    pub(in crate::smartcontracts::isi) fn execute_verified_kaigi_usage_transfer(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        authorization: crate::smartcontracts::isi::kaigi::settlement::VerifiedKaigiUsageTransfer,
+    ) -> Result<(), Error> {
+        use crate::smartcontracts::isi::kaigi::settlement::KaigiUsagePurpose;
+        let movement = authorization.redeem(state_transaction)?;
+        let binding = canonical_numeric_movement_binding(&(
+            movement.deposit,
+            movement.submitter.clone(),
+            (movement.source.clone(), movement.destination.clone()),
+            movement.amount.clone(),
+        ))?;
+        let movement_authorization = match movement.purpose {
+            KaigiUsagePurpose::Fund => NumericAssetMovementAuthorization::embedded_user(
+                &movement.submitter,
+                EmbeddedNumericAssetMovementPurpose::KaigiUsage(binding),
+            ),
+            KaigiUsagePurpose::Claim => NumericAssetMovementAuthorization::retained(
+                &movement.submitter,
+                RetainedNumericAssetMovementPurpose::KaigiUsage(binding),
+            ),
+            KaigiUsagePurpose::Refund => {
+                // The payer gets back what it owned. Its own receiving limits cannot hold the
+                // deposit open, and with it the call and the domain.
+                let mut selected = NumericAssetMovementAuthorization::retained(
+                    &movement.submitter,
+                    RetainedNumericAssetMovementPurpose::KaigiUsage(binding),
+                );
+                selected.source_policy = NumericAssetTransferSourcePolicy::NativeEscrowReturn;
+                selected.control_policy = NumericAssetTransferControlPolicy::RetainedPayerReturn;
+                selected
+            }
+        };
+        let applied = PreparedNumericAssetMovementBatch::prepare_with_authorization(
+            state_transaction,
+            &[(movement.source, movement.destination, movement.amount)],
+            movement_authorization,
+        )?
+        .apply(state_transaction)?;
+        for movement in applied {
+            #[allow(clippy::float_arithmetic)]
+            #[cfg(feature = "telemetry")]
+            state_transaction
+                .telemetry
+                .observe_tx_amount(movement.amount.as_numeric().clone().to_f64_lossy());
+            emit_numeric_asset_transfer_events(
+                state_transaction,
+                movement.source_id,
+                movement.destination_id,
+                movement.amount,
+            );
+        }
+        Ok(())
+    }
     /// Lock an exact user's governance voting bond.
     pub(crate) fn execute_governance_bond_transfer(
         state_transaction: &mut StateTransaction<'_, '_>,
@@ -7788,6 +7958,7 @@ pub mod isi {
                 matches!(
                     source_policy,
                     NumericAssetTransferSourcePolicy::NativeEscrowCustody
+                        | NumericAssetTransferSourcePolicy::NativeAmxSettlement
                         | NumericAssetTransferSourcePolicy::NativeEscrowPartition
                         | NumericAssetTransferSourcePolicy::NativeEscrowReturn
                 ),
@@ -7860,6 +8031,7 @@ pub mod isi {
                 | NumericAssetTransferControlPolicy::OracleDisputeResolution
                 | NumericAssetTransferControlPolicy::StakingUnbond
                 | NumericAssetTransferControlPolicy::StakingSlash
+                | NumericAssetTransferControlPolicy::NativeAmxSettlement
                 | NumericAssetTransferControlPolicy::ModerationChallengeSettlement
                 | NumericAssetTransferControlPolicy::GovernanceSlash
                 | NumericAssetTransferControlPolicy::GovernanceRestitution
@@ -9472,6 +9644,9 @@ pub mod isi {
         // and usage policies bind the funding party and the paid holder, never the
         // vault itself, so they cannot trap funded payments in it.
         match source_policy {
+            // Original admission bound both accounts and the exact asset before
+            // Yes. Keep the custody, protected destination and scope checks below.
+            NumericAssetTransferSourcePolicy::NativeAmxSettlement => {}
             NumericAssetTransferSourcePolicy::BondVaultCustody => {
                 ensure_usage_policy_for_accounts(
                     state_transaction,
@@ -9565,6 +9740,7 @@ pub mod isi {
                 }
             }
             NumericAssetTransferSourcePolicy::NativeEscrowCustody
+            | NumericAssetTransferSourcePolicy::NativeAmxSettlement
             | NumericAssetTransferSourcePolicy::NativeEscrowPartition
             | NumericAssetTransferSourcePolicy::NativeEscrowReturn => {
                 if !crate::smartcontracts::isi::escrow::is_native_escrow_custody_asset(

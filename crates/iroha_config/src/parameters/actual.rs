@@ -653,8 +653,6 @@ pub struct SoracloudRuntime {
     pub inrou: SoracloudRuntimeInrou,
     /// Runtime-originated transaction submission settings.
     pub submission: SoracloudRuntimeSubmission,
-    /// Outbound egress policy enforced by the embedded runtime manager.
-    pub egress: SoracloudRuntimeEgress,
 }
 impl_default!(SoracloudRuntime => {
         Self {
@@ -669,7 +667,6 @@ impl_default!(SoracloudRuntime => {
             cache_budgets: SoracloudRuntimeCacheBudgets::default(),
             inrou: SoracloudRuntimeInrou::default(),
             submission: SoracloudRuntimeSubmission::default(),
-            egress: SoracloudRuntimeEgress::default(),
         }
 });
 impl SoracloudRuntime {
@@ -699,18 +696,6 @@ impl SoracloudRuntime {
         if !self.production_mode {
             return;
         }
-        assert!(
-            !self.egress.default_allow,
-            "soracloud_runtime.production_mode requires soracloud_runtime.egress.default_allow = false"
-        );
-        assert!(
-            self.egress.rate_per_minute.is_some(),
-            "soracloud_runtime.production_mode requires soracloud_runtime.egress.rate_per_minute"
-        );
-        assert!(
-            self.egress.max_bytes_per_minute.is_some(),
-            "soracloud_runtime.production_mode requires soracloud_runtime.egress.max_bytes_per_minute"
-        );
         assert!(
             self.submission.signer.is_some(),
             "soracloud_runtime.production_mode requires soracloud_runtime.submission.signer"
@@ -786,6 +771,12 @@ pub struct SoracloudRuntimeInrou {
     ///
     /// The effective worker grace is the maximum of this value and the workload manifest value.
     pub stop_grace: Duration,
+    /// How long the host keeps the disks of an ended lease before it removes them.
+    ///
+    /// This is time of the committed ledger, so a wrong clock of the host removes nothing early.
+    /// No later lease can use them. They exist only for recovery by the operator, and only while
+    /// they together use at most `max_storage_bytes`.
+    pub ended_lease_retention: Duration,
 }
 impl_default!(SoracloudRuntimeInrou => {
         Self {
@@ -810,6 +801,9 @@ impl_default!(SoracloudRuntimeInrou => {
                 defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES,
             start_grace: Duration::from_millis(defaults::soracloud_runtime::INROU_START_GRACE_MS),
             stop_grace: Duration::from_millis(defaults::soracloud_runtime::INROU_STOP_GRACE_MS),
+            ended_lease_retention: Duration::from_millis(
+                defaults::soracloud_runtime::INROU_ENDED_LEASE_RETENTION_MS,
+            ),
         }
 });
 impl SoracloudRuntimeInrou {
@@ -962,28 +956,6 @@ impl SoracloudRuntimeSubmission {
         }
     }
 }
-/// Outbound egress policy for embedded Soracloud runtimes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SoracloudRuntimeEgress {
-    /// Whether egress is allowed by default when a destination is not explicitly listed.
-    pub default_allow: bool,
-    /// Explicit destination allowlist applied when `default_allow` is false.
-    pub allowed_hosts: Vec<String>,
-    /// Optional outbound request-rate cap per service/minute.
-    pub rate_per_minute: Option<NonZeroU32>,
-    /// Optional outbound byte budget per service/minute.
-    pub max_bytes_per_minute: Option<NonZeroU64>,
-}
-impl_default!(SoracloudRuntimeEgress => {
-        Self {
-            default_allow: defaults::soracloud_runtime::EGRESS_DEFAULT_ALLOW,
-            allowed_hosts: defaults::soracloud_runtime::egress_allowed_hosts(),
-            rate_per_minute: defaults::soracloud_runtime::EGRESS_RATE_PER_MINUTE
-                .and_then(NonZeroU32::new),
-            max_bytes_per_minute: defaults::soracloud_runtime::EGRESS_MAX_BYTES_PER_MINUTE
-                .and_then(NonZeroU64::new),
-        }
-});
 /// See [`Root::from_toml_source`]
 #[derive(thiserror::Error, Debug, Copy, Clone)]
 #[error("Failed to read configuration from a given TOML source")]
@@ -1699,22 +1671,10 @@ impl_default!(SoranetPrivacy => {
 pub struct SoranetVpn {
     /// Whether the VPN surface is enabled.
     pub enabled: bool,
-    /// Fixed cell size (bytes).
-    pub cell_size_bytes: u16,
     /// Flow label width (bits).
     pub flow_label_bits: u8,
-    /// Cover-to-data ratio (permille).
-    pub cover_to_data_per_mille: u16,
-    /// Maximum burst of consecutive cover cells.
-    pub max_cover_burst: u16,
-    /// Heartbeat cadence for keepalive cells (milliseconds).
-    pub heartbeat_ms: u16,
-    /// Maximum jitter applied to scheduled slots (milliseconds).
-    pub jitter_ms: u16,
     /// Padding budget carried in cell headers (milliseconds).
     pub padding_budget_ms: u16,
-    /// Guard/exit refresh cadence.
-    pub guard_refresh: Duration,
     /// Control-plane lease duration.
     pub lease: Duration,
     /// DNS push interval.
@@ -1729,7 +1689,7 @@ pub struct SoranetVpn {
     pub operator_key_pair: Option<KeyPair>,
     /// Fixed prepaid XOR lease fee.
     pub lease_fee: Quantity,
-    /// Grace window after disconnect before unearned escrow can be refunded.
+    /// Time after the lease expiry in which only the operator can settle it. Then anyone can refund it.
     pub settlement_grace: Duration,
     /// Routes pushed to VPN clients.
     pub route_pushes: Vec<String>,
@@ -1755,14 +1715,8 @@ impl fmt::Debug for SoranetVpn {
         formatter
             .debug_struct("SoranetVpn")
             .field("enabled", &self.enabled)
-            .field("cell_size_bytes", &self.cell_size_bytes)
             .field("flow_label_bits", &self.flow_label_bits)
-            .field("cover_to_data_per_mille", &self.cover_to_data_per_mille)
-            .field("max_cover_burst", &self.max_cover_burst)
-            .field("heartbeat_ms", &self.heartbeat_ms)
-            .field("jitter_ms", &self.jitter_ms)
             .field("padding_budget_ms", &self.padding_budget_ms)
-            .field("guard_refresh", &self.guard_refresh)
             .field("lease", &self.lease)
             .field("dns_push_interval", &self.dns_push_interval)
             .field("exit_class", &self.exit_class)
@@ -1786,14 +1740,8 @@ impl fmt::Debug for SoranetVpn {
 impl_default!(SoranetVpn => {
         Self {
             enabled: defaults::soranet::vpn::ENABLED,
-            cell_size_bytes: defaults::soranet::vpn::CELL_SIZE_BYTES,
             flow_label_bits: defaults::soranet::vpn::FLOW_LABEL_BITS,
-            cover_to_data_per_mille: defaults::soranet::vpn::COVER_TO_DATA_PER_MILLE,
-            max_cover_burst: defaults::soranet::vpn::MAX_COVER_BURST,
-            heartbeat_ms: defaults::soranet::vpn::HEARTBEAT_MS,
-            jitter_ms: defaults::soranet::vpn::JITTER_MS,
             padding_budget_ms: defaults::soranet::vpn::PADDING_BUDGET_MS,
-            guard_refresh: defaults::soranet::vpn::guard_refresh_secs(),
             lease: defaults::soranet::vpn::lease_secs(),
             dns_push_interval: defaults::soranet::vpn::dns_push_interval_secs(),
             exit_class: defaults::soranet::vpn::EXIT_CLASS.to_string(),
@@ -2160,7 +2108,7 @@ pub struct Network {
     /// Request QUIC transport (feature-gated).
     ///
     /// Runtime startup rejects `true` before binding pending transport requalification
-    /// with locked `quinn 0.11.12` / `quinn-proto 0.11.18`. TLS-over-TCP remains available.
+    /// with locked `quinn` and `quinn-proto`. TLS-over-TCP remains available.
     pub quic_enabled: bool,
     /// Request QUIC DATAGRAM support for best-effort topics (gossip/health).
     ///
@@ -7095,10 +7043,12 @@ pub struct Torii {
     pub soracloud_public_rate_per_ip_per_sec: Option<NonZeroU32>,
     /// Optional public Soracloud local-read burst capacity per remote IP (tokens).
     pub soracloud_public_burst_per_ip: Option<NonZeroU32>,
-    /// Maximum concurrent public Soracloud local-read executions.
+    /// Maximum concurrent public Soracloud requests over all services.
     pub soracloud_public_max_inflight: NonZeroUsize,
-    /// Maximum hosted Soracloud response body buffered for P2P proxy forwarding.
+    /// Largest hosted Soracloud response body, whichever node hosts the replica.
     pub soracloud_public_max_response_bytes: Bytes,
+    /// Bounds of the hosted Soracloud HTTP lane (`[torii.soracloud_hosted_http]`).
+    pub soracloud_hosted_http: SoracloudHostedHttp,
     /// Optional signed Soracloud mutation rate per account+origin (tokens/sec).
     pub soracloud_mutation_rate_per_account_origin_per_sec: Option<NonZeroU32>,
     /// Optional signed Soracloud mutation burst per account+origin (tokens).
@@ -8017,6 +7967,49 @@ impl Default for AnonymousBallotIngress {
             submissions_per_sec:
                 super::defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSIONS_PER_SEC,
             submission_burst: super::defaults::torii::ANONYMOUS_BALLOT_INGRESS_SUBMISSION_BURST,
+        }
+    }
+}
+/// Bounds of the hosted Soracloud HTTP lane (`[torii.soracloud_hosted_http]`).
+///
+/// Tenant traffic has its own permits, so a slow tenant or client cannot hold the slots that
+/// carry transactions, queries and reads between peers.
+#[derive(Debug, Clone, Copy)]
+pub struct SoracloudHostedHttp {
+    /// Largest public request body, whichever node hosts the replica.
+    pub max_request_bytes: Bytes,
+    /// Public requests one service may hold at once under the global limit.
+    pub max_inflight_per_service: NonZeroUsize,
+    /// Requests one client address may hold at once at the gateway and in each direction between
+    /// nodes. It is smaller than every other limit of the lanes.
+    pub max_inflight_per_client: NonZeroUsize,
+    /// Absolute deadline for reading one public request body.
+    pub body_read_timeout: Duration,
+    /// Longest time one public response body, streams included, may hold its admission.
+    pub body_hold_timeout: Duration,
+    /// Hosted requests this node exchanges with peers at once, separately in each direction.
+    pub proxy_max_inflight: NonZeroUsize,
+    /// Hosted peer requests one service may hold at once in each direction.
+    pub proxy_max_inflight_per_service: NonZeroUsize,
+    /// Hosted requests this node exchanges with one peer at once in each direction.
+    pub proxy_max_inflight_per_peer: NonZeroUsize,
+    /// Time a tenant has to finish a body that this node returns to a peer in one message.
+    pub proxy_body_timeout: Duration,
+}
+impl Default for SoracloudHostedHttp {
+    fn default() -> Self {
+        use super::defaults::torii;
+        Self {
+            max_request_bytes: torii::SORACLOUD_HOSTED_HTTP_MAX_REQUEST_BYTES,
+            max_inflight_per_service: torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE,
+            max_inflight_per_client: torii::SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT,
+            body_read_timeout: torii::SORACLOUD_HOSTED_HTTP_BODY_READ_TIMEOUT,
+            body_hold_timeout: torii::SORACLOUD_HOSTED_HTTP_BODY_HOLD_TIMEOUT,
+            proxy_max_inflight: torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT,
+            proxy_max_inflight_per_service:
+                torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE,
+            proxy_max_inflight_per_peer: torii::SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER,
+            proxy_body_timeout: torii::SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT,
         }
     }
 }
@@ -9695,7 +9688,7 @@ pub struct SorafsProviderIngestRuntime {
     pub max_page_rows: usize,
     /// Maximum finalized pages reconciled in one tick.
     pub max_pages_per_tick: usize,
-    /// Maximum source jobs performed in one tick.
+    /// Maximum source jobs started in one tick, and the most that transfer at one time.
     pub max_source_jobs_per_tick: usize,
     /// Maximum governed source providers passed to one authenticated fetch.
     pub max_source_providers: usize,

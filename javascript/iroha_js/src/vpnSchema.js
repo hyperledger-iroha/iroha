@@ -2,7 +2,7 @@ import { Buffer } from "buffer";
 import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
 import { createValidationError, ValidationErrorCode } from "./validationError.js";
 
-const VPN_HELPER_TICKET_BYTES = 788;
+const VPN_HELPER_TICKET_BYTES = 789;
 const VPN_HELPER_TICKET_HEX_LENGTH = VPN_HELPER_TICKET_BYTES * 2;
 const VPN_RELAY_MLDSA65_PUBLIC_KEY_HEX_LENGTH = 1_952 * 2;
 const VPN_EXIT_CLASSES = new Set(["standard", "low-latency", "high-security"]);

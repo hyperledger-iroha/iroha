@@ -20,6 +20,24 @@ pub struct RequestWork {
     transport: PeerMessageRetentionGuard,
 }
 
+/// One hosted request, including its place in the hosting lane.
+///
+/// The place bounds the memory of the request. The transport's own buffers are free again before
+/// the tenant runs, because a tenant decides how long its request takes.
+pub struct HostedWork {
+    peer: Peer,
+    request: Arc<ToriiProxyRequestV1>,
+    permit: tenant_lane::PeerLanePermit,
+}
+
+/// Where the message pump sends the two kinds of incoming work.
+pub struct WorkQueues {
+    /// Transactions, queries and reads, executed one at a time.
+    pub requests: mpsc::Sender<RequestWork>,
+    /// Hosted requests. The lane permit in each entry bounds the queue.
+    pub hosted: mpsc::Sender<HostedWork>,
+}
+
 /// Validate the executor before publishing any child or channel endpoint.
 fn runtime() -> Result<Handle, &'static str> {
     let handle =
@@ -63,12 +81,49 @@ where
     }
 }
 
-/// Start the exact two-child topology after validating its execution context.
+/// Execute hosted requests side by side.
+///
+/// A tenant decides how long its request takes. The other worker is sequential, so one slow
+/// tenant would stop every transaction and query that peers send to this node.
+async fn run_hosted<T, F, Fut>(
+    mut input: mpsc::Receiver<T>,
+    shutdown: ShutdownSignal,
+    process: F,
+) -> ToriiCriticalWorkerExit
+where
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    use crate::panic_recovery::catch_async_recoverable;
+
+    // Dropping the set at shutdown cancels the requests it still holds.
+    let mut active = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.receive() => return ToriiCriticalWorkerExit::StoppedByShutdown,
+            Some(finished) = active.join_next(), if !active.is_empty() => {
+                // The tenant boundary contains its own panics. A panic elsewhere costs the node
+                // one answer, which the sender's deadline replaces, and not its other requests.
+                if !matches!(finished, Ok(Ok(()))) {
+                    iroha_logger::error!("a hosted request from a peer ended without an answer");
+                }
+            }
+            next = input.recv() => match next {
+                Some(work) => { active.spawn(catch_async_recoverable(process(work))); }
+                None if shutdown.is_sent() => return ToriiCriticalWorkerExit::StoppedByShutdown,
+                None => return ToriiCriticalWorkerExit::UnexpectedExit,
+            },
+        }
+    }
+}
+
+/// Start the exact three-child topology after validating its execution context.
 pub fn start(
     app: SharedAppState,
     network: iroha_core::IrohaNetwork,
     shutdown: ShutdownSignal,
-) -> Result<[ToriiCriticalWorker; 2], &'static str> {
+) -> Result<[ToriiCriticalWorker; 3], &'static str> {
     let runtime = runtime()?;
     let (request_tx, request_rx) = mpsc::channel(1);
     let request_app = app.clone();
@@ -87,13 +142,43 @@ pub fn start(
                     proxy_memory,
                     transport,
                 } = work;
-                process_incoming_torii_proxy_request(app, network, peer, request, proxy_memory)
-                    .await;
+                process_incoming_torii_proxy_request(
+                    app,
+                    network,
+                    peer,
+                    request,
+                    Some(proxy_memory),
+                )
+                .await;
                 drop(transport);
             }
         },
     ));
-    let response_task = runtime.spawn(pump(app, network, shutdown, request_tx));
+    let (hosted_tx, hosted_rx) = mpsc::channel(app.soracloud_hosting_lane.capacity());
+    let hosted_app = app.clone();
+    let hosted_network = network.clone();
+    let hosted_task = runtime.spawn(run_hosted(
+        hosted_rx,
+        shutdown.clone(),
+        move |work: HostedWork| {
+            let app = hosted_app.clone();
+            let network = hosted_network.clone();
+            async move {
+                let HostedWork {
+                    peer,
+                    request,
+                    permit,
+                } = work;
+                process_incoming_torii_proxy_request(app, network, peer, request, None).await;
+                drop(permit);
+            }
+        },
+    ));
+    let queues = WorkQueues {
+        requests: request_tx,
+        hosted: hosted_tx,
+    };
+    let response_task = runtime.spawn(pump(app, network, shutdown, queues));
     Ok([
         ToriiCriticalWorker {
             name: "torii_proxy_network",
@@ -103,6 +188,10 @@ pub fn start(
             name: "torii_proxy_request",
             task: request_task,
         },
+        ToriiCriticalWorker {
+            name: "torii_proxy_hosted_http",
+            task: hosted_task,
+        },
     ])
 }
 
@@ -111,7 +200,7 @@ async fn pump(
     app: SharedAppState,
     network: iroha_core::IrohaNetwork,
     shutdown: ShutdownSignal,
-    requests: mpsc::Sender<RequestWork>,
+    queues: WorkQueues,
 ) -> ToriiCriticalWorkerExit {
     let (mut tx, mut rx) = mpsc::channel(network.subscriber_queue_cap().get());
     let filter = SubscriberFilter::topics_for_route([Topic::Control], SubscriberRoute::ToriiProxy);
@@ -143,29 +232,81 @@ async fn pump(
                 ToriiCriticalWorkerExit::UnexpectedExit
             };
         };
-        dispatch(&app, &network, &requests, message).await;
+        dispatch(&app, &network, &queues, message).await;
     }
+}
+
+/// Admit one hosted request to the hosting lane.
+///
+/// A sender that may not delegate requests is refused first, so it cannot take any place in the
+/// lane. The client counts by the address that the sender determined, as it does at the gateway. A
+/// malformed address counts as an unknown one here, and execution refuses the request.
+fn admit_hosted(
+    app: &AppState,
+    peer: &Peer,
+    hosted: &iroha_core::torii_proxy::ToriiHostedHttpProxyRequestV1,
+) -> Result<tenant_lane::PeerLanePermit, IncomingProxyRefusal> {
+    #[cfg(feature = "app_api")]
+    if !torii_proxy_authenticated_peer_is_trusted(app, peer.id()) {
+        return Err(IncomingProxyRefusal::UntrustedIngress);
+    }
+    let client = hosted
+        .remote_ip
+        .as_deref()
+        .and_then(|address| address.parse().ok());
+    app.soracloud_hosting_lane
+        .try_acquire(peer.id(), client, &hosted.service_name)
+        .ok_or(IncomingProxyRefusal::Capacity)
 }
 
 /// Transfer each retained message to its final bounded owner, or drop it on explicit backpressure.
 pub async fn dispatch(
     app: &SharedAppState,
     network: &iroha_core::IrohaNetwork,
-    requests: &mpsc::Sender<RequestWork>,
+    queues: &WorkQueues,
     message: PeerMessage<iroha_core::NetworkMessage>,
 ) {
     let (peer, _authenticated_via, payload, _bytes, transport) = message.into_parts();
     match payload {
         iroha_core::NetworkMessage::ToriiProxyRequest(request) => {
+            if let ToriiProxyRequestKindV1::HostedHttp(hosted) = &request.request {
+                let request_id = request.request_id;
+                let deadline_unix_ms = request.deadline_unix_ms;
+                let admitted = admit_hosted(app, &peer, hosted).and_then(|permit| {
+                    let work = HostedWork {
+                        peer: peer.clone(),
+                        // The lane bounds this copy. The original stays with the transport's
+                        // guard, which has to outlive it, and both end here.
+                        request: Arc::new(ToriiProxyRequestV1::clone(&request)),
+                        permit,
+                    };
+                    drop((request, transport));
+                    queues
+                        .hosted
+                        .try_send(work)
+                        .map_err(|_| IncomingProxyRefusal::Capacity)
+                });
+                if let Err(refusal) = admitted {
+                    refuse_incoming_torii_proxy_request(
+                        network,
+                        &peer,
+                        request_id,
+                        deadline_unix_ms,
+                        refusal,
+                    );
+                }
+                return;
+            }
             let proxy_memory = if let Ok(reservation) = try_acquire_torii_proxy_receiver_memory(app)
             {
                 reservation
             } else {
-                reject_incoming_torii_proxy_request_capacity(
+                refuse_incoming_torii_proxy_request(
                     network,
                     &peer,
                     request.request_id,
                     request.deadline_unix_ms,
+                    IncomingProxyRefusal::Capacity,
                 );
                 return;
             };
@@ -175,13 +316,14 @@ pub async fn dispatch(
                 proxy_memory,
                 transport,
             };
-            if let Err(error) = requests.try_send(work) {
+            if let Err(error) = queues.requests.try_send(work) {
                 let work = error.into_inner();
-                reject_incoming_torii_proxy_request_capacity(
+                refuse_incoming_torii_proxy_request(
                     network,
                     &work.peer,
                     work.request.request_id,
                     work.request.deadline_unix_ms,
+                    IncomingProxyRefusal::Capacity,
                 );
             }
         }

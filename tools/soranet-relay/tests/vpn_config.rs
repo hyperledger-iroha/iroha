@@ -43,13 +43,10 @@ fn vpn_defaults_apply_and_validate() {
         enabled: true,
         cell_size_bytes: 0,
         flow_label_bits: 24,
-        pacing_millis: 0,
+        egress_rate_bytes_per_sec: 0,
+        egress_burst_bytes: 0,
         padding_budget_ms: 0,
-        exit_class: "standard".to_string(),
         lease_secs: 0,
-        dns_push_interval_secs: 0,
-        route_push: vec!["10.0.0.0/24 ".to_string()],
-        dns_overrides: vec![" 1.1.1.1 ".to_string()],
         helper_ticket_issuer_public_key_path: Some(
             "/run/secrets/vpn-helper-ticket-issuer-public-key.hex".into(),
         ),
@@ -62,6 +59,7 @@ fn vpn_defaults_apply_and_validate() {
         usage_voucher_credit_window_bytes: 0,
         usage_voucher_max_age_ms: 0,
         usage_voucher_setup_timeout_ms: 0,
+        clock_skew_allowance_ms: 0,
         receipt_spool_dir: Some(receipt_spool.path().to_path_buf()),
         cover: VpnCoverTrafficConfig {
             enabled: false,
@@ -73,20 +71,14 @@ fn vpn_defaults_apply_and_validate() {
         billing: Default::default(),
     };
     #[cfg(unix)]
-    {
-        cfg.validate().expect("vpn defaults should validate");
-        assert_eq!(cfg.route_push[0], "10.0.0.0/24");
-        assert_eq!(cfg.dns_overrides[0], "1.1.1.1");
-    }
+    cfg.validate().expect("vpn defaults should validate");
     #[cfg(not(unix))]
-    {
-        assert_vpn_custody_refused(&mut cfg);
-        // Normalized routes and DNS are only committed after successful admission.
-        assert_eq!(cfg.route_push[0], "10.0.0.0/24 ");
-        assert_eq!(cfg.dns_overrides[0], " 1.1.1.1 ");
-    }
+    assert_vpn_custody_refused(&mut cfg);
     assert_eq!(cfg.cell_size_bytes, 1_024);
-    assert!(cfg.pacing_millis > 0);
+    assert_eq!(cfg.egress_rate_bytes_per_sec, 12_500_000);
+    assert_eq!(cfg.egress_burst_bytes, 65_536);
+    assert_eq!(cfg.clock_skew_allowance_ms, 0, "zero means no allowance");
+    assert_eq!(VpnConfig::default().clock_skew_allowance_ms, 5_000);
     assert!(cfg.padding_budget_ms > 0);
     assert_eq!(cfg.cover.cover_to_data_per_mille, 250);
     assert_eq!(cfg.cover.heartbeat_ms, 500);
@@ -95,7 +87,7 @@ fn vpn_defaults_apply_and_validate() {
     assert_eq!(cfg.helper_ticket_replay_store_capacity, 8_192);
     assert!(!cfg.helper_ticket_replay_store_path.as_os_str().is_empty());
     assert_eq!(cfg.usage_voucher_credit_window_bytes, 1_048_576);
-    assert_eq!(cfg.usage_voucher_max_age_ms, 5_000);
+    assert_eq!(cfg.usage_voucher_max_age_ms, 15_000);
     assert_eq!(cfg.usage_voucher_setup_timeout_ms, 30_000);
 }
 #[test]
@@ -104,7 +96,6 @@ fn vpn_flow_label_bits_must_be_bounded() {
         enabled: true,
         flow_label_bits: 0,
         lease_secs: 60,
-        dns_push_interval_secs: 60,
         ..VpnConfig::default()
     };
     let err = cfg.validate().expect_err("zero bits should fail");
@@ -119,13 +110,10 @@ fn vpn_cover_jitter_guardrails() {
         enabled: true,
         cell_size_bytes: 1_024,
         flow_label_bits: 24,
-        pacing_millis: 10,
+        egress_rate_bytes_per_sec: 1_000_000,
+        egress_burst_bytes: 4_096,
         padding_budget_ms: 10,
-        exit_class: "standard".to_string(),
         lease_secs: 60,
-        dns_push_interval_secs: 60,
-        route_push: vec![],
-        dns_overrides: vec![],
         helper_ticket_issuer_public_key_path: Some(
             "/run/secrets/vpn-helper-ticket-issuer-public-key.hex".into(),
         ),
@@ -139,6 +127,7 @@ fn vpn_cover_jitter_guardrails() {
         usage_voucher_credit_window_bytes: 1_048_576,
         usage_voucher_max_age_ms: 5_000,
         usage_voucher_setup_timeout_ms: 30_000,
+        clock_skew_allowance_ms: 5_000,
         receipt_spool_dir: None,
         cover: VpnCoverTrafficConfig {
             enabled: true,
@@ -196,13 +185,10 @@ fn vpn_config_json_roundtrip_preserves_fields() {
         enabled: true,
         cell_size_bytes: 1_024,
         flow_label_bits: 24,
-        pacing_millis: 15,
+        egress_rate_bytes_per_sec: 2_000_000,
+        egress_burst_bytes: 8_192,
         padding_budget_ms: 8,
-        exit_class: "standard".to_string(),
         lease_secs: 600,
-        dns_push_interval_secs: 120,
-        route_push: vec!["10.0.0.0/24".into()],
-        dns_overrides: vec!["8.8.8.8".into()],
         helper_ticket_issuer_public_key_path: Some(
             "/run/secrets/vpn-helper-ticket-issuer-public-key.hex".into(),
         ),
@@ -215,6 +201,7 @@ fn vpn_config_json_roundtrip_preserves_fields() {
         usage_voucher_credit_window_bytes: 256 * 1_024,
         usage_voucher_max_age_ms: 7_000,
         usage_voucher_setup_timeout_ms: 45_000,
+        clock_skew_allowance_ms: 1_500,
         receipt_spool_dir: Some(receipt_spool.path().to_path_buf()),
         cover: VpnCoverTrafficConfig::default(),
         billing: Default::default(),
@@ -228,10 +215,14 @@ fn vpn_config_json_roundtrip_preserves_fields() {
     assert_eq!(cfg.enabled, decoded.enabled);
     assert_eq!(cfg.cell_size_bytes, decoded.cell_size_bytes);
     assert_eq!(cfg.flow_label_bits, decoded.flow_label_bits);
-    assert_eq!(cfg.pacing_millis, decoded.pacing_millis);
+    assert_eq!(
+        cfg.egress_rate_bytes_per_sec,
+        decoded.egress_rate_bytes_per_sec
+    );
+    assert_eq!(cfg.egress_burst_bytes, decoded.egress_burst_bytes);
+    assert_eq!(cfg.clock_skew_allowance_ms, decoded.clock_skew_allowance_ms);
     assert_eq!(cfg.padding_budget_ms, decoded.padding_budget_ms);
-    assert_eq!(cfg.route_push, decoded.route_push);
-    assert_eq!(cfg.dns_overrides, decoded.dns_overrides);
+    assert_eq!(cfg.billing, decoded.billing);
     assert_eq!(
         cfg.helper_ticket_replay_store_capacity,
         decoded.helper_ticket_replay_store_capacity
@@ -325,36 +316,83 @@ fn vpn_rejects_mismatched_cell_size() {
     }
 }
 #[test]
-fn vpn_meter_hash_must_be_valid_hex() {
-    let mut cfg = VpnConfig {
-        enabled: true,
-        billing: soranet_relay::config::VpnBillingConfig {
-            meter_hash_hex: "1234".to_string(),
-            ..Default::default()
-        },
-        ..VpnConfig::default()
-    };
-    let err = cfg.validate().expect_err("invalid meter hash should fail");
-    match err {
-        ConfigError::Vpn(message) => assert!(
-            message.contains("meter_hash_hex"),
-            "unexpected message: {message}"
+fn vpn_pacing_and_clock_skew_are_bounded() {
+    type Change = fn(&mut VpnConfig);
+    let cases: [(&str, Change, bool); 10] = [
+        (
+            "egress_rate_bytes_per_sec",
+            |c| c.egress_rate_bytes_per_sec = 124_999,
+            false,
         ),
-        other => panic!("unexpected error {other:?}"),
+        (
+            "egress_rate_bytes_per_sec",
+            |c| c.egress_rate_bytes_per_sec = 125_000,
+            true,
+        ),
+        (
+            "egress_rate_bytes_per_sec",
+            |c| c.egress_rate_bytes_per_sec = 1_250_000_000,
+            true,
+        ),
+        (
+            "egress_rate_bytes_per_sec",
+            |c| c.egress_rate_bytes_per_sec = 1_250_000_001,
+            false,
+        ),
+        (
+            "egress_burst_bytes",
+            |c| c.egress_burst_bytes = 2_047,
+            false,
+        ),
+        ("egress_burst_bytes", |c| c.egress_burst_bytes = 2_048, true),
+        (
+            "egress_burst_bytes",
+            |c| c.egress_burst_bytes = 4_194_304,
+            true,
+        ),
+        (
+            "egress_burst_bytes",
+            |c| c.egress_burst_bytes = 4_194_305,
+            false,
+        ),
+        (
+            "clock_skew_allowance_ms",
+            |c| c.clock_skew_allowance_ms = 30_000,
+            true,
+        ),
+        (
+            "clock_skew_allowance_ms",
+            |c| c.clock_skew_allowance_ms = 30_001,
+            false,
+        ),
+    ];
+    for (index, (name, change, valid)) in cases.into_iter().enumerate() {
+        let mut config = VpnConfig::default();
+        change(&mut config);
+        match config.validate() {
+            Ok(()) => assert!(valid, "case {index}: {name}"),
+            Err(ConfigError::Vpn(message)) => {
+                assert!(!valid && message.contains(name), "case {index}: {message}");
+            }
+            Err(other) => panic!("unexpected error {other:?}"),
+        }
     }
 }
+
 #[test]
-fn vpn_pacing_must_fit_u16() {
-    let mut cfg = VpnConfig {
-        enabled: true,
-        pacing_millis: u64::from(u16::MAX) + 1,
-        ..VpnConfig::default()
-    };
-    let err = cfg.validate().expect_err("pacing overflow should fail");
-    match err {
-        ConfigError::Vpn(message) => {
-            assert!(message.contains("u16"), "unexpected message: {message}")
-        }
-        other => panic!("unexpected error {other:?}"),
+fn unknown_vpn_settings_are_refused() {
+    for text in [
+        r#"{"pacing_millis": 25}"#,
+        r#"{"cover": {"heartbeat_millis": 500}}"#,
+        // Torii gives clients their routes and DNS servers. The meter hash comes from
+        // the signed tariff, and metering has no switch.
+        r#"{"route_push": ["10.0.0.0/24"]}"#,
+        r#"{"dns_overrides": ["1.1.1.1"]}"#,
+        r#"{"dns_push_interval_secs": 60}"#,
+        r#"{"billing": {"meter_hash_hex": "00"}}"#,
+        r#"{"billing": {"enabled": false}}"#,
+    ] {
+        assert!(norito::json::from_slice::<VpnConfig>(text.as_bytes()).is_err());
     }
+    norito::json::from_slice::<VpnConfig>(b"{}").expect("every setting has a default");
 }

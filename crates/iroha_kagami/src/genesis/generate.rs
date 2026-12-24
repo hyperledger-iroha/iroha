@@ -128,9 +128,42 @@ pub struct Args {
     /// genesis. If omitted, the chain has lane 0 only until governance sets a policy.
     #[clap(long, value_name = "PATH")]
     lane_policy: Option<PathBuf>,
+    /// Found a new global network on one compiled runtime addition instead of the plain
+    /// baseline. A running network adopts the same addition through a governed change set.
+    #[clap(long, value_enum, value_name = "FOUNDATION")]
+    runtime_foundation: Option<RuntimeFoundationArg>,
     /// Author the required canonical signing/controller admission policy.
     #[clap(flatten)]
     crypto: CryptoArgs,
+}
+/// The optional signed global foundations of `specs/live_runtime_upgrades.md` §3.4.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum RuntimeFoundationArg {
+    /// The baseline and the isolated private swap module.
+    PrivateSwap,
+    /// The baseline and the complete SoraFS reliability rules.
+    SorafsReliability,
+}
+impl RuntimeFoundationArg {
+    pub(crate) fn parameter(
+        self,
+    ) -> color_eyre::Result<iroha_data_model::parameter::CustomParameter> {
+        use iroha_core::runtime::catalog::{
+            private_swap_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
+        };
+        match self {
+            Self::PrivateSwap => private_swap_genesis_parameter_v1(),
+            Self::SorafsReliability => sorafs_reliability_genesis_parameter_v1(),
+        }
+        .wrap_err("compile the selected runtime foundation")
+    }
+    fn append(self, genesis: RawGenesisTransaction) -> color_eyre::Result<RawGenesisTransaction> {
+        genesis
+            .into_builder()
+            .append_parameter(Parameter::Custom(self.parameter()?))
+            .build_raw()?
+            .with_consensus_meta()
+    }
 }
 #[derive(ClapArgs, Debug, Clone)]
 struct CryptoArgs {
@@ -541,6 +574,7 @@ impl<T: Write> RunArgs<T> for Args {
             ivm_gas_limit_per_block,
             consensus_mode,
             lane_policy,
+            runtime_foundation,
             crypto,
         } = self;
         let mode = mode.unwrap_or_default();
@@ -610,6 +644,9 @@ impl<T: Write> RunArgs<T> for Args {
         }
         if let Some(path) = lane_policy {
             genesis = append_lane_policy(genesis, load_lane_policy(&path)?)?;
+        }
+        if let Some(foundation) = runtime_foundation {
+            genesis = foundation.append(genesis)?;
         }
         if let Some(history) = sccp_reset_history {
             let nonce = iroha_deploy::genesis::sccp::fresh_reset_nonce(&history)?;
@@ -1077,6 +1114,38 @@ mod consensus_manifest_tests {
         forged.fixed[0].committee[0].pop = vec![0; 96];
         fs::write(&path, norito::json::to_json(&forged).expect("json")).expect("write");
         assert!(load_lane_policy(&path).is_err());
+    }
+    #[test]
+    fn a_runtime_foundation_signs_only_its_compiled_selection() {
+        let foundations = RuntimeFoundationArg::value_variants();
+        assert_eq!(foundations.len(), 2);
+        let mut recipes = std::collections::BTreeSet::new();
+        for foundation in foundations {
+            let manifest = GenesisBuilder::new_without_executor(
+                ChainId::from("runtime-foundation"),
+                PathBuf::from("."),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::BlsNormal,
+                ])
+                .expect("explicit canonical genesis producer policy"),
+            )
+            .complete_for_test()
+            .build_raw()
+            .expect("baseline manifest");
+            let before = manifest.effective_parameters().expect("parameters");
+            let founded = foundation.append(manifest).expect("append the recipe");
+            let after = founded.effective_parameters().expect("parameters");
+            let added = after
+                .custom()
+                .iter()
+                .filter(|(id, _)| !before.custom().contains_key(id))
+                .map(|(_, parameter)| parameter.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(added.len(), 1);
+            recipes.extend(added);
+        }
+        assert_eq!(recipes.len(), 2);
     }
     #[test]
     fn generated_genesis_does_not_reregister_its_preseeded_authority() {

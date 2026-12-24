@@ -755,10 +755,13 @@ mod preauth_connection_lifetime_tests {
     }
     #[tokio::test]
     async fn soracloud_streaming_body_holds_route_capacity_until_drop() {
-        let gate = Arc::new(Semaphore::new(1));
-        let permit = gate
-            .clone()
-            .try_acquire_owned()
+        let lane = tenant_lane::TenantLane::new(tenant_lane::LaneLimits {
+            total: 1,
+            per_service: 1,
+            per_client: 1,
+        });
+        let permit = lane
+            .try_acquire(None, "web_portal")
             .expect("first public runtime request acquires capacity");
         let stream = futures::stream::once(async {
             Ok::<Bytes, Infallible>(Bytes::from_static(b"partial hosted response"))
@@ -767,7 +770,14 @@ mod preauth_connection_lifetime_tests {
         let response = Response::builder()
             .body(Body::from_stream(stream))
             .expect("streaming response");
-        let guarded = hold_soracloud_public_permit_in_response_body(response, permit);
+        let guarded = tenant_lane::hold_in_response_body(
+            response,
+            permit,
+            tenant_lane::ResponseBodyBounds {
+                max_bytes: 1024,
+                hold: Duration::from_secs(60),
+            },
+        );
         let mut body = guarded.into_body();
         let frame = body
             .frame()
@@ -779,12 +789,12 @@ mod preauth_connection_lifetime_tests {
             Bytes::from_static(b"partial hosted response")
         );
         assert!(
-            gate.clone().try_acquire_owned().is_err(),
+            lane.try_acquire(None, "web_portal").is_none(),
             "a second hosted request must remain rejected while the first body is live"
         );
         drop(body);
         drop(
-            gate.try_acquire_owned()
+            lane.try_acquire(None, "web_portal")
                 .expect("dropping the hosted body releases route capacity"),
         );
     }

@@ -255,6 +255,67 @@ wallet using operating-system randomness. Native JNI checks are
 missing exports fail. JVM host evidence does not qualify an Android device or
 replace the native AAR packaging/provenance checks below.
 
+## Private Kaigi calls
+
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native bridge derives the public outputs, proves the action and verifies the proof
+before the builder returns. Proving blocks, so run it on a background executor.
+
+```kotlin
+KaigiBlindingV1.generate().use { blinding ->
+    savePrivately(blinding.exportCopy()) // leaving needs the same opening
+    val participation = torii.getKaigiCallParticipation(callId, canonicalAuth).join()
+    val join = KaigiPrivateCallsV1.join(participation.callState(hostId), blinding)
+}
+```
+
+`torii` is an `HttpClientTransport`. Its read is signed by the account and returns only
+that account's standing. A missing call fails with `ToriiApiException` status 404 and a
+refused signature with 401 or 403. An account that was rekeyed also passes the identity
+it was created with. Without it the read is refused, and the exception carries the
+account that the answer named as `namedAccountId`: the call knows this member as that
+account; pass it as the original account if it is a former ID of yours.
+
+`create`, `leave`, `end` and `recordUsage` work the same way; only a first join needs the
+`hostId` from the invitation. When `KaigiStaleStateV1.fromRejection` recognizes a
+rejection, the call changed after the proof was made: read the participation again
+and build a new instruction. Every other refusal is a `KaigiProofExceptionV1` with a
+stable `KaigiProofErrorCodeV1`.
+
+## Typed Kaigi calls
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `setMediaKey`,
+`withdrawMediaKey`, `setTariff`, `fundUsage`, `topUpUsage`, `claimUsage`, `refundUsage`
+and `prune`. A member pays by opening a deposit and signing vouchers for the service it
+received; the host claims with the newest voucher. A closed call stays readable for its
+members for seven days; the ledger refuses `prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person, open a
+deposit with exactly that tariff and instance, then read the serial number that the vouchers
+name.
+
+```kotlin
+val view = torii.getKaigiCall(callId).join()
+val tariff = requireNotNull(view.tariff) // null until the host has set it
+confirmPrice(tariff) // the person agrees to exactly this tariff
+val call = view.callInstance()
+KaigiVoucherKeyV1.generate().use { key ->
+    savePrivately(key.exportCopy()) // every voucher of this deposit needs the same key
+    submit(KaigiSessionCallsV1.fundUsage(call, tariff, key, "12.5"))
+
+    val paying = torii.getKaigiCallParticipation(callId, canonicalAuth).join()
+    val serial = requireNotNull(paying.deposit).serial
+    val voucher = key.sign(KaigiUsageVoucherBodyV1(call, paying.originalAccountId, serial, servedMs))
+    sendToHost(voucher.frame())
+}
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or instance
+differs from the stored one. A voucher with a wrong serial or instance pays nothing.
+`callInstance()` refuses a call that is not typed. `setMediaKey(callId,
+KaigiMediaKeyIdV1.of(mediaPublicKey))` names a member's media key. This SDK does not carry
+encrypted media: it has no handshakes, rooms or certified roster reads.
+
 ## Artifacts
 
 Not published to Maven Central yet. Build locally and consume via `mavenLocal()`.

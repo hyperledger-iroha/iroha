@@ -1577,7 +1577,7 @@ public sealed record class ToriiVpnReceiptListResponse
 
 internal static class ToriiVpnDirectMetadata
 {
-    internal const int HelperTicketByteLength = 788;
+    internal const int HelperTicketByteLength = 789;
     internal const int RelayMldsa65PublicKeyByteLength = 1952;
 
     internal static ulong RequirePositive(ulong value, string paramName)

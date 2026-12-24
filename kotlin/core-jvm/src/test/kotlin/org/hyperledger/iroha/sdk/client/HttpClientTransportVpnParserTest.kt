@@ -466,7 +466,7 @@ class HttpClientTransportVpnParserTest {
             }
         """.trimIndent()
 
-    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(780)
+    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(781)
 
     private fun vpnSessionJson(sessionId: String, quoteId: String, paymentTxHash: String): String =
         """

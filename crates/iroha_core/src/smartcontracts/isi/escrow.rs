@@ -515,6 +515,24 @@ pub(crate) fn open_orderbook_order_asset_lock(
         .cloned()
         .ok_or_else(|| validation_err("new native orderbook bid lock disappeared"))
 }
+/// Does the custody balance back the recorded remainder of an orderbook lock?
+///
+/// Custody addresses are public, so any account can send funds to one. The reliability rules
+/// ignore such a surplus: every movement uses recorded amounts, and a surplus stays where its
+/// sender put it. The original rules require the exact remainder.
+fn orderbook_custody_covers(
+    state_transaction: &StateTransaction<'_, '_>,
+    balance: &Quantity,
+    remaining: &Quantity,
+) -> Result<bool, Error> {
+    if balance == remaining {
+        return Ok(true);
+    }
+    let surplus_allowed =
+        crate::runtime::sorafs_reliability_enabled(state_transaction.world.runtime_selection.get())
+            .map_err(|error| validation_err(&error.to_string()))?;
+    Ok(surplus_allowed && balance > remaining)
+}
 fn validate_native_orderbook_lock_record(
     state_transaction: &StateTransaction<'_, '_>,
     escrow_id: &EscrowId,
@@ -570,7 +588,11 @@ fn validate_native_orderbook_lock_record(
         .assets
         .get(&resolved_custody_asset)
         .map_or_else(Quantity::zero, |value| value.as_ref().clone());
-    if custody_balance != record.remaining_amount {
+    if !orderbook_custody_covers(
+        state_transaction,
+        &custody_balance,
+        &record.remaining_amount,
+    )? {
         return Err(validation_err(
             "native orderbook custody balance does not match its asset-lock record",
         ));
@@ -877,7 +899,11 @@ pub(crate) fn partition_orderbook_asset_lock(
         .get(&resolved_parent_custody_asset)
         .map(|value| value.as_ref().clone())
         .ok_or_else(|| validation_err("orderbook bid custody balance is missing"))?;
-    if parent_custody_balance != parent.remaining_amount {
+    if !orderbook_custody_covers(
+        state_transaction,
+        &parent_custody_balance,
+        &parent.remaining_amount,
+    )? {
         return Err(validation_err(
             "orderbook bid custody balance does not match its asset-lock record",
         ));
@@ -1147,7 +1173,7 @@ pub(crate) fn settle_orderbook_asset_lock(
         .get(&event_source_id)
         .map(|value| value.as_ref().clone())
         .ok_or_else(|| validation_err("orderbook settlement custody balance is missing"))?;
-    if source_balance != record.remaining_amount {
+    if !orderbook_custody_covers(state_transaction, &source_balance, &record.remaining_amount)? {
         return Err(validation_err(
             "orderbook settlement custody balance does not match the asset-lock record",
         ));
@@ -1253,14 +1279,18 @@ pub(crate) fn is_native_escrow_custody_asset(
                 .any(|(_, record)| {
                     record.asset_definition == *resolved_id.definition()
                         && record.custody_account_id == *resolved_id.account()
-                })))
+                }))
+        || super::kaigi::settlement::is_kaigi_usage_custody(
+            state_transaction,
+            resolved_id.account(),
+        ))
 }
 /// Reject retiring asset definitions while native escrow custody still depends on them.
 ///
 /// Unregistering an asset definition (directly or through its domain) deletes
 /// every balance of that definition, including the deterministic custody
-/// buckets of marketplace escrows, asset locks, conditional escrows and VPN
-/// leases. Such a definition is retained while any of those records is still
+/// buckets of marketplace escrows, asset locks, conditional escrows, VPN
+/// leases and Kaigi deposits. Such a definition is retained while any of those records is still
 /// active or its custody bucket still holds a balance; the record must first
 /// reach its release, refund or expiry terminal path. Closed records with empty
 /// custody remain as audit history and do not block retirement.
@@ -1314,9 +1344,26 @@ pub(crate) fn ensure_asset_definitions_not_retained_by_native_escrows(
             lease.asset_definition
         )));
     }
+    if let Some((id, call)) = state_transaction
+        .world
+        .kaigi_calls
+        .iter()
+        .find(|(_, call)| {
+            call.open_deposits > 0
+                && call
+                    .tariff
+                    .as_ref()
+                    .is_some_and(|tariff| definitions.contains(&tariff.asset))
+        })
+    {
+        return Err(validation_err(format!(
+            "cannot {context}: Kaigi {id} still holds {} deposits in that asset; refund them first",
+            call.open_deposits
+        )));
+    }
     Ok(())
 }
-/// Return whether an account is retained as native-escrow or VPN-lease custody.
+/// Return whether an account is retained as native-escrow, VPN-lease or Kaigi custody.
 ///
 /// Closed records remain authoritative: removing their accounts would destroy audit history and
 /// any unexpected residual balance instead of surfacing the violated zero-balance invariant.
@@ -1340,6 +1387,7 @@ pub(crate) fn is_protocol_escrow_custody_account(
             .vpn_leases
             .iter()
             .any(|(_, record)| record.custody_account_id == *account_id)
+        || super::kaigi::settlement::is_kaigi_usage_custody(state_transaction, account_id)
 }
 impl Execute for OpenAssetEscrow {
     fn execute(

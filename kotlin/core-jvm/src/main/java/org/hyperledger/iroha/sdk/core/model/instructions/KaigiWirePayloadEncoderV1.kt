@@ -3,6 +3,7 @@ package org.hyperledger.iroha.sdk.core.model.instructions
 import java.util.Base64
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.core.model.JsonValue
+import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.core.model.WirePayload
 import org.hyperledger.iroha.sdk.core.util.HashLiteral
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
@@ -21,6 +22,7 @@ interface KaigiWireInstructionV1 : InstructionTemplate, WirePayload {
 object KaigiWirePayloadEncoderV1 {
     private const val PREFIX = "iroha.instruction.v1::kaigi::"
     private const val SCHEMA_PREFIX = "iroha_data_model::isi::kaigi::"
+    private const val STATEMENT_SCHEMA = "iroha_core_zk::kaigi_client_v1::KaigiStatementV1"
     private const val MAX_BYTES = 64 * 1024 * 1024
     private val ACTIONS = setOf(
         "CreateKaigi", "JoinKaigi", "LeaveKaigi", "EndKaigi", "RecordKaigiUsage",
@@ -76,6 +78,26 @@ object KaigiWirePayloadEncoderV1 {
         }
         fields.add(option(a["proof"]?.let { rawVector(proof(it)) }))
         return frame(struct(*fields.toTypedArray()), action)
+    }
+
+    /** Frame the public statement of one private action for the native Kaigi prover. */
+    internal fun encodeStatement(
+        networkId: NetworkId, callId: KaigiInstructionUtils.CallId, hostId: String, tag: Int, vararg fields: ByteArray,
+    ): ByteArray = NoritoCodec.encode(
+        struct(networkId.bytes(), callId(callId), account(hostId), uint(tag.toLong(), 32) + struct(*fields)),
+        STATEMENT_SCHEMA, Raw,
+    )
+
+    /** Frame one struct of a typed call under its schema name. */
+    internal fun encodeTyped(schema: String, vararg fields: ByteArray): ByteArray =
+        NoritoCodec.encode(struct(*fields), schema, Raw)
+
+    /** Open one struct frame of at most [maxBytes] bytes. The caller compares its re-encoding. */
+    internal fun decodeTyped(schema: String, frame: ByteArray, maxBytes: Int): Reader {
+        require(frame.size in 40..maxBytes && (frame[39].toInt() and 255) == NoritoHeader.COMPACT_LEN && frame[22] == 0.toByte()) {
+            "Kaigi V1 requires the exact uncompressed compact-length Norito frame"
+        }
+        return Reader(NoritoCodec.decode(frame, Raw, schema))
     }
 
     private fun frame(payload: ByteArray, action: String): ByteArray =
@@ -142,10 +164,7 @@ object KaigiWirePayloadEncoderV1 {
     fun decode(wireName: String, frame: ByteArray): KaigiWireInstructionV1 {
         val action = wireName.removePrefix(PREFIX)
         require(wireName == wireName(action)) { "unknown Kaigi V1 wire identifier" }
-        require(frame.size in 40..MAX_BYTES && (frame[39].toInt() and 255) == NoritoHeader.COMPACT_LEN && frame[22] == 0.toByte()) {
-            "Kaigi V1 requires the exact uncompressed compact-length Norito frame"
-        }
-        val reader = Reader(NoritoCodec.decode(frame, Raw, SCHEMA_PREFIX + action))
+        val reader = decodeTyped(SCHEMA_PREFIX + action, frame, MAX_BYTES)
         val a = linkedMapOf("action" to action)
         if (decodeRelay(action, reader, a)) {
             reader.end()
@@ -217,10 +236,10 @@ object KaigiWirePayloadEncoderV1 {
 
     private fun encoder(): NoritoEncoder = NoritoEncoder(NoritoHeader.COMPACT_LEN)
     private fun field(bytes: ByteArray): ByteArray = encoder().also { it.writeLength(bytes.size.toLong(), true); it.writeBytes(bytes) }.toByteArray()
-    private fun struct(vararg fields: ByteArray): ByteArray = encoder().also { e -> fields.forEach { e.writeBytes(field(it)) } }.toByteArray()
-    private fun uint(value: Long, bits: Int): ByteArray = encoder().also { it.writeUInt(value, bits) }.toByteArray()
+    internal fun struct(vararg fields: ByteArray): ByteArray = encoder().also { e -> fields.forEach { e.writeBytes(field(it)) } }.toByteArray()
+    internal fun uint(value: Long, bits: Int): ByteArray = encoder().also { it.writeUInt(value, bits) }.toByteArray()
     private fun u64(value: String): ByteArray = uint(KaigiInstructionUtils.parseUnsignedLong(value, "u64"), 64)
-    private fun option(value: ByteArray?): ByteArray = if (value == null) NONE.copyOf() else byteArrayOf(1) + field(value)
+    internal fun option(value: ByteArray?): ByteArray = if (value == null) NONE.copyOf() else byteArrayOf(1) + field(value)
     private fun string(value: String): ByteArray {
         val bytes = value.toByteArray(Charsets.UTF_8)
         require(String(bytes, Charsets.UTF_8) == value) { "Kaigi string must contain valid Unicode" }
@@ -240,8 +259,10 @@ object KaigiWirePayloadEncoderV1 {
         }) { "Kaigi domain must use canonical ASCII domain.dataspace labels" }
         return struct(name(parts[0]), name(parts[1]))
     }
-    private fun callId(a: Map<String, String>): ByteArray = struct(domain(a.getValue("call.domain_id")), name(a.getValue("call.call_name")))
-    private fun account(value: String): ByteArray {
+    private fun callId(a: Map<String, String>): ByteArray = callId(a.getValue("call.domain_id"), a.getValue("call.call_name"))
+    private fun callId(domainId: String, callName: String): ByteArray = struct(domain(domainId), name(callName))
+    internal fun callId(callId: KaigiInstructionUtils.CallId): ByteArray = callId(callId.domainId, callId.callName)
+    internal fun account(value: String): ByteArray {
         val prefix = requireNotNull(AccountAddress.detectI105Discriminant(value)) { "Kaigi account must use an exact sentinel-prefixed I105 identifier" }
         val bytes = TransferWirePayloadEncoder.encodeAccountIdPayload(value)
         require(TransferWirePayloadEncoder.decodeAccountIdPayload(bytes, prefix) == value) { "noncanonical Kaigi AccountId" }
@@ -266,7 +287,7 @@ object KaigiWirePayloadEncoderV1 {
         }), uint(requireNotNull(manifest.expiryMs), 64))
     }
 
-    private class Reader(bytes: ByteArray) {
+    internal class Reader(bytes: ByteArray) {
         val decoder = NoritoDecoder(bytes, NoritoHeader.COMPACT_LEN)
         fun field(): ByteArray {
             val length = decoder.readLength(true)
@@ -287,12 +308,12 @@ object KaigiWirePayloadEncoderV1 {
         val raw = reader.field(); reader.end()
         return String(raw, Charsets.UTF_8).also { require(it.toByteArray(Charsets.UTF_8).contentEquals(raw)) { "invalid Kaigi UTF-8" } }
     }
-    private fun readUInt(bytes: ByteArray, bits: Int): Long {
+    internal fun readUInt(bytes: ByteArray, bits: Int): Long {
         require(bytes.size == bits / 8) { "invalid Kaigi integer width" }
         return NoritoDecoder(bytes, NoritoHeader.COMPACT_LEN).readUInt(bits)
     }
     private fun readU64(bytes: ByteArray): String = java.lang.Long.toUnsignedString(readUInt(bytes, 64))
-    private fun readAccount(bytes: ByteArray): String = TransferWirePayloadEncoder.decodeAccountIdPayload(bytes, AccountAddress.DEFAULT_I105_DISCRIMINANT)
+    internal fun readAccount(bytes: ByteArray): String = TransferWirePayloadEncoder.decodeAccountIdPayload(bytes, AccountAddress.DEFAULT_I105_DISCRIMINANT)
     private fun decodeCall(bytes: ByteArray, a: MutableMap<String, String>) {
         val call = Reader(bytes); val domain = Reader(call.field())
         a["call.domain_id"] = readString(domain.field()) + "." + readString(domain.field()); domain.end()

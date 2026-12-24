@@ -64,4 +64,6 @@ include!("tests/part_02.rs");
 include!("tests/part_03.rs");
 include!("tests/part_04.rs");
 include!("tests/part_05.rs");
-include!("tests/part_06.rs");
+include!("tests/inrou_lifecycle.rs");
+include!("tests/runtime_tail.rs");
+include!("authoritative_execution_tests.rs");

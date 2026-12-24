@@ -22,8 +22,8 @@ use iroha_sccp::{
         SccpLcSetsSummaryV1, SccpLightClientDetailV1, SccpMessageProofBundleV1, SccpReadLimitsV1,
     },
     ethereum_source::{
-        mpt_proof, mpt_root, rlp_encode_bytes, rlp_encode_list, rlp_encode_u64,
-        rlp_encode_uint_bytes,
+        EthereumLogV1, EthereumReceiptV1, encode_receipt, mpt_proof, mpt_root, rlp_encode_bytes,
+        rlp_encode_list, rlp_encode_u64, rlp_encode_uint_bytes,
     },
     light_client::profile::{SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1},
     v1::{
@@ -34,8 +34,8 @@ use iroha_sccp::{
     },
 };
 use iroha_sccp_rpc::{
-    builders::ethereum::{header_rlp, receipt_rlp},
-    evm::{BlockId, EvmHeader, EvmLog, EvmReceipt, U256, format_data, format_quantity},
+    builders::ethereum::header_rlp,
+    evm::{BlockId, EvmHeader, ReceiptPosition, U256, format_data, format_quantity},
 };
 use iroha_sccp_wallet::pure::evm::{Eip1559TransactionV1, EvmSigningKey};
 use norito::{json, json::Value};
@@ -255,7 +255,8 @@ fn hex_nodes(nodes: &[Vec<u8>]) -> Vec<String> {
 struct Fixture {
     origin: AuthenticatedOrigin,
     raw: Vec<u8>,
-    receipt: EvmReceipt,
+    receipt: ReceiptPosition,
+    logs: Vec<EthereumLogV1>,
     block: Value,
     proof: Value,
     checkpoint: SccpLcCheckpointV1,
@@ -301,39 +302,33 @@ impl Fixture {
                 .raw();
         let hash = keccak256(&[&raw]);
         let (topics, data) = event.encode();
-        let mut receipt = EvmReceipt {
-            tx_type: 2,
-            status: Some(u8::from(success)),
-            state_root: None,
-            cumulative_gas_used: 21_000,
-            logs_bloom: [0; 256],
-            logs: if success {
-                vec![EvmLog {
-                    address: CONTRACT,
-                    topics,
-                    data,
-                    log_index: Some(0),
-                    transaction_index: Some(0),
-                    transaction_hash: Some(hash),
-                    block_hash: None,
-                    block_number: Some(10),
-                    removed: false,
-                }]
-            } else {
-                vec![]
-            },
+        let mut receipt = ReceiptPosition {
             transaction_hash: hash,
             transaction_index: 0,
             block_hash: [0; 32],
             block_number: 10,
+            cumulative_gas: 21_000,
             gas_used: 21_000,
-            effective_gas_price: None,
-            from: None,
-            to: Some(CONTRACT),
-            contract_address: None,
-            blob_gas_used: None,
-            blob_gas_price: None,
+            status: u8::from(success),
         };
+        let logs = if success {
+            vec![EthereumLogV1 {
+                address: CONTRACT,
+                topics,
+                data,
+            }]
+        } else {
+            vec![]
+        };
+        let receipt_value = encode_receipt(
+            &EthereumReceiptV1 {
+                tx_type: 2,
+                success,
+                cumulative_gas_used: 21_000,
+                logs: logs.clone(),
+            },
+            &[0; 256],
+        );
         let mut header = EvmHeader {
             hash: [0; 32],
             parent_hash: [1; 32],
@@ -341,7 +336,7 @@ impl Fixture {
             beneficiary: [3; 20],
             state_root: mpt_root(&accounts).unwrap(),
             transactions_root: mpt_root(&[(rlp_encode_u64(0), raw.clone())]).unwrap(),
-            receipts_root: mpt_root(&[(rlp_encode_u64(0), receipt_rlp(&receipt))]).unwrap(),
+            receipts_root: mpt_root(&[(rlp_encode_u64(0), receipt_value)]).unwrap(),
             logs_bloom: [0; 256],
             difficulty: U256::ZERO,
             number: 10,
@@ -360,9 +355,6 @@ impl Fixture {
         };
         header.hash = keccak256(&[&header_rlp(&header)]);
         receipt.block_hash = header.hash;
-        for log in &mut receipt.logs {
-            log.block_hash = Some(header.hash);
-        }
         let checkpoint = SccpLcCheckpointV1 {
             data: SccpLcCheckpointDataV1 {
                 source_height: header.number,
@@ -424,6 +416,7 @@ impl Fixture {
             origin,
             raw,
             receipt,
+            logs,
             block: block_json(&header, hash),
             proof,
             checkpoint,
@@ -519,7 +512,7 @@ impl Fixture {
             rpc(
                 "eth_getTransactionReceipt",
                 json!([(hash.clone())]),
-                receipt_json(&self.receipt),
+                receipt_json(&self.receipt, &self.logs),
             ),
         ];
         if include_proofs {
@@ -542,7 +535,7 @@ impl Fixture {
                 rpc(
                     "eth_getTransactionReceipt",
                     json!([(hash)]),
-                    receipt_json(&self.receipt),
+                    receipt_json(&self.receipt, &self.logs),
                 ),
                 rpc(
                     "eth_getProof",
@@ -597,9 +590,9 @@ fn destination(server: &RpcMock) -> crate::sccp::evm::EvmDestination {
 fn block_json(h: &EvmHeader, hash: [u8; 32]) -> Value {
     json!({"hash":(format_data(&h.hash)),"parentHash":(format_data(&h.parent_hash)),"sha3Uncles":(format_data(&h.ommers_hash)),"miner":(format_data(&h.beneficiary)),"stateRoot":(format_data(&h.state_root)),"transactionsRoot":(format_data(&h.transactions_root)),"receiptsRoot":(format_data(&h.receipts_root)),"logsBloom":(format_data(&h.logs_bloom)),"difficulty":"0x0","number":(format_quantity(h.number)),"gasLimit":(format_quantity(h.gas_limit)),"gasUsed":(format_quantity(h.gas_used)),"timestamp":(format_quantity(h.timestamp)),"extraData":"0x","mixHash":(format_data(&h.mix_hash)),"nonce":(format_data(&h.nonce)),"baseFeePerGas":"0x0","transactions":[(format_data(&hash))],"uncles":[]})
 }
-fn receipt_json(r: &EvmReceipt) -> Value {
-    let logs:Vec<_>=r.logs.iter().map(|log|json!({"address":(format_data(&log.address)),"topics":(log.topics.iter().map(|t|format_data(t)).collect::<Vec<_>>()),"data":(format_data(&log.data)),"logIndex":"0x0","transactionIndex":"0x0","transactionHash":(format_data(&r.transaction_hash)),"blockHash":(format_data(&r.block_hash)),"blockNumber":"0xa","removed":false})).collect();
-    json!({"type":"0x2","status":(format_quantity(u64::from(r.status.unwrap()))),"cumulativeGasUsed":(format_quantity(r.cumulative_gas_used)),"logsBloom":(format_data(&r.logs_bloom)),"logs":(logs),"transactionHash":(format_data(&r.transaction_hash)),"transactionIndex":"0x0","blockHash":(format_data(&r.block_hash)),"blockNumber":"0xa","gasUsed":(format_quantity(r.gas_used))})
+fn receipt_json(r: &ReceiptPosition, logs: &[EthereumLogV1]) -> Value {
+    let logs:Vec<_>=logs.iter().map(|log|json!({"address":(format_data(&log.address)),"topics":(log.topics.iter().map(|t|format_data(t)).collect::<Vec<_>>()),"data":(format_data(&log.data)),"logIndex":"0x0","transactionIndex":"0x0","transactionHash":(format_data(&r.transaction_hash)),"blockHash":(format_data(&r.block_hash)),"blockNumber":"0xa","removed":false})).collect();
+    json!({"type":"0x2","status":(format_quantity(u64::from(r.status))),"cumulativeGasUsed":(format_quantity(r.cumulative_gas)),"logsBloom":(format_data(&[0u8; 256])),"logs":(logs),"transactionHash":(format_data(&r.transaction_hash)),"transactionIndex":"0x0","blockHash":(format_data(&r.block_hash)),"blockNumber":"0xa","gasUsed":(format_quantity(r.gas_used))})
 }
 
 fn message_bundle() -> (SccpMessageProofBundleV1, Vec<u8>) {
@@ -709,7 +702,7 @@ fn receipt_adapter_authenticates_original_success_failure_and_finalized_state() 
             .receipt(&native, &f.origin, &f.raw)
             .unwrap()
             .unwrap();
-        assert_eq!(receipt.status, Some(u8::from(success)));
+        assert_eq!(receipt.status, u8::from(success));
         assert_eq!(receipt.block_hash, f.receipt.block_hash);
         assert_eq!(receipt.transaction_hash, keccak256(&[&f.raw]));
         let labels: Vec<_> = evidence.iter().map(|e| e.label.as_str()).collect();

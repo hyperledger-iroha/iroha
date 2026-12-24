@@ -51,21 +51,15 @@
     },
     "soranet_vpn": {
       "enabled": false,
-      "cell_size_bytes": 1024,
       "flow_label_bits": 24,
-      "cover_to_data_per_mille": 250,
-      "max_cover_burst": 3,
-      "heartbeat_ms": 500,
-      "jitter_ms": 10,
       "padding_budget_ms": 15,
-      "guard_refresh_secs": 3600,
       "lease_secs": 600,
       "dns_push_interval_secs": 90,
       "exit_class": "standard",
       "meter_family": "soranet.vpn.standard",
       "operator_account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
       "lease_fee": "0.001",
-      "settlement_grace_secs": 60,
+      "settlement_grace_secs": 900,
       "route_pushes": [
         "0.0.0.0/0",
         "::/0"

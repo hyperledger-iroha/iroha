@@ -22,8 +22,14 @@ mod contract_return_attempt;
 #[cfg(feature = "app_api")]
 pub mod explorer_transaction_proof;
 #[cfg(feature = "app_api")]
+mod kaigi_session_views;
+#[cfg(feature = "app_api")]
 mod public_lane_rewards;
 use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
+#[cfg(feature = "app_api")]
+use iroha_data_model::kaigi::session::{KaigiDepositV1, KaigiTariffV1};
+#[cfg(feature = "app_api")]
+use kaigi_session_views::{KaigiCallFacts, KaigiSignalRoster, StoredKaigiCall};
 #[cfg(feature = "app_api")]
 use public_lane_rewards::collect_pending_public_lane_rewards;
 
@@ -1746,8 +1752,15 @@ pub struct KaigiCallViewDto {
     /// Optional relay manifest snapshot.
     #[norito(skip_serializing_if = "Option::is_none")]
     pub relay_manifest: Option<IrohaJson>,
-    /// Current roster Merkle root in hex form.
+    /// Root in hex form that the next host proof binds: the roster's Merkle root or, for a typed
+    /// call, its instance.
     pub roster_root_hex: String,
+    /// Typed calls only: the run of the call in hex form, which deposits and vouchers name.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub instance_hex: Option<String>,
+    /// Typed calls only: what a member agrees to pay, once the host has set it.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub tariff: Option<KaigiTariffV1>,
     /// Number of visible participants currently attached to the call.
     #[norito(skip_serializing_if = "Option::is_none")]
     pub participant_count: Option<u32>,
@@ -1805,8 +1818,15 @@ pub struct KaigiCallParticipationDto {
     /// Private calls only: the stored host or live participant commitment in hex.
     #[norito(skip_serializing_if = "Option::is_none")]
     pub active_commitment_hex: Option<String>,
-    /// Current roster Merkle root in hex form.
+    /// Root in hex form that the next host proof binds: the roster's Merkle root or, for a typed
+    /// call, its instance.
     pub roster_root_hex: String,
+    /// Typed calls only: the run of the call in hex form, which deposits and vouchers name.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub instance_hex: Option<String>,
+    /// Typed calls only: the caller's own open deposit. A voucher names its serial number.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub deposit: Option<KaigiDepositV1>,
     /// Number of usage segments recorded so far.
     pub segments_recorded: u32,
 }
@@ -2203,18 +2223,6 @@ fn kaigi_ledger_time_ms(view: &impl StateReadOnly) -> Result<u64, Error> {
         conversion_error("no authenticated committed ledger time anchors Kaigi reads".to_owned())
     })
 }
-fn kaigi_status_at(
-    record: &iroha_data_model::kaigi::KaigiRecord,
-    ledger_ms: u64,
-) -> &'static str {
-    if record.status == iroha_data_model::kaigi::KaigiStatus::Active
-        && ledger_ms >= record.expires_at_ms()
-    {
-        "expired"
-    } else {
-        kaigi_status_label(record.status)
-    }
-}
 fn load_kaigi_record_from_world(
     world: &impl WorldReadOnly,
     call_id: &KaigiId,
@@ -2314,12 +2322,14 @@ fn kaigi_call_view_from_record(
             .as_ref()
             .map(|manifest| IrohaJson::from(json_value(manifest))),
         roster_root_hex: hex::encode(<[u8; 32]>::from(record.roster_root)),
+        instance_hex: None,
+        tariff: None,
         participant_count: reveal_authorities
             .then(|| u32::try_from(record.participants.len()).unwrap_or(u32::MAX)),
         commitment_count: u32::try_from(record.roster_commitments.len()).unwrap_or(u32::MAX),
         nullifier_count: u32::try_from(record.nullifier_log.len()).unwrap_or(u32::MAX),
         usage_commitment_count: u32::try_from(record.usage_commitments.len()).unwrap_or(u32::MAX),
-        status: kaigi_status_at(record, ledger_ms).to_owned(),
+        status: KaigiCallFacts::from(record).status_at(ledger_ms).to_owned(),
         expires_at_ms: record.expires_at_ms(),
         created_at_ms: record.created_at_ms,
         ended_at_ms: record.ended_at_ms,
@@ -2445,19 +2455,9 @@ fn resolve_kaigi_signal_active_lineage(
 /// Retained departure sequences have no signal rights. The caller validates the
 /// complete ownership map against the roster before selecting these identities.
 fn kaigi_signal_roster_accounts(
-    record: &iroha_data_model::kaigi::KaigiRecord,
+    roster: &dyn KaigiSignalRoster,
 ) -> impl Iterator<Item = &AccountId> {
-    let transparent = record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent;
-    core::iter::once(&record.host)
-        .chain(record.participants.iter().filter(move |_| transparent))
-        .chain(
-            record
-                .private_participation
-                .entries()
-                .iter()
-                .filter(move |entry| !transparent && entry.active_commitment().is_some())
-                .map(|entry| entry.original_account()),
-        )
+    roster.signers().into_iter()
 }
 #[cfg(test)]
 fn kaigi_signal_allowed_active_lineages(
@@ -2576,7 +2576,7 @@ fn resolve_kaigi_signal_active_lineages_batch(
 }
 
 fn kaigi_signal_allowed_active_lineages_from_batch(
-    record: &iroha_data_model::kaigi::KaigiRecord,
+    record: &dyn KaigiSignalRoster,
     resolved: &BTreeMap<AccountId, Option<AccountId>>,
 ) -> BTreeSet<AccountId> {
     kaigi_signal_roster_accounts(record)
@@ -2586,17 +2586,13 @@ fn kaigi_signal_allowed_active_lineages_from_batch(
 
 fn kaigi_signal_authority_is_allowed_from_batch(
     authority: &AccountId,
-    record: &iroha_data_model::kaigi::KaigiRecord,
+    record: &dyn KaigiSignalRoster,
     resolved: &BTreeMap<AccountId, Option<AccountId>>,
     allowed_active_lineages: &BTreeSet<AccountId>,
 ) -> bool {
     // A private signal must be signed by the exact active endpoint of a roster
     // owner. Mapping a retired signer forward would revive its old signals.
-    let requires_active_signer = record.privacy_mode
-        == iroha_data_model::kaigi::KaigiPrivacyMode::ZkRosterV1
-        || authority == &record.host
-        || record.has_participant(authority);
-    if requires_active_signer {
+    if record.is_private() || record.holds(authority) {
         return allowed_active_lineages.contains(authority);
     }
     resolved
@@ -2604,15 +2600,11 @@ fn kaigi_signal_authority_is_allowed_from_batch(
         .and_then(Clone::clone)
         .is_some_and(|active| allowed_active_lineages.contains(&active))
 }
-fn kaigi_signal_carrier_is_within_call_lifecycle(
-    record: &iroha_data_model::kaigi::KaigiRecord,
+fn kaigi_signal_carrier_is_within_call_lifecycle<'a>(
+    call: impl Into<KaigiCallFacts<'a>>,
     carrier_timestamp_ms: u64,
 ) -> bool {
-    carrier_timestamp_ms >= record.created_at_ms
-        && carrier_timestamp_ms < record.expires_at_ms()
-        && record
-            .ended_at_ms
-            .is_none_or(|ended_at_ms| carrier_timestamp_ms <= ended_at_ms)
+    call.into().was_open_at(carrier_timestamp_ms)
 }
 fn kaigi_signal_metadata_from_transaction(
     tx: &iroha_data_model::query::CommittedTransaction,
@@ -43336,9 +43328,9 @@ pub async fn handle_v1_kaigi_call(
     call_id: KaigiId,
 ) -> Result<AxResponse, Error> {
     let snapshot = state.view();
-    let record = load_kaigi_record_from_world(snapshot.world(), &call_id)?;
+    let call = StoredKaigiCall::load(snapshot.world(), &call_id)?;
     let ledger_ms = kaigi_ledger_time_ms(&snapshot)?;
-    Ok(JsonBody(kaigi_call_view_from_record(&record, ledger_ms)).into_response())
+    Ok(JsonBody(call.call_view(ledger_ms)).into_response())
 }
 /// GET `/v1/kaigi/calls/{call_id}/participation` — the signed caller's own standing.
 ///
@@ -43351,52 +43343,38 @@ pub async fn handle_v1_kaigi_call_participation(
     account: AccountId,
 ) -> Result<AxResponse, Error> {
     let snapshot = state.view();
-    let record = load_kaigi_record_from_world(snapshot.world(), &call_id)?;
+    let call = StoredKaigiCall::load(snapshot.world(), &call_id)?;
     let ledger_ms = kaigi_ledger_time_ms(&snapshot)?;
-    let view = iroha_core::smartcontracts::isi::kaigi::kaigi_participation_view_v1(
-        snapshot.world(), &record, &account,
-    )
-    .map_err(|error| {
-        Error::Query(iroha_data_model::ValidationFail::InternalError(
-            error.to_string(),
-        ))
-    })?;
-    let admission_granted = kaigi_status_at(&record, ledger_ms) == "active"
-        && iroha_core::smartcontracts::isi::kaigi::kaigi_admission_permits_join_v1(
-            snapshot.world(), &record, &account, &view,
-        )
-        .map_err(|error| {
-            Error::Query(iroha_data_model::ValidationFail::InternalError(error.to_string()))
-        })?;
-    Ok(JsonBody(kaigi_call_participation_from_view(
-        &record, &view, ledger_ms, admission_granted,
-    )).into_response())
+    Ok(JsonBody(call.participation(snapshot.world(), &account, ledger_ms)?).into_response())
 }
-fn kaigi_call_participation_from_view(
-    record: &iroha_data_model::kaigi::KaigiRecord,
+fn kaigi_call_participation_from_view<'a>(
+    call: impl Into<KaigiCallFacts<'a>>,
     view: &iroha_core::smartcontracts::isi::kaigi::KaigiParticipationViewV1,
     ledger_ms: u64,
     admission_granted: bool,
 ) -> KaigiCallParticipationDto {
-    let status = kaigi_status_at(record, ledger_ms);
+    let call = call.into();
+    let status = call.status_at(ledger_ms);
     let associated = view.is_host || view.sequence.is_some_and(|sequence| sequence > 1) || view.active;
     KaigiCallParticipationDto {
-        call_id: record.id.to_string(),
-        privacy_mode: kaigi_privacy_mode_label(record.privacy_mode).to_owned(),
+        call_id: call.id.to_string(),
+        privacy_mode: kaigi_privacy_mode_label(call.privacy_mode).to_owned(),
         status: status.to_owned(),
-        expires_at_ms: record.expires_at_ms(),
+        expires_at_ms: call.expires_at_ms,
         is_host: view.is_host,
         active: view.active && status == "active",
         admission_granted: admission_granted && status == "active" && !view.active && !view.is_host,
         original_account_id: crate::account_literal::display_literal(&view.original_account),
-        host_account_id: associated.then(|| crate::account_literal::display_literal(&record.host)),
+        host_account_id: associated.then(|| crate::account_literal::display_literal(call.host)),
         sequence: view.sequence,
         active_commitment_hex: view
             .active_commitment
             .filter(|_| status == "active")
             .map(|commitment| hex::encode(commitment.to_le_bytes())),
-        roster_root_hex: hex::encode(<[u8; 32]>::from(record.roster_root)),
-        segments_recorded: record.segments_recorded,
+        roster_root_hex: hex::encode(<[u8; 32]>::from(call.roster_root)),
+        instance_hex: call.instance.map(|run| hex::encode(<[u8; 32]>::from(run))),
+        deposit: None,
+        segments_recorded: call.segments_recorded,
     }
 }
 /// GET `/v1/kaigi/calls/{call_id}/signals` — list committed signal metadata for a call.
@@ -43408,10 +43386,10 @@ pub async fn handle_v1_kaigi_call_signals(
     crate::NoritoQuery(params): crate::NoritoQuery<KaigiCallSignalsParams>,
 ) -> Result<AxResponse, Error> {
     let view = state.view();
-    let record = load_kaigi_record_from_world(view.world(), &call_id)?;
+    let call = StoredKaigiCall::load(view.world(), &call_id)?;
+    let roster = call.roster()?;
     let observation_time_ms = kaigi_ledger_time_ms(&view)?;
-    let reveal_authorities =
-        record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent;
+    let reveal_authorities = !roster.is_private();
     let after_timestamp_ms = params.after_timestamp_ms;
     let cursor = params
         .cursor
@@ -43459,13 +43437,8 @@ pub async fn handle_v1_kaigi_call_signals(
         )
         .map_err(|error| Error::Query(iroha_data_model::ValidationFail::QueryFailed(error)))?;
 
-    // Charge every inspected subject, including private owners who have left.
-    let participant_work = u64::try_from(if reveal_authorities {
-        record.participants.len()
-    } else {
-        record.private_participation.entries().len()
-    })
-    .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))?;
+    let participant_work = u64::try_from(roster.inspected())
+        .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))?;
     let candidate_work = u64::try_from(candidate_page.candidates().len())
         .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))?;
     1_u64
@@ -43477,7 +43450,7 @@ pub async fn handle_v1_kaigi_call_signals(
                 iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
             ))
         })?;
-    let mut lineage_accounts = kaigi_signal_roster_accounts(&record)
+    let mut lineage_accounts = kaigi_signal_roster_accounts(&*roster)
         .cloned()
         .collect::<BTreeSet<_>>();
     lineage_accounts.extend(
@@ -43495,7 +43468,7 @@ pub async fn handle_v1_kaigi_call_signals(
     )
     .map_err(|error| Error::Query(iroha_data_model::ValidationFail::QueryFailed(error)))?;
     let allowed_active_lineages =
-        kaigi_signal_allowed_active_lineages_from_batch(&record, &resolved_lineages);
+        kaigi_signal_allowed_active_lineages_from_batch(&*roster, &resolved_lineages);
 
     let call_literal = call_id.to_string();
     let mut items = Vec::new();
@@ -43509,7 +43482,7 @@ pub async fn handle_v1_kaigi_call_signals(
         examined = examined.saturating_add(1);
         last_examined = Some(candidate.position());
         let carrier_timestamp_ms = candidate.carrier_timestamp_ms();
-        if !kaigi_signal_carrier_is_within_call_lifecycle(&record, carrier_timestamp_ms) {
+        if !kaigi_signal_carrier_is_within_call_lifecycle(call.facts(), carrier_timestamp_ms) {
             continue;
         }
         let Some(signal_json) =
@@ -43530,7 +43503,7 @@ pub async fn handle_v1_kaigi_call_signals(
         if !kaigi_signal_matches_call_query(&signal, &call_literal, after_timestamp_ms)
             || !kaigi_signal_authority_is_allowed_from_batch(
                 candidate.authority(),
-                &record,
+                &*roster,
                 &resolved_lineages,
                 &allowed_active_lineages,
             )

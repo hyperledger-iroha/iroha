@@ -29,9 +29,7 @@ sorafs_cli guard-directory fetch \
   Obtain the exact snapshot digest from the independent governance channel, not
   from the download endpoint. The command authenticates that artefact, verifies
   every SRCv2 bundle, and checks the current validity window before persisting
-  it. If the directory only publishes JSON,
-  re-encode it to the Norito binary format with `soranet-directory build`
-  before running the rotation helpers.
+  it.
 
 - Capture the metadata and pre-stage issuer rotation artefacts with the CLI:
 
@@ -48,8 +46,8 @@ soranet-directory rotate \
   `soranet-directory inspect` is a structural diagnostic and does not
   authenticate the snapshot. Rotation does: it requires the exact digest from
   the independent governance channel and rejects a source outside its validity
-  window at the current time. Use `--at-unix` only to make an approved rotation
-  ceremony's authentication time explicit. `--keys-out` must name a new
+  window at the current time. The result is a new publication with its own time and
+  validity. Use `--at-unix` only to make the time of an approved ceremony explicit. `--keys-out` must name a new
   owner-private directory; the complete key bundle is durably published before
   the snapshot becomes visible, and a pre-publication snapshot failure rolls
   the bundle back. Retain both the ceremony time and the

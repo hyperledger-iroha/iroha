@@ -23,12 +23,13 @@ use iroha_data_model::{
 };
 
 use super::{AuthenticatedGenesisOutputSource, BlockValidationError, InvalidGenesisError};
-use crate::runtime::catalog::{SignedFoundation, is_signed_foundation_id};
+use crate::runtime::catalog::{GlobalFoundation, has_foundation_form};
 use crate::state::{State, StateBlock};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Recipe {
     Child(ChildRuntimeFoundationV1),
+    /// One compiled universal foundation, named by the signed parameter.
     Global(SelectionId),
 }
 
@@ -59,12 +60,14 @@ pub(super) struct PreparedRuntimeFoundation {
 }
 
 /// The compiled recipe that one exact signed parameter commits to.
-fn compiled_foundation(parameter: &CustomParameter) -> Result<&'static SignedFoundation, String> {
-    crate::runtime::release_catalog()
-        .map_err(|error| error.to_string())?
-        .signed_foundation(parameter.id())
-        .filter(|found| &found.parameter == parameter)
-        .ok_or_else(|| "this release compiles no such signed global foundation".to_owned())
+fn compiled_foundation(parameter: &CustomParameter) -> Result<&'static GlobalFoundation, String> {
+    let found = crate::runtime::release_catalog()
+        .and_then(|catalog| catalog.global_foundation(parameter.id()))
+        .map_err(|error| error.to_string())?;
+    if &found.parameter != parameter {
+        return Err("a global foundation requires its exact signed selection".into());
+    }
+    Ok(found)
 }
 
 fn invalid(message: impl Into<String>) -> BlockValidationError {
@@ -177,9 +180,7 @@ impl AuthenticatedGenesisOutputSource {
                 let Parameter::Custom(custom) = set.inner() else {
                     continue;
                 };
-                if custom.id() != ChildRuntimeFoundationV1::parameter_id()
-                    && !is_signed_foundation_id(custom.id())
-                {
+                if !has_foundation_form(custom.id()) {
                     continue;
                 }
                 if selected.is_some() {
@@ -245,7 +246,7 @@ impl GenesisRuntimeFoundation {
                 || state.world.runtime_child_admin_state.get().is_some()
                 || state.world.runtime_selection.get() != &foundation.selection
             {
-                return Err("the signed global foundation lost its installed selection".into());
+                return Err("global foundation lost its installed selection".into());
             }
             return Ok(());
         };
@@ -360,7 +361,7 @@ impl GenesisRuntimeFoundation {
             Recipe::Global(_) => {
                 let foundation = compiled_foundation(&self.parameter).map_err(invalid)?;
                 if self.scope != SumeragiRootScope::Global {
-                    return Err(invalid("a signed global foundation has another scope"));
+                    return Err(invalid("a global foundation has another scope"));
                 }
                 (
                     foundation.selection.clone(),

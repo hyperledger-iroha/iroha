@@ -140,6 +140,18 @@ the maximum case finish parsing configuration before constructing World,
 then release construction temporaries before replaying signed genesis.
 These checks use the default test stack.
 
+The ordinary paid case also covers the recipient's push notification.
+The recipient registers one device with one validator before the payment.
+A local APNs stand-in receives the payment's delivery and withholds its
+acknowledgement until every validator has stopped. The stopped store must hold
+that one unacknowledged job, bound to the original transaction, account and
+device, beside the published height-two cursor. After restart the same
+validator must send the identical job again and drain its queue once
+acknowledged. The chain stays at height two throughout. Delivery of a
+notification is not payment evidence: the bank credits only from the
+verified receipt. The controller-rotation and two-gateway cases register
+no device.
+
 In the controller-rotation case the recipient has permission to replace the
 original payer's controller. The recipient spends its one fee unit for the
 replacement at height two. The SDK refuses the old payer's request under the

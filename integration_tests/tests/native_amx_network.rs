@@ -120,14 +120,15 @@ fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
         now_ms()? < transaction.expires_at_ms,
         "setup exhausted signed expiry before restart"
     );
-    let client = exchange.roots[0].client(&relay(0));
-    let before = exchange
-        .runtime
-        .block_on(crate::status_poll::read_once(
+    let global_height = || -> Result<u64> {
+        let client = exchange.roots[0].client(&relay(0));
+        let status = exchange.runtime.block_on(crate::status_poll::read_once(
             client.client().torii_request_timeout(),
             || async { client.client().status().get().await.map_err(Into::into) },
-        ))?
-        .blocks;
+        ))?;
+        Ok(status.blocks)
+    };
+    let before = global_height()?;
     ensure!(
         before == yes.height() && before < transaction.deadline,
         "the certified first Yes must be the idle pre-expiry tip"
@@ -135,6 +136,12 @@ fn run_silent_bank_lifecycle(exchange: &Exchange) -> Result<()> {
     // The only Global relay is stopped and resumed from its durable State/archive/workflow
     // owners. No test thread submits Expire, Prepared, Settle, Log or an empty block.
     exchange.runtime.block_on(exchange.roots[0].restart_all())?;
+    // Restart accepts a newer applied tip. Exclude an Expire that already ran
+    // during shutdown or replay before observing the autonomous deadline.
+    ensure!(
+        global_height()? == before && now_ms()? < transaction.expires_at_ms,
+        "Global must restart at the first Yes before signed expiry"
+    );
     // Bank A independently verifies the Global Abort and its actual refund while
     // all four bank B validators remain stopped behind a configured delivery route.
     // Its stalled transport must not block the Global expiry or bank A's refund.

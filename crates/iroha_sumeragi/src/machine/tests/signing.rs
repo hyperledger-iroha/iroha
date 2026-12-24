@@ -834,7 +834,7 @@ fn superseded_authoring_rebuilds_before_reserving_the_view() {
     #[derive(Debug)]
     struct Superseded;
     impl ProposalAdmissionOwner for Superseded {
-        fn superseded(&self) -> bool {
+        fn defer_reservation(&self) -> bool {
             true
         }
 
@@ -888,7 +888,7 @@ fn publication_after_reservation_never_replaces_the_original_proposal() {
     #[derive(Debug)]
     struct PublicationRace(Arc<Mutex<Vec<Hash32>>>);
     impl ProposalAdmissionOwner for PublicationRace {
-        fn superseded(&self) -> bool {
+        fn defer_reservation(&self) -> bool {
             !self.0.lock().unwrap().is_empty()
         }
 

@@ -61,7 +61,8 @@ fn check_selected(f: &Fixture, c10: bool, kernel: bool) -> Result<()> {
     Ok(())
 }
 
-fn enact(
+/// Take one addition or migration step through its own Parliament decision and activate it.
+pub(super) fn enact(
     f: &Fixture,
     policy: &policy::CampaignPolicy,
     parliament: &ChangeSetV1,
@@ -108,9 +109,10 @@ fn enact(
         "N14_ENACTED step={name} height={} validators=4 findings=6 aye=3 nay=0",
         schedule.approved_height
     );
-    if module == C10 {
+    // The strict replay starts from the first schedule Parliament approved.
+    if previous.id()? == parliament.id()? {
         settlement::preserve_g3(f, &change, schedule.approved_height)?;
-        eprintln!("N14_RESTART scheduled=c10 validators=4");
+        eprintln!("N14_RESTART scheduled={name} validators=4");
     }
     settlement::attest_and_activate(f, &change)?;
     let block = decision::certified_cut(f, height)?;

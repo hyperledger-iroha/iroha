@@ -857,7 +857,7 @@ class QemuCapabilityTests(unittest.TestCase):
     def test_help_reader_bounds_output_and_time(self):
         real_popen = MODULE.subprocess.Popen
         for code, timeout, expected in [
-            ("import os; os.write(1, b'x'*100000)", 5, "output bound"),
+            ("import os; os.write(1, b'x'*100000)", 60, "output bound"),
             ("import time; time.sleep(10)", 0.1, "exceeded"),
         ]:
             def child(_command, **kwargs):

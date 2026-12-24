@@ -143,18 +143,19 @@ iroha soracloud service dev --container ./container_manifest.json --service ./se
 Run a generated hosted `release.sh` only against an explicitly enabled,
 currently qualified PortableVM V1 validator.
 
-The Inrou V1 smoke exercises disk preparation with verified guest assets.
-Its guest boot remains blocked because the test harness cannot arm the stock
-daemon's self-exec dispatcher. Deployment qualification still requires
-a real Linux/KVM boot and guest health evidence.
+Qualify a host with real guests before you deploy to it. The
+[guest qualification](cli_local_control_plane.md#guest-qualification) boots,
+inspects, crashes and stops four guests under stock validators. It needs a
+dedicated root Linux/KVM x86_64 host.
 
 Install e2fsprogs for guest filesystem preparation. The preparer checks the
 architecture-specific archive against both Debian's HTTPS checksum manifest
-and the repository SHA-512 pin. [Guest asset preparation](cli_local_control_plane.md#inrou-smoke)
+and the repository SHA-512 pin. See [guest images](cli_local_control_plane.md#guest-images).
 
 ```bash
-eval "$(python3 scripts/ci/prepare_inrou_portable_guest_assets.py --print-env)"
-cargo xtask soracloud-inrou-smoke portable
+GUEST_ASSETS="$(python3 scripts/ci/prepare_inrou_portable_guest_assets.py)"
+cargo xtask inrou-guest-qualification --guest-assets-dir "$GUEST_ASSETS" \
+  --evidence /private/runtime/inrou-guest-qualification.json
 ```
 
 `PortableVm` is the sole first-release backend and intrinsically means one
@@ -217,14 +218,16 @@ no SSH keys.
 PortableVM V1 rejects `Open` and `Allowlist` networking until kernel-owned
 counters can meter all guest traffic.
 
-Hosted HTTP responses forwarded over the Torii P2P proxy path are capped by
-`torii.soracloud_public_max_response_bytes` before buffering. The default is
-64 MiB; over-limit responses fail closed with `502 Bad Gateway`.
+Hosted HTTP bodies are limited to 960 KiB in each direction, wherever the
+replica runs. Streams work only when the replica runs on the node that the
+client called. See
+[Hosted HTTP Ingress](cli_local_control_plane.md#hosted-http-ingress).
 
 The same `--container` plus `--service` manifest pair also works for other
-service-bound Soracloud commands such as `hf-join`, `hf-status`, `hf-lease-renew`,
-`hf-lease-leave`, `training-job-*`, `model-artifact-*`, `model-weight-*`,
-`model-upload-register`, and `model-upload-status`. For `status`, the
+service-bound Soracloud commands such as `hf join`, `hf status`,
+`hf lease-renew`, `hf lease-leave`, `model training-job-*`, `model artifact-*`,
+`model weight-*`, `model upload-register`, and `model upload-status`. For
+`status`, the
 manifest-pair form also keeps the same local route and workspace-script
 projection that `plan` reports. The direct `deploy` and `upgrade`
 commands now keep that same local projection in their response as well, and
@@ -360,9 +363,10 @@ Single-api app:
 cd .soracloud-docs-portal
 export IROHA_BIN=/absolute/path/to/same-revision/iroha
 export IROHA_BIN_SHA256="$(sha256sum "$IROHA_BIN" | awk '{print $1}')"
-export SORAFS_RETENTION_EPOCH=2000000000
-TORII_URL=http://127.0.0.1:8080 ./release.sh
-"$IROHA_BIN" soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH" --dry-run
+export IROHA_CONFIG=/absolute/path/to/client.toml IROHA_FEE_PAYER=authority
+export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
+"$IROHA_BIN" soracloud app release --manifest ./app_manifest.json --torii-url "$TORII_URL" --sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH" --dry-run
+./release.sh
 ```
 
 Split app: its Inrou member requires an explicitly enabled validator with a
@@ -373,6 +377,12 @@ Generated root scripts require `IROHA_BIN` to name an absolute, executable,
 non-symlinked regular file built from the same revision as the workspace.
 `IROHA_BIN_SHA256` must be the exact 64-character lowercase SHA-256 of that
 file. The scripts do not search `PATH` or build a source checkout.
+
+Publishing scripts also need the signer and the fee payer. `IROHA_CONFIG` is
+the absolute path of the client configuration, and `IROHA_FEE_PAYER` is
+`authority` or `sponsor`. They stop before building if one is missing. The
+[command reference](cli_local_control_plane.md#offline-scaffolding-commands)
+lists every variable.
 
 In local dev, the scaffolded Vite proxy strips the shared `/api` prefix before
 forwarding to the live and vault child processes so the topology can be
@@ -434,26 +444,40 @@ Expected local planning checks for a split app:
 
 ## 7. Release a New Revision
 
-After incrementing the app and service versions, run the same mandatory release
-path again:
+Give the app and each service a version that was never deployed, then run
+`app upgrade`:
 
 ```bash
 cd .soracloud-docs-portal
 export IROHA_BIN=/absolute/path/to/same-revision/iroha
-export IROHA_BIN_SHA256="$(sha256sum "$IROHA_BIN" | awk '{print $1}')"
-export SORAFS_RETENTION_EPOCH=2000000000
-TORII_URL=http://127.0.0.1:8080 ./release.sh
-"$IROHA_BIN" soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH" --dry-run
+export IROHA_CONFIG=/absolute/path/to/client.toml
+export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
+"$IROHA_BIN" --config "$IROHA_CONFIG" --fee-payer authority soracloud app upgrade \
+  --manifest ./app_manifest.json --torii-url "$TORII_URL" \
+  --sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH"
 ```
 
 Reuse the same future absolute Unix-second retention epoch for every retry of
 one release; changing it intentionally creates different SoraFS manifests.
 
-The generated `release.sh` invokes the only first-release app mutation command.
-It performs the mandatory build, validation, publication, submission,
-authoritative-status reconciliation, and live verification sequence without a
-build bypass. Hosted-service and split-app releases require a currently
-qualified PortableVM V1 host.
+`app upgrade` runs the same build, validation, publication, submission,
+authoritative-status reconciliation and live verification as `app release`. It
+replaces the current revision of the app and of each service. `release.sh`
+deploys a new app only. Hosted-service and split-app releases require a
+currently qualified PortableVM V1 host. Preseed an upgrade with `--torii-url`,
+so the plan keeps the deployed guest images.
+
+If a revision misbehaves, return to an admitted one:
+
+```bash
+"$IROHA_BIN" --config "$IROHA_CONFIG" --fee-payer authority soracloud service rollback \
+  --service-name <SERVICE> --target-version <VERSION> --torii-url "$TORII_URL" \
+  --receipt-out /private/runtime/rollback.json
+"$IROHA_BIN" --config "$IROHA_CONFIG" soracloud wait \
+  --receipt /private/runtime/rollback.json --torii-url "$TORII_URL"
+```
+
+Receipts exist for Inrou services. Omit `--receipt-out` for an IVM service.
 
 ## 8. Operations Checklist
 
@@ -464,8 +488,8 @@ qualified PortableVM V1 host.
   same-host and proxies it to the local deterministic API shim.
 - Use `iroha soracloud app build --manifest ... --dry-run` when
   you want the CLI to resolve the generated root rebuild path from the app manifest.
-- Use `./release.sh` for every single-api revision; it runs the complete
-  first-release app release path instead of a separate upgrade command.
+- Use `./release.sh` for the first single-api revision and
+  `iroha soracloud app upgrade` for every later one.
 - Use `http-service` for hosted collectors, SSE, and shared caches, and require
   qualified PortableVM V1 capacity before deployment.
 - Use `iroha soracloud service dev --container ... --service ... --dry-run`

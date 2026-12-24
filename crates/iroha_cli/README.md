@@ -461,7 +461,8 @@ lane 0. The validator account submits the transaction. The peer signs the comple
 registration against the genesis-derived `--network-id` with the key from
 `--peer-private-key-file`. Supply an absolute path to a file outside the
 repository, owned by the caller with exact mode `0600`. It must contain one
-canonical BLS-normal private key matching `--peer-id`.
+canonical private key matching `--peer-id`, in the suite that the next election
+selects: BLS-normal, or ML-DSA-65 on a network whose committee uses it.
 The signed `--activation-height` must match the registration plan's future
 election eligibility boundary. If it passes before inclusion, prepare a new
 plan and authorization. A committee change still requires a certified boundary.
@@ -510,7 +511,10 @@ and both unbond commands. Leave at least the minimum nomination bond or
 withdraw the whole nomination. Retain a unique canonical `--request-id` hash
 and reuse it when finalizing. Set `--release-at-ms` to a Unix timestamp in
 milliseconds at least the configured delay after the scheduling block.
-Nominations allow at most one nominal epoch beyond that minimum.
+Nominations allow at most one nominal epoch beyond that minimum. A validator's
+own withdrawal or exit has no upper bound in the protocol, and its release time
+cannot be moved earlier, so `schedule-unbond` and `exit` refuse a value more than
+366 days after the local clock unless `--allow-distant-release` is present.
 
 Check the pending request and its original deposit lots in the stake response.
 Finalization waits for the release time and all applicable liability windows.
@@ -1015,6 +1019,11 @@ secret that cannot open the stored commitment fails locally, before any proof or
 configured account's own standing, including its ledger-owned sequence. To use an external
 prover instead, pass `--commitment-hex`, `--nullifier-hex`, `--roster-root-hex` and
 `--proof-hex`.
+
+On a network with [typed calls](../../specs/kaigi_sessions.md) a host can charge for them.
+`set-tariff` fixes the price once. A member pays its deposit and signs vouchers in the
+application that receives the media. `claim --voucher <file>` pays the host for a voucher,
+read as the canonical Norito frame that every SDK hands over. `refund` returns the rest of a deposit, and `prune` removes a closed call.
 
 A call's host must own its domain or hold `CanModifyDomainMetadata` for it. A generated
 developer localnet enables private calls out of the box, and its client may host them in

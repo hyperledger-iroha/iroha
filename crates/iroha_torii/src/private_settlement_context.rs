@@ -27,6 +27,16 @@ fn unavailable() -> Error {
         message: "The exact current certified private-settlement context is unavailable.".into(),
     }
 }
+// Only the current cut is served and a committed height never returns. Unlike a
+// height that this node has yet to apply, no repeat of this request can succeed:
+// the caller has to select and authenticate a later cut itself.
+fn superseded() -> Error {
+    Error::AppConflict {
+        code: "private_settlement_context_superseded",
+        message: "A later certified cut has replaced the requested private-settlement context."
+            .into(),
+    }
+}
 fn height_selector(value: &str) -> Result<u64, Error> {
     value
         .parse::<u64>()
@@ -100,8 +110,9 @@ fn admitted<T>(grant: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
-// Only a refused physical reader or writer acquisition is contention. A
-// changed cut, an invalid original or an exhausted decoder stays terminal.
+// Only a refused physical reader or writer acquisition is contention. A cut
+// replaced since its tip was read is superseded. A cut behind its tip, an
+// invalid original or an exhausted decoder stays unavailable.
 fn admitted_snapshot<T>(
     result: Result<T, iroha_core::state::WorldStateSnapshotError>,
 ) -> Result<Option<T>, Error> {
@@ -114,19 +125,25 @@ fn admitted_snapshot<T>(
                 ..
             }),
         ) => Ok(None),
+        Err(WorldStateSnapshotError::CutChanged {
+            requested_height,
+            observed_height,
+        }) if observed_height > requested_height => Err(superseded()),
         Err(_) => Err(unavailable()),
     }
 }
 
-// Capture the precise publication that refused the view. Zero wait means one
-// synchronous attempt. In particular the handler never replays a signed POST.
+// Capture the precise publication that refused the view and wait for it, within
+// the request's own deadline. A check refused by a publication has read nothing
+// and accepted no nonce. An expired deadline means one synchronous attempt.
 async fn current_authorization<T>(
     app: &SharedAppState,
+    deadline: tokio::time::Instant,
     check: impl FnMut() -> Result<T, Error>,
 ) -> Result<Option<T>, Error> {
     let (result, publication_busy) = crate::app_auth::authorize_after_publication_outcome(
         &app.auth_publication_waiters,
-        std::time::Duration::ZERO,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
         check,
     )
     .await;
@@ -171,7 +188,7 @@ pub async fn handler(
     method: Method,
     uri: Uri,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    body: Bytes,
+    body: Body,
 ) -> Result<AxResponse, Error> {
     let height = height_selector(&height)?;
     if method != Method::POST
@@ -182,18 +199,44 @@ pub async fn handler(
             "private context requires exact signed request target".into(),
         ));
     }
-    // Keep the physical authentication owner for the verified account and all
-    // three fresh permission checks. Never replace an inherited reservation.
-    let auth = if HistoryProducerOwner::current_if_admitted()?.is_some() {
-        HistoryProducerOwner::authentication_read(&app)?
-    } else {
-        let reservation = match try_acquire_new_query_fanout_memory(&app) {
-            Ok(reservation) => reservation,
-            Err(response) => return Ok(response),
-        };
-        HistoryProducerOwner::from_reservation(&reservation)?
+    let missing_auth = || Error::AppUnauthorized {
+        code: "private_settlement_context_authentication_required",
+        message: "canonical signed account authentication is required".into(),
     };
-    let Some(verified) = current_authorization(&app, || {
+    // An anonymous request never enters the memory queue.
+    if !crate::app_auth::canonical_request_auth_headers_present(&headers)
+        .map_err(crate::app_auth::canonical_authentication_error)?
+    {
+        return Err(missing_auth());
+    }
+    // One deadline bounds the memory queue and every wait for a publication.
+    let deadline = tokio::time::Instant::now() + query_admission_remaining(&app);
+    // Charge the body before it can wait. The signature is still unverified here, so the
+    // per-address gate in front of authentication bounds how many reads one source queues.
+    let body = match APP_ROUTED_READ_DEADLINE
+        .scope(
+            deadline,
+            crate::ledger_state_rows::read_body(&app, &headers, body),
+        )
+        .await
+    {
+        Ok(body) => body,
+        Err(response) => return Ok(response),
+    };
+    // Keep the physical authentication owner for the verified account and all
+    // three fresh permission checks, and own the proof's memory before spending
+    // the nonce. A queued finality read claims the whole pool as it drains. Two
+    // separate attempts to take what is left would refuse this read instead of
+    // giving it its turn. Never replace an inherited reservation.
+    let Some((auth, memory)) = admitted(
+        APP_ROUTED_READ_DEADLINE
+            .scope(deadline, crate::ledger_state_rows::proof_read_owners(&app))
+            .await,
+    )?
+    else {
+        return Ok(context_busy());
+    };
+    let Some(verified) = current_authorization(&app, deadline, || {
         auth.scope(|| {
             crate::app_auth::verify_canonical_network_request(
                 &app.state,
@@ -209,10 +252,7 @@ pub async fn handler(
             )
         })
         .map_err(crate::app_auth::canonical_authentication_error)?
-        .ok_or_else(|| Error::AppUnauthorized {
-            code: "private_settlement_context_authentication_required",
-            message: "canonical signed account authentication is required".into(),
-        })
+        .ok_or_else(missing_auth)
     })
     .await?
     else {
@@ -225,25 +265,23 @@ pub async fn handler(
     };
     let rate_key = rate_limit_key(&headers, Some(remote.ip()), ROUTE, principal);
     rate_limit_requests_with_cost(&app, &rate_key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
-    let Some(admission) = admitted(acquire_query_admission(app.as_ref(), true).await)? else {
+    // Other workers can be queued on this pool. Never wait for one with both owners held.
+    let admission = acquire_query_admission(app.as_ref(), true).now_or_never();
+    let Some(admission) = admission.map_or(Ok(None), admitted)? else {
         return Ok(context_busy());
     };
     let bytes = app.query_fanout_working_set_bytes;
     let capacity = crate::native_projection_response::capacity;
-    let weight = u64::try_from(bytes).map_err(|_| capacity())?;
-    // This signed request already holds its authentication owner and both
-    // workers. Never wait for additional pool credit while holding them.
-    let Some(memory) = app.query_fanout_inflight.try_acquire_parts([weight]) else {
-        return Ok(context_busy());
-    };
-    let memory = QueryFanoutMemoryReservation::new(memory);
     let budget = AllocationBudget::new(bytes);
     let body_charge = budget
         .try_reserve_bytes(body.len())
         .map_err(|_| capacity())?;
     let selectors = selector(&body, &budget)?;
     let permission = || require_permission(&app, &auth, &verified.account, &selectors);
-    if current_authorization(&app, permission).await?.is_none() {
+    if current_authorization(&app, deadline, permission)
+        .await?
+        .is_none()
+    {
         return Ok(context_busy());
     }
     let state = app.state.clone();
@@ -266,6 +304,9 @@ pub async fn handler(
                 .try_reserve_bytes(limits.journal_bytes + limits.allocated_bytes)
                 .map_err(|_| capacity())?;
             let view = state.view();
+            if u64::try_from(view.height()).is_ok_and(|tip| tip > height) {
+                return Err(superseded());
+            }
             let tip = norito::core::with_decode_limits_scope(decode_limits, || {
                 crate::native_projection_response::current_global_tip(
                     &view,
@@ -304,7 +345,10 @@ pub async fn handler(
         // whether its existing deadline and signed-read budget allow a retry.
         return Ok(context_busy());
     };
-    if current_authorization(&app, permission).await?.is_none() {
+    if current_authorization(&app, deadline, permission)
+        .await?
+        .is_none()
+    {
         return Ok(context_busy());
     }
     let mut response = proof_response_with_exact_egress(
@@ -316,7 +360,10 @@ pub async fn handler(
         true,
     )
     .await?;
-    if current_authorization(&app, permission).await?.is_none() {
+    if current_authorization(&app, deadline, permission)
+        .await?
+        .is_none()
+    {
         return Ok(context_busy());
     }
     response.headers_mut().insert(
@@ -350,8 +397,8 @@ mod tests {
                 role: StorageRole::Current,
             }),
             Snapshot::CutChanged {
-                requested_height: 7,
-                observed_height: 8,
+                requested_height: 8,
+                observed_height: 7,
             },
             Snapshot::Invalid("invalid private context".to_owned()),
         ] {
@@ -363,6 +410,16 @@ mod tests {
                 })
             ));
         }
+        assert!(matches!(
+            admitted_snapshot::<()>(Err(Snapshot::CutChanged {
+                requested_height: 7,
+                observed_height: 8,
+            })),
+            Err(Error::AppConflict {
+                code: "private_settlement_context_superseded",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -538,10 +595,12 @@ mod tests {
         }
         // An exhausted decoder and a busy authorization view can both produce
         // CapacityLimit. Only the latter carries a publication release notice.
-        let refused = current_authorization::<()>(&app, || {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let refused = current_authorization::<()>(&app, deadline, || {
             Err(crate::app_auth::canonical_request_capacity_error())
         })
-        .await;
+        .now_or_never()
+        .expect("an exhausted decoder waits for no publication");
         assert!(matches!(
             refused,
             Err(Error::Query(ValidationFail::QueryFailed(
@@ -586,7 +645,7 @@ mod tests {
                 Method::POST,
                 uri.clone(),
                 axum::extract::ConnectInfo("127.0.0.1:19080".parse().unwrap()),
-                body.clone(),
+                body.clone().into(),
             )
         };
         let pool = &app.query_fanout_inflight;
@@ -609,22 +668,21 @@ mod tests {
             assert_eq!(app.query_inflight.available_permits(), 1);
             assert_eq!(app.query_heavy_inflight.available_permits(), 1);
         };
-        // Pre-auth refusal cannot consume replay evidence.
+        // A memory refusal precedes authentication and spends no nonce, also
+        // when the pool could still fund one of the two owners.
         let first = signed();
-        let all = hold(available);
-        assert_context_busy(call(first.clone()).await.unwrap()).await;
-        drop(all);
-        check_free();
+        for held in [available, available - one] {
+            let held = hold(held);
+            assert_context_busy(call(first.clone()).await.unwrap()).await;
+            drop(held);
+            check_free();
+        }
         // Each refusal after authentication spends the original nonce.
         for (headers, worker) in [
-            (first, Some(&app.query_inflight)),
-            (signed(), Some(&app.query_heavy_inflight)),
-            (signed(), None),
+            (first, &app.query_inflight),
+            (signed(), &app.query_heavy_inflight),
         ] {
-            let held = match worker {
-                Some(sem) => sem.clone().try_acquire_owned().unwrap(),
-                None => hold(available - one),
-            };
+            let held = worker.clone().try_acquire_owned().unwrap();
             assert_context_busy(call(headers.clone()).await.unwrap()).await;
             drop(held);
             check_free();
@@ -670,6 +728,224 @@ mod tests {
         check_free();
     }
 
+    struct ContextRoute {
+        chain: iroha_core::sumeragi::test_chain::CertifiedTestChain,
+        app: SharedAppState,
+        account: AccountId,
+        signer: iroha_crypto::KeyPair,
+        body: Bytes,
+    }
+
+    impl ContextRoute {
+        /// The actual certified H2 fixture behind this node's ordinary query limits.
+        fn new() -> Self {
+            let (chain, key, signer) =
+                iroha_core::sumeragi::test_chain::native_private_context_route_fixture();
+            let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+            let unique = Arc::get_mut(&mut app).unwrap();
+            unique.state = chain.state().clone();
+            unique.kura = chain.kura().clone();
+            unique.chain_id = Arc::new(chain.state().chain_id_ref().clone());
+            unique.query_queue_timeout = std::time::Duration::from_secs(60);
+            Self {
+                account: AccountId::new(signer.public_key().clone()),
+                body: norito::encode_canonical(&PrivateSettlementContextRequestV1 {
+                    pools: vec![key],
+                })
+                .unwrap()
+                .into(),
+                chain,
+                app,
+                signer,
+            }
+        }
+
+        /// One freshly signed read of the context at `height`.
+        fn read(&self, height: u64) -> impl Future<Output = Result<AxResponse, Error>> + use<> {
+            let uri: Uri = ROUTE
+                .replace("{height}", &height.to_string())
+                .parse()
+                .unwrap();
+            let headers = crate::tests_runtime_handlers::signed_network_app_headers(
+                self.app.state.network_id_ref(),
+                &self.account,
+                &self.signer,
+                &Method::POST,
+                &uri,
+                &self.body,
+            );
+            handler(
+                State(self.app.clone()),
+                axum::extract::Path(height.to_string()),
+                headers,
+                Method::POST,
+                uri,
+                axum::extract::ConnectInfo("127.0.0.1:19080".parse().unwrap()),
+                self.body.clone().into(),
+            )
+        }
+    }
+
+    /// A queued finality read owns every byte of the pool that becomes free,
+    /// before it has its grant. A context read that arrives then gets the next
+    /// turn. It used to be refused at once.
+    #[tokio::test]
+    async fn private_context_takes_its_turn_behind_a_queued_finality_read() {
+        let route = ContextRoute::new();
+        let app = &route.app;
+        let pool = &app.query_fanout_inflight;
+        let available = pool.available_permits();
+        let waiters = app.app_routed_read_waiters.available_permits();
+        let workers = app.query_inflight.available_permits();
+        // One unrelated byte keeps the finality read, which needs the whole pool, waiting.
+        let unrelated = pool.try_acquire_parts([1]).unwrap();
+        let mut finality = Box::pin(acquire_finite_finality_memory(
+            app,
+            try_acquire_query_admission(app, true).unwrap(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        ));
+        assert!(futures::poll!(finality.as_mut()).is_pending());
+        let mut context = Box::pin(route.read(2));
+        assert!(
+            futures::poll!(context.as_mut()).is_pending(),
+            "a queued finality read does not refuse a context read"
+        );
+        assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 2);
+        assert_eq!(app.query_inflight.available_permits(), workers);
+        drop(unrelated);
+        let finality = finality.await.unwrap();
+        assert_eq!(pool.available_permits(), 0);
+        assert!(futures::poll!(context.as_mut()).is_pending());
+        drop(finality);
+        let response = context.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+        assert_eq!(pool.available_permits(), available);
+        assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+        assert_eq!(app.query_inflight.available_permits(), workers);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_or_anonymous_context_read_leaves_the_queue_unchanged() {
+        let route = ContextRoute::new();
+        let app = &route.app;
+        let pool = &app.query_fanout_inflight;
+        let available = pool.available_permits();
+        let waiters = app.app_routed_read_waiters.available_permits();
+        let bodies = &app.app_routed_read_body_inflight;
+        let body_bytes = bodies.available_bytes();
+        let held = pool.try_acquire_parts([pool.capacity_bytes()]).unwrap();
+        let mut abandoned = Box::pin(route.read(2));
+        assert!(futures::poll!(abandoned.as_mut()).is_pending());
+        assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
+        assert!(
+            bodies.available_bytes() < body_bytes,
+            "a queued body is charged"
+        );
+        drop(abandoned);
+        assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+        assert_eq!(bodies.available_bytes(), body_bytes);
+        let mut large = HeaderMap::new();
+        large.insert(HEADER_WITNESS, HeaderValue::from_static("unverified"));
+        let refused = handler(
+            State(app.clone()),
+            axum::extract::Path("2".to_owned()),
+            large,
+            Method::POST,
+            Uri::from_static("/v1/nexus/private-settlements/context/2"),
+            axum::extract::ConnectInfo("127.0.0.1:19080".parse().unwrap()),
+            Body::from(vec![0; PRIVATE_SETTLEMENT_CONTEXT_REQUEST_MAX_BYTES_V1 + 1]),
+        )
+        .now_or_never()
+        .expect("an oversized body never queues")
+        .unwrap();
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(bodies.available_bytes(), body_bytes);
+        let anonymous = handler(
+            State(app.clone()),
+            axum::extract::Path("2".to_owned()),
+            HeaderMap::new(),
+            Method::POST,
+            Uri::from_static("/v1/nexus/private-settlements/context/2"),
+            axum::extract::ConnectInfo("127.0.0.1:19080".parse().unwrap()),
+            route.body.clone().into(),
+        )
+        .now_or_never()
+        .expect("an anonymous read never queues");
+        assert!(matches!(
+            anonymous,
+            Err(Error::AppUnauthorized {
+                code: "private_settlement_context_authentication_required",
+                ..
+            })
+        ));
+        drop(held);
+        assert_eq!(pool.available_permits(), available);
+    }
+
+    /// Every block commit publishes State. A read that meets one waits for it
+    /// under its own deadline instead of making the client sleep a full second.
+    #[tokio::test]
+    async fn private_context_waits_for_a_publication_within_its_deadline() {
+        use std::sync::mpsc;
+        let route = ContextRoute::new();
+        let (held_tx, held_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let state = route.app.state.clone();
+        let holder = std::thread::spawn(move || {
+            state.with_held_header_for_reader_test(|_| {
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            })
+        });
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut context = Box::pin(route.read(2));
+        assert!(futures::poll!(context.as_mut()).is_pending());
+        drop(release_tx);
+        holder.join().unwrap();
+        assert_eq!(context.await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn private_context_separates_a_superseded_cut_from_one_not_yet_applied() {
+        let mut route = ContextRoute::new();
+        assert!(matches!(
+            route.read(3).await,
+            Err(Error::AppServiceUnavailable {
+                code: "private_settlement_context_unavailable",
+                ..
+            })
+        ));
+        route.chain.commit(Vec::new());
+        assert_eq!(route.chain.height(), 3);
+        assert_eq!(route.read(3).await.unwrap().status(), StatusCode::OK);
+        let superseded = route.read(2).await.unwrap_err();
+        assert!(matches!(
+            &superseded,
+            Error::AppConflict {
+                code: "private_settlement_context_superseded",
+                ..
+            }
+        ));
+        let (parts, body) = superseded.into_response().into_parts();
+        assert_eq!(parts.status, StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(body, 8192).await.unwrap();
+        let envelope = norito::decode_from_bytes::<ErrorEnvelope>(&bytes).unwrap();
+        let response = canonical_error_response(parts, envelope, ResponseFormat::Norito, false);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            "private_settlement_context_superseded"
+        );
+        assert!(
+            !response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "no repeat of the same read can succeed"
+        );
+    }
+
     #[tokio::test]
     async fn private_context_authentication_refuses_invalid_and_replay_but_preserves_capacity() {
         use iroha_core::sumeragi::test_chain::native_private_context_route_fixture;
@@ -682,6 +958,8 @@ mod tests {
         unique.state = chain.state().clone();
         unique.kura = chain.kura().clone();
         unique.chain_id = Arc::new(chain.state().chain_id_ref().clone());
+        // Observe one synchronous attempt against the held publication below.
+        unique.query_queue_timeout = std::time::Duration::ZERO;
         assert!(app.state.authenticated_root_scope().is_some());
         // Keep the actual signed-genesis/native-execution root owner. The standard test
         // overlay removes only this reader's grant so valid authentication reaches the
@@ -713,7 +991,7 @@ mod tests {
             &uri,
             &body,
         );
-        let call = |headers, body| {
+        let call = |headers, body: Bytes| {
             handler(
                 State(app.clone()),
                 axum::extract::Path("2".to_owned()),
@@ -721,7 +999,7 @@ mod tests {
                 Method::POST,
                 uri.clone(),
                 axum::extract::ConnectInfo("127.0.0.1:19080".parse().unwrap()),
-                body,
+                body.into(),
             )
         };
         assert_eq!(

@@ -1,6 +1,6 @@
 import Iroha.Isi.Amx.GlobalHandoff
 
-/-! What one participant instruction does to the escrow table and to the vote records. -/
+/-! How one participant instruction changes the logical escrow history and vote records. -/
 
 namespace Iroha.Isi.Amx
 variable {A : Type}

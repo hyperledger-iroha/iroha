@@ -68,31 +68,6 @@ impl Drop for SecretBytes {
         self.clear();
     }
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const TOKEN_FILE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const TOKEN_FILE_O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const TOKEN_FILE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-compile_error!("SoraNet admission-token file loading requires a defined no-follow flag");
 #[cfg(windows)]
 fn token_file_is_reparse_point(metadata: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
@@ -148,7 +123,9 @@ fn current_process_owner_uid() -> io::Result<u32> {
 fn open_token_file_direct(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut options = OpenOptions::new();
-    options.read(true).custom_flags(TOKEN_FILE_O_NOFOLLOW_FLAG);
+    options
+        .read(true)
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags());
     options.open(path)
 }
 #[cfg(windows)]
@@ -733,7 +710,7 @@ fn write_owner_private_new_file(path: &Path, data: &[u8]) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(TOKEN_FILE_O_NOFOLLOW_FLAG)
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags())
         .open(path)?;
     file.write_all(data)?;
     file.sync_all()?;
@@ -1054,6 +1031,18 @@ mod tests {
         let error = load_public_hex_source(None, Some(&excessive_padding))
             .expect_err("surrounding whitespace limit + 1 must fail");
         assert!(error.contains("surrounding whitespace bytes"), "{error}");
+    }
+    /// The flag has a different value on ARM Linux, so the open itself must refuse, without the checks
+    /// around it.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_open_of_a_token_file_refuses_a_symlink() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+        std::fs::write(&target, b"ab").expect("target");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert!(open_token_file_direct(&target).is_ok());
+        assert!(open_token_file_direct(&link).is_err());
     }
     #[cfg(unix)]
     #[test]

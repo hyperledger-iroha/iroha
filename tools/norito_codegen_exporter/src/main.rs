@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use iroha_data_model::{instruction_registry, isi::InstructionRegistry};
 use iroha_schema::{
-    ArrayMeta, BitmapMeta, EnumMeta, IntoSchema, MapMeta, MetaMapEntry, Metadata, NamedFieldsMeta,
+    ArrayMeta, BitmapMeta, EnumMeta, IntoSchema, MapMeta, MetaMap, Metadata, NamedFieldsMeta,
     ResultMeta, UnnamedFieldsMeta,
 };
 use norito::{
@@ -168,7 +168,6 @@ fn run(args: &Args) -> Result<()> {
     write_examples(&examples_dir, &specs, &timestamp, args.pretty)?;
     Ok(())
 }
-type TypeIndex = HashMap<TypeId, MetaMapEntry>;
 type DocIndex = HashMap<String, String>;
 #[derive(JsonDeserialize)]
 struct RustdocCrate {
@@ -202,7 +201,7 @@ impl InstructionSpec {
         let type_name = std::any::type_name::<T>();
         let wire_id = required_instruction_wire_id(registry, type_name).to_owned();
         let layout = layout_for::<T>();
-        let schema_hash_hex = hex_lower(&norito::core::type_name_schema_hash::<T>());
+        let schema_hash_hex = hex::encode(norito::core::type_name_schema_hash::<T>());
         let documentation = docs
             .and_then(|map| map.get(base_type_name(type_name)))
             .map(|doc| doc.trim())
@@ -486,23 +485,18 @@ fn gather_instruction_specs(
 }
 fn layout_for<T: IntoSchema + 'static>() -> Value {
     let schema = T::schema();
-    let type_index: TypeIndex = schema.into_iter().collect();
-    let type_id = TypeId::of::<T>();
-    let metadata = type_index.get(&type_id).map_or_else(
-        || {
-            panic!(
-                "missing schema metadata for `{}`",
-                std::any::type_name::<T>()
-            )
-        },
-        |entry| entry.metadata.clone(),
-    );
-    metadata_to_value(&metadata, &type_index)
+    let metadata = schema.get::<T>().unwrap_or_else(|| {
+        panic!(
+            "missing schema metadata for `{}`",
+            std::any::type_name::<T>()
+        )
+    });
+    metadata_to_value(metadata, &schema)
 }
 fn base_type_name(full: &str) -> &str {
     full.split_once('<').map_or(full, |(head, _)| head)
 }
-fn metadata_to_value(meta: &Metadata, index: &TypeIndex) -> Value {
+fn metadata_to_value(meta: &Metadata, index: &MetaMap) -> Value {
     match meta {
         Metadata::Struct(named) => struct_metadata(named, index),
         Metadata::Tuple(tuple) => tuple_metadata(tuple, index),
@@ -548,7 +542,7 @@ fn metadata_to_value(meta: &Metadata, index: &TypeIndex) -> Value {
         Metadata::Bitmap(meta) => bitmap_metadata(meta, index),
     }
 }
-fn struct_metadata(named: &NamedFieldsMeta, index: &TypeIndex) -> Value {
+fn struct_metadata(named: &NamedFieldsMeta, index: &MetaMap) -> Value {
     object([
         ("kind".into(), Value::String("struct".to_owned())),
         (
@@ -563,7 +557,7 @@ fn struct_metadata(named: &NamedFieldsMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-fn tuple_metadata(tuple: &UnnamedFieldsMeta, index: &TypeIndex) -> Value {
+fn tuple_metadata(tuple: &UnnamedFieldsMeta, index: &MetaMap) -> Value {
     object([
         ("kind".into(), Value::String("tuple".to_owned())),
         (
@@ -579,7 +573,7 @@ fn tuple_metadata(tuple: &UnnamedFieldsMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-fn enum_metadata(enum_meta: &EnumMeta, index: &TypeIndex) -> Value {
+fn enum_metadata(enum_meta: &EnumMeta, index: &MetaMap) -> Value {
     object([
         ("kind".into(), Value::String("enum".to_owned())),
         (
@@ -606,7 +600,7 @@ fn enum_metadata(enum_meta: &EnumMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-fn array_metadata(meta: &ArrayMeta, index: &TypeIndex) -> Value {
+fn array_metadata(meta: &ArrayMeta, index: &MetaMap) -> Value {
     object([
         ("kind".into(), Value::String("array".to_owned())),
         (
@@ -616,7 +610,7 @@ fn array_metadata(meta: &ArrayMeta, index: &TypeIndex) -> Value {
         ("len".into(), Value::Number(Number::U128(meta.len))),
     ])
 }
-fn map_metadata(meta: &MapMeta, index: &TypeIndex) -> Value {
+fn map_metadata(meta: &MapMeta, index: &MetaMap) -> Value {
     object([
         ("kind".into(), Value::String("map".to_owned())),
         (
@@ -629,7 +623,7 @@ fn map_metadata(meta: &MapMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-fn result_metadata(meta: &ResultMeta, index: &TypeIndex) -> Value {
+fn result_metadata(meta: &ResultMeta, index: &MetaMap) -> Value {
     object([
         ("kind".into(), Value::String("result".to_owned())),
         ("ok".into(), Value::String(lookup_type_name(index, meta.ok))),
@@ -639,7 +633,7 @@ fn result_metadata(meta: &ResultMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-fn bitmap_metadata(meta: &BitmapMeta, index: &TypeIndex) -> Value {
+fn bitmap_metadata(meta: &BitmapMeta, index: &MetaMap) -> Value {
     object([
         ("kind".into(), Value::String("bitmap".to_owned())),
         (
@@ -662,15 +656,15 @@ fn bitmap_metadata(meta: &BitmapMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-fn field_value(name: Option<String>, ty: TypeId, index: &TypeIndex) -> Value {
+fn field_value(name: Option<String>, ty: TypeId, index: &MetaMap) -> Value {
     object([
         ("name".into(), name.map_or(Value::Null, Value::String)),
         ("type".into(), Value::String(lookup_type_name(index, ty))),
     ])
 }
-fn lookup_type_name(index: &TypeIndex, ty: TypeId) -> String {
+fn lookup_type_name(index: &MetaMap, ty: TypeId) -> String {
     index
-        .get(&ty)
+        .get_entry(ty)
         .map_or_else(|| format!("{ty:?}"), |entry| entry.type_name.clone())
 }
 fn object(pairs: impl IntoIterator<Item = (String, Value)>) -> Value {
@@ -719,7 +713,7 @@ fn write_digest_file(path: &Path, data: &[u8]) -> Result<()> {
     let mut hasher = Sha256::new();
     hasher.update(data);
     let digest = hasher.finalize();
-    let hex = hex_lower(&digest);
+    let hex = hex::encode(digest);
     let file_name = path.file_name().map_or_else(
         || "artifact".to_owned(),
         |name| name.to_string_lossy().to_string(),
@@ -747,14 +741,6 @@ fn write_examples(
         fs::write(&path, json.as_bytes()).with_context(|| format!("write {}", path.display()))?;
     }
     Ok(())
-}
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut out, "{byte:02x}").expect("write! to String is infallible");
-    }
-    out
 }
 #[cfg(test)]
 mod tests {
@@ -1041,7 +1027,7 @@ mod tests {
     }
     #[test]
     fn metadata_to_value_renders_float_mode() {
-        let index = TypeIndex::new();
+        let index = MetaMap::new();
         let layout = metadata_to_value(&Metadata::Float(iroha_schema::FloatMode::Binary64), &index);
         let Value::Object(map) = layout else {
             panic!("expected float metadata object");

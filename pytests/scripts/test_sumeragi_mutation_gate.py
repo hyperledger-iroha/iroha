@@ -842,6 +842,13 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC1019": {"queue/pending_order.rs"},
         "HC1020": {"sumeragi/lanes/step.rs"},
         "HC1041": {"sumeragi/penalties/funded_actions.rs"},
+        "HC1046": {"sumeragi/penalties.rs"},
+        "HC1047": {"sumeragi/penalties/funded_actions.rs"},
+        "HC1061": {"sumeragi/amx/native.rs"},
+        "HC1062": {"smartcontracts/isi/asset.rs"},
+        "HC1064": {"sumeragi/amx/native/retained.rs"},
+        "HC1063": {"smartcontracts/isi/asset.rs"},
+        "HC1060": {"smartcontracts/isi/sccp/reconciliation.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -1683,17 +1690,23 @@ def test_current_network_xor_claim_control_owns_actual_public_fee_claim_and_orig
         assert all("signed_xor_claim" not in name for name in current.tests)
 
 
-def test_penalty_demand_mutation_identifies_the_original_registration_control():
-    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1041"]
-    name = "penalty_demand_excludes_unrelated_registrations_of_the_same_peer"
+@pytest.mark.parametrize(("identifier", "name", "marker"), [
+    ("HC1041", "penalty_demand_excludes_unrelated_registrations_of_the_same_peer",
+     "HC1041 unrelated registrations must not consume slash capacity"),
+    ("HC1046", "root_liability_includes_activation_and_excludes_the_deactivation_height",
+     "HC1046 root liability must use the half-open original tenure"),
+    ("HC1047", "lane_liability_excludes_a_later_registration_of_the_peer_on_the_same_owner_lane",
+     "HC1047 a later activation on the owner lane must not consume slash capacity"),
+])
+def test_penalty_demand_mutation_identifies_the_original_registration_control(identifier, name, marker):
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)[identifier]
     assert rule.tests == ("sumeragi::penalties::tests::" + name,)
     path = "crates/iroha_core/src/sumeragi/penalties.rs"
-    marker = "HC1041 unrelated registrations must not consume slash capacity"
     assert rule.causes == (gate.ExpectedFailure(marker, path),)
     body = (ROOT / path).read_text().split("fn " + name + "()", 1)[1].split("#[test]", 1)[0]
     assert marker in body
     rows = (ROOT / "specs/sumeragi.md").read_text().splitlines()
-    assert sum(row.startswith("| HC1041 |") and rule.tests[0] in row for row in rows) == 1
+    assert sum(row.startswith(f"| {identifier} |") and rule.tests[0] in row for row in rows) == 1
 
 
 def test_inline_beacon_sender_is_bound_to_the_original_epoch_seat():
@@ -6782,7 +6795,13 @@ def test_kaigi_relay_refusals_use_the_same_owned_hc32_classifier():
     assert 'try_into_any_norito' not in manifest
     assert 'registration.relay_id != hop.relay_id' in manifest
     assert 'registration.bandwidth_class == 0' in manifest
-    assert 'registration.hpke_public_key != hop.hpke_public_key' in manifest
+    # Metadata records hold a relay's whole HPKE key, typed calls its hash. One check serves both.
+    assert 'ensure_route_relays_registered(state_transaction, &RouteRelays::from(manifest))' in manifest
+    assert manifest.count('if !hop.key.names(&registration.hpke_public_key) {') == 1
+    assert 'key: RouteRelayKey::Complete(&hop.hpke_public_key),' in manifest
+    assert 'key: RouteRelayKey::Hashed(&hop.hpke_key),' in manifest
+    assert 'Self::Complete(key) => *key == registered,' in manifest
+    assert 'Self::Hashed(hash) => **hash == Hash::new(registered),' in manifest
     assert gate.has_switch('HC32', core=True)
     for selector in required:
         owner = ('crates/iroha_core/src/state/deserialize_world_kaigi_relay_deferral_tests.rs'
@@ -6911,7 +6930,10 @@ def test_live_manifest_dependency_refusal_uses_original_world_bridge_and_hc32():
     assert source.count('validate_indexed_kaigi_dependency(') == 1
     assert '.attempt_error_to_instruction_error(error)' in source and 'state_transaction' in source and '.world' in source
     assert 'sumeragi_core_mutation' not in source
-    assert 'manifest.hops.iter().any(|hop| &hop.relay_id == relay_id)' in source
+    assert 'route.expiry_ms > now_ms && route.hops.iter().any(|hop| hop.relay_id == relay_id)' in source
+    # The guard reads the live route of a metadata record and of a typed call.
+    assert 'record.relay_manifest.as_ref().map(RouteRelays::from)' in source
+    assert 'call.relay_route.as_ref().map(RouteRelays::from)' in source
     tests = (owner.parent / 'relay_typed_deferral_tests.rs').read_text()
     assert tests.count('fn live_manifest_dependency_refusal_preserves_original_route_and_retry(') == 1
     assert 'RegisterKaigiRelay { relay: rotated' in tests

@@ -38,6 +38,7 @@ mod merkle_map;
 mod mldsa_batch;
 #[cfg(feature = "pqc")]
 mod mldsa_seed;
+pub use public_ip::is_public_ip;
 pub use soranet_pq::MlDsaSuite;
 /// CPU verification split by signer or, for one short message, by matrix rows.
 #[cfg(all(feature = "pqc", feature = "rayon"))]
@@ -52,6 +53,7 @@ mod multihash;
 pub mod native_commitment;
 /// Lane privacy commitment registry (NX-10).
 pub mod privacy;
+mod public_ip;
 mod public_key_text;
 /// RAM-LFE commitment and evaluation interfaces.
 pub mod ram_lfe;

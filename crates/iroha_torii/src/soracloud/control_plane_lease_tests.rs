@@ -95,6 +95,15 @@ fn control_plane_snapshot_projects_full_hosted_service_lease() -> Result<(), eyr
     invalid_volume_world
         .soracloud_service_audit_events_mut_for_testing()
         .insert(audit.sequence, audit);
+    let mut intact_bundle = fixture_bundle("1.0.0");
+    intact_bundle.service.service_name = "intact_portal".parse().expect("service name");
+    let intact_name = intact_bundle.service.service_name.clone();
+    assert_ne!(intact_name, service_name);
+    install_fixture_service(&mut invalid_volume_world, &intact_bundle, &intact_name);
+    let intact_audit = fixture_service_deploy_audit_event(&intact_bundle);
+    invalid_volume_world
+        .soracloud_service_audit_events_mut_for_testing()
+        .insert(intact_audit.sequence, intact_audit);
 
     let app = mk_app_state_for_tests_with_world(world);
     let current_height = u64::try_from(app.state.view().height()).unwrap_or(u64::MAX);
@@ -134,15 +143,114 @@ fn control_plane_snapshot_projects_full_hosted_service_lease() -> Result<(), eyr
         lease.remaining_balance(current_height, accounted_storage_bytes)?
     );
     let invalid_volume_app = mk_app_state_for_tests_with_world(invalid_volume_world);
-    let error = control_plane_snapshot(&invalid_volume_app, Some(service_name.as_ref()), 10)
-        .expect_err("control-plane accounting must reject non-exact authoritative storage rows");
+    let snapshot = control_plane_snapshot(&invalid_volume_app, None, 10)?;
+    assert_eq!(
+        snapshot
+            .services
+            .iter()
+            .map(|service| service.service_name.as_str())
+            .collect::<Vec<_>>(),
+        [intact_name.as_ref()],
+        "one inconsistent service must not hide the others"
+    );
+    let [error] = snapshot.service_errors.as_slice() else {
+        panic!("expected one named error: {:?}", snapshot.service_errors);
+    };
+    assert_eq!(error.service_name, service_name.to_string());
     assert!(
         error
-            .message
+            .error
             .contains("invalid authoritative lease-volume state"),
-        "unexpected invalid-volume control-plane error: {error:?}"
+        "unexpected error: {error:?}"
+    );
+    let snapshot = control_plane_snapshot(&invalid_volume_app, Some(service_name.as_ref()), 10)?;
+    assert_eq!(
+        (snapshot.services.len(), snapshot.service_errors.len()),
+        (0, 1)
     );
     Ok(())
+}
+
+#[test]
+fn control_plane_snapshot_binds_audit_corruption_to_its_service() -> Result<(), eyre::Report> {
+    let mut world = iroha_core::state::World::default();
+    let bundle = fixture_bundle("1.0.0");
+    let service_name = bundle.service.service_name.clone();
+    install_fixture_service(&mut world, &bundle, &service_name);
+    let audit = fixture_service_deploy_audit_event(&bundle);
+    let events = world.soracloud_service_audit_events_mut_for_testing();
+    for sequence in 1..=3 {
+        let mut event = audit.clone();
+        event.sequence = sequence;
+        events.insert(sequence, event);
+    }
+    let mut foreign = audit.clone();
+    foreign.sequence = 4;
+    foreign.service_name = "other_service".parse()?;
+    // The key does not match the event, and the service has no deployment.
+    events.insert(5, foreign);
+
+    let app = mk_app_state_for_tests_with_world(world);
+    let snapshot = control_plane_snapshot(&app, None, 2)?;
+    assert_eq!(snapshot.service_errors, []);
+    assert_eq!(snapshot.audit_event_count, 4);
+    assert_eq!(
+        snapshot
+            .recent_audit_events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [3, 2],
+        "the newest events come first and stop at the limit"
+    );
+    assert_eq!(
+        snapshot.services[0]
+            .latest_revision
+            .as_ref()
+            .map(|revision| revision.sequence),
+        Some(3)
+    );
+    Ok(())
+}
+
+#[test]
+fn service_config_needs_a_manager_or_a_grant_for_that_service() {
+    use iroha_core::runtime::soracloud_service_permission::{Operation, activate_for_testing};
+    use iroha_data_model::Registrable as _;
+
+    let account = AccountId::new(checked_test_keypair(0x31).public_key().clone());
+    let service: Name = "web_portal".parse().expect("service name");
+    let other: Name = "other_service".parse().expect("service name");
+    let manager = Permission::new("CanManageSoracloud".into(), Json::new(()));
+    for (permission, with_delegation, without_delegation) in [
+        (None, false, false),
+        (Some(Operation::Config.token(&other)), false, false),
+        (Some(Operation::State.token(&service)), false, false),
+        (Some(Operation::Config.token(&service)), true, false),
+        (Some(Operation::Release.token(&service)), true, false),
+        (Some(manager), true, true),
+    ] {
+        let mut world =
+            iroha_core::state::World::with([], [Account::new(account.clone()).build(&account)], []);
+        if let Some(permission) = permission.clone() {
+            world.account_permissions_mut_for_testing().insert(
+                account.clone(),
+                std::collections::BTreeSet::from([permission]),
+            );
+        }
+        // Governance installs the delegated permission. Until then a token has no meaning.
+        assert_eq!(
+            may_read_service_config(&world.view(), &account, &service),
+            without_delegation,
+            "{permission:?}"
+        );
+        activate_for_testing(&world).expect("activate the delegated permission");
+        assert_eq!(
+            may_read_service_config(&world.view(), &account, &service),
+            with_delegation,
+            "{permission:?}"
+        );
+    }
 }
 
 #[test]
@@ -270,7 +378,13 @@ fn control_plane_snapshot_serializes_authoritative_lease_accounting() {
     };
     let value = norito::json::to_value(&snapshot).expect("serialize control-plane snapshot");
     let object = value.as_object().expect("control-plane snapshot object");
-    assert!(!object.contains_key("inrou_placement"));
+    for field in ["inrou_requirements", "inrou_readiness", "inrou_placement"] {
+        assert_eq!(
+            object.get(field),
+            Some(&norito::json::Value::Null),
+            "{field}"
+        );
+    }
     let lease = object["service_lease"]
         .as_object()
         .expect("typed service lease snapshot");

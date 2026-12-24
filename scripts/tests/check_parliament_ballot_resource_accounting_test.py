@@ -11,6 +11,8 @@ import sys
 
 import pytest
 
+from parliament_ballot_measurement import measured_tool_digest
+
 SCRIPT = Path(__file__).resolve().parents[1] / "check_parliament_ballot_resource_accounting.py"
 sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location("ballot_resource_accounting", SCRIPT)
@@ -62,34 +64,23 @@ def sha256(data):
 def measured_source_identity():
     """Rebuild the exact-byte identity of the timed sources and relate it to this tree.
 
-    The compiled receipts recorded one digest over 92 whole files. Every one
-    of those files except Cargo.lock must be unchanged. The retained lockfile
-    must be the measured one and resolve the same packages as the current one.
+    The compiled receipts recorded one digest over 92 whole files. Only the
+    workspace manifest and the lockfile have changed since. The lockfile is
+    compared by the packages it resolves, through the retained measured copy.
     """
-    manifest = dict(reversed(line.split("  ", 1)) for line in (EVIDENCE / "runtime.sha256").read_text().splitlines())
+    manifest = (EVIDENCE / "runtime.sha256").read_bytes()
+    assert sha256(manifest) == json.loads((EVIDENCE / "cold.json").read_bytes())["runtime_source_list_sha256"]
+    frozen = dict(reversed(line.split("  ", 1)) for line in manifest.decode().splitlines())
     current = MODULE.reviewed_source_inventory(MODULE.ROOT)
-    measured = {path: manifest[path] for path in current["files"]}
+    measured = {path: frozen[path] for path in current["files"]}
     assert len(measured) == 92
-    lock = (EVIDENCE / "Cargo.lock.template").read_bytes()
-    assert sha256(lock) == measured["Cargo.lock"]
-    assert MODULE.locked_dependency_closure(lock.decode()) == current["locked_packages"]
-    for path, digest in current["files"].items():
-        assert path == "Cargo.lock" or digest == measured[path]
+    assert {path for path in measured if measured[path] != current["files"][path]} == {"Cargo.toml", "Cargo.lock"}
+    lock = json.loads((EVIDENCE / "codec-scope.json").read_bytes())["lockfile"]
+    retained = (EVIDENCE / lock["retained_copy"]).read_bytes()
+    assert sha256(retained) == lock["measured_sha256"] == measured["Cargo.lock"]
+    assert MODULE.locked_dependency_closure(retained.decode()) == lock["measured_packages"]
+    assert current["locked_packages"] == lock["locked_packages"]
     return sha256(json.dumps(measured, sort_keys=True, separators=(",", ":")).encode())
-
-
-def require_reviewed_tools(receipt):
-    """Match each analysis tool to this tree or to the one version its delta replaces."""
-    update = json.loads((EVIDENCE / "model-update.json").read_bytes())
-    superseded = update["superseded_tool_sha256"]
-    assert set(superseded) == {"check_parliament_ballot_resource_accounting.py",
-                               "parliament_ballot_verifier_schedule.py"}
-    for tool, recorded in receipt["tool_sha256"].items():
-        current = sha256((SCRIPT.parent / tool).read_bytes())
-        if tool in superseded:
-            assert recorded == superseded[tool] != current == update["updated_sha256"]["scripts/" + tool]
-        else:
-            assert recorded == current
 
 
 def test_frame_lengths_match_independent_serialized_bytes():
@@ -560,7 +551,7 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         # Preserve the binary run and its exact failed timings. The later
         # codec refactor and logical inventory have a separate source delta.
         raw = (folder / "model-update.json").read_bytes()
-        assert hashlib.sha256(raw).hexdigest() == "fd8144deff35048aedda0fc22934a3c531e035d2283fa38ba39c9d0146cb4362"
+        assert hashlib.sha256(raw).hexdigest() == "b3ad049f0cdb6f4e29395cc2123dc3e5f1a64b8182f61c0b9d51f143038a299e"
         update = json.loads(raw)
         assert update["frozen_timing_receipt_sha256"] == hashlib.sha256((folder / "cold.json").read_bytes()).hexdigest()
         assert not update["production_qualified"] and not update["independent_review"]
@@ -575,17 +566,34 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         assert sources.keys().isdisjoint(update["additional_sha256"])
         sources.update(update["additional_sha256"])
         assert len(sources) == 185
+        assert update["logical_accounting_sha256"] != current["accounting_sha256"]
+        revised = (folder / "codec-scope.json").read_bytes()
+        assert hashlib.sha256(revised).hexdigest() == "af562fddd70913dc4832c1f2b92485bf3fca3f5190bc0f5be39ff008c5e1f0b9"
+        scope = json.loads(revised)
+        assert scope["previous_update_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert not scope["production_qualified"] and not scope["independent_review"]
+        assert not scope["compiled_correspondence"] and not scope["complete_workspace_certificate"]
+        for relative, expected in scope["updated_sha256"].items():
+            assert sources[relative] != expected
+            sources[relative] = expected
+        assert sources.keys().isdisjoint(scope["additional_sha256"])
+        sources.update(scope["additional_sha256"])
+        assert len(sources) == 195
         # Cargo.lock is compared by the packages it resolves, not by its bytes.
-        lock = update["lockfile"]
-        retained = (folder / lock["retained_copy"]).read_bytes()
-        assert sources.pop("Cargo.lock") == lock["measured_sha256"] == hashlib.sha256(retained).hexdigest()
-        assert MODULE.locked_dependency_closure(retained.decode()) == lock["locked_packages"]
-        assert MODULE.reviewed_source_inventory(MODULE.ROOT)["locked_packages"] == lock["locked_packages"]
+        lock = scope["lockfile"]
+        assert sources.pop("Cargo.lock") == lock["measured_sha256"]
+        assert measured_source_identity() == json.loads((folder / "charged-peaks.json").read_bytes())["source_sha256"]
+        # The derive split added one workspace crate. Nothing else that the
+        # ballot crates can reach resolves differently from the timed build.
+        assert lock["locked_packages"]["packages"] == lock["measured_packages"]["packages"] + 1
+        resolved = (MODULE.ROOT / "Cargo.lock").read_text()
+        assert MODULE.locked_dependency_closure(
+            resolved.replace(' "norito_derive_syntax",\n', "")) == lock["measured_packages"]
         for relative, expected in sources.items():
             assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
         encoded = (json.dumps(MODULE.report(), indent=2, sort_keys=True) + "\n").encode()
-        assert hashlib.sha256(encoded).hexdigest() == update["logical_accounting_sha256"]
-        assert update["logical_accounting_sha256"] != current["accounting_sha256"]
+        assert hashlib.sha256(encoded).hexdigest() == scope["logical_accounting_sha256"]
+        assert scope["logical_accounting_sha256"] != update["logical_accounting_sha256"]
     elif edition == "optimized":
         # Freeze the prior receipt. Its workspace manifest predates the payment split.
         assert hashlib.sha256((folder / "cold.json").read_bytes()).hexdigest() == (
@@ -699,7 +707,8 @@ def test_compiled_worker_measurements_use_the_timed_builds():
         assert not receipt["independent_review"] and not receipt["complete_workspace_certificate"]
         assert not receipt["complete_native_cost_certificate"]
         assert set(receipt["workers"]) == set(images)
-        require_reviewed_tools(receipt)
+        for tool, expected in receipt["tool_sha256"].items():
+            assert measured_tool_digest(tool) == expected
     for name, expected in images.items():
         memory, path = tls["workers"][name], provider["workers"][name]
         exceptional = exceptions["workers"][name]
@@ -803,3 +812,97 @@ def test_load_comparison_retains_failed_calls_and_paired_positions():
     assert sum(r[-1] >= cold.LIMIT_NS for r in matched) == 1
     assert misses == study["misses"] == 13
     assert len(rows) + sum(r["samples"] for r in runs) == study["observations"] == 1178
+
+
+def test_rebuilt_workers_preserve_all_timing_misses_and_proof_identities():
+    """A pass at every previously missed position cannot hide a new miss."""
+    import check_parliament_ballot_cold as cold
+
+    folder = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222"
+    previous = (folder / "cold.json").read_bytes()
+    before = json.loads(previous)
+    recheck = json.loads((folder / "recheck/timing.json").read_bytes())
+    assert recheck["compared"] == hashlib.sha256(previous).hexdigest()
+    assert recheck["proof_manifest_sha256"] == before["standalone_case_manifest_sha256"]
+    assert recheck["fixtures"] == before["fixtures"]
+    assert recheck["limit_exclusive_ns"] == cold.LIMIT_NS
+    assert not any(recheck[key] for key in ("independent_review", "complete_workspace_certificate",
+                                           "strict_time_pass", "production_qualified"))
+    canonical = recheck["canonical_cases"]
+    assert [x[0] for x in canonical] == list(cold.FULL) * 31
+    assert all(0 < verify <= wall for _, verify, wall in canonical)
+    assert cold.distribution([x[1] for x in canonical]) == recheck["canonical"]["cold_verification_ns"]
+    assert cold.distribution([x[2] for x in canonical]) == recheck["canonical"]["supervised_ns"]
+    charged = recheck["charged"]
+    assert not charged["qualified"] and len(charged["times_ns"]) == 248
+    assert cold.distribution(charged["times_ns"])["misses"] == sum(x["ge250ms"] for x in charged["samples"])
+    runs = recheck["runs"]
+    assert [r["name"] for r in runs] == ["accelerated", "deploy", "rep-2", "rep-3"]
+    assert len({r["binary"] for r in runs[1:]}) == 1
+    times = [x[1] for x in canonical] + charged["times_ns"]
+    for run in runs:
+        assert set(run["cases"]) == {"registration", "vote3", "vote500", "vote1000"}
+        elapsed, failed = [], []
+        for case, phases in run["cases"].items():
+            assert set(phases) == {"cold_input_valid", "cold_input_late_invalid"}
+            for phase, series in phases.items():
+                assert len(series) == 31 and min(series) > 0
+                elapsed.extend(series)
+                failed.extend([case, phase, j, ns] for j, ns in enumerate(series) if ns >= cold.LIMIT_NS)
+        assert len(elapsed) == run["sample_count"] == 248 and max(elapsed) == run["maximum_ns"]
+        assert sorted(failed) == sorted(run["misses"])
+        times.extend(elapsed)
+    positions = [row + [runs[row[0]]["cases"][row[1]][row[2]][row[3]]]
+                 for row in before["previous_deploy_misses_replayed"]]
+    assert positions == recheck["positions"] and len(positions) == 14
+    assert max(row[-1] for row in positions) == 190_610_875 < cold.LIMIT_NS
+    assert runs[2]["misses"] == [["registration", "cold_input_late_invalid", 2, 297_246_500]]
+    assert len(times) == recheck["observations"] == 1426
+    assert cold.distribution(times)["misses"] == recheck["misses"] == 1
+
+
+def test_rebuilt_images_match_their_own_timing_and_work_receipts():
+    """The recheck uses different native images and the same logical schedules."""
+    root = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222"
+    folder = root / "recheck"
+    timing = json.loads((folder / "timing.json").read_bytes())
+    model = json.loads((root / "model-update.json").read_bytes())
+    assert timing["model_sha256"] == model["logical_accounting_sha256"]
+    raw = (folder / "charged-peaks.json").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == timing["charged_peaks_sha256"]
+    charged = json.loads(raw)
+    assert charged["campaign_pairs"] == 60 and charged["campaign_observations"] == 120
+    assert not charged["complete_workspace_certificate"] and not charged["profile_qualified"]
+    images = {}
+    for mode in ("accel", "portable"):
+        build = timing["builds"][mode]
+        assert build["controls"] == 55 and build["build"]["head"] == timing["head"]
+        assert not build["build"]["qualification"]
+        images["canonical/" + mode] = build["build"]["worker_sha256"]
+        images["charged/" + mode] = charged["workers"][mode]["charged_binary_sha256"]
+    assert images["charged/accel"] == timing["charged"]["worker_sha256"]
+    assert charged["workers"]["accel"]["timing_binary_sha256"] == timing["runs"][0]["binary"]
+    assert len(set(images.values())) == 4
+    assert set(timing["workers_sha256"]) == {"provider", "exceptions", "routing", "registration", "tls", "expansion"}
+    for name, expected in timing["workers_sha256"].items():
+        raw = (folder / f"worker-{name}.json").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == expected
+        record = json.loads(raw)
+        for tool, sha in record["tool_sha256"].items():
+            assert measured_tool_digest(tool) == sha
+        for flag in ("worker_executed", "complete_workspace_certificate", "complete_native_cost_certificate",
+                     "production_qualified", "independent_review"):
+            assert record[flag] is False
+        if name == "registration":
+            assert set(record["workers"]) == {"accel", "portable"}
+            for mode, case in record["workers"].items():
+                assert case["binary_sha256"] == images["canonical/" + mode]
+            continue
+        assert set(record["workers"]) == set(images)
+        for key, image in images.items():
+            assert record["workers"][key]["binary_sha256"] == image
+        if name in ("provider", "expansion"):
+            original = json.loads((root / f"worker-{name}.json").read_bytes())
+            assert record["proof_and_provider_sha256"] == charged["source_sha256"]
+            for key, worker in record["workers"].items():
+                assert worker["ordinary_case_ceilings"] == original["workers"][key]["ordinary_case_ceilings"]

@@ -1337,6 +1337,106 @@ impl PrivateSettlementContextSource for SelectedCutSource {
     }
 }
 
+/// The transport serves only the certified block and panics on a context read. So the retained
+/// originals alone must carry preparation to the wallet, after the ordinary verification.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_contexts_replace_only_the_second_read_and_never_its_verification() {
+    let mut native = NativeFinalityFixture::start("private-retained-context");
+    let genesis = native.verifier();
+    let mut builder =
+        client_with_base_url(&"http://retained.invalid/".parse().unwrap()).to_builder();
+    builder.network_id = native.network_id();
+    builder.chain = native.chain_id().parse().unwrap();
+    let client = builder.build().unwrap();
+    let (contexts, intent) = context(&client);
+    let block = native.block_with_submitted_work(native.next_header());
+    let finality =
+        native.certify_with_world_root(block, contexts.contexts[0].pool.world.root().unwrap());
+    let client = client
+        .to_builder()
+        .http_transport(Arc::new(FinalityTransport(finality)))
+        .build()
+        .unwrap();
+    let selectors = PrivateSettlementContextRequestV1 {
+        pools: intent
+            .legs
+            .iter()
+            .map(|leg| PrivateSettlementPoolKeyV1 {
+                route: leg.route,
+                pool_id: leg.pool_id,
+            })
+            .collect(),
+    };
+    // The operation reads at the height its own request names, not at the fixture's.
+    let height = request(&client, &contexts, &intent)
+        .intent()
+        .authority_context_height;
+    let retained =
+        RetainedPrivateSettlementContexts::new(height, selectors.clone(), contexts.clone());
+    assert_eq!(
+        retained.fetch(height, selectors.clone()).await.unwrap(),
+        contexts
+    );
+    let mut reordered = selectors.clone();
+    reordered.pools.reverse();
+    let mut fewer = selectors.clone();
+    fewer.pools.pop();
+    for (height, selectors) in [
+        (height - 1, selectors.clone()),
+        (height + 1, selectors.clone()),
+        (height, reordered),
+        (height, fewer),
+    ] {
+        assert!(matches!(
+            retained.fetch(height, selectors).await,
+            Err(OneCallPrivateSettlementError::Binding)
+        ));
+    }
+    let mut substituted = contexts.clone();
+    substituted.contexts[1].pool.pool.epoch += 1;
+    for (originals, reaches_wallet) in [(contexts.clone(), true), (substituted, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(RefusingWallet::default());
+        let operation = OneCallPrivateSettlementOperation::with_source(
+            client.account_client().unwrap(),
+            request(&client, &contexts, &intent),
+            Arc::new(FileWorkflowStorage::open_or_create(root.path().join("journals")).unwrap()),
+            Arc::new(
+                FilePrivateSettlementArtifacts::open(root.path().join("artifacts"), &[55; 32])
+                    .unwrap(),
+            ),
+            Arc::new(RetainedPrivateSettlementContexts::new(
+                height,
+                selectors.clone(),
+                originals,
+            )),
+            wallet.clone(),
+            genesis.clone(),
+        )
+        .unwrap();
+        let error = operation
+            .run(&PrivateSettlementRunOptions::default())
+            .await
+            .unwrap_err();
+        // The source answered in both cases, so its own refusal cannot stand in for the
+        // verifier's. Only the test wallet refuses the verified originals.
+        assert!(
+            !matches!(error, OneCallPrivateSettlementError::Binding),
+            "{error:?}"
+        );
+        assert_eq!(
+            matches!(error, OneCallPrivateSettlementError::Provider(_)),
+            reaches_wallet,
+            "{error:?}"
+        );
+        assert_eq!(
+            wallet.open.load(Ordering::SeqCst),
+            usize::from(reaches_wallet)
+        );
+        assert_eq!(wallet.reserve.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn private_preparation_charges_refused_finality_get_before_settlement_handoff() {
     let mut native = NativeFinalityFixture::start("private-prefix-busy");

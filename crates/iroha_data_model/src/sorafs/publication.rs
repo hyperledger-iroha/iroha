@@ -21,7 +21,8 @@ pub const PUBLICATION_PROOF_MAX_BYTES_V1: usize = 32 * 1024 * 1024;
 /// trusted checkpoint to the block that executed the assertion.
 pub const PUBLICATION_PROOF_MAX_EPOCH_BOUNDARIES_V1: usize = 256;
 
-/// Bounded request for metadata or one chunk under an exact live native replication assignment.
+/// Bounded request for metadata or a run of chunks under an exact live native replication
+/// assignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::sorafs::publication::SorafsAssignedSourceRequestV1")]
 pub struct SorafsAssignedSourceRequestV1 {
@@ -35,7 +36,8 @@ pub struct SorafsAssignedSourceRequestV1 {
     pub assignment_revision: u64,
     /// Exact approved manifest.
     pub manifest_digest: [u8; 32],
-    /// None requests canonical source metadata; Some requests one indexed chunk.
+    /// None requests canonical source metadata; Some requests the chunk with this ordinal and
+    /// as many of the chunks after it as the source fits into one bounded response.
     pub chunk_index: Option<u32>,
     /// Independently retained finalized worker floor.
     pub floor_height: u64,

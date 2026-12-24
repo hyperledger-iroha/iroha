@@ -4,19 +4,23 @@
 //! debited in payload bytes by provider and chunker. Rebuild only at activation/restore.
 pub(crate) mod recovery;
 use super::*;
-use crate::state::WorldReadOnly;
+use crate::{
+    query::provider_admission::{ExecutedAdmissionsV1, ProviderAdmissionErrorV1},
+    state::WorldReadOnly,
+};
 
 const ROOT: &str = "sorafs_pin_accounting_v1/replication/";
 type ResultOf<T> = Result<T, InstructionExecutionError>;
 pub(crate) type Index = BTreeMap<StatePath, Vec<u8>>;
 
-pub(super) fn enabled(world: &impl WorldReadOnly) -> ResultOf<bool> {
+pub(in crate::smartcontracts::isi) fn enabled(world: &impl WorldReadOnly) -> ResultOf<bool> {
     crate::runtime::sorafs_reliability_enabled(world.runtime_selection())
         .map_err(|e| pin_accounting_corruption(e.to_string()))
 }
 
-/// Identify the original provider excluded by an independently authorized
-/// supplemental order. Resolve all rows from the same committed view.
+/// Identify the provider whose completed copy an independently authorized
+/// supplemental order replaces. It held an original slot or an earlier
+/// replacement of one. Resolve all rows from the same committed view.
 /// The durable loss remains verifiable after the pin retires so an issuer
 /// restarting after execution can reconcile the signed order. This identifies
 /// a lost provider only. A route still requires an approved, unexpired pin.
@@ -62,10 +66,25 @@ pub fn routing_loss(
         return Err(pin_accounting_corruption("missing recovery routing marker"));
     }
     let (_, lost) = recovery::validate_ticket(world, pin, &payload)?;
-    if !recovery::recorded_loss(world, &pin.digest, lost)? {
+    if recovery::recorded_loss(world, &pin.digest, lost)?.is_none() {
         return Err(pin_accounting_corruption("missing recovery loss marker"));
     }
     Ok(lost)
+}
+
+/// Whether another provider already replaces the copy that `lost` held: a pending
+/// replacement, or a completed one that was not lost in turn. An issuer that finds a
+/// covered copy has nothing left to do. No copy is covered before the reliability rules
+/// are selected.
+///
+/// # Errors
+/// Rejects a malformed record and a cyclic recovery history.
+pub fn lost_copy_is_covered(
+    world: &impl WorldReadOnly,
+    pin: &PinManifestRecord,
+    lost: [u8; 32],
+) -> Result<bool, InstructionExecutionError> {
+    Ok(enabled(world)? && recovery::covered(world, pin, lost)?)
 }
 
 /// Apply the early-retirement release quorum up to the inclusive expiry boundary.
@@ -119,6 +138,41 @@ fn pending_key(record: &ReplicationOrderRecord) -> StatePath {
     )
     .parse()
     .expect("fixed-size pending order key")
+}
+
+fn deadline_root() -> String {
+    format!("{ROOT}deadline/")
+}
+
+fn deadline_key(record: &ReplicationOrderRecord) -> StatePath {
+    format!(
+        "{}{:016x}/{}",
+        deadline_root(),
+        record.deadline_epoch,
+        order_hex(&record.order_id)
+    )
+    .parse()
+    .expect("fixed-size order deadline key")
+}
+
+/// Empty markers one retained order contributes to the per-pin indexes. A
+/// Musubi-bound order has no deadline marker: closing it can degrade a release
+/// location, so it keeps its explicit, quorum-checked expiry instruction.
+fn markers(
+    pin: &PinManifestRecord,
+    record: &ReplicationOrderRecord,
+) -> ResultOf<BTreeSet<StatePath>> {
+    let mut result = BTreeSet::new();
+    if record.status.is_pending() {
+        result.insert(pending_key(record));
+        if record.musubi_archive.is_none() {
+            result.insert(deadline_key(record));
+        }
+    }
+    if active(pin, record) && recovery::payload(pin, record)?.is_some() {
+        result.insert(recovery::key(record));
+    }
+    Ok(result)
 }
 
 fn read_bytes(raw: Option<&Vec<u8>>) -> ResultOf<u64> {
@@ -181,107 +235,76 @@ fn allocations(
         .collect())
 }
 
+/// Predecessor admission allowed shorter terms and common owners. Lapse the
+/// change instead of silently weakening the successor rules.
+fn validate_predecessor_placement(
+    world: &impl WorldReadOnly,
+    pin: &PinManifestRecord,
+    order: &ReplicationOrderRecord,
+) -> ResultOf<()> {
+    let label = order_hex(&order.order_id);
+    let mut members = Vec::new();
+    for slot in validate_stored_automatic_replication_order(pin, order, &label)?.assignments {
+        let provider = ProviderId::new(slot.provider_id);
+        let declaration = world
+            .capacity_declarations()
+            .get(&provider)
+            .ok_or_else(|| invalid_parameter("missing active capacity at activation"))?;
+        let member = candidate(world, pin, order.issued_epoch, provider, declaration, false)?
+            .ok_or_else(|| {
+                invalid_parameter(
+                    "active placement lacks full-term capacity or current signing permission",
+                )
+            })?;
+        if !independent(&members, &member) {
+            return Err(invalid_parameter(
+                "active placement lacks independent providers",
+            ));
+        }
+        members.push(member);
+    }
+    Ok(())
+}
+
 /// Compute only from authoritative records. This is also the activation migration.
 pub(crate) fn rebuild(world: &impl WorldReadOnly) -> ResultOf<Index> {
     super::pin_history::validate_history(world)?;
     let mut result = Index::new();
-    let mut recoveries = BTreeMap::<ManifestDigest, BTreeSet<[u8; 32]>>::new();
-    let mut covered = BTreeSet::new();
     let selected = enabled(world)?;
+    recovery::rebuild(world, selected, &mut result)?;
     for (id, order) in world.replication_orders().iter() {
         if id != &order.order_id {
             return Err(pin_accounting_corruption("order identity"));
         }
-        if matches!(order.status, ReplicationOrderStatus::Pending) {
-            result.insert(pending_key(order), Vec::new());
-        }
         if !id.is_auto() {
             result.insert(manual_key(&order.manifest_digest), Vec::new());
-            let pin = world
-                .pin_manifests()
-                .get(&order.manifest_digest)
-                .ok_or_else(|| pin_accounting_corruption("missing manual pin"))?;
-            let Some(payload) = recovery::payload(pin, order)? else {
-                continue;
-            };
-            if !selected || order.musubi_archive.is_some() || order.assignment_revision != 1 {
-                return Err(pin_accounting_corruption(
-                    "invalid supplemental recovery binding",
-                ));
-            }
-            let (_, lost) = recovery::validate_ticket(world, pin, &payload)?;
-            // Expiry releases the spare, never the evidence that the original
-            // was lost. Retired pins retain their immutable manual history.
-            result.insert(recovery::loss_key(&pin.digest, lost), Vec::new());
-            if active(pin, order) {
-                let spares = recoveries.entry(pin.digest).or_default();
-                if !covered.insert((pin.digest, lost))
-                    || !spares.insert(payload.assignments[0].provider_id)
-                    || spares.len() > usize::from(pin.policy.min_replicas)
-                {
-                    return Err(pin_accounting_corruption("recovery slot reuse or overflow"));
-                }
-                result.insert(recovery::key(order), Vec::new());
-            }
         }
-        {
-            let pin = world
-                .pin_manifests()
-                .get(&order.manifest_digest)
-                .ok_or_else(|| pin_accounting_corruption("automatic order has no manifest"))?;
-            if active(pin, order) && id.is_auto() {
-                validate_evidence([order])?;
-            }
-            if !selected && active(pin, order) {
-                // Predecessor admission allowed shorter terms and common owners.
-                // Lapse the change instead of silently weakening the successor rules.
-                let original =
-                    validate_stored_automatic_replication_order(pin, order, &order_hex(id))?;
-                let mut members = Vec::new();
-                for slot in original.assignments {
-                    let provider = ProviderId::new(slot.provider_id);
-                    let declaration =
-                        world
-                            .capacity_declarations()
-                            .get(&provider)
-                            .ok_or_else(|| {
-                                invalid_parameter("missing active capacity at activation")
-                            })?;
-                    let member = candidate(world, pin, order.issued_epoch, provider, declaration, false)?
-                        .ok_or_else(|| invalid_parameter("active placement lacks full-term capacity or current signing permission"))?;
-                    if !independent(&members, &member) {
-                        return Err(invalid_parameter(
-                            "active placement lacks independent providers",
-                        ));
-                    }
-                    members.push(member);
-                }
-            }
-            for (marker, key) in allocations(pin, order)? {
-                result.insert(marker, Vec::new());
-                if pin.content_length == 0 {
-                    continue;
-                }
-                let bytes = read_bytes(result.get(&key))?
-                    .checked_add(pin.content_length)
-                    .ok_or_else(|| pin_accounting_corruption("allocation overflow"))?;
-                result.insert(
-                    key,
-                    encode_pin_accounting_state(&bytes, "active replica bytes")?,
-                );
-            }
-        }
-    }
-    for digest in recoveries.keys() {
         let pin = world
             .pin_manifests()
-            .get(digest)
-            .ok_or_else(|| pin_accounting_corruption("missing recovery pin"))?;
-        let original = world
-            .replication_orders()
-            .get(&derive_sorafs_auto_replication_order_id_v1(digest))
-            .ok_or_else(|| pin_accounting_corruption("missing original placement"))?;
-        validate_evidence(std::iter::once(original).chain(recovery::live(world, pin)?))?;
+            .get(&order.manifest_digest)
+            .ok_or_else(|| pin_accounting_corruption("order has no manifest"))?;
+        for marker in markers(pin, order)? {
+            result.insert(marker, Vec::new());
+        }
+        if id.is_auto() && active(pin, order) {
+            validate_evidence([order])?;
+            if !selected {
+                validate_predecessor_placement(world, pin, order)?;
+            }
+        }
+        for (marker, key) in allocations(pin, order)? {
+            result.insert(marker, Vec::new());
+            if pin.content_length == 0 {
+                continue;
+            }
+            let bytes = read_bytes(result.get(&key))?
+                .checked_add(pin.content_length)
+                .ok_or_else(|| pin_accounting_corruption("allocation overflow"))?;
+            result.insert(
+                key,
+                encode_pin_accounting_state(&bytes, "active replica bytes")?,
+            );
+        }
     }
     Ok(result)
 }
@@ -354,65 +377,39 @@ pub(super) fn update(
     {
         change.writes.push((manual_key(&pin.digest), Vec::new()));
     }
-    let recovery_key = |order: &ReplicationOrderRecord| -> ResultOf<Option<StatePath>> {
-        Ok(
-            if active(pin, order) && recovery::payload(pin, order)?.is_some() {
-                Some(recovery::key(order))
-            } else {
-                None
-            },
-        )
-    };
-    let old_recovery = before.map(recovery_key).transpose()?.flatten();
-    let new_recovery = after.map(recovery_key).transpose()?.flatten();
-    if let Some(key) = &old_recovery
-        && !world
+    let old = before
+        .map(|record| markers(pin, record))
+        .transpose()?
+        .unwrap_or_default();
+    let new = after
+        .map(|record| markers(pin, record))
+        .transpose()?
+        .unwrap_or_default();
+    for key in &old {
+        if !world
             .smart_contract_state()
             .get(key)
             .is_some_and(Vec::is_empty)
+        {
+            return Err(pin_accounting_corruption(format!(
+                "missing replication order marker `{key}`"
+            )));
+        }
+    }
+    change.removals.extend(old.difference(&new).cloned());
+    for key in new.difference(&old) {
+        if world.smart_contract_state().get(key).is_some() {
+            return Err(pin_accounting_corruption(format!(
+                "duplicate replication order marker `{key}`"
+            )));
+        }
+        change.writes.push((key.clone(), Vec::new()));
+    }
+    // Only issuance establishes a loss. Completion and expiry keep its marker.
+    if before.is_none()
+        && let Some(record) = after
     {
-        return Err(pin_accounting_corruption("missing active recovery marker"));
-    }
-    if old_recovery != new_recovery {
-        if let Some(key) = old_recovery {
-            change.removals.push(key);
-        }
-        if let Some(key) = new_recovery {
-            if world.smart_contract_state().get(&key).is_some() {
-                return Err(pin_accounting_corruption("duplicate recovery marker"));
-            }
-            if let Some(record) = after {
-                recovery::stage_loss(world, pin, record, &mut change)?;
-            }
-            change.writes.push((key, Vec::new()));
-        }
-    }
-    let pending =
-        |order: &&ReplicationOrderRecord| matches!(order.status, ReplicationOrderStatus::Pending);
-    let old = before.filter(pending).map(pending_key);
-    let new = after.filter(pending).map(pending_key);
-    if let Some(key) = &old
-        && !world
-            .smart_contract_state()
-            .get(key)
-            .is_some_and(Vec::is_empty)
-    {
-        return Err(pin_accounting_corruption(
-            "missing pending replication order index",
-        ));
-    }
-    if old != new {
-        if let Some(key) = old {
-            change.removals.push(key);
-        }
-        if let Some(key) = new {
-            if world.smart_contract_state().get(&key).is_some() {
-                return Err(pin_accounting_corruption(
-                    "duplicate pending replication order index",
-                ));
-            }
-            change.writes.push((key, Vec::new()));
-        }
+        recovery::stage_loss(world, pin, record, &mut change)?;
     }
     let old = before
         .map(|r| allocations(pin, r))
@@ -490,6 +487,56 @@ pub(super) fn pending_orders(
         result.push(id);
     }
     Ok(result)
+}
+
+/// Close overdue orders in deadline order at the start of a block. Completion and
+/// reassignment are already refused after the deadline, so an overdue order can only
+/// hold its providers' capacity and block a further replacement of a lost copy.
+/// At most `limit` close now. A longer backlog drains over later blocks.
+pub(super) fn expire_overdue(
+    tx: &mut StateTransaction<'_, '_>,
+    now: u64,
+    limit: usize,
+) -> ResultOf<bool> {
+    let prefix = deadline_root();
+    let start: StatePath = prefix.parse().expect("fixed order deadline prefix");
+    let mut due = Vec::new();
+    for (key, marker) in tx.world.smart_contract_state.range(start..) {
+        let Some(suffix) = key.as_ref().strip_prefix(&prefix) else {
+            break;
+        };
+        let invalid = || pin_accounting_corruption("invalid order deadline key");
+        let (deadline, order) = suffix.split_once('/').ok_or_else(invalid)?;
+        if u64::from_str_radix(deadline, 16).map_err(|_| invalid())? >= now || due.len() == limit {
+            break;
+        }
+        let mut id = [0; 32];
+        hex::decode_to_slice(order, &mut id).map_err(|_| invalid())?;
+        let order = tx
+            .world
+            .replication_orders
+            .get(&ReplicationOrderId::new(id))
+            .filter(|order| order.status.is_pending() && order.musubi_archive.is_none())
+            .ok_or_else(|| pin_accounting_corruption("orphan order deadline marker"))?;
+        if !marker.is_empty() || deadline_key(order) != *key {
+            return Err(pin_accounting_corruption(
+                "inconsistent order deadline index",
+            ));
+        }
+        due.push(order.clone());
+    }
+    let changed = !due.is_empty();
+    for mut order in due {
+        let pin = tx
+            .world
+            .pin_manifests
+            .get(&order.manifest_digest)
+            .ok_or_else(|| pin_accounting_corruption("overdue order has no manifest"))?;
+        update(tx.world(), pin, Some(&order), None)?.apply(tx);
+        order.expire(now);
+        tx.world.replication_orders.insert(order.order_id, order);
+    }
+    Ok(changed)
 }
 
 /// A renewal inspects this provider's active assignments only. Never let a
@@ -676,6 +723,71 @@ fn failure_domain(payload: &CapacityDeclarationV1) -> Option<String> {
         .map(|entry| entry.value.trim().to_ascii_lowercase())
 }
 
+/// May this provider take on another paid copy? One in reserve default, or whose bond is
+/// below its governed requirement, keeps the copies it holds and gets no new ones.
+fn in_good_standing(world: &impl WorldReadOnly, id: ProviderId) -> ResultOf<bool> {
+    if world
+        .provider_credit_ledger()
+        .get(&id)
+        .is_some_and(|credit| credit.bonded < credit.required_bond)
+    {
+        return Ok(false);
+    }
+    Ok(
+        super::super::sorafs_reserve::read_provider(world, id)?.is_none_or(|account| {
+            account.lifecycle_stage
+                != iroha_data_model::sorafs::reserve::ReserveLifecycleStage::Default
+        }),
+    )
+}
+
+/// Decides whether a provider's native admission is current. Every route a copy can arrive or be
+/// served by refuses an unadmitted provider, so a slot given to one is paid for and never filled.
+type Admission<'a> = &'a mut dyn FnMut(ProviderId) -> ResultOf<bool>;
+
+/// Read admissions at the consensus time of the executing block. A node that cannot finish the
+/// read defers its own attempt: rejecting the instruction would record a local shortage as a
+/// ledger outcome that no other node reaches.
+pub(super) fn executed_admission<'a>(
+    tx: &'a StateTransaction<'_, '_>,
+) -> impl FnMut(ProviderId) -> ResultOf<bool> + 'a {
+    let mut admissions = ExecutedAdmissionsV1::new(tx.world(), pin_consensus_epoch(tx));
+    move |id| {
+        admissions.admits(id).map_err(|error| {
+            if matches!(error, ProviderAdmissionErrorV1::Deferred) {
+                tx.world
+                    .record_execution_deferral(ivm::ExecutionDeferral::CanonicalHistoryCapacity);
+            }
+            unreadable_admission(id)
+        })
+    }
+}
+
+fn unreadable_admission(id: ProviderId) -> InstructionExecutionError {
+    InstructionExecutionError::InvariantViolation(
+        format!(
+            "cannot read the native admission of provider {}",
+            hex::encode(id.as_bytes())
+        )
+        .into(),
+    )
+}
+
+/// A provider with the standing, authority and room for a copy it does not hold yet. The caller
+/// also checks its admission, once it knows that this candidate would otherwise be chosen.
+fn new_candidate(
+    world: &impl WorldReadOnly,
+    pin: &PinManifestRecord,
+    issued: u64,
+    id: ProviderId,
+    declaration: &CapacityDeclarationRecord,
+) -> ResultOf<Option<Candidate>> {
+    if !in_good_standing(world, id)? {
+        return Ok(None);
+    }
+    candidate(world, pin, issued, id, declaration, false)
+}
+
 fn candidate(
     world: &impl WorldReadOnly,
     pin: &PinManifestRecord,
@@ -745,13 +857,15 @@ fn candidate(
 }
 
 pub(super) fn select(
-    world: &impl WorldReadOnly,
+    tx: &StateTransaction<'_, '_>,
     pin: &PinManifestRecord,
     issued: u64,
 ) -> ResultOf<Vec<ProviderId>> {
+    let world = tx.world();
+    let mut admitted = executed_admission(tx);
     let mut candidates = Vec::new();
     for (id, declaration) in world.capacity_declarations().iter() {
-        if let Some(candidate) = candidate(world, pin, issued, *id, declaration, false)? {
+        if let Some(candidate) = new_candidate(world, pin, issued, *id, declaration)? {
             candidates.push(candidate);
         }
     }
@@ -762,13 +876,14 @@ pub(super) fn select(
         if selected.len() == required {
             break;
         }
-        if independent(&selected, &item) {
+        // The rank order makes this the only point where an admission has to be decoded.
+        if independent(&selected, &item) && admitted(item.id)? {
             selected.push(item);
         }
     }
     if selected.len() != required {
         return Err(invalid_parameter(format!(
-            "automatic placement requires {required} independent providers covering full retention, found {}",
+            "automatic placement requires {required} admitted, independent providers covering full retention, found {}",
             selected.len()
         )));
     }
@@ -866,9 +981,20 @@ pub(super) fn replace(
                 domain: failure_domain(&payload),
             }
         } else {
-            candidate(world, pin, record.issued_epoch, id, declaration, retained)?.ok_or_else(
-                || invalid_parameter("replacement lacks authorized capacity through retention"),
-            )?
+            let item = if retained {
+                candidate(world, pin, record.issued_epoch, id, declaration, true)?
+            } else {
+                new_candidate(world, pin, record.issued_epoch, id, declaration)?
+            };
+            let item = item.ok_or_else(|| {
+                invalid_parameter("replacement lacks authorized capacity through retention")
+            })?;
+            if !retained && !executed_admission(tx)(id)? {
+                return Err(invalid_parameter(
+                    "replacement provider has no current native admission",
+                ));
+            }
+            item
         };
         if !independent(&selected, &item) || !independent_of_completions(&item, &record) {
             return Err(invalid_parameter(

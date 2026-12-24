@@ -1147,6 +1147,8 @@ pub(super) fn verify_reporter_rollover_and_placement_incarnation(
         service_version: bundle.service.service_version.clone(),
         replica_slot: 2,
         expected_placement_incarnation: bob_placement_incarnation,
+        expected_process_generation: returned_runtime.process_generation,
+        expected_updated_at_ms: returned_runtime.updated_at_ms,
     }
     .execute(&BOB_ID, &mut stx)
     .expect_err("an A-to-B-to-A delayed clear must not erase the returned placement state");
@@ -1161,6 +1163,8 @@ pub(super) fn verify_reporter_rollover_and_placement_incarnation(
         service_version: bundle.service.service_version.clone(),
         replica_slot: 2,
         expected_placement_incarnation: returned_incarnation,
+        expected_process_generation: returned_runtime.process_generation,
+        expected_updated_at_ms: returned_runtime.updated_at_ms,
     }
     .execute(&BOB_ID, &mut stx)?;
     assert!(

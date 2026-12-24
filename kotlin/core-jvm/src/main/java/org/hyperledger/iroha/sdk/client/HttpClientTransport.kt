@@ -34,6 +34,9 @@ import org.hyperledger.iroha.sdk.consensus.SUMERAGI_LANES_JSON_MAX_BYTES
 import org.hyperledger.iroha.sdk.consensus.SUMERAGI_STATUS_JSON_MAX_BYTES
 import org.hyperledger.iroha.sdk.consensus.SumeragiLaneStatus
 import org.hyperledger.iroha.sdk.consensus.SumeragiStatus
+import org.hyperledger.iroha.sdk.kaigi.KaigiCallViewV1
+import org.hyperledger.iroha.sdk.kaigi.KaigiParticipationV1
+import org.hyperledger.iroha.sdk.kaigi.KaigiProofExceptionV1
 import org.hyperledger.iroha.sdk.nexus.*
 import org.hyperledger.iroha.sdk.privacy.PrivacyExact12CapabilityAdmissionV1
 import org.hyperledger.iroha.sdk.privacy.PrivacyExact12CapabilityManifestV1
@@ -57,6 +60,8 @@ import org.hyperledger.iroha.sdk.core.model.Executable
 import org.hyperledger.iroha.sdk.core.model.JsonValue
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.core.model.instructions.GovernanceInstructionUtils
+import org.hyperledger.iroha.sdk.core.model.instructions.KaigiInstructionUtils
+import org.hyperledger.iroha.sdk.core.model.instructions.KaigiWirePayloadEncoderV1
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
 import org.hyperledger.iroha.sdk.alias.AliasSetupPlanRequestV1
 import org.hyperledger.iroha.sdk.alias.AliasAutoRenewPlanRequestV1
@@ -1744,6 +1749,50 @@ class HttpClientTransport private constructor(
         fetchJson(buildVpnRequest("GET", "/v1/vpn/receipts", null, canonicalAuth), VpnJsonParser::parseReceiptList, "vpn receipt list", 200)
 
     /**
+     * Read one Kaigi call as the ledger shows it to everyone. The read is not signed.
+     *
+     * A missing call fails with [ToriiApiException] status 404 and an answer for another call with
+     * [KaigiProofExceptionV1].
+     */
+    fun getKaigiCall(callId: KaigiInstructionUtils.CallId): CompletableFuture<KaigiCallViewV1> {
+        val networkId = config.requireLocalSigningContext().networkId()
+        return fetchJson(
+            buildExactJsonGetRequest(kaigiCallPath(callId), KAIGI_CALL_RESPONSE_MAX_BYTES),
+            { body -> KaigiCallViewV1.of(networkId, callId, String(body, StandardCharsets.UTF_8)) },
+            "kaigi call",
+            200,
+        )
+    }
+
+    private fun kaigiCallPath(callId: KaigiInstructionUtils.CallId): String =
+        "/v1/kaigi/calls/${encodePathSegment("${callId.domainId}:${callId.callName}")}"
+
+    /**
+     * Read the signing account's own standing in one Kaigi call.
+     *
+     * A missing call fails with [ToriiApiException] status 404 and a refused signature with status
+     * 401 or 403. An answer for another call or account fails with [KaigiProofExceptionV1].
+     * [originalAccountId] is the identity that the ledger keeps across rekeys: pass it when the
+     * signing account was rekeyed or signs under an alias. The exception for another account names
+     * it as [KaigiProofExceptionV1.namedAccountId]: pass that one if it is a former ID of yours.
+     */
+    @JvmOverloads
+    fun getKaigiCallParticipation(
+        callId: KaigiInstructionUtils.CallId,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+        originalAccountId: String = canonicalAuth.accountId,
+    ): CompletableFuture<KaigiParticipationV1> {
+        val networkId = config.requireLocalSigningContext().networkId()
+        val originalAccount = KaigiWirePayloadEncoderV1.account(originalAccountId)
+        return fetchJson(
+            buildVpnRequest("GET", "${kaigiCallPath(callId)}/participation", null, canonicalAuth, KAIGI_PARTICIPATION_RESPONSE_MAX_BYTES),
+            { body -> KaigiParticipationV1.of(networkId, callId, originalAccount, String(body, StandardCharsets.UTF_8)) },
+            "kaigi call participation",
+            200,
+        )
+    }
+
+    /**
      * Prepare an unsigned verifying-key registration transaction for local signing.
      *
      * Requires [ClientConfig.localSigningContext] and rejects any draft not bound to that exact
@@ -3216,6 +3265,9 @@ class HttpClientTransport private constructor(
         private const val REDACTION_FAILURE_SIGNAL = "android.telemetry.redaction.failure"
         private const val U32_MAX = 4_294_967_295L
         private const val FEE_QUOTE_RESPONSE_MAX_BYTES = 64L * 1024L
+        // A call record holds at most 1 MiB of JSON, and its view adds a few short fields.
+        private const val KAIGI_CALL_RESPONSE_MAX_BYTES = 2L * 1024L * 1024L
+        private const val KAIGI_PARTICIPATION_RESPONSE_MAX_BYTES = 64L * 1024L
         private const val FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES = 64L * 1024L
         private const val NODE_CAPABILITIES_RESPONSE_MAX_BYTES = 64L * 1024L
         private const val EXECUTED_BLOCK_WIRE_MAX_BYTES = 32L * 1024L * 1024L

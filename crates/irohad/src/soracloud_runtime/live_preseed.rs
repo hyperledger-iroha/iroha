@@ -22,6 +22,9 @@ use sorafs_manifest::operator_preseed::live::SOCKET_NAME;
 
 use super::{SORACLOUD_OPERATOR_PRESEED_MAX_MANIFEST_SCAN_V1, SoracloudRuntimeManager};
 
+/// Time before a failed listener is bound again.
+const REBIND_DELAY: Duration = Duration::from_secs(30);
+
 /// The backend retains its exclusive store lock across binding, every session
 /// and cleanup. Never unlink another listener or a replacement at this name.
 struct Endpoint {
@@ -139,6 +142,7 @@ impl Worker {
         let peer = manager.config.local_peer_id.clone()?;
         Self::spawn(
             shutdown,
+            REBIND_DELAY,
             move || Endpoint::bind(&root),
             move |stream, endpoint, cancelled| {
                 sorafs_node::operator_preseed::live::serve_session(
@@ -168,7 +172,8 @@ impl Worker {
 
     fn spawn(
         shutdown: ShutdownSignal,
-        bind: impl FnOnce() -> io::Result<(Endpoint, UnixListener)> + Send + 'static,
+        rebind_delay: Duration,
+        mut bind: impl FnMut() -> io::Result<(Endpoint, UnixListener)> + Send + 'static,
         mut serve: impl FnMut(&mut UnixStream, &Endpoint, &dyn Fn() -> bool) -> Result<(), String>
         + Send
         + 'static,
@@ -179,47 +184,70 @@ impl Worker {
         let worker_active = Arc::new(Mutex::new(None));
         let active = Arc::downgrade(&worker_active);
         let worker_stop = stop.clone();
-        let run = move || -> io::Result<()> {
+        let mut run = move || -> io::Result<()> {
             let cancelled = || worker_stop.is_sent() || shutdown.is_sent();
             if cancelled() {
                 return Ok(());
             }
-            let (endpoint, listener) = bind()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
+                .enable_time()
                 .build()?;
-            let listener = {
-                let _entered = runtime.enter();
-                tokio::net::UnixListener::from_std(listener)?
+            let mut accept_sessions = || -> io::Result<()> {
+                let (endpoint, listener) = bind()?;
+                let listener = {
+                    let _entered = runtime.enter();
+                    tokio::net::UnixListener::from_std(listener)?
+                };
+                while !cancelled() {
+                    let Some(connection) = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            () = worker_stop.receive() => None,
+                            () = shutdown.receive() => None,
+                            accepted = listener.accept() => Some(accepted),
+                        }
+                    }) else {
+                        break;
+                    };
+                    let (stream, _) = connection?;
+                    endpoint.revalidate()?;
+                    if !stream
+                        .peer_cred()
+                        .is_ok_and(|cred| cred.uid() == rustix::process::geteuid().as_raw())
+                    {
+                        continue;
+                    }
+                    let mut stream = stream.into_std()?;
+                    stream.set_nonblocking(false)?;
+                    *worker_active.lock() = Some(stream.try_clone()?);
+                    if !cancelled()
+                        && let Err(error) = serve(&mut stream, &endpoint, &cancelled)
+                    {
+                        iroha_logger::warn!(%error, "Inrou live preseed session refused");
+                    }
+                    worker_active.lock().take();
+                }
+                Ok(())
             };
-            while !cancelled() {
-                let Some(connection) = runtime.block_on(async {
+            // Another listener, a replaced socket or exhausted descriptors can go away again.
+            while let Err(error) = accept_sessions() {
+                iroha_logger::warn!(
+                    ?error,
+                    retry_after_ms = rebind_delay.as_millis(),
+                    "Inrou live preseed listener unavailable; binding it again"
+                );
+                runtime.block_on(async {
                     tokio::select! {
                         biased;
-                        () = worker_stop.receive() => None,
-                        () = shutdown.receive() => None,
-                        accepted = listener.accept() => Some(accepted),
+                        () = worker_stop.receive() => {}
+                        () = shutdown.receive() => {}
+                        () = tokio::time::sleep(rebind_delay) => {}
                     }
-                }) else {
+                });
+                if cancelled() {
                     break;
-                };
-                let (stream, _) = connection?;
-                endpoint.revalidate()?;
-                if !stream
-                    .peer_cred()
-                    .is_ok_and(|cred| cred.uid() == rustix::process::geteuid().as_raw())
-                {
-                    continue;
                 }
-                let mut stream = stream.into_std()?;
-                stream.set_nonblocking(false)?;
-                *worker_active.lock() = Some(stream.try_clone()?);
-                if !cancelled()
-                    && let Err(error) = serve(&mut stream, &endpoint, &cancelled)
-                {
-                    iroha_logger::warn!(%error, "Inrou live preseed session refused");
-                }
-                worker_active.lock().take();
             }
             Ok(())
         };
@@ -331,12 +359,16 @@ mod tests {
         let store = root.path().to_owned();
         let shutdown = ShutdownSignal::new();
         let (ready, bound) = tokio::sync::oneshot::channel();
+        let mut ready = Some(ready);
         let (began, mut sessions) = tokio::sync::mpsc::channel(2);
         let worker = Worker::spawn(
             shutdown.clone(),
+            REBIND_DELAY,
             move || {
                 let listener = Endpoint::bind(&store)?;
-                let _ = ready.send(());
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
                 Ok(listener)
             },
             move |stream, _, cancelled| {
@@ -371,6 +403,53 @@ mod tests {
             "the listener cannot stop the validator"
         );
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_preseed_listener_returns_after_its_socket_was_replaced() -> io::Result<()> {
+        let root = private_root()?;
+        let path = root.path().join(SOCKET_NAME);
+        let store = root.path().to_owned();
+        let (bound, mut bindings) = tokio::sync::mpsc::channel(8);
+        let (began, mut sessions) = tokio::sync::mpsc::channel(8);
+        let worker = Worker::spawn(
+            ShutdownSignal::new(),
+            Duration::from_millis(20),
+            move || {
+                let listener = Endpoint::bind(&store);
+                let _ = bound.try_send(listener.is_ok());
+                listener
+            },
+            move |_, _, _| {
+                let _ = began.try_send(());
+                Ok(())
+            },
+        )?;
+        let next = Duration::from_secs(10);
+        assert_eq!(
+            tokio::time::timeout(next, bindings.recv()).await.unwrap(),
+            Some(true)
+        );
+        // The listener accepts this connection on a name that is no longer its own.
+        let moved = root.path().join("moved");
+        fs::rename(&path, &moved)?;
+        fs::write(&path, b"foreign")?;
+        let _refused = UnixStream::connect(&moved)?;
+        assert_eq!(
+            tokio::time::timeout(next, bindings.recv()).await.unwrap(),
+            Some(false),
+            "the listener must not replace a foreign file"
+        );
+        fs::remove_file(&path)?;
+        while tokio::time::timeout(next, bindings.recv()).await.unwrap() != Some(true) {}
+        assert!(sessions.try_recv().is_err());
+        let _served = UnixStream::connect(&path)?;
+        assert_eq!(
+            tokio::time::timeout(next, sessions.recv()).await.unwrap(),
+            Some(())
+        );
+        worker.shutdown().await;
         Ok(())
     }
 }

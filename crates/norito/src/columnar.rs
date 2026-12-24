@@ -32,6 +32,7 @@ use std::borrow::Cow;
 use crate::{
     aos,
     core::{self, ByteSink, Error},
+    telemetry::{Timer, columnar as telemetry},
 };
 
 #[inline]
@@ -569,20 +570,6 @@ pub fn should_use_columnar(n: usize) -> bool {
     n > small_smart_n()
 }
 
-/// Encode rows using either AoS (Vec) or NCB based on a threshold.
-///
-/// Returns a bare payload suitable for hashing or embedding into a Norito
-/// field. The caller is responsible for prefixing with any higher-level length
-/// header when needed.
-pub fn encode_rows_u64_str_bool_auto(rows: &[(u64, &str, bool)]) -> (u8, Vec<u8>) {
-    if should_use_columnar(rows.len())
-        && let Some(ncb) = plan_str(rows, plain_blob_bytes(rows.iter().map(|row| row.1)))
-    {
-        return (ADAPTIVE_TAG_NCB, ncb.encode(None));
-    }
-    (ADAPTIVE_TAG_AOS, aos::encode_rows_u64_str_bool(rows))
-}
-
 /// Tag used to mark AoS encoding inside adaptive payloads.
 pub const ADAPTIVE_TAG_AOS: u8 = 0u8;
 /// Tag used to mark Columnar (NCB) encoding inside adaptive payloads.
@@ -592,118 +579,6 @@ pub const ADAPTIVE_TAG_NCB: u8 = 1u8;
 pub const ADAPTIVE_ENUM_TAG_AOS: u8 = 0u8;
 /// Tag used to mark Columnar (NCB) encoding for the enum-shaped adaptive payloads.
 pub const ADAPTIVE_ENUM_TAG_NCB: u8 = 1u8;
-
-// Lightweight, in-crate telemetry for adaptive AoS vs NCB selection.
-// Counts selections and accumulated bytes saved by the two-pass probe.
-mod telemetry {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static AOS_SELECTED: AtomicU64 = AtomicU64::new(0);
-    static NCB_SELECTED: AtomicU64 = AtomicU64::new(0);
-    static PROBES: AtomicU64 = AtomicU64::new(0);
-    static BYTES_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);
-    static CACHE_BUILDS: AtomicU64 = AtomicU64::new(0);
-    static CACHE_ROWS_TOTAL: AtomicU64 = AtomicU64::new(0);
-    static CACHE_REJECTS: AtomicU64 = AtomicU64::new(0);
-    static CACHE_REJECT_ROWS_TOTAL: AtomicU64 = AtomicU64::new(0);
-    #[cfg(feature = "adaptive-telemetry")]
-    static AOS_TIME_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
-    #[cfg(feature = "adaptive-telemetry")]
-    static NCB_TIME_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct AdaptiveMetricsSnapshot {
-        pub aos_selected: u64,
-        pub ncb_selected: u64,
-        pub probes: u64,
-        pub bytes_saved_total: u64,
-        pub cache_builds: u64,
-        pub cache_rows_total: u64,
-        pub cache_rejects: u64,
-        pub cache_reject_rows_total: u64,
-        #[cfg(feature = "adaptive-telemetry")]
-        pub aos_time_ns_total: u64,
-        #[cfg(feature = "adaptive-telemetry")]
-        pub ncb_time_ns_total: u64,
-    }
-
-    #[inline]
-    pub fn record_two_pass(tag: u8, aos_len: usize, ncb_len: usize) {
-        PROBES.fetch_add(1, Ordering::Relaxed);
-        record_selection_only(tag);
-        let saved = aos_len.abs_diff(ncb_len) as u64;
-        BYTES_SAVED_TOTAL.fetch_add(saved, Ordering::Relaxed);
-    }
-
-    #[inline]
-    #[cfg(feature = "adaptive-telemetry")]
-    pub fn record_two_pass_times(aos_ns: u64, ncb_ns: u64) {
-        AOS_TIME_NS_TOTAL.fetch_add(aos_ns, Ordering::Relaxed);
-        NCB_TIME_NS_TOTAL.fetch_add(ncb_ns, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn record_selection_only(tag: u8) {
-        match tag {
-            super::ADAPTIVE_TAG_AOS => {
-                AOS_SELECTED.fetch_add(1, Ordering::Relaxed);
-            }
-            super::ADAPTIVE_TAG_NCB => {
-                NCB_SELECTED.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-    }
-
-    #[inline]
-    pub fn record_cache_build(rows: usize) {
-        CACHE_BUILDS.fetch_add(1, Ordering::Relaxed);
-        CACHE_ROWS_TOTAL.fetch_add(rows as u64, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn record_cache_reject(rows: usize) {
-        CACHE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        CACHE_REJECT_ROWS_TOTAL.fetch_add(rows as u64, Ordering::Relaxed);
-    }
-
-    pub fn snapshot() -> AdaptiveMetricsSnapshot {
-        AdaptiveMetricsSnapshot {
-            aos_selected: AOS_SELECTED.load(Ordering::Relaxed),
-            ncb_selected: NCB_SELECTED.load(Ordering::Relaxed),
-            probes: PROBES.load(Ordering::Relaxed),
-            bytes_saved_total: BYTES_SAVED_TOTAL.load(Ordering::Relaxed),
-            cache_builds: CACHE_BUILDS.load(Ordering::Relaxed),
-            cache_rows_total: CACHE_ROWS_TOTAL.load(Ordering::Relaxed),
-            cache_rejects: CACHE_REJECTS.load(Ordering::Relaxed),
-            cache_reject_rows_total: CACHE_REJECT_ROWS_TOTAL.load(Ordering::Relaxed),
-            #[cfg(feature = "adaptive-telemetry")]
-            aos_time_ns_total: AOS_TIME_NS_TOTAL.load(Ordering::Relaxed),
-            #[cfg(feature = "adaptive-telemetry")]
-            ncb_time_ns_total: NCB_TIME_NS_TOTAL.load(Ordering::Relaxed),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn reset() {
-        AOS_SELECTED.store(0, Ordering::Relaxed);
-        NCB_SELECTED.store(0, Ordering::Relaxed);
-        PROBES.store(0, Ordering::Relaxed);
-        BYTES_SAVED_TOTAL.store(0, Ordering::Relaxed);
-        CACHE_BUILDS.store(0, Ordering::Relaxed);
-        CACHE_ROWS_TOTAL.store(0, Ordering::Relaxed);
-        CACHE_REJECTS.store(0, Ordering::Relaxed);
-        CACHE_REJECT_ROWS_TOTAL.store(0, Ordering::Relaxed);
-        #[cfg(feature = "adaptive-telemetry")]
-        {
-            AOS_TIME_NS_TOTAL.store(0, Ordering::Relaxed);
-            NCB_TIME_NS_TOTAL.store(0, Ordering::Relaxed);
-        }
-    }
-
-    // Re-export snapshot type at module root for callers
-    pub(crate) use AdaptiveMetricsSnapshot as Snapshot;
-}
 
 // Simple helper to log two-pass decisions when requested.
 #[cfg(feature = "adaptive-telemetry-log")]
@@ -720,36 +595,6 @@ fn log_two_pass(kind: &str, tag: u8, aos_len: usize, ncb_len: usize, aos_ns: u64
             kind, choice, aos_len, ncb_len, aos_ns, ncb_ns
         );
     }
-}
-
-#[cfg(feature = "adaptive-telemetry")]
-type ProbeTimer = std::time::Instant;
-
-#[cfg(not(feature = "adaptive-telemetry"))]
-struct ProbeTimer;
-
-#[cfg(feature = "adaptive-telemetry")]
-#[inline]
-fn probe_start() -> ProbeTimer {
-    std::time::Instant::now()
-}
-
-#[cfg(not(feature = "adaptive-telemetry"))]
-#[inline]
-fn probe_start() -> ProbeTimer {
-    ProbeTimer
-}
-
-#[cfg(feature = "adaptive-telemetry")]
-#[inline]
-fn probe_elapsed(start: ProbeTimer) -> u64 {
-    start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
-#[cfg(not(feature = "adaptive-telemetry"))]
-#[inline]
-fn probe_elapsed(_start: ProbeTimer) -> u64 {
-    0
 }
 
 /// A sized NCB body. The writer borrows its rows until the layout is chosen.
@@ -776,12 +621,12 @@ impl<W: FnOnce(&mut ByteSink)> NcbBlock<W> {
 
 fn compare_layouts(
     _kind: &str,
-    start: ProbeTimer,
+    start: Timer,
     ncb: NcbBlock<impl FnOnce(&mut ByteSink)>,
     rows: &[impl aos::Row],
 ) -> Vec<u8> {
-    let mut _ncb_ns = probe_elapsed(start);
-    let timer = probe_start();
+    let mut _ncb_ns = start.elapsed_ns();
+    let timer = Timer::start();
     let flags = core::effective_layout_flags();
     let aos_len = aos::body_len(rows, flags);
     let ncb_len = ncb.len;
@@ -796,18 +641,18 @@ fn compare_layouts(
         if core::compact_len_enabled_for_flags(flags) {
             core::note_compact_len_emitted();
         }
-        let aos_ns = probe_elapsed(timer);
-        let timer = probe_start();
+        let aos_ns = timer.elapsed_ns();
+        let timer = Timer::start();
         let bytes = ncb.encode(Some(tag));
-        _ncb_ns = _ncb_ns.saturating_add(probe_elapsed(timer));
+        _ncb_ns = _ncb_ns.saturating_add(timer.elapsed_ns());
         (aos_ns, bytes)
     } else {
         let aos = aos::write_rows(rows, flags, aos_len, Some(tag));
-        (probe_elapsed(timer), aos)
+        (timer.elapsed_ns(), aos)
     };
-    telemetry::record_two_pass(tag, aos_len, ncb_len);
+    telemetry::record_probe(tag, aos_len, ncb_len);
     #[cfg(feature = "adaptive-telemetry")]
-    telemetry::record_two_pass_times(_aos_ns, _ncb_ns);
+    telemetry::record_probe_times(_aos_ns, _ncb_ns);
     #[cfg(feature = "adaptive-telemetry-log")]
     log_two_pass(_kind, tag, aos_len, ncb_len, _aos_ns, _ncb_ns);
     payload
@@ -815,7 +660,7 @@ fn compare_layouts(
 
 fn select_adaptive(
     kind: &str,
-    timer: Option<ProbeTimer>,
+    timer: Option<Timer>,
     ncb: Option<NcbBlock<impl FnOnce(&mut ByteSink)>>,
     plain_overflow: bool,
     rows: &[impl aos::Row],
@@ -833,12 +678,12 @@ fn select_adaptive(
 
 fn finish_aos(rows: &[impl aos::Row]) -> Vec<u8> {
     let payload = aos::encode_rows(rows, Some(ADAPTIVE_TAG_AOS));
-    telemetry::record_selection_only(ADAPTIVE_TAG_AOS);
+    telemetry::record_selection(ADAPTIVE_TAG_AOS);
     payload
 }
 
 fn finish_ncb(payload: NcbBlock<impl FnOnce(&mut ByteSink)>) -> Vec<u8> {
-    telemetry::record_selection_only(ADAPTIVE_TAG_NCB);
+    telemetry::record_selection(ADAPTIVE_TAG_NCB);
     payload.encode(Some(ADAPTIVE_TAG_NCB))
 }
 
@@ -868,112 +713,11 @@ fn materialize_rows<Row>(
     Ok(rows)
 }
 
-/// Return a snapshot of adaptive AoS/NCB selection counters.
-pub fn adaptive_metrics_snapshot() -> telemetry::Snapshot {
-    telemetry::snapshot()
-}
-
-/// Reset adaptive selection counters (intended for tests/benches).
-#[allow(dead_code)]
-pub fn adaptive_metrics_reset() {
-    telemetry::reset()
-}
-
-/// JSON: export adaptive selection counters as a compact JSON value.
-#[cfg(feature = "json")]
-pub fn adaptive_metrics_json_value() -> crate::json::Value {
-    let s = adaptive_metrics_snapshot();
-    let mut map = crate::json::Map::new();
-    map.insert(
-        "aos_selected".into(),
-        crate::json::Value::from(s.aos_selected),
-    );
-    map.insert(
-        "ncb_selected".into(),
-        crate::json::Value::from(s.ncb_selected),
-    );
-    map.insert("probes".into(), crate::json::Value::from(s.probes));
-    map.insert(
-        "bytes_saved_total".into(),
-        crate::json::Value::from(s.bytes_saved_total),
-    );
-    map.insert(
-        "cache_builds".into(),
-        crate::json::Value::from(s.cache_builds),
-    );
-    map.insert(
-        "cache_rows_total".into(),
-        crate::json::Value::from(s.cache_rows_total),
-    );
-    map.insert(
-        "cache_rejects".into(),
-        crate::json::Value::from(s.cache_rejects),
-    );
-    map.insert(
-        "cache_reject_rows_total".into(),
-        crate::json::Value::from(s.cache_reject_rows_total),
-    );
-    #[cfg(feature = "adaptive-telemetry")]
-    {
-        map.insert(
-            "aos_time_ns_total".into(),
-            crate::json::Value::from(s.aos_time_ns_total),
-        );
-        map.insert(
-            "ncb_time_ns_total".into(),
-            crate::json::Value::from(s.ncb_time_ns_total),
-        );
-    }
-    crate::json::Value::Object(map)
-}
-
-/// JSON: export adaptive selection counters as a compact JSON string.
-#[cfg(feature = "json")]
-pub fn adaptive_metrics_json_string() -> String {
-    let v = adaptive_metrics_json_value();
-    crate::json::to_string(&v).unwrap_or_else(|_| String::from("{}"))
-}
-
-/// JSON: compute fieldwise delta between two columnar telemetry JSON maps.
-#[cfg(feature = "json")]
-pub fn adaptive_metrics_delta_json(
-    prev: &crate::json::Value,
-    curr: &crate::json::Value,
-) -> crate::json::Value {
-    use crate::json::Value;
-    let mut out = crate::json::Map::new();
-    // Avoid borrowing a temporary Map; use a local binding that outlives `p`/`c`.
-    let empty = crate::json::Map::new();
-    let p = prev.as_object().unwrap_or(&empty);
-    let c = curr.as_object().unwrap_or(&empty);
-    for k in [
-        "aos_selected",
-        "ncb_selected",
-        "probes",
-        "bytes_saved_total",
-        "cache_builds",
-        "cache_rows_total",
-        "cache_rejects",
-        "cache_reject_rows_total",
-        #[cfg(feature = "adaptive-telemetry")]
-        "aos_time_ns_total",
-        #[cfg(feature = "adaptive-telemetry")]
-        "ncb_time_ns_total",
-    ] {
-        if let (Some(Value::Number(a)), Some(Value::Number(b))) = (p.get(k), c.get(k)) {
-            let av = a.as_u64().unwrap_or(0);
-            let bv = b.as_u64().unwrap_or(0);
-            out.insert(k.to_string(), Value::from(bv.saturating_sub(av)));
-        }
-    }
-    Value::Object(out)
-}
-
 /// Encode rows using an adaptive payload that embeds a 1-byte tag followed by
 /// the chosen layout bytes. Tag values are internal and may change; callers
 /// should treat this as an opaque Norito payload.
 pub fn encode_rows_u64_str_bool_adaptive(rows: &[(u64, &str, bool)]) -> Vec<u8> {
-    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let timer = (rows.len() <= small_smart_n()).then(Timer::start);
     let plain_len = plain_blob_bytes(rows.iter().map(|row| row.1));
     select_adaptive(
         "u64_str_bool",
@@ -1076,7 +820,7 @@ pub fn view_ncb_u64_optu32_bool(bytes: &[u8]) -> Result<NcbU64OptU32BoolView<'_>
 
 /// Adaptive AoS/NCB for `(u64, Option<&str>, bool)`
 pub fn encode_rows_u64_optstr_bool_adaptive(rows: &[(u64, Option<&str>, bool)]) -> Vec<u8> {
-    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let timer = (rows.len() <= small_smart_n()).then(Timer::start);
     select_adaptive(
         "u64_optstr_bool",
         timer,
@@ -1104,7 +848,7 @@ pub fn decode_rows_u64_optstr_bool_adaptive(
 
 /// Adaptive AoS/NCB for `(u64, Option<u32>, bool)`
 pub fn encode_rows_u64_optu32_bool_adaptive(rows: &[(u64, Option<u32>, bool)]) -> Vec<u8> {
-    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let timer = (rows.len() <= small_smart_n()).then(Timer::start);
     select_adaptive(
         "u64_optu32_bool",
         timer,
@@ -1190,7 +934,7 @@ pub fn view_ncb_u64_bytes_bool(bytes: &[u8]) -> Result<NcbU64BytesBoolView<'_>, 
 }
 
 pub fn encode_rows_u64_bytes_bool_adaptive(rows: &[(u64, &[u8], bool)]) -> Vec<u8> {
-    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let timer = (rows.len() <= small_smart_n()).then(Timer::start);
     select_adaptive("u64_bytes_bool", timer, plan_bytes(rows), false, rows)
 }
 
@@ -1263,7 +1007,7 @@ pub fn view_ncb_u64_u32_bool(bytes: &[u8]) -> Result<NcbU64U32BoolView<'_>, Erro
 
 /// Encode integer rows, using AoS when the row count exceeds the NCB `u32` limit.
 pub fn encode_rows_u64_u32_bool_adaptive(rows: &[(u64, u32, bool)]) -> Vec<u8> {
-    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let timer = (rows.len() <= small_smart_n()).then(Timer::start);
     select_adaptive(
         "u64_u32_bool",
         timer,
@@ -1560,7 +1304,7 @@ pub fn view_ncb_u64_str_u32_bool(bytes: &[u8]) -> Result<NcbU64StrU32BoolView<'_
 }
 
 pub fn encode_rows_u64_str_u32_bool_adaptive(rows: &[(u64, &str, u32, bool)]) -> Vec<u8> {
-    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let timer = (rows.len() <= small_smart_n()).then(Timer::start);
     let plain_len = combo_plain_blob_len(rows);
     select_adaptive(
         "u64_str_u32_bool",
@@ -1718,7 +1462,7 @@ pub fn view_ncb_u64_bytes_u32_bool(bytes: &[u8]) -> Result<NcbU64BytesU32BoolVie
 
 pub fn encode_rows_u64_bytes_u32_bool_adaptive(rows: &[(u64, &[u8], u32, bool)]) -> Vec<u8> {
     let h = crate::core::heuristics::get();
-    let timer = (rows.len() <= h.aos_ncb_small_n).then(probe_start);
+    let timer = (rows.len() <= h.aos_ncb_small_n).then(Timer::start);
     let Some(columns) = BytesU32Columns::plan(rows, h) else {
         return finish_aos(rows);
     };
@@ -1728,7 +1472,7 @@ pub fn encode_rows_u64_bytes_u32_bool_adaptive(rows: &[(u64, &[u8], u32, bool)])
     let flags = core::effective_layout_flags();
     if let Some(capacity) = columns.smaller_aos_capacity(rows, flags) {
         let result = aos::write_rows(rows, flags, capacity, Some(ADAPTIVE_TAG_AOS));
-        telemetry::record_selection_only(ADAPTIVE_TAG_AOS);
+        telemetry::record_selection(ADAPTIVE_TAG_AOS);
         result
     } else {
         finish_ncb(columns.block(rows))
@@ -2043,7 +1787,7 @@ impl From<EnumBorrow<'_>> for RowEnumOwned {
 /// Encode `(u64, enum{Name(String)|Code(u32)}, bool)` rows using an adaptive payload.
 /// Rows are provided with borrowed enum payloads.
 pub fn encode_rows_u64_enum_bool_adaptive(rows: &[(u64, EnumBorrow<'_>, bool)]) -> Vec<u8> {
-    let timer = (rows.len() <= small_smart_n()).then(probe_start);
+    let timer = (rows.len() <= small_smart_n()).then(Timer::start);
     let Some(columns) = plan_enum_columns(rows, None, None, None) else {
         return aos::encode_rows(rows, Some(ADAPTIVE_ENUM_TAG_AOS));
     };
@@ -2168,7 +1912,7 @@ mod tests {
         assert!(ncb.needs_probe(false));
         assert!(!ncb.needs_probe(true));
         assert_eq!(
-            compare_layouts("u64_u32_bool", probe_start(), ncb, &rows),
+            compare_layouts("u64_u32_bool", Timer::start(), ncb, &rows),
             expected
         );
     }

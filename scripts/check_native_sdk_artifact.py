@@ -272,6 +272,26 @@ INSTRUCTION_LAYOUT_JNI_EXPORTS = (
 # Superseded by the explicit-layout `connect_norito_decode_signed_transaction_json_v1`.
 RETIRED_TRANSACTION_LAYOUT_C_EXPORTS = ("connect_norito_decode_signed_transaction_json",)
 
+# Private Kaigi proofs, media key IDs and usage vouchers (Swift, Kotlin and C#).
+KAIGI_PROOF_C_EXPORTS = (
+    "connect_norito_kaigi_proof_revision_v1",
+    "connect_norito_kaigi_blinding_generate_v1",
+    "connect_norito_kaigi_verifying_key_hashes_v1",
+    "connect_norito_kaigi_derive_v1",
+    "connect_norito_kaigi_prove_v1",
+    "connect_norito_kaigi_verify_v1",
+    "connect_norito_kaigi_media_key_id_v1",
+    "connect_norito_kaigi_voucher_key_v1",
+    "connect_norito_kaigi_voucher_digest_v1",
+    "connect_norito_kaigi_voucher_sign_v1",
+    "connect_norito_kaigi_voucher_verify_v1",
+)
+KAIGI_PROOF_JNI_EXPORTS = tuple(
+    "Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_" + method
+    for method in ("revision", "generateBlinding", "verifyingKeyHashes", "derive", "prove", "verify",
+                   "mediaKeyId", "voucherPublicKey", "voucherDigest", "signVoucher", "verifyVoucher")
+)
+
 ZK_X509_TRANSACTION_C_EXPORTS = (
     "connect_norito_zk_x509_transaction_prepare_v1",
     "connect_norito_zk_x509_transaction_projection_v1",
@@ -307,6 +327,8 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         *PRIVACY_BRIDGE_JNI_EXPORTS,
         *INSTRUCTION_LAYOUT_C_EXPORTS,
         *INSTRUCTION_LAYOUT_JNI_EXPORTS,
+        *KAIGI_PROOF_C_EXPORTS,
+        *KAIGI_PROOF_JNI_EXPORTS,
         "connect_norito_bridge_abi_version",
         "connect_norito_domain_id_validate_v1",
         "connect_norito_name_validate_v1",
@@ -346,6 +368,7 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "connect_norito_confidential_note_commitment_derive_v3",
         "connect_norito_confidential_merkle_path_derive_v3",
         *INSTRUCTION_LAYOUT_C_EXPORTS,
+        *KAIGI_PROOF_C_EXPORTS,
         "connect_norito_bridge_abi_version",
         "connect_norito_domain_id_validate_v1",
         "connect_norito_name_validate_v1",
@@ -385,6 +408,16 @@ REQUIRED_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         "parliament_ballot_disclosure_v1",
         "start_parliament_ballot_v1",
         "start_parliament_registration_v1",
+        "generate_kaigi_blinding_v1",
+        "kaigi_verifying_key_hashes_v1",
+        "derive_kaigi_outputs_v1",
+        "prove_kaigi_artifacts_v1",
+        "verify_kaigi_artifacts_v1",
+        "kaigi_media_key_id_v1",
+        "kaigi_voucher_public_key_v1",
+        "kaigi_voucher_digest_v1",
+        "sign_kaigi_voucher_v1",
+        "verify_kaigi_voucher_v1",
         "connect_norito_bridge_abi_version",
         "inspect_sorafs_orderbook_submission_for_discriminant_v1",
         "private_settlement_verify_audit_approval_response_v1",

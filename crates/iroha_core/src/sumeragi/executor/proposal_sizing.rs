@@ -419,6 +419,11 @@ impl ProposalSizing {
         if inputs == 0 {
             return;
         }
+        iroha_logger::debug!(
+            inputs,
+            elapsed_us = elapsed.as_micros(),
+            "sumeragi: queue execution measured for proposal sizing"
+        );
         let seen = &mut self.observations;
         if seen.blocks >= HISTORY as u64 {
             seen.evicted_longest = seen

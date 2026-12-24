@@ -906,6 +906,7 @@
   "authority_passthrough": [
    {"symbol": "account", "what": "Existence lookup of the signing account; it grants nothing."},
    {"symbol": "get", "what": "Lookup of the signer's own record (its lock or citizen entry)."},
+   {"symbol": "store_relay_health", "what": "Writes the signer into the relay's feedback row after the host check."},
    {"symbol": "persisted_kaigi_rekey_graph", "what": "Loads the account-id rekey graph used by the lineage comparison that follows."},
    {"symbol": "private_settlement_abort_receipt_v1", "what": "Writes the sponsor into the abort receipt after the sponsor check."},
    {
@@ -998,6 +999,10 @@
    "taira_parliament_bootstrap": {
     "scope": "out",
     "reason": "ScheduleTairaParliamentBootstrapV1 verifies four validator signatures over the one anonymous Parliament activation change set. Its admission and activation use the runtime certificate and support attestations (crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs, specs/runtime/taira_parliament_bootstrap_v1.md)."
+   },
+   "kaigi_session": {
+    "scope": "out",
+    "reason": "Media key, tariff, deposit, claim, refund and removal of typed Kaigi calls (crates/iroha_core/src/smartcontracts/isi/kaigi/, specs/kaigi_sessions.md). None of the six verifies a proof or carries a ZK or FHE relation; a claim verifies one Ed25519 voucher. The proofs of private calls stay with the instructions of the `kaigi` module."
    },
    "account_signing_key": {
     "scope": "out",
@@ -1113,7 +1118,16 @@
      "type": "sorafs::SetSorafsProofOutcomeSignerPolicy",
      "reason": "Signer policy for SoraFS PoR/PoTR outcomes; a signature policy, not a proof relation of this plan."
     },
-    {"type": "sorafs::SubmitSorafsProofOutcome", "reason": "Signed PoR/PoTR outcome record; verified by signature."}
+    {"type": "sorafs::SubmitSorafsProofOutcome", "reason": "Signed PoR/PoTR outcome record; verified by signature."},
+    {"type": "kaigi_session::SetKaigiMediaKeyV1", "reason": "Names a member's media key; the signer must hold the seat."},
+    {"type": "kaigi_session::SetKaigiTariffV1", "reason": "Sets the price of a call once; only the host."},
+    {"type": "kaigi_session::FundKaigiUsageV1", "reason": "Moves a member's deposit into custody."},
+    {
+     "type": "kaigi_session::ClaimKaigiUsageV1",
+     "reason": "Pays the host from a deposit against the member's Ed25519 voucher; a signature, not a proof."
+    },
+    {"type": "kaigi_session::RefundKaigiUsageV1", "reason": "Returns the rest of a deposit."},
+    {"type": "kaigi_session::PruneKaigiV1", "reason": "Removes rows of a closed call."}
    ],
    "handler_roots": ["crates/iroha_core/src"],
    "handler_call_pattern": "\\b(verify_[a-z0-9_]*(?:proof|envelope|authorization|usage_commitment|relation|backend)[a-z0-9_]*)\\(",
@@ -4109,6 +4123,12 @@
      "symbol": "\"Kaigi billing account must be the signed host until delegated billing authorization is supported\",",
      "scope": "file",
      "what": "A billing account other than the signer is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "return Err(unauthorized(\"only the host account may create a Kaigi\"));",
+     "scope": "file",
+     "what": "Typed calls: the signer must be the host of the new call."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4231,6 +4251,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"participant limit reached\"",
+     "scope": "file",
+     "what": "Typed calls: only the participant itself takes a seat, with an invitation or in an open room, up to the member limit."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4337,6 +4363,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host or participant may remove a participant\",",
+     "scope": "file",
+     "what": "Typed calls: only the member or the host ends a seat."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4442,6 +4474,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "The association check rejects unassociated signers without a privacy or expiry grant."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host may end a Kaigi\"",
+     "scope": "file",
+     "what": "Typed calls: only the host ends a call before it expires."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4538,6 +4576,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host may record usage for a Kaigi\",",
+     "scope": "file",
+     "what": "Typed calls: only the host records usage statistics."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4640,6 +4684,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host may update the Kaigi relay manifest\",",
+     "scope": "file",
+     "what": "Typed calls: only the host replaces the relay manifest."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -4858,6 +4908,12 @@
      "symbol": "return Err(unauthorized(\"account is not associated with the Kaigi\"));",
      "scope": "file",
      "what": "Inside `apply_with_record_authorized`: a signer that is neither the host nor a participant is refused."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs",
+     "symbol": "\"only the host may report Kaigi relay health\",",
+     "scope": "file",
+     "what": "Typed calls: only the host reports relay health."
     }
    ],
    "kotodama": {"binding": "none"},
@@ -8663,13 +8719,24 @@
      "rust": [
       {"path": "crates/iroha/src/client.rs", "via": ["route_path"]}
      ],
-     "kotlin_java_android": [],
-     "swift": [],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiCallStateV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateStateV1.swift", "via": ["route_path"]},
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "via": ["route_path"]}
+     ],
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
-     "csharp": []
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
+     "csharp": [
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs", "via": ["route_path"]},
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs", "via": ["route_path"]}
+     ]
     }
    },
    {
@@ -8688,13 +8755,24 @@
      "rust": [
       {"path": "crates/iroha/src/client.rs", "via": ["route_path"]}
      ],
-     "kotlin_java_android": [],
-     "swift": [],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiCallStateV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateStateV1.swift", "via": ["route_path"]},
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "via": ["route_path"]}
+     ],
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
-     "csharp": []
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
+     "csharp": [
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs", "via": ["route_path"]},
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs", "via": ["route_path"]}
+     ]
     }
    },
    {
@@ -8713,13 +8791,24 @@
      "rust": [
       {"path": "crates/iroha/src/client.rs", "via": ["route_path"]}
      ],
-     "kotlin_java_android": [],
-     "swift": [],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiCallStateV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateStateV1.swift", "via": ["route_path"]},
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "via": ["route_path"]}
+     ],
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
-     "csharp": []
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
+     "csharp": [
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs", "via": ["route_path"]},
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs", "via": ["route_path"]}
+     ]
     }
    },
    {
@@ -8738,13 +8827,24 @@
      "rust": [
       {"path": "crates/iroha/src/client.rs", "via": ["route_path"]}
      ],
-     "kotlin_java_android": [],
-     "swift": [],
+     "kotlin_java_android": [
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiCallStateV1.kt", "via": ["route_path"]}
+     ],
+     "swift": [
+      {"path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateStateV1.swift", "via": ["route_path"]},
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "via": ["route_path"]}
+     ],
      "javascript": [
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
-     "python": [],
-     "csharp": []
+     "python": [
+      {"path": "python/iroha_python/src/iroha_python/client.py", "via": ["route_path"]}
+     ],
+     "csharp": [
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs", "via": ["route_path"]},
+      {"path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs", "via": ["route_path"]}
+     ]
     }
    },
    {
@@ -11451,6 +11551,8 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/game_arena.rs", "symbol": "impl VerifiedArenaAwardsV1"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "impl Execute for RecordKaigiUsage"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "symbol": "fn process_join("},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs", "symbol": "fn authorize("},
+    {"path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs", "symbol": "fn record_usage("},
     {"path": "crates/iroha_core/src/smartcontracts/isi/identifier.rs", "symbol": "fn validate_program_receipt("},
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "symbol": "pub fn validate_private_settlement_prepare_barrier_v1("},
     {"path": "crates/iroha_core/src/private_settlement/protocol.rs", "symbol": "pub fn verify_private_settlement_receipt_v1("},
@@ -11812,6 +11914,7 @@
    },
    "out_of_scope_names": [
     {"pattern": "soracloud_agent_apartment", "reason": "SoraCloud agent apartments; no FHE or proof record."},
+    {"pattern": "restored_kaigi_custody", "reason": "Kaigi deposits against the custody balance; asset bookkeeping, no proof state."},
     {
      "pattern": "restored_items|restored_resources",
      "reason": "Game items and resources; session bookkeeping, no proof state (registry.modules.game)."
@@ -12074,6 +12177,20 @@
      "note": "Arena awards require the retained session history. The installed RaceV1 adapter cannot prove allocations, so the profile check refuses the candidate before verification."
     },
     {"token": "game_history_proof", "path": "crates/iroha_core_privacy/src/execution_proofs/registry.rs", "count": 1, "route": "definition"},
+    {
+     "token": "generic_backend",
+     "path": "crates/iroha_core_zk/src/kaigi_client_v1.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The Kaigi prover's self-check of the envelope it just built."
+    },
+    {
+     "token": "generic_backend",
+     "path": "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The SDKs' local check of a Kaigi proof under a pinned key; the node does not call it."
+    },
     {"token": "generic_backend", "path": "crates/iroha_core_zk/src/lib.rs", "count": 2, "route": "definition"},
     {
      "token": "generic_backend_guardrails",
@@ -12091,6 +12208,7 @@
     {"token": "ivm_proved", "path": "crates/iroha_core/src/pipeline/overlay.rs", "count": 2, "route": "direct_protocol_instructions"},
     {"token": "kaigi", "path": "crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "count": 5, "route": "direct_protocol_instructions"},
     {"token": "kaigi", "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs", "count": 2, "route": "direct_protocol_instructions"},
+    {"token": "kaigi", "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs", "count": 2, "route": "direct_protocol_instructions"},
     {
      "token": "lane_privacy",
      "path": "crates/iroha_core/src/interlane/mod.rs",
@@ -13089,13 +13207,37 @@
      "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
      "crates/iroha_data_model/src/kaigi"
     ],
-    "census": {"blake2b": 1, "iroha_hash": 1, "poseidon": 40},
+    "census": {"blake2b": 1, "iroha_hash": 7, "poseidon": 40},
     "native": [
      {
       "role": "roster root",
       "algorithm": "Iroha Blake2b-256 Hash",
       "path": "crates/iroha_data_model/src/kaigi.rs",
       "symbol": "Hash::new(KAIGI_ROSTER_EMPTY_SEED)"
+     },
+     {
+      "role": "instance of a typed call, and the root that its host proofs bind",
+      "algorithm": "Iroha Blake2b-256 Hash",
+      "path": "crates/iroha_data_model/src/kaigi/session.rs",
+      "symbol": "pub fn kaigi_instance_v1("
+     },
+     {
+      "role": "message of a usage voucher",
+      "algorithm": "Iroha Blake2b-256 Hash",
+      "path": "crates/iroha_data_model/src/kaigi/session.rs",
+      "symbol": "impl KaigiUsageVoucherBodyV1"
+     },
+     {
+      "role": "fingerprint of a media key",
+      "algorithm": "Iroha Blake2b-256 Hash",
+      "path": "crates/iroha_data_model/src/kaigi/session.rs",
+      "symbol": "pub type KaigiMediaKeyIdV1 = HashOf<PublicKey>;"
+     },
+     {
+      "role": "commitment of a typed call to each relay's HPKE key",
+      "algorithm": "Iroha Blake2b-256 Hash",
+      "path": "crates/iroha_data_model/src/kaigi/session.rs",
+      "symbol": "hpke_key: Hash::new(&hop.hpke_public_key),"
      }
     ],
     "in_circuit": [
@@ -14692,6 +14834,12 @@
    {
     "family": "kotlin_java_android",
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt",
+    "product": "kaigi",
+    "symbols": ["getKaigiCall", "getKaigiCallParticipation", "kaigiCallPath"]
+   },
+   {
+    "family": "kotlin_java_android",
+    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt",
     "product": "ram_lfe",
     "symbols": [
      "buildRamLfeReceiptVerifyPayload",
@@ -14784,6 +14932,18 @@
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/crypto/NativeSignerBridge.kt",
     "product": "confidential_assets",
     "symbols": ["encodeRegisterZkAssetSignedTransaction", "nativeEncodeRegisterZkAssetSignedTransaction"]
+   },
+   {
+    "family": "kotlin_java_android",
+    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiProofNativeV1.kt",
+    "product": "generic_proof",
+    "symbols": ["verifyingKeyHashes"]
+   },
+   {
+    "family": "kotlin_java_android",
+    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiProofsV1.kt",
+    "product": "generic_proof",
+    "symbols": ["verifyingKeyHashes"]
    },
    {
     "family": "kotlin_java_android",
@@ -14919,6 +15079,12 @@
    },
    {
     "family": "swift",
+    "path": "IrohaSwift/Sources/IrohaSwift/KaigiAnswerV1.swift",
+    "product": "kaigi",
+    "symbols": ["kaigiAnswerCallIDV1", "kaigiAnswerHex32V1", "kaigiCallInstanceV1", "kaigiInstance", "readKaigiAnswerV1"]
+   },
+   {
+    "family": "swift",
     "path": "IrohaSwift/Sources/IrohaSwift/KaigiInstructionsV1.swift",
     "product": "exact12_admission",
     "symbols": ["writePrivacyArtifacts"]
@@ -14943,6 +15109,18 @@
     "path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivacyStateV1.swift",
     "product": "kaigi",
     "symbols": ["kaigiJSONFieldsV1", "kaigiRosterHashLiteralV1"]
+   },
+   {
+    "family": "swift",
+    "path": "IrohaSwift/Sources/IrohaSwift/KaigiPrivateCallsV1.swift",
+    "product": "generic_proof",
+    "symbols": ["verifyingKeyHashes"]
+   },
+   {
+    "family": "swift",
+    "path": "IrohaSwift/Sources/IrohaSwift/KaigiProofNativeV1.swift",
+    "product": "generic_proof",
+    "symbols": ["verifyingKeyHashes"]
    },
    {
     "family": "swift",
@@ -15049,6 +15227,12 @@
      "verifyingKeyCommitmentHex",
      "verifyingKeyPayload"
     ]
+   },
+   {
+    "family": "swift",
+    "path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift",
+    "product": "kaigi",
+    "symbols": ["getKaigiCall", "getKaigiCallParticipation", "kaigiCallPath"]
    },
    {
     "family": "swift",
@@ -15236,10 +15420,12 @@
     "path": "javascript/iroha_js/index.d.ts",
     "product": "kaigi",
     "symbols": [
+     "buildClaimKaigiUsageInstruction",
      "buildCreateKaigiInstruction",
      "buildCreateKaigiTransaction",
      "buildEndKaigiInstruction",
      "buildEndKaigiTransaction",
+     "buildFundKaigiUsageInstruction",
      "buildJoinKaigiInstruction",
      "buildJoinKaigiTransaction",
      "buildKaigiAuthorizationProofV1",
@@ -15247,25 +15433,41 @@
      "buildKaigiUsageProofV1",
      "buildLeaveKaigiInstruction",
      "buildLeaveKaigiTransaction",
+     "buildPruneKaigiInstruction",
      "buildRecordKaigiUsageInstruction",
      "buildRecordKaigiUsageTransaction",
+     "buildRefundKaigiUsageInstruction",
      "buildRegisterKaigiRelayInstruction",
      "buildRegisterKaigiRelayTransaction",
      "buildReportKaigiRelayHealthInstruction",
      "buildReportKaigiRelayHealthTransaction",
+     "buildSetKaigiMediaKeyInstruction",
      "buildSetKaigiRelayManifestInstruction",
      "buildSetKaigiRelayManifestTransaction",
+     "buildSetKaigiTariffInstruction",
+     "buildTopUpKaigiUsageInstruction",
      "buildUnregisterKaigiRelayInstruction",
      "buildUnregisterKaigiRelayTransaction",
+     "buildWithdrawKaigiMediaKeyInstruction",
+     "decodeKaigiUsageVoucherV1",
      "generateKaigiBlindingV1",
+     "generateKaigiVoucherKeyV1",
      "getKaigiCall",
      "getKaigiCallParticipation",
      "getKaigiRelay",
      "getKaigiRelaysHealth",
+     "kaigiCallInstanceV1",
+     "kaigiMediaKeyIdV1",
+     "kaigiStaleStateV1",
+     "kaigiUsageVoucherDigestV1",
+     "kaigiVoucherPublicKeyV1",
      "listKaigiCallSignals",
      "listKaigiRelays",
+     "signKaigiUsageVoucherV1",
      "streamKaigiCallEvents",
-     "streamKaigiRelayEvents"
+     "streamKaigiRelayEvents",
+     "verifyKaigiProofV1",
+     "verifyKaigiUsageVoucherV1"
     ]
    },
    {
@@ -15401,7 +15603,7 @@
     "family": "javascript",
     "path": "javascript/iroha_js/src/crypto.browser.js",
     "product": "kaigi",
-    "symbols": ["buildKaigiAuthorizationProofV1", "buildKaigiUsageProofV1", "generateKaigiBlindingV1"]
+    "symbols": ["buildKaigiAuthorizationProofV1", "buildKaigiUsageProofV1", "generateKaigiBlindingV1", "verifyKaigiProofV1"]
    },
    {
     "family": "javascript",
@@ -15466,7 +15668,10 @@
      "buildKaigiUsageProofV1WithRuntime",
      "generateKaigiBlindingV1",
      "kaigiBytesV1",
-     "kaigiScalarV1"
+     "kaigiScalarV1",
+     "kaigiU64V1",
+     "verifyKaigiProofV1",
+     "verifyKaigiProofV1WithRuntime"
     ]
    },
    {
@@ -15566,6 +15771,33 @@
     "product": "kaigi",
     "symbols": ["kaigiScalarBytesV1", "sampleKaigiBlindingV1"]
    },
+   {
+    "family": "javascript",
+    "path": "javascript/iroha_js/src/kaigiSessionCallsV1.js",
+    "product": "kaigi",
+    "symbols": [
+     "_createKaigiSessionCallsV1",
+     "buildClaimKaigiUsageInstruction",
+     "buildFundKaigiUsageInstruction",
+     "buildPruneKaigiInstruction",
+     "buildRefundKaigiUsageInstruction",
+     "buildSetKaigiMediaKeyInstruction",
+     "buildSetKaigiTariffInstruction",
+     "buildTopUpKaigiUsageInstruction",
+     "buildWithdrawKaigiMediaKeyInstruction",
+     "decodeKaigiUsageVoucherV1",
+     "generateKaigiVoucherKeyV1",
+     "kaigiCallInstanceV1",
+     "kaigiMediaKeyIdV1",
+     "kaigiUsageVoucherDigestV1",
+     "kaigiVoucherPublicKeyV1",
+     "readKaigiTariffV1",
+     "signKaigiUsageVoucherV1",
+     "verifyKaigiUsageVoucherV1"
+    ]
+   },
+   {"family": "javascript", "path": "javascript/iroha_js/src/kaigiStaleStateV1.js", "product": "kaigi", "symbols": ["kaigiStaleStateV1"]},
+   {"family": "javascript", "path": "javascript/iroha_js/src/kaigiStatementV1.js", "product": "kaigi", "symbols": ["encodeKaigiStatementV1"]},
    {
     "family": "javascript",
     "path": "javascript/iroha_js/src/norito.js",
@@ -15803,16 +16035,21 @@
      "normalizeKaigiCallSignalsCursor",
      "normalizeKaigiCallSignalsList",
      "normalizeKaigiCallView",
+     "normalizeKaigiDeposit",
+     "normalizeKaigiInstance",
      "normalizeKaigiRelayDetail",
      "normalizeKaigiRelayDomainMetrics",
      "normalizeKaigiRelayEventData",
      "normalizeKaigiRelayHealthSnapshot",
      "normalizeKaigiRelaySummary",
      "normalizeKaigiRelaySummaryList",
+     "normalizeKaigiTariff",
      "normalizeKaigiU64",
      "parseKaigiSseEventPayload",
+     "requireKaigiAccount",
      "requireKaigiEnum",
      "requireKaigiMarkedHash",
+     "requireKaigiParticipationAccount",
      "requireKaigiResponseObject",
      "streamKaigiCallEvents",
      "streamKaigiRelayEvents"
@@ -16040,6 +16277,8 @@
      "_require_kaigi_fields",
      "_require_kaigi_lower_hex_32",
      "_require_kaigi_u64",
+     "get_kaigi_call",
+     "get_kaigi_call_participation",
      "get_kaigi_relay",
      "get_kaigi_relay_typed",
      "get_kaigi_relays_health",
@@ -16235,6 +16474,12 @@
      "encode_set_kaigi_relay_manifest_instruction_v1",
      "encode_unregister_kaigi_relay_instruction_v1"
     ]
+   },
+   {
+    "family": "python",
+    "path": "python/iroha_python/src/iroha_python/kaigi_private.py",
+    "product": "generic_proof",
+    "symbols": ["verifying_key_hashes"]
    },
    {
     "family": "python",
@@ -16489,6 +16734,18 @@
    {"family": "python", "path": "python/iroha_torii_client/runtime_governance_auth.py", "product": "voting", "symbols": ["get_election_tally"]},
    {
     "family": "csharp",
+    "path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateCallsV1.cs",
+    "product": "generic_proof",
+    "symbols": ["VerifyingKeyHashes"]
+   },
+   {
+    "family": "csharp",
+    "path": "csharp/src/Hyperledger.Iroha.Sdk/Kaigi/KaigiPrivateStateV1.cs",
+    "product": "kaigi",
+    "symbols": ["KaigiBlindingV1"]
+   },
+   {
+    "family": "csharp",
     "path": "csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyExact12FixtureCodecV1.X509.cs",
     "product": "zk_x509",
     "symbols": ["ValidateX509Bindings"]
@@ -16522,6 +16779,12 @@
     "path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.IdentifierResolution.cs",
     "product": "ram_lfe",
     "symbols": ["ResolveIdentifierAsync"]
+   },
+   {
+    "family": "csharp",
+    "path": "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiClient.Kaigi.cs",
+    "product": "kaigi",
+    "symbols": ["GetKaigiCallAsync", "GetKaigiCallParticipationAsync"]
    },
    {
     "family": "csharp",

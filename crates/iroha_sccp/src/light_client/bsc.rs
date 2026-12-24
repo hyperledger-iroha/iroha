@@ -1706,14 +1706,8 @@ where
         event.receipts_root,
         proof.transaction_index,
         &proof.receipt_proof,
-        memory,
     )
-    .map_err(|error| match error {
-        SccpLcAttemptErrorV1::Protocol(error) => {
-            SccpLcAttemptErrorV1::Protocol(receipt_error(error))
-        }
-        other => other,
-    })?;
+    .map_err(receipt_error)?;
     let locator = SccpSourceLocatorV1 {
         source_height: event.number,
         block_hash: event.hash,

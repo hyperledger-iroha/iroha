@@ -1,11 +1,8 @@
 //! Compression telemetry metrics cover incremental usage and JSON helpers.
 use norito::{
     NoritoDeserialize, NoritoSerialize,
-    core::{
-        CompressionConfig, Header, compression_metrics_delta_json, compression_metrics_json_string,
-        compression_metrics_json_value, compression_metrics_reset, compression_metrics_snapshot,
-        to_bytes, to_compressed_bytes,
-    },
+    core::{CompressionConfig, Header, to_bytes, to_compressed_bytes},
+    telemetry::compression,
 };
 use std::sync::{Mutex, OnceLock};
 #[derive(
@@ -30,17 +27,17 @@ fn metrics_lock() -> &'static Mutex<()> {
 #[test]
 fn compression_metrics_snapshot_records_usage() {
     let _guard = metrics_lock().lock().expect("lock metrics");
-    compression_metrics_reset();
+    compression::reset();
     let sample = TelemetrySample {
         id: 42,
         payload: (0..64).map(|v| (v as u8).wrapping_mul(3)).collect(),
     };
     let bare_len = to_bytes(&sample).expect("encode sample").len() - Header::SIZE;
     let config = cfg!(feature = "compression").then_some(CompressionConfig { level: 1 });
-    let before = compression_metrics_snapshot();
+    let before = compression::snapshot();
     let frame = to_compressed_bytes(&sample, config).expect("encode sample");
     let body_len = frame.len() - Header::SIZE;
-    let after = compression_metrics_snapshot();
+    let after = compression::snapshot();
     assert!(
         after.calls > before.calls,
         "compression calls did not increase: before={}, after={}",
@@ -70,12 +67,12 @@ fn compression_metrics_snapshot_records_usage() {
 #[test]
 fn compression_metrics_json_helpers_report_deltas() {
     let _guard = metrics_lock().lock().expect("lock metrics");
-    compression_metrics_reset();
+    compression::reset();
     let sample = TelemetrySample {
         id: 7,
         payload: vec![0xAA; 32],
     };
-    let before = compression_metrics_json_value();
+    let before = compression::json_value();
     let before_map = before
         .as_object()
         .expect("compression metrics should be a JSON object")
@@ -93,8 +90,8 @@ fn compression_metrics_json_helpers_report_deltas() {
         );
     }
     let _ = to_compressed_bytes(&sample, None).expect("compress without zstd");
-    let after = compression_metrics_json_value();
-    let delta = compression_metrics_delta_json(&before, &after);
+    let after = compression::json_value();
+    let delta = compression::delta_json(&before, &after);
     let delta_map = delta
         .as_object()
         .expect("compression delta should be a JSON object");
@@ -129,7 +126,7 @@ fn compression_metrics_json_helpers_report_deltas() {
             .expect("byte counters should be numbers");
         assert!(value > 0, "delta for {key} should be positive");
     }
-    let json = compression_metrics_json_string();
+    let json = norito::telemetry::snapshot_json_string();
     assert!(
         json.contains("\"calls\""),
         "snapshot JSON string missing calls key"

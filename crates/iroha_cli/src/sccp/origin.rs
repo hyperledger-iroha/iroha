@@ -37,9 +37,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Independently selected origin and one bounded complete native snapshot.
+/// Signed genesis selected independently of Torii discovery.
 #[derive(clap::Args, Debug)]
-pub(super) struct OriginArgs {
+pub(super) struct GenesisArgs {
     /// Canonical signed genesis retained independently of Torii discovery.
     #[arg(long)]
     pub signed_genesis: PathBuf,
@@ -52,11 +52,20 @@ pub(super) struct OriginArgs {
     /// Independently retained canonical genesis hash.
     #[arg(long)]
     pub genesis_hash: Hash,
+}
+
+/// Independently selected origin and one bounded complete native snapshot.
+#[derive(clap::Args, Debug)]
+pub(super) struct OriginArgs {
+    /// Trust root of every certificate below.
+    #[command(flatten)]
+    pub genesis: GenesisArgs,
     /// Explicit applied height of the complete snapshot (at least 2).
     /// Resume transaction confirmation with a selected cut at or after its committed height.
     #[arg(long, value_parser=clap::value_parser!(u64).range(2..))]
     pub at_height: u64,
-    /// Complete canonical `WorldStateSnapshotV1` frame exported at that native cut.
+    /// Complete canonical `WorldStateSnapshotV1` frame at that native cut, as saved by
+    /// `iroha sccp export-cut`.
     #[arg(long)]
     pub world_snapshot: PathBuf,
     /// Independently selected installation schema anchor. Known native anchors qualify the
@@ -134,7 +143,7 @@ fn authenticate_record(
     Ok(record)
 }
 
-fn authenticated_world(
+pub(super) fn authenticated_world(
     wire: &[u8],
     schema_hash: Hash,
     tip: &VerifiedSumeragiBlock,
@@ -520,27 +529,13 @@ impl AuthenticatedOrigin {
     }
 }
 
-pub(super) fn authenticate_origin<C: RunContext>(
-    context: &C,
-    client: &Client,
-    args: &OriginArgs,
-) -> Result<AuthenticatedOrigin> {
-    authenticate_origin_with_anchor(context, client, args, None).map(|(origin, _)| origin)
-}
-
-/// Retain at most one original certified anchor while performing the same contiguous walk.
-pub(super) fn authenticate_origin_with_anchor<C: RunContext>(
-    context: &C,
-    client: &Client,
-    args: &OriginArgs,
-    anchor_height: Option<u64>,
-) -> Result<(AuthenticatedOrigin, Option<SccpAnchorV1>)> {
-    ensure!(
-        args.at_height >= 2,
-        "native authority needs a certified successor"
-    );
+/// Open the Global verifier of the independently retained genesis for the configured network.
+pub(super) fn genesis_verifier(
+    configured: NetworkId,
+    args: &GenesisArgs,
+) -> Result<SumeragiFinalityVerifier> {
     let hash = HashOf::<BlockHeader>::from_untyped_unchecked(args.genesis_hash);
-    let network = selected_network(hash, context.config().network_id)?;
+    let network = selected_network(hash, configured)?;
     let wire = bounded_read(&args.signed_genesis, 32 * 1024 * 1024)?;
     let manifest_bytes = bounded_read(&args.genesis_manifest, 16 * 1024 * 1024)?;
     let manifest: iroha_genesis::RawGenesisTransaction = norito::json::from_slice(&manifest_bytes)?;
@@ -564,34 +559,68 @@ pub(super) fn authenticate_origin_with_anchor<C: RunContext>(
             .1
             .cmp(right.public_key.to_bytes().1)
     });
-    let mut verifier =
+    let verifier =
         SumeragiFinalityVerifier::new(genesis.block(), manifest.chain_id().as_ref(), validators)?;
     ensure!(
-        verifier.root_scope() == SumeragiRootScope::Global,
+        verifier.root_scope() == SumeragiRootScope::Global
+            && verifier.initial_epoch().network_id == network,
         "SCCP requires the original Global root"
     );
-    // The caller selects the height. The endpoint cannot extend this work by advertising a new tip.
+    Ok(verifier)
+}
+
+/// Verify every certificate from genesis to `height`, keeping the decision there and the
+/// original anchor at `anchor_height`. The caller selects the height, so an endpoint cannot
+/// extend this work by advertising a new tip.
+pub(super) fn certified_tip(
+    verifier: &mut SumeragiFinalityVerifier,
+    height: u64,
+    anchor_height: Option<u64>,
+    mut fetch: impl FnMut(NonZeroU64) -> Result<SumeragiFinalityProof>,
+) -> Result<(VerifiedSumeragiBlock, Option<SccpAnchorV1>)> {
+    ensure!(height >= 2, "native authority needs a certified successor");
     let mut tip = None;
     let mut anchor = None;
-    for height in 1..=args.at_height {
-        let proof = client.client().get_sumeragi_finality_proof(
-            NonZeroU64::new(height).expect("positive range"),
-            verifier.root_scope(),
-        )?;
+    for current in 1..=height {
+        let proof = fetch(NonZeroU64::new(current).expect("positive range"))?;
         let authenticated = verifier.verify(&proof)?;
-        let exact = original_anchor(height, &authenticated)?;
-        if anchor_height == Some(height) {
+        let exact = original_anchor(current, &authenticated)?;
+        if anchor_height == Some(current) {
             anchor = Some(exact);
         }
         tip = Some(authenticated);
     }
     let tip = tip.ok_or_else(|| eyre!("no certified successor"))?;
-    tip.verify_global_scope(network, verifier.chain_id())?;
+    tip.verify_global_scope(verifier.initial_epoch().network_id, verifier.chain_id())?;
+    Ok((tip, anchor))
+}
+
+pub(super) fn authenticate_origin<C: RunContext>(
+    context: &C,
+    client: &Client,
+    args: &OriginArgs,
+) -> Result<AuthenticatedOrigin> {
+    authenticate_origin_with_anchor(context, client, args, None).map(|(origin, _)| origin)
+}
+
+/// Retain at most one original certified anchor while performing the same contiguous walk.
+pub(super) fn authenticate_origin_with_anchor<C: RunContext>(
+    context: &C,
+    client: &Client,
+    args: &OriginArgs,
+    anchor_height: Option<u64>,
+) -> Result<(AuthenticatedOrigin, Option<SccpAnchorV1>)> {
+    let mut verifier = genesis_verifier(context.config().network_id, &args.genesis)?;
+    let (tip, anchor) = certified_tip(&mut verifier, args.at_height, anchor_height, |height| {
+        client
+            .client()
+            .get_sumeragi_finality_proof(height, SumeragiRootScope::Global)
+    })?;
     let snapshot_wire = bounded_read(&args.world_snapshot, MAX_WORLD_STATE_SNAPSHOT_BYTES_V1)?;
     let (world, element_count) = authenticated_world(&snapshot_wire, args.world_schema_hash, &tip)?;
     Ok((
         AuthenticatedOrigin {
-            network: *network.as_bytes(),
+            network: *verifier.initial_epoch().network_id.as_bytes(),
             instance: verifier.instance().0,
             world,
             element_count,

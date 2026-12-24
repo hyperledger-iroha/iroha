@@ -165,9 +165,9 @@ theorem requestAuthoring_some {i : AuthoringIn} {j : Option TcHead} (h : request
           exact Or.inr ⟨tc, h.symm, rfl, checkedAdd_one hn⟩
         · simp [hn] at h
 
-theorem superseded_no_reservation (i : AuthoredIn) (stale : i.superseded = true) :
+theorem deferred_no_reservation (i : AuthoredIn) (defer : i.deferReservation = true) :
     onPayloadAuthored i = none := by
-  simp [onPayloadAuthored, stale]
+  simp [onPayloadAuthored, defer]
 
 theorem onPayloadAuthored_some {i : AuthoredIn} {body : Nat} {j : Option TcHead}
     (h : onPayloadAuthored i = some (body, j)) :

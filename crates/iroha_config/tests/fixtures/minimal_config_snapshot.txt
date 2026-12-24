@@ -219,14 +219,8 @@ Root {
         },
         soranet_vpn: SoranetVpn {
             enabled: false,
-            cell_size_bytes: 1024,
             flow_label_bits: 24,
-            cover_to_data_per_mille: 250,
-            max_cover_burst: 3,
-            heartbeat_ms: 500,
-            jitter_ms: 10,
             padding_budget_ms: 15,
-            guard_refresh: 3600s,
             lease: 600s,
             dns_push_interval: 90s,
             exit_class: "standard",
@@ -239,7 +233,7 @@ Root {
                     scale: 3,
                 },
             ),
-            settlement_grace: 60s,
+            settlement_grace: 900s,
             route_pushes: [
                 "0.0.0.0/0",
                 "::/0",
@@ -689,16 +683,11 @@ Root {
             bundle_archive_max_total_file_bytes: 2147483648,
             start_grace: 30s,
             stop_grace: 10s,
+            ended_lease_retention: 604800s,
         },
         submission: SoracloudRuntimeSubmission {
             fee_payer: Authority,
             signer: None,
-        },
-        egress: SoracloudRuntimeEgress {
-            default_allow: false,
-            allowed_hosts: [],
-            rate_per_minute: None,
-            max_bytes_per_minute: None,
         },
     },
     musubi_publication: MusubiPublication {

@@ -337,13 +337,15 @@ eligible failure class and evidence commitment from persisted phase state and
 current height; the caller cannot select either. In particular, Core derives
 release-pulse availability from the authoritative committed
 network/session/height pulse lookup. The timed-OVN release slot creates no
-consensus pulse demand, and the ballot schedule is not aligned to native pulse
-heights. Until timed-OVN is retired
+consensus pulse demand, and the reducer accepts a registration at any height.
+Until timed-OVN is retired
 ([ballot design](parliament_private_ballot_design.md) section 12.2 step 4), a
 ballot opens only if a consensus-native pulse is committed at exactly its
 release height; otherwise it ends `ReleasePulseUnavailable` once the chain is
-past that height. Core rejects that classification for a slot that holds a
-finalized pulse. A ballot still awaiting release or opening after its deadline
+past that height. The driver plan therefore lists `RegisterBallotAttempt` only
+at the first height whose release height is a native pulse slot, one height per
+epoch. Core rejects that classification for a slot that holds a finalized
+pulse. A ballot still awaiting release or opening after its deadline
 produces `OpeningDeadlineExpired`. A retry must use the exact next sequence and fresh
 TLE session and cannot exceed the frozen retry limit (default three retries
 after the initial attempt; protocol cap 16). `NoResult` on the final permitted

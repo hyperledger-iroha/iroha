@@ -3273,11 +3273,80 @@ The redacted Torii application view cannot supply this record. This projection
 does not authenticate a response, recompute the roster root, check canonical
 account ordering, establish rekey authority or verify an authorization proof.
 
+`KaigiPrivateCallsV1` builds each private action from certified call state. The
+native bridge derives the public outputs, proves the action and verifies the
+proof before the builder returns. Proving blocks, so call it away from the main
+thread.
+
+```swift
+let blinding = try KaigiBlindingV1.generate()
+defer { blinding.close() }
+try savePrivately(blinding.exportCopy()) // leaving needs the same opening
+let participation = try await torii.getKaigiCallParticipation(
+    callID: callID, canonicalAuth: canonicalAuth)
+let join = try KaigiPrivateCallsV1.join(
+    participation.callState(hostID: hostID), blinding: blinding)
+```
+
+`torii` is a `ToriiClient`. Its read is signed by the account and returns only that
+account's standing. A missing call fails with `ToriiClientError.api` status 404 and
+a refused signature with 401 or 403. An account that was rekeyed also passes the
+identity it was created with. Without it the read is refused, and the error carries
+the account that the answer named as `namedAccountID`: the call knows this member as
+that account; pass it as the original account if it is a former ID of yours.
+
+`create`, `leave`, `end` and `recordUsage` work the same way; only a first join
+needs the `hostID` from the invitation. When `KaigiStaleStateV1.fromRejection`
+recognizes a rejection, the call changed after the proof was made: read the
+participation again and build a new instruction. Every refusal of the native bridge
+is a `KaigiProofErrorV1` with a stable `KaigiProofErrorCodeV1`.
+
+`KaigiSessionCallsV1` builds the instructions that typed calls add: `setMediaKey`,
+`withdrawMediaKey`, `setTariff`, `fundUsage`, `topUpUsage`, `claimUsage`,
+`refundUsage` and `prune`. A member pays by opening a deposit and signing vouchers
+for the service it received; the host claims with the newest voucher. A closed call
+stays readable for its members for seven days; the ledger refuses `prune` until then.
+
+A member pays from what Torii answers: read the call, show its tariff to the person,
+open a deposit with exactly that tariff and instance, then read the serial number that
+the vouchers name.
+
+```swift
+let view = try await torii.getKaigiCall(callID: callID)
+guard let tariff = view.tariff else { return } // nil until the host has set it
+try await confirmPrice(tariff) // the person agrees to exactly this tariff
+let call = try view.callInstance()
+let key = try KaigiVoucherKeyV1.generate()
+defer { key.close() }
+try savePrivately(key.exportCopy()) // every voucher of this deposit needs the same key
+try await submit(KaigiSessionCallsV1.fundUsage(
+    call, tariff: tariff, voucherKey: key, amount: "12.5"))
+
+let paying = try await torii.getKaigiCallParticipation(
+    callID: callID, canonicalAuth: canonicalAuth)
+guard let deposit = paying.deposit else { return }
+let voucher = try key.sign(
+    KaigiUsageVoucherBodyV1(
+        call: call, payer: paying.originalAccountID, serial: deposit.serial,
+        cumulativeMs: servedMs))
+sendToHost(voucher.frame)
+```
+
+A lying node gains nothing, because the ledger refuses a deposit whose tariff or
+instance differs from the stored one. A voucher with a wrong serial or instance pays
+nothing. `callInstance()` refuses a call that is not typed.
+`KaigiMediaKeyIdV1.of(publicKey:)` identifies the media key that `setMediaKey` names.
+This SDK does not carry encrypted media: it has no handshakes, rooms or certified
+roster reads.
+
 `KaigiFinalWireFixturesV1.swift` pins all nine transparent instruction forms,
 all five private actions and a complex private create to Rust-owned model
-bytes. Its synthetic proofs are wire fixtures. Proof generation, native bridge
-qualification and four-validator execution require separate evidence. The
-canonical Swift package always requires the real exact-ABI NoritoBridge artifact.
+bytes. Its synthetic proofs are wire fixtures. `KaigiPrivateCallsV1Tests` proves
+and verifies every private action over `fixtures/kaigi/private_proofs_v1.json`.
+`KaigiSessionCallsV1Tests` does the same for typed-call instructions and vouchers
+over `fixtures/kaigi/session_instructions_v1.json`.
+Four-validator execution requires separate evidence. The canonical Swift package
+always requires the real exact-ABI NoritoBridge artifact.
 
 `ValidatorStakingNoritoV1` decodes first-release authority generations, epoch
 authorizations, signed all-edge beacon DKG records, committee transitions,

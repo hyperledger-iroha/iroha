@@ -18399,6 +18399,9 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     private var observedServerClock: ObservedServerClock?
     private static let feeQuoteResponseMaximumBytes = 64 * 1024
     private static let feeSponsorProgramResponseMaximumBytes = 64 * 1024
+    /// A call record holds at most 1 MiB of JSON, and its view adds a few short fields.
+    private static let kaigiCallResponseMaximumBytes = 2 * 1024 * 1024
+    private static let kaigiParticipationResponseMaximumBytes = 64 * 1024
     private static let contractCallResponseMaximumBytes = 32 * 1_024 * 1_024
     private static let assetTransferResponseMaximumBytes = 32 * 1_024 * 1_024
     private static let timeNowResponseMaximumBytes = 64 * 1_024
@@ -20519,6 +20522,69 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             rejectRedirects: true
         )
         return try decodeJSON(ToriiVpnReceiptListResponse.self, from: data)
+    }
+
+    /// Read one Kaigi call as the ledger shows it to everyone. The read is not signed.
+    ///
+    /// A missing call fails with `ToriiClientError.api` status 404 and an answer for another call
+    /// with `KaigiProofErrorV1`.
+    public func getKaigiCall(callID: KaigiIdV1) async throws -> KaigiCallViewV1 {
+        guard let networkID = localSigningContext?.networkId else {
+            throw ToriiClientError.invalidPayload("Kaigi reads require ToriiLocalSigningContext.")
+        }
+        let request = try makeRequest(
+            path: kaigiCallPath(callID),
+            headers: ["Accept": "application/json"]
+        )
+        let data = try await exactJSONResponse(
+            request,
+            context: "kaigi call",
+            maximumBytes: Self.kaigiCallResponseMaximumBytes
+        )
+        return try KaigiCallViewV1(networkID: networkID, callID: callID, response: data)
+    }
+
+    private func kaigiCallPath(_ callID: KaigiIdV1) -> String {
+        "/v1/kaigi/calls/\(encodePathComponent("\(callID.domainID):\(callID.callName)"))"
+    }
+
+    /// Read the signing account's own standing in one Kaigi call.
+    ///
+    /// A missing call fails with `ToriiClientError.api` status 404 and a refused signature with
+    /// status 401 or 403. An answer for another call or account fails with `KaigiProofErrorV1`.
+    /// `originalAccountID` is the identity that the ledger keeps across rekeys: pass it when the
+    /// signing account was rekeyed. The error for another account names it as `namedAccountID`:
+    /// pass that one if it is a former ID of yours.
+    public func getKaigiCallParticipation(
+        callID: KaigiIdV1,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+        originalAccountID: String? = nil
+    ) async throws -> KaigiParticipationV1 {
+        guard let networkID = localSigningContext?.networkId else {
+            throw ToriiClientError.invalidPayload(
+                "Canonical request authentication requires ToriiLocalSigningContext."
+            )
+        }
+        let account = try kaigiCanonicalAccountID(
+            originalAccountID ?? canonicalAuth.accountId,
+            field: "original account"
+        )
+        let request = try makeCanonicalAccountRequest(
+            path: "\(kaigiCallPath(callID))/participation",
+            headers: ["Accept": "application/json"],
+            canonicalAuth: canonicalAuth
+        )
+        let data = try await exactJSONResponse(
+            request,
+            context: "kaigi call participation",
+            maximumBytes: Self.kaigiParticipationResponseMaximumBytes
+        )
+        return try KaigiParticipationV1(
+            networkID: networkID,
+            callID: callID,
+            originalAccountID: account,
+            response: data
+        )
     }
 
     func validatePipelineStatusObservation(

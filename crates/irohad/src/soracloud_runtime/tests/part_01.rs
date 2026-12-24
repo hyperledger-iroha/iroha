@@ -234,6 +234,7 @@ fn config_export_paths_are_canonical_and_preserved_exactly() {
         "runtime/a b.json",
         "runtime/café.json",
         "runtime/./app.json",
+        "a/b/c/d/app.json",
     ] {
         sanitized_relative_export_path(invalid)
             .expect_err("runtime must reject a path admission would reject");
@@ -343,17 +344,21 @@ fn soracloud_egress_rejects_special_use_and_mixed_dns_answers() {
         "fe80::1",
         "ff02::1",
         "2001:db8::1",
+        "64:ff9b::a00:1",
+        "2002:a00:1::",
     ] {
         let address = address.parse::<IpAddr>().expect("valid IP fixture");
         assert!(
-            !soracloud_egress_ip_is_public(address),
+            validate_soracloud_egress_socket_addrs(vec![SocketAddr::new(address, 443)], 443, false)
+                .is_none(),
             "special-use address was admitted: {address}"
         );
     }
     for address in ["1.1.1.1", "8.8.8.8", "2001:4860:4860::8888"] {
         let address = address.parse::<IpAddr>().expect("valid IP fixture");
         assert!(
-            soracloud_egress_ip_is_public(address),
+            validate_soracloud_egress_socket_addrs(vec![SocketAddr::new(address, 443)], 443, false)
+                .is_some(),
             "public address was rejected: {address}"
         );
     }
@@ -1158,6 +1163,7 @@ fn native_inrou_bundle_extraction_replaces_stale_root_transactionally() -> Resul
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )?;
     assert_eq!(
         fs::read(bundle_root.join("app/service"))?,
@@ -1183,6 +1189,7 @@ fn native_inrou_bundle_extraction_replaces_stale_root_transactionally() -> Resul
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )?;
     assert_eq!(
         fs::read(bundle_root.join("app/service"))?,
@@ -1208,9 +1215,41 @@ fn native_inrou_bundle_rejection_preserves_live_root() -> Result<()> {
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )
     .expect_err("a bundle without its declared entrypoint must fail");
     assert!(error.to_string().contains("entrypoint"));
+    assert_eq!(fs::read(bundle_root.join("live.txt"))?, b"keep-live");
+    assert!(!bundle_root.join("app").exists());
+    assert_no_inrou_transaction_paths(temp_dir.path(), "bundle-root")
+}
+#[cfg(unix)]
+#[test]
+fn a_shutdown_stops_an_extraction_and_keeps_the_live_root() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let parent = secure_test_inrou_disk_directory(&temp_dir)?;
+    let cache_path = temp_dir.path().join("bundle.tgz");
+    let bundle_root = temp_dir.path().join("bundle-root");
+    let archive = canonical_inrou_test_archive(&[("app/service", 0o755, b"new-service")])?;
+    fs::write(&cache_path, &archive)?;
+    fs::create_dir(&bundle_root)?;
+    fs::write(bundle_root.join("live.txt"), b"keep-live")?;
+    let shutdown = ShutdownSignal::new();
+    shutdown.send();
+    let error = ensure_native_bundle_extracted(
+        &cache_path,
+        Hash::new(&archive),
+        &parent,
+        OsStr::new("bundle-root"),
+        "/app/service",
+        canonical_inrou_test_archive_limits(),
+        &shutdown,
+    )
+    .expect_err("a shutdown must not wait for the rest of an archive");
+    assert!(
+        error.to_string().contains("the daemon is shutting down"),
+        "{error:?}"
+    );
     assert_eq!(fs::read(bundle_root.join("live.txt"))?, b"keep-live");
     assert!(!bundle_root.join("app").exists());
     assert_no_inrou_transaction_paths(temp_dir.path(), "bundle-root")
@@ -1235,6 +1274,7 @@ fn native_inrou_bundle_rejects_linked_live_root_without_touching_target() -> Res
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )
     .expect_err("a linked live root must fail closed");
     let error_chain = format!("{error:?}");
@@ -1267,6 +1307,7 @@ fn native_inrou_bundle_recovers_one_interrupted_backup_before_installing() -> Re
         OsStr::new("bundle-root"),
         "/app/service",
         canonical_inrou_test_archive_limits(),
+        &ShutdownSignal::new(),
     )?;
     assert_eq!(
         fs::read(bundle_root.join("app/service"))?,
@@ -2691,7 +2732,7 @@ fn inrou_placement_reconcile_accepts_inactive_sticky_owner_only_when_unavailable
     bundle.service.economics.lease_duration_blocks = NonZeroU64::new(1).unwrap();
     let mut deployment = sample_deployment_state(&bundle);
     let lease = deployment.service_lease.as_mut().expect("hosted lease");
-    lease.status = SoraServiceLeaseStatusV1::Suspended;
+    lease.status = SoraServiceLeaseStatusV1::Exhausted;
     lease.lease_expires_height = 2;
     for volume in &mut deployment.lease_volume_states {
         volume.lease_expires_height = 2;
@@ -3272,8 +3313,9 @@ fn insert_local_inrou_host_capability_fixture(
         max_cpu_millis: u32::MAX,
         max_memory_bytes: u64::MAX,
         max_storage_bytes: u64::MAX,
-        advertised_at_ms: 1,
-        heartbeat_expires_at_ms: u64::MAX,
+        advertised_at_ms: soracloud_runtime_observed_at_ms(),
+        heartbeat_expires_at_ms: soracloud_runtime_observed_at_ms()
+            + iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1 / 2,
     };
     capability
         .validate()
@@ -3309,6 +3351,8 @@ fn materialize_inrou_replica_plan_for_tests(
         local_peer_id,
         selected_guest_isa,
     );
+    // The lease of the fixture starts at height 1.
+    push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
     let config = test_runtime_manager_config(state_dir.clone())
@@ -3329,7 +3373,7 @@ fn materialize_inrou_replica_plan_for_tests(
             manager.config.local_validator_account_id.as_ref(),
             manager.config.local_peer_id.as_deref(),
             true,
-        )?;
+        );
         let revision_plan = snapshot
             .services
             .get(bundle.service.service_name.as_ref())
@@ -3345,7 +3389,8 @@ fn materialize_inrou_replica_plan_for_tests(
                 revision_plan.local_replica_slots
             );
         }
-        manager.write_service_materializations(&snapshot, &bundle_registry, &view)?;
+        manager.write_service_materializations(&snapshot, &bundle_registry, &view);
+        assert!(manager.failures.lock().services.is_empty());
     }
     let service_dir = state_dir
         .join("services")

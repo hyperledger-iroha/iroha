@@ -114,7 +114,7 @@ public sealed partial class ToriiClientTests
     private static readonly string VpnDescriptorCommitHex = string.Concat(Enumerable.Repeat("cd", 32));
     private static readonly string VpnRelayCertificateSha256Hex = string.Concat(Enumerable.Repeat("ef", 32));
     private static readonly string VpnDirectorySnapshotDigestHex = string.Concat(Enumerable.Repeat("42", 32));
-    private static readonly string VpnHelperTicketHex = "5356504e48543100" + new string('0', (788 - 8) * 2);
+    private static readonly string VpnHelperTicketHex = "5356504e48543100" + new string('0', (789 - 8) * 2);
     private static readonly string SoraFsManifestDigestHex = new('d', 64);
     private static readonly string SoraFsManifestIdHex = new('e', 64);
     private static readonly string ExplorerBlockHashHex = new('8', 64);
@@ -6323,7 +6323,7 @@ public sealed partial class ToriiClientTests
         Assert.Equal("1000000.25", session.LeaseFee);
         Assert.Equal(VpnRelayMldsa65PublicKeyHex, session.RelayMldsa65PublicKeyHex);
         Assert.Equal(VpnHelperTicketHex, session.HelperTicketHex);
-        Assert.Equal(1576, session.HelperTicketHex.Length);
+        Assert.Equal(1578, session.HelperTicketHex.Length);
     }
 
     public static IEnumerable<object[]> InvalidVpnSessionCreateRequests()
@@ -6466,11 +6466,11 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "session-create", "session_id", new string('a', 64), "16-byte hex string" };
         yield return new object[] { "receipt-submit", "session_id", new string('b', 64), "16-byte hex string" };
         yield return new object[] { "session-create", "helper_ticket_hex", string.Empty, "non-empty string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", "0x" + VpnHelperTicketHex, "788-byte hex string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex.ToUpperInvariant(), "lowercase 788-byte hex string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..1456], "788-byte hex string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..^1], "788-byte hex string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..^2], "788-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", "0x" + VpnHelperTicketHex, "789-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex.ToUpperInvariant(), "lowercase 789-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..1456], "789-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..^1], "789-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..^2], "789-byte hex string" };
         yield return new object[] { "session-get", "payment_tx_hash", VpnPaymentTransactionHashHex[..32] + " " + VpnPaymentTransactionHashHex[32..], "whitespace" };
         yield return new object[] { "session-get", "payment_tx_hash", new string('A', 64), "lowercase" };
         yield return new object[] { "session-get", "relay_mldsa65_public_key_hex", new string('A', 3904), "lowercase" };
@@ -6903,11 +6903,11 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "session", "bytes_out", RemoveTopLevelJsonField(VpnSessionRawResponseJson("bytes_out", 456), "bytes_out"), "must not be null" };
         yield return new object[] { "session", "helper_ticket_hex", RemoveTopLevelJsonField(VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex), "helper_ticket_hex"), "must not be null" };
         yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", null), "must not be null" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", "0x" + VpnHelperTicketHex), "788-byte hex string" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex.ToUpperInvariant()), "lowercase 788-byte hex string" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..1456]), "788-byte hex string" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..^1]), "788-byte hex string" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..^2]), "788-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", "0x" + VpnHelperTicketHex), "789-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex.ToUpperInvariant()), "lowercase 789-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..1456]), "789-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..^1]), "789-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..^2]), "789-byte hex string" };
         yield return new object[] { "session", "status", VpnSessionRawResponseJson("status", null), "must not be null" };
         yield return new object[] { "receipt", "vpn receipt.audit", VpnReceiptUnknownExtensionDuplicateJson(), "not allowed" };
         yield return new object[] { "receipt", "vpn receipt.settle_lease_instruction.audit", VpnReceiptSettleInstructionUnknownExtensionDuplicateJson(), "not allowed" };

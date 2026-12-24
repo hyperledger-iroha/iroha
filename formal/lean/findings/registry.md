@@ -50,28 +50,16 @@ and reads the stored TTL before and after the update.
 
 ## Initial executor denies issuer-only retail enrollment
 
-**Reproduced** by `isi_findings::initial_executor_denies_issuer_only_retail_enrollment` on 2026-12-02 in the shared checkout at `46bf38daa8`. The issuer predicate succeeded for the wallet's primary alias. The Initial executor then refused the metadata write and left the wallet unenrolled.
+**Reproduced** on 2026-12-02 in the shared checkout at `46bf38daa8`. The issuer predicate succeeded for the wallet's primary alias. The Initial executor then refused the metadata write and left the wallet unenrolled.
 
-The Initial executor applies two admission checks to a boxed account metadata write.
-The first check admits the `retail_fee_enrollment` key for native issuer validation.
-The second requires account ownership or an exact `CanModifyAccountMetadata` token
+**Corrected on 2026-12-22.** The second admission check now also leaves the enrollment key to the native handler. The issuer capability alone reaches the native issuer, retirement, treasury and policy checks. It grants no other metadata write and no removal of an enrollment. The regression is `isi_findings::initial_executor_leaves_retail_enrollment_to_the_native_issuer_checks`, and `issuer_enrollment_admitted` and `issuer_removal_refused` in `Iroha/Isi/Registry/MetadataAccount.lean` state both sides of the model.
+
+Before the correction, the Initial executor applied two admission checks to a boxed account metadata write.
+The first check admitted the `retail_fee_enrollment` key for native issuer validation.
+The second required account ownership or an exact `CanModifyAccountMetadata` token
 on every account metadata write. The native enrollment handler specifically requires
-the issuer and wallet to be distinct accounts. See
-`crates/iroha_core/src/executor_initial_permission_authority.rs:2477`,
-`crates/iroha_core/src/executor.rs:9426` and `crates/iroha_core/src/retail_fee.rs:885`.
-
-For example, take block height 2 with committed genesis history. Account 1 is an issuer
-with exactly `CanRegisterAccount` for domain 7 and no assigned roles. Existing account 2
-has its primary alias in domain 7. On a boxed write of `retail_fee_enrollment = true`
-for account 2, the second check refuses account 1 before the native handler can read
-the enrollment record or fee policy. The theorem `issuer_enrollment_counterexample` in
-`Iroha/Isi/Registry/MetadataAccount.lean` proves this refusal of the model's admission
-checks for every ledger satisfying the stated permission conditions.
-
-Apply the same key-specific set exception in the second check, or route the boxed write
-through one shared admission decision. Keep the native issuer, retirement, treasury and
-policy checks. Keep removals of the enrollment key prohibited. A regression test should
-exercise the full Initial executor with the issuer capability alone.
+the issuer and wallet to be distinct accounts, so an issuer without a wallet-specific
+metadata token could never enroll a customer.
 
 ## First direct permission insertion reports pre-existing membership
 

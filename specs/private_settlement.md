@@ -1329,8 +1329,15 @@ The share route runs these steps in order:
    reservation without a write.
 
    The store bounds this work per exact verifier input: one digest over the
-   canonical proof intent, statement and proof bytes, the genesis hash and
-   the authoritative height, which are everything the verifier reads. At most
+   canonical proof intent, statement and proof bytes and the genesis hash. The
+   authoritative height is the verifier's only other argument. It decides
+   nothing but the live window from the authority context height through the
+   expiry height, and neither the relation nor the proof transcript contains
+   it. Every request decides that window at its own committed height before the
+   lookup. A request outside it is refused with 400
+   `private_settlement_invalid_request` without a run, and that refusal is not
+   remembered: a member that was behind can verify the same upload later. A
+   verdict therefore holds at every live height, as on the priced path. At most
    one upload verification of an input runs concurrently on this node. A request
    that reaches this step is first looked up among the remembered verdicts: a
    remembered verdict decides this step at once, passing or refusing the
@@ -1345,11 +1352,12 @@ The share route runs these steps in order:
    `sidecar_max_records` verdicts, forgetting the oldest first. It is kept
    only in memory and keyed only by the verifier input: it is never derived
    from a record's existence and never persisted. So a retry after a fault,
-   after its verdict was forgotten, after a restart or at a new height is
-   eligible for a fresh verification, if it passes the steps before this one
-   and finds a free slot. Prepare can read a positive admission verdict
-   from this same store. It consumes no upload slot, waits for no unfinished
-   verification and adds no entry to this memory.
+   after its verdict was forgotten or after a restart is eligible for a fresh
+   verification, if it passes the steps before this one and finds a free slot.
+   Prepare can read a positive admission verdict from this same store while the
+   intent is live at its own height, also when blocks have committed since the
+   share. It consumes no upload slot, waits for no unfinished verification and
+   adds no entry to this memory.
 
 An uploader therefore cannot choose a longer custody period, and two
 concurrent requests for one new digest or bundle leg cannot both reach the
@@ -2670,10 +2678,22 @@ keeps admission nonblocking. A read with an inherited reservation keeps
 the existing memory charge and limits.
 
 The account-signed private context POST reads exactly one current cut.
-If capture encounters a busy State reader or World writer, Torii releases
-its worker permits and reports query capacity pressure. It never replays
-the signed request. A changed cut, poisoned storage, or invalid snapshot
-does not qualify as contention.
+Before authentication, Torii charges the request body to the routed-read body
+pool and bounds its read. It then queues the memory of its authorization and
+of its proof as one acquisition in the same bounded queue as finality reads,
+so a queued finality read delays it instead of refusing it. The per-address
+gate in front of authentication holds its permit until the response ends. It then takes both
+workers immediately or gives the memory back. An authorization check that
+meets a block publication waits for it. The queue and these waits share one
+admission time limit. If capture encounters a busy State reader or World
+writer, Torii releases its worker permits and reports query capacity
+pressure. It never replays the signed request. Poisoned storage or an invalid
+snapshot does not qualify as contention.
+A height that the node has not applied is refused with 503
+`private_settlement_context_unavailable`. A height below its committed tip is
+refused with 409 `private_settlement_context_superseded` and no
+`Retry-After`: only the current cut is served, so no repeat can succeed and
+the caller must select and authenticate a later cut.
 Only a typed admission refusal or a matching `query_capacity_exceeded`
 HTTP 429 can trigger a repeat. Both share the two-repeat signed-request
 budget. A capacity refusal needs the same single header and envelope

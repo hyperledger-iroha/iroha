@@ -257,8 +257,8 @@ use iroha_core::{
         TORII_PROXY_NETWORK_MESSAGE_OVERHEAD_BYTES_V1, TORII_PROXY_REQUEST_FRAME_OVERHEAD_BYTES_V1,
         TORII_PROXY_REQUEST_MAX_ENCODED_BYTES_V1, TORII_PROXY_REQUEST_RELAY_OVERHEAD_BYTES_V1,
         TORII_PROXY_REQUEST_VERSION_V1, TORII_PROXY_RESPONSE_VERSION_V1, ToriiFanoutRouteScopeV1,
-        ToriiHostedHttpProxyRequestV1, ToriiProxyHttpResponseV1, ToriiProxyRequestKindV1,
-        ToriiProxyRequestV1, ToriiProxyResponseFormatV1, ToriiProxyResponseV1, ToriiReadEndpointV1,
+        ToriiProxyHttpResponseV1, ToriiProxyRequestKindV1, ToriiProxyRequestV1,
+        ToriiProxyResponseFormatV1, ToriiProxyResponseV1, ToriiReadEndpointV1,
         ToriiReadFanoutMergeV1, ToriiReadFanoutProxyRequestV1, ToriiReadProxyRequestV1,
         ToriiRouteHintV1,
     },
@@ -1230,6 +1230,8 @@ pub mod filter;
 mod frame_test_support;
 #[cfg(feature = "app_api")]
 mod gov;
+#[cfg(feature = "app_api")]
+mod hosted_http;
 mod iso20022_bridge;
 pub use iso20022_bridge::verify_iso_native_payment;
 mod limits;
@@ -1248,15 +1250,20 @@ pub(crate) mod routing;
 mod runtime;
 mod runtime_boundaries;
 mod runtime_checkpoint;
+mod shares;
 #[cfg(feature = "app_api")]
 mod sns;
 #[cfg(feature = "app_api")]
 mod soracloud;
+#[cfg(feature = "app_api")]
+mod soracloud_status;
 mod soranet_privacy_ingress;
 #[cfg(feature = "connect")]
 pub mod taira_connect_relay;
 #[cfg(all(feature = "app_api", feature = "telemetry"))]
 mod telemetry;
+mod tenant_gateway;
+mod tenant_lane;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_utils;
 #[cfg(feature = "app_api")]
@@ -2639,7 +2646,19 @@ struct AppState {
     #[cfg(feature = "app_api")]
     tx_history_access_policy: Arc<TxHistoryAccessPolicy>,
     telemetry: routing::MaybeTelemetry,
-    soracloud_public_inflight: Arc<tokio::sync::Semaphore>,
+    /// Bytes of request bodies that wait for canonical authentication.
+    unverified_body_memory: ByteWeightedMemoryPool,
+    /// What each client address holds of `unverified_body_memory`.
+    unverified_body_shares: shares::Shares,
+    /// Requests this node accepts at the public gateway.
+    soracloud_public_lane: tenant_lane::TenantLane,
+    /// Hosted requests this node has open at other nodes.
+    #[cfg(feature = "connect")]
+    soracloud_forward_lane: tenant_lane::PeerLane,
+    /// Hosted requests this node executes for other nodes.
+    #[cfg(feature = "connect")]
+    soracloud_hosting_lane: tenant_lane::PeerLane,
+    soracloud_hosted_http: iroha_config::parameters::actual::SoracloudHostedHttp,
     #[cfg(feature = "app_api")]
     inrou_routes: iroha_core::soracloud_runtime::InrouRoutingCache,
     #[cfg(feature = "app_api")]
@@ -4028,19 +4047,6 @@ fn hold_preauth_guard_in_response_body(
     });
     axum::response::Response::from_parts(parts, Body::new(guarded_body))
 }
-#[cfg(feature = "app_api")]
-fn hold_soracloud_public_permit_in_response_body(
-    response: axum::response::Response,
-    permit: tokio::sync::OwnedSemaphorePermit,
-) -> axum::response::Response {
-    use http_body_util::BodyExt as _;
-    let (parts, body) = response.into_parts();
-    let guarded_body = body.map_frame(move |frame| {
-        let _permit = &permit;
-        frame
-    });
-    axum::response::Response::from_parts(parts, Body::new(guarded_body))
-}
 impl AppState {
     async fn acquire_preauth(
         &self,
@@ -5025,21 +5031,12 @@ async fn enforce_soracloud_signed_mutation_request(
     req: axum::http::Request<Body>,
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
-    // Wait for authentication capacity and any in-progress State publication before
-    // charging the command rate limit or entering the handler. Both waits share one
-    // deadline, and the original signed body is dispatched at most once.
-    let authentication_deadline = tokio::time::Instant::now() + query_admission_remaining(&app);
-    let authentication_owner =
-        match crate::history_producer::HistoryProducerOwner::authentication_read_waiting(
-            &app,
-            canonical_authentication_unit_bytes(req.headers()),
-        )
-        .await
-        {
-            Ok(owner) => owner,
-            Err(response) => return Ok(response),
-        };
-
+    let missing_authentication = || {
+        Error::Query(iroha_data_model::ValidationFail::NotPermitted(
+            "signed account headers are required for SoraCloud command endpoints".to_owned(),
+        ))
+        .into_response()
+    };
     let path = req.uri().path().to_owned();
     let response_format =
         match utils::negotiate_response_format(req.headers().get(axum::http::header::ACCEPT)) {
@@ -5049,6 +5046,12 @@ async fn enforce_soracloud_signed_mutation_request(
                 return Ok(response);
             }
         };
+    // An unsigned request must cost neither memory nor a body read.
+    match crate::app_auth::canonical_request_auth_headers_present(req.headers()) {
+        Ok(true) => {}
+        Ok(false) => return Ok(missing_authentication()),
+        Err(error) => return Ok(error.into_response()),
+    }
     let (mut parts, body) = req.into_parts();
     // These headers are an internal middleware-to-handler channel. Strip all
     // client values before authentication so a future serialization failure
@@ -5062,17 +5065,35 @@ async fn enforce_soracloud_signed_mutation_request(
         parts.headers.remove(header);
     }
     let body_limit = soracloud_signed_mutation_body_limit(&app);
-    let body = match axum::body::to_bytes(body, body_limit).await {
-        Ok(body) => body,
-        Err(error) => {
+    let unverified = match read_unverified_body(&app, &parts.headers, body, body_limit).await {
+        Ok(unverified) => unverified,
+        Err(UnverifiedBodyError::Read(BoundedBodyReadError::TooLarge)) => {
             return Ok(soracloud_body_limit_response(
                 body_limit,
                 &path,
-                &(error),
                 response_format,
             ));
         }
+        Err(error) => return Ok(unverified_body_error_response(&error, response_format)),
     };
+    // Wait for authentication capacity and any in-progress State publication before
+    // charging the command rate limit or entering the handler. Both waits share one
+    // deadline, and the original signed body is dispatched at most once.
+    let authentication_deadline = tokio::time::Instant::now() + query_admission_remaining(&app);
+    let authentication_owner =
+        match crate::history_producer::HistoryProducerOwner::authentication_read_waiting(
+            &app,
+            Some(canonical_authentication_unit_bytes_for_body(
+                &parts.headers,
+                unverified.bytes.len(),
+            )),
+        )
+        .await
+        {
+            Ok(owner) => owner,
+            Err(response) => return Ok(response),
+        };
+    let body = unverified.into_reserved();
     let (result, _authentication_owner) = match authenticate_canonical_account_request(
         &app,
         &parts.headers,
@@ -5091,12 +5112,7 @@ async fn enforce_soracloud_signed_mutation_request(
     };
     let verified = match result {
         Ok(Some(verified)) => verified,
-        Ok(None) => {
-            return Ok(Error::Query(iroha_data_model::ValidationFail::NotPermitted(
-                "signed account headers are required for SoraCloud command endpoints".to_owned(),
-            ))
-            .into_response());
-        }
+        Ok(None) => return Ok(missing_authentication()),
         Err(error) => return Ok(error.into_response()),
     };
     let route_group = soracloud_signed_mutation_route_group(&path);
@@ -5149,7 +5165,6 @@ fn soracloud_signed_mutation_body_limit(app: &AppState) -> usize {
 fn soracloud_body_limit_response(
     body_limit: usize,
     path: &str,
-    error: &axum::Error,
     format: ResponseFormat,
 ) -> axum::response::Response {
     let route_group = if path.starts_with("/v1/soracloud/model/upload/") {
@@ -5157,7 +5172,7 @@ fn soracloud_body_limit_response(
     } else {
         "mutation"
     };
-    iroha_logger::warn!(%path, body_limit, ?error, "Soracloud mutation body exceeded limit");
+    iroha_logger::warn!(%path, body_limit, "Soracloud mutation body exceeded limit");
     utils::respond_with_status_and_format(
         StatusCode::PAYLOAD_TOO_LARGE,
         &(ErrorEnvelope::new(
@@ -5291,7 +5306,9 @@ async fn enforce_json_utf8_charset(
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
     let mut response = next.run(req).await;
-    normalize_json_response_content_type(response.headers_mut());
+    if !tenant_gateway::is_committed_tenant_response(&response) {
+        normalize_json_response_content_type(response.headers_mut());
+    }
     Ok(response)
 }
 fn coalesced_accept_header(headers: &HeaderMap) -> Result<Option<HeaderValue>, &'static str> {
@@ -5379,6 +5396,10 @@ async fn coalesce_accept_headers(
     mut req: axum::http::Request<Body>,
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
+    if tenant_gateway::is_gateway_route(req.extensions().get()) {
+        // The application judges the media types of its own requests.
+        return Ok(next.run(req).await);
+    }
     let combined = match coalesced_accept_header(req.headers()) {
         Ok(combined) => combined,
         Err(message) => {
@@ -5486,6 +5507,9 @@ async fn enforce_strict_request_target(
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
     let path = req.uri().path();
+    // `/docs` and `/docs/` can be different resources of an application, and many applications
+    // redirect the first to the second.
+    let trailing_slash_is_data = tenant_gateway::is_gateway_route(req.extensions().get());
     let encoded_path_invalid = if path.starts_with("/v1/proofs/") && path.contains('%') {
         !is_canonical_proof_record_path(path)
     } else {
@@ -5503,7 +5527,7 @@ async fn enforce_strict_request_target(
             "request_path_invalid",
             "The request path contains a forbidden normalization sequence.",
         ))
-    } else if path.len() > 1 && path.ends_with('/') {
+    } else if path.len() > 1 && path.ends_with('/') && !trailing_slash_is_data {
         Some((
             StatusCode::NOT_FOUND,
             "route_not_found",
@@ -5543,7 +5567,9 @@ async fn enforce_cataloged_cors_preflight(
         return Ok(next.run(req).await);
     }
     let route = req.extensions().get::<MatchedRouteMetadata>();
-    if route.is_some_and(|route| route.stable_route_id() == "http.cors_preflight") {
+    if tenant_gateway::is_gateway_route(route)
+        || route.is_some_and(|route| route.stable_route_id() == "http.cors_preflight")
+    {
         return Ok(next.run(req).await);
     }
     let (status, code, message) =
@@ -5578,6 +5604,12 @@ async fn capture_response_format(
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
     let accept = req.headers().get(axum::http::header::ACCEPT).cloned();
+    if tenant_gateway::is_gateway_route(req.extensions().get()) {
+        // The application negotiates its own representations. The format chosen here only
+        // applies to errors that Torii writes.
+        let format = early_rejection_response_format(req.headers());
+        return Ok(utils::with_current_response_format(format, next.run(req)).await);
+    }
     let allows_native_response = req
         .extensions()
         .get::<MatchedRouteMetadata>()
@@ -6337,7 +6369,9 @@ async fn enforce_typed_error_contract_with_body_timeout(
     let route = req.extensions().get::<MatchedRouteMetadata>().cloned();
     let mut response = next.run(req).await;
     let status = response.status();
-    if !status.is_client_error() && !status.is_server_error() {
+    if tenant_gateway::is_committed_tenant_response(&response)
+        || (!status.is_client_error() && !status.is_server_error())
+    {
         return Ok(response);
     }
     if let Some(code) = reviewed_protocol_native_error_code(route.as_ref(), &response) {
@@ -6909,7 +6943,7 @@ async fn record_http_metrics(
             route_metadata.stable_route_id(),
             route_metadata.path_template(),
             route_surface_label(&route_metadata),
-            method.as_str(),
+            &method,
             status,
             content_type_label.as_str(),
             representation,
@@ -7731,6 +7765,34 @@ struct BoundedBodyReadMessages {
     protocol_error: &'static str,
     timeout: &'static str,
 }
+/// Why a bounded body has no complete contents.
+#[derive(Debug)]
+enum BoundedBodyReadError {
+    TooLarge,
+    TimedOut,
+    Interrupted(axum::Error),
+}
+/// Read a whole body within `max_bytes` and before `deadline`.
+async fn read_bounded_body(
+    body: Body,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+) -> Result<Bytes, BoundedBodyReadError> {
+    let error = match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, max_bytes)).await
+    {
+        Ok(Ok(bytes)) => return Ok(bytes),
+        Ok(Err(error)) => error,
+        Err(_) => return Err(BoundedBodyReadError::TimedOut),
+    };
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = source {
+        if current.is::<http_body_util::LengthLimitError>() {
+            return Err(BoundedBodyReadError::TooLarge);
+        }
+        source = current.source();
+    }
+    Err(BoundedBodyReadError::Interrupted(error))
+}
 async fn collect_bounded_body_with_deadline(
     request: axum::http::Request<Body>,
     max_bytes: usize,
@@ -7738,34 +7800,25 @@ async fn collect_bounded_body_with_deadline(
     messages: BoundedBodyReadMessages,
 ) -> Result<axum::http::Request<Body>, Response> {
     let (parts, body) = request.into_parts();
-    let bytes = match tokio::time::timeout(deadline, axum::body::to_bytes(body, max_bytes)).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => {
-            let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-            let mut length_limited = false;
-            while let Some(current) = source {
-                if current.is::<http_body_util::LengthLimitError>() {
-                    length_limited = true;
-                    break;
+    let bytes = read_bounded_body(body, max_bytes, tokio::time::Instant::now() + deadline)
+        .await
+        .map_err(|error| {
+            let (status, message) = match error {
+                BoundedBodyReadError::TooLarge => {
+                    (StatusCode::PAYLOAD_TOO_LARGE, messages.too_large)
                 }
-                source = current.source();
-            }
-            let (status, message) = if length_limited {
-                (StatusCode::PAYLOAD_TOO_LARGE, messages.too_large)
-            } else {
-                iroha_logger::warn!(
-                    %error,
-                    context = messages.context,
-                    "failed to read bounded request body stream"
-                );
-                (StatusCode::BAD_REQUEST, messages.protocol_error)
+                BoundedBodyReadError::TimedOut => (StatusCode::REQUEST_TIMEOUT, messages.timeout),
+                BoundedBodyReadError::Interrupted(error) => {
+                    iroha_logger::warn!(
+                        %error,
+                        context = messages.context,
+                        "failed to read bounded request body stream"
+                    );
+                    (StatusCode::BAD_REQUEST, messages.protocol_error)
+                }
             };
-            return Err((status, message).into_response());
-        }
-        Err(_) => {
-            return Err((StatusCode::REQUEST_TIMEOUT, messages.timeout).into_response());
-        }
-    };
+            (status, message).into_response()
+        })?;
     Ok(axum::http::Request::from_parts(parts, Body::from(bytes)))
 }
 async fn collect_proof_body_with_deadline(
@@ -7859,21 +7912,10 @@ fn admitted_app_routed_read_body_for_auth(_parts: &axum::http::request::Parts) -
     None
 }
 fn canonical_account_body_limit_response() -> Response {
-    const REJECT_CODE: &str = "request_payload_too_large";
-    let mut response = utils::respond_with_status_and_format(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        &(ErrorEnvelope::new(
-            REJECT_CODE,
-            "The request body exceeds the configured route limit.",
-        )),
+    unverified_body_error_response(
+        &UnverifiedBodyError::Read(BoundedBodyReadError::TooLarge),
         utils::current_response_format(),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("x-iroha-reject-code"),
-        HeaderValue::from_static(REJECT_CODE),
-    );
-    install_canonical_account_private_cache_headers(&mut response);
-    response
+    )
 }
 /// Smallest decode unit every canonical request needs: the 64 KiB query and path
 /// limits and the 36 KiB account header, with their parsed forms.
@@ -7887,14 +7929,155 @@ fn canonical_authentication_unit_bytes(headers: &axum::http::HeaderMap) -> Optio
         None if headers.contains_key(axum::http::header::TRANSFER_ENCODING) => return None,
         None => 0,
     };
+    Some(canonical_authentication_unit_bytes_for_body(
+        headers,
+        declared_body,
+    ))
+}
+/// The largest representation canonical authentication decodes beside a body of this size.
+fn canonical_authentication_unit_bytes_for_body(
+    headers: &axum::http::HeaderMap,
+    body_bytes: usize,
+) -> usize {
     let witness = headers
         .get(crate::app_auth::HEADER_WITNESS)
         .map_or(0, HeaderValue::len);
-    Some(
-        declared_body
-            .max(witness)
-            .max(CANONICAL_AUTHENTICATION_MIN_UNIT_BYTES),
-    )
+    body_bytes
+        .max(witness)
+        .max(CANONICAL_AUTHENTICATION_MIN_UNIT_BYTES)
+}
+/// How many of the largest bodies may wait for authentication together. One client address may
+/// hold one of them.
+const UNVERIFIED_BODY_POOL_BODIES: usize = 4;
+/// The memory that an unverified body occupies.
+struct UnverifiedBodyReservation {
+    pool: Option<tokio::sync::OwnedSemaphorePermit>,
+    client: shares::Share,
+}
+impl UnverifiedBodyReservation {
+    fn new(app: &AppState, headers: &HeaderMap) -> Self {
+        let client = shares::client_key(limits::effective_remote_ip(headers, None));
+        Self {
+            pool: None,
+            client: app.unverified_body_shares.open(client),
+        }
+    }
+    /// Reserve room for `bytes` more, or change nothing.
+    fn try_grow(&mut self, app: &AppState, bytes: usize) -> bool {
+        let Ok(bytes) = u64::try_from(bytes) else {
+            return false;
+        };
+        let Some(permit) = app.unverified_body_memory.try_acquire_parts([bytes]) else {
+            return false;
+        };
+        if !self.client.try_grow(bytes) {
+            return false;
+        }
+        match self.pool.as_mut() {
+            Some(pool) => pool.merge(permit),
+            None => self.pool = Some(permit),
+        }
+        true
+    }
+}
+/// A complete body whose signature nobody has checked yet.
+struct UnverifiedBody {
+    bytes: Bytes,
+    reservation: Option<UnverifiedBodyReservation>,
+}
+impl UnverifiedBody {
+    /// Take the body after an authentication owner covers it.
+    fn into_reserved(self) -> Bytes {
+        drop(self.reservation);
+        self.bytes
+    }
+}
+/// Why an unverified body has no complete contents.
+#[derive(Debug)]
+enum UnverifiedBodyError {
+    Read(BoundedBodyReadError),
+    /// Other unverified bodies hold the pool.
+    Capacity,
+}
+/// Read a body that nobody has authenticated yet.
+///
+/// The body is charged to its own pool, and only for bytes that have arrived. No upload touches
+/// the memory that signed queries and authentication share. An upload that stalls keeps what it
+/// sent until the read deadline, so one client address may hold only its share of the pool.
+async fn read_unverified_body(
+    app: &AppState,
+    headers: &HeaderMap,
+    mut body: Body,
+    max_bytes: usize,
+) -> Result<UnverifiedBody, UnverifiedBodyError> {
+    use http_body_util::BodyExt as _;
+    let read = async {
+        let mut received = Vec::new();
+        let mut reservation = UnverifiedBodyReservation::new(app, headers);
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|error| {
+                UnverifiedBodyError::Read(BoundedBodyReadError::Interrupted(error))
+            })?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            if data.len() > max_bytes - received.len() {
+                return Err(UnverifiedBodyError::Read(BoundedBodyReadError::TooLarge));
+            }
+            if !reservation.try_grow(app, data.len()) {
+                return Err(UnverifiedBodyError::Capacity);
+            }
+            received.extend_from_slice(&data);
+        }
+        Ok(UnverifiedBody {
+            bytes: Bytes::from(received),
+            reservation: Some(reservation),
+        })
+    };
+    tokio::time::timeout(app.app_api_routed_read_body_read_timeout, read)
+        .await
+        .unwrap_or(Err(UnverifiedBodyError::Read(
+            BoundedBodyReadError::TimedOut,
+        )))
+}
+/// Report an incomplete body for what it is, so that a disconnect is not called an oversize.
+fn unverified_body_error_response(error: &UnverifiedBodyError, format: ResponseFormat) -> Response {
+    let (status, code, message) = match error {
+        UnverifiedBodyError::Read(BoundedBodyReadError::TooLarge) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_payload_too_large",
+            "The request body exceeds the configured route limit.",
+        ),
+        UnverifiedBodyError::Read(BoundedBodyReadError::TimedOut) => (
+            StatusCode::REQUEST_TIMEOUT,
+            "request_body_timeout",
+            "The request body did not arrive in time.",
+        ),
+        UnverifiedBodyError::Read(BoundedBodyReadError::Interrupted(error)) => {
+            iroha_logger::debug!(%error, "request body ended before it was complete");
+            (
+                StatusCode::BAD_REQUEST,
+                "request_body_incomplete",
+                "The request body ended early or was malformed.",
+            )
+        }
+        UnverifiedBodyError::Capacity => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "request_body_capacity",
+            "Too many request bodies are waiting for authentication.",
+        ),
+    };
+    let mut response =
+        utils::respond_with_status_and_format(status, &ErrorEnvelope::new(code, message), format);
+    response.headers_mut().insert(
+        HeaderName::from_static("x-iroha-reject-code"),
+        HeaderValue::from_static(code),
+    );
+    install_canonical_account_private_cache_headers(&mut response);
+    response
 }
 /// Authenticate a canonical-account request under the owner that admitted it.
 ///
@@ -7993,21 +8176,21 @@ async fn enforce_canonical_account_body_authentication(
     request: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
-    let authentication_deadline =
-        tokio::time::Instant::now() + query_admission_remaining(&state.app);
-    let authentication_owner =
-        match crate::history_producer::HistoryProducerOwner::authentication_read_waiting(
-            &state.app,
-            canonical_authentication_unit_bytes(request.headers()),
-        )
-        .await
-        {
-            Ok(owner) => owner,
-            Err(response) => return response,
-        };
-
+    let missing_authentication = || {
+        Error::AppUnauthorized {
+            code: state.missing_auth_code,
+            message: state.missing_auth_message.to_owned(),
+        }
+        .into_response()
+    };
+    // An unsigned request must cost neither memory nor a body read.
+    match crate::app_auth::canonical_request_auth_headers_present(request.headers()) {
+        Ok(true) => {}
+        Ok(false) => return missing_authentication(),
+        Err(error) => return error.into_response(),
+    }
     let (mut parts, body) = request.into_parts();
-    let body = if let Some(admitted) = admitted_app_routed_read_body_for_auth(&parts) {
+    let unverified = if let Some(admitted) = admitted_app_routed_read_body_for_auth(&parts) {
         if admitted.len() > state.max_body_bytes {
             return canonical_account_body_limit_response();
         }
@@ -8015,16 +8198,34 @@ async fn enforce_canonical_account_body_authentication(
         // body under the fanout lease. Reuse its ref-counted bytes instead of
         // collecting a second representation inside authentication.
         drop(body);
-        admitted
+        UnverifiedBody {
+            bytes: admitted,
+            reservation: None,
+        }
     } else {
-        match axum::body::to_bytes(body, state.max_body_bytes).await {
+        match read_unverified_body(&state.app, &parts.headers, body, state.max_body_bytes).await {
             Ok(body) => body,
             Err(error) => {
-                iroha_logger::warn!(%error, "canonical account request body exceeded its route limit");
-                return canonical_account_body_limit_response();
+                return unverified_body_error_response(&error, utils::current_response_format());
             }
         }
     };
+    let authentication_deadline =
+        tokio::time::Instant::now() + query_admission_remaining(&state.app);
+    let authentication_owner =
+        match crate::history_producer::HistoryProducerOwner::authentication_read_waiting(
+            &state.app,
+            Some(canonical_authentication_unit_bytes_for_body(
+                &parts.headers,
+                unverified.bytes.len(),
+            )),
+        )
+        .await
+        {
+            Ok(owner) => owner,
+            Err(response) => return response,
+        };
+    let body = unverified.into_reserved();
     // Reverify credentials under this attempt's owner. Only the compact, exact-request
     // replay admission survives a tier retry; decoded identities never cross owner lifetimes.
     let (result, _authentication_owner) = match authenticate_canonical_account_request(
@@ -8045,13 +8246,7 @@ async fn enforce_canonical_account_body_authentication(
     };
     let verified = match result {
         Ok(Some(verified)) => verified,
-        Ok(None) => {
-            return Error::AppUnauthorized {
-                code: state.missing_auth_code,
-                message: state.missing_auth_message.to_owned(),
-            }
-            .into_response();
-        }
+        Ok(None) => return missing_authentication(),
         Err(error) => return error.into_response(),
     };
     parts.extensions.insert(verified);
@@ -8066,35 +8261,43 @@ async fn enforce_optional_canonical_account_body_authentication(
     request: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
+    if let Err(error) = crate::app_auth::canonical_request_auth_headers_present(request.headers()) {
+        return crate::app_auth::canonical_authentication_error(error).into_response();
+    }
+    let (mut parts, body) = request.into_parts();
+    let unverified = if let Some(admitted) = admitted_app_routed_read_body_for_auth(&parts) {
+        if admitted.len() > state.max_body_bytes {
+            return canonical_account_body_limit_response();
+        }
+        drop(body);
+        UnverifiedBody {
+            bytes: admitted,
+            reservation: None,
+        }
+    } else {
+        match read_unverified_body(&state.app, &parts.headers, body, state.max_body_bytes).await {
+            Ok(body) => body,
+            Err(error) => {
+                return unverified_body_error_response(&error, utils::current_response_format());
+            }
+        }
+    };
     let authentication_deadline =
         tokio::time::Instant::now() + query_admission_remaining(&state.app);
     let authentication_owner =
         match crate::history_producer::HistoryProducerOwner::authentication_read_waiting(
             &state.app,
-            canonical_authentication_unit_bytes(request.headers()),
+            Some(canonical_authentication_unit_bytes_for_body(
+                &parts.headers,
+                unverified.bytes.len(),
+            )),
         )
         .await
         {
             Ok(owner) => owner,
             Err(response) => return response,
         };
-
-    let (mut parts, body) = request.into_parts();
-    let body = if let Some(admitted) = admitted_app_routed_read_body_for_auth(&parts) {
-        if admitted.len() > state.max_body_bytes {
-            return canonical_account_body_limit_response();
-        }
-        drop(body);
-        admitted
-    } else {
-        match axum::body::to_bytes(body, state.max_body_bytes).await {
-            Ok(body) => body,
-            Err(error) => {
-                iroha_logger::warn!(%error, "optional canonical account request body exceeded its route limit");
-                return canonical_account_body_limit_response();
-            }
-        }
-    };
+    let body = unverified.into_reserved();
     let (result, _authentication_owner) = match authenticate_canonical_account_request(
         &state.app,
         &parts.headers,
@@ -12811,27 +13014,33 @@ async fn handler_runtime_abi_hash(
     Ok(crate::utils::respond_with_format(&payload, format))
 }
 // -------------- Core info (AppState-based) --------------
+/// Report whether the ledger lists `peer_id` as a node of this network.
+///
+/// `topologies` are the current and the previous committee. A connected observer proves possession
+/// of a peer key, not authority to delegate account-visible reads or other internal operations.
+#[cfg(any(feature = "connect", feature = "app_api"))]
+fn torii_proxy_peer_is_registered(
+    world: &impl WorldReadOnly,
+    topologies: [&[PeerId]; 2],
+    peer_id: &PeerId,
+) -> bool {
+    world
+        .peers()
+        .iter()
+        .chain(topologies.into_iter().flatten())
+        .any(|listed| listed == peer_id)
+}
 #[cfg(feature = "connect")]
 fn torii_proxy_authenticated_peer_is_trusted(app: &AppState, peer_id: &PeerId) -> bool {
-    // A connected observer proves possession of a peer key, not authority to
-    // delegate account-visible reads or other internal Torii operations.
     app.local_peer_id.as_ref() == Some(peer_id)
-        || app
-            .state
-            .world_view()
-            .peers()
-            .iter()
-            .any(|registered_peer| registered_peer == peer_id)
-        || app
-            .state
-            .commit_topology_snapshot()
-            .iter()
-            .any(|validator| validator == peer_id)
-        || app
-            .state
-            .prev_commit_topology_snapshot()
-            .iter()
-            .any(|validator| validator == peer_id)
+        || torii_proxy_peer_is_registered(
+            &app.state.world_view(),
+            [
+                &app.state.commit_topology_snapshot(),
+                &app.state.prev_commit_topology_snapshot(),
+            ],
+            peer_id,
+        )
 }
 #[cfg(feature = "connect")]
 async fn handler_internal_torii_proxy_request(
@@ -12849,6 +13058,15 @@ async fn handler_internal_torii_proxy_request(
             "internal Torii proxy requests require an authenticated operator-signature identity",
         );
     };
+    if matches!(&request.request, ToriiProxyRequestKindV1::HostedHttp(_)) {
+        // Tenants decide how long these run. They have their own lane on the peer transport and
+        // must not occupy this bridge's memory reservation.
+        return torii_proxy_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_proxy_request",
+            "hosted HTTP requests use the peer transport",
+        );
+    }
     let immediate_sender_peer_id = Some(PeerId::new(authenticated_operator.0));
     if !torii_proxy_authenticated_peer_is_trusted(
         app.as_ref(),
@@ -14125,7 +14343,6 @@ fn soracloud_runtime_status_sections(
         );
     };
     let snapshot = runtime.snapshot();
-    let state_dir = runtime.state_dir().display().to_string();
     let mut service_revisions = 0_u64;
     let mut healthy_services = 0_u64;
     let mut hydrating_services = 0_u64;
@@ -14182,19 +14399,27 @@ fn soracloud_runtime_status_sections(
             }
         }
     }
-    let status = if service_revisions == 0 && apartment_count == 0 {
-        "idle"
-    } else if unavailable_services > 0 || expired_apartments > 0 {
+    // A failed workload has no plan above, and a fenced node has none for its guests, so without
+    // this a node that runs nothing it should would call itself idle.
+    let blocked = !snapshot.service_failures.is_empty()
+        || !snapshot.apartment_failures.is_empty()
+        || snapshot.hosting
+            == iroha_core::soracloud_runtime::SoracloudRuntimeHostingStateV1::Fenced;
+    let status = if unavailable_services > 0 || expired_apartments > 0 {
         "unavailable"
-    } else if hydrating_services > 0 || degraded_services > 0 {
+    } else if blocked || hydrating_services > 0 || degraded_services > 0 {
         "degraded"
+    } else if service_revisions == 0 && apartment_count == 0 {
+        "idle"
     } else {
         "healthy"
     };
     let message = match status {
         "idle" => "no active Soracloud services or apartments are materialized on this node",
         "unavailable" => "embedded runtime manager reports unavailable service or apartment state",
-        "degraded" => "embedded runtime manager reports hydrating or degraded workloads",
+        "degraded" => {
+            "embedded runtime manager reports hydrating, degraded or failed workloads, or fenced hosting"
+        }
         _ => "embedded runtime manager reports healthy hosted workloads",
     };
     let service_health = json_object(vec![
@@ -14203,7 +14428,6 @@ fn soracloud_runtime_status_sections(
         json_entry("message", &(message)),
         json_entry("observed_height", &(snapshot.observed_height)),
         json_entry("observed_block_hash", &(snapshot.observed_block_hash)),
-        json_entry("state_dir", &(state_dir)),
         json_entry("service_revisions", &(service_revisions)),
         json_entry("healthy_service_revisions", &(healthy_services)),
         json_entry("hydrating_service_revisions", &(hydrating_services)),
@@ -14215,7 +14439,6 @@ fn soracloud_runtime_status_sections(
     ]);
     let runtime_pressure = json_object(vec![
         json_entry("enabled", &(true)),
-        json_entry("state_dir", &(state_dir)),
         json_entry("observed_height", &(snapshot.observed_height)),
         json_entry("service_revisions", &(service_revisions)),
         json_entry("apartments", &(apartment_count)),
@@ -14229,74 +14452,56 @@ fn soracloud_runtime_status_sections(
     ]);
     let runtime_manager = json_object(vec![
         json_entry("available", &(true)),
-        json_entry("state_dir", &(state_dir)),
-        json_entry("snapshot", &(snapshot)),
+        json_entry(
+            "snapshot",
+            &(soracloud_status::public_runtime_status(&snapshot)),
+        ),
     ]);
     (service_health, runtime_pressure, runtime_manager)
 }
-fn soracloud_hosted_http_topology_section(app: &SharedAppState) -> norito::json::Value {
-    let view = app.state.view();
-    let current_height = u64::try_from(view.height()).unwrap_or(u64::MAX);
-    let latest_block_ms = view.query_ledger_time_ms();
-    let wall_clock_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-        });
-    let now_ms = wall_clock_ms.max(latest_block_ms);
-    let world = view.world();
-    let mut active_capability_adverts = 0_u64;
-    for (validator_account_id, capability) in world.soracloud_inrou_host_capabilities().iter() {
-        if capability.validate().is_ok()
-            && capability.validator_account_id == *validator_account_id
-            && capability.can_host_replicas_at(now_ms)
-            && iroha_core::soracloud_runtime::soracloud_validator_has_active_peer_binding(
-                world,
-                validator_account_id,
-                &capability.peer_id,
-                current_height,
-                |lane_id| view.is_lane_active_for_authority(lane_id),
-            )
-        {
-            active_capability_adverts = active_capability_adverts.saturating_add(1);
-        }
-    }
-    let mut hosting_peers = std::collections::BTreeSet::new();
-    let mut hosted_replica_count = 0_u64;
-    let mut unavailable_replica_count = 0_u64;
-    for ((service_name, service_version), record) in
-        world.soracloud_inrou_service_placements().iter()
+/// Summarize hosting from the same committed view as the per-service readiness reports.
+///
+/// The three replica counts differ on purpose: a slot can be wanted without a host, and can have
+/// a host that does not serve it.
+fn soracloud_hosted_http_topology_section(
+    control_plane: &soracloud::ControlPlaneSnapshot,
+) -> norito::json::Value {
+    use iroha_torii_shared::soracloud_status::InrouSlotState;
+
+    let mut desired_replicas = 0_u64;
+    let mut assigned_replicas = 0_u64;
+    let mut healthy_replicas = 0_u64;
+    let mut hosts = BTreeSet::new();
+    for readiness in control_plane
+        .services
+        .iter()
+        .filter_map(|service| service.inrou_readiness.as_ref())
     {
-        let total_replicas = u64::try_from(record.placements.len()).unwrap_or(u64::MAX);
-        let Ok(placements) =
-            iroha_core::soracloud_runtime::resolve_active_inrou_replica_assignments(
-                world,
-                service_name,
-                service_version,
-                now_ms,
-                current_height,
-                |lane_id| view.is_lane_active_for_authority(lane_id),
-            )
-        else {
-            unavailable_replica_count = unavailable_replica_count.saturating_add(total_replicas);
-            continue;
-        };
-        unavailable_replica_count = unavailable_replica_count.saturating_add(
-            total_replicas.saturating_sub(u64::try_from(placements.len()).unwrap_or(u64::MAX)),
-        );
-        for placement in placements {
-            hosted_replica_count = hosted_replica_count.saturating_add(1);
-            hosting_peers.insert(placement.peer_id);
+        desired_replicas += u64::from(readiness.desired_replicas);
+        healthy_replicas += u64::from(readiness.healthy_replicas);
+        for slot in &readiness.slots {
+            if matches!(
+                slot.state,
+                InrouSlotState::Unassigned | InrouSlotState::HostUnavailable
+            ) {
+                continue;
+            }
+            assigned_replicas += 1;
+            hosts.extend(slot.peer_id.as_deref());
         }
     }
     json_object(vec![
-        json_entry("active_capability_adverts", &(active_capability_adverts)),
+        json_entry(
+            "active_capability_adverts",
+            &(u64::try_from(control_plane.active_inrou_hosts.len()).unwrap_or(u64::MAX)),
+        ),
         json_entry(
             "placed_host_count",
-            &(u64::try_from(hosting_peers.len()).unwrap_or(u64::MAX)),
+            &(u64::try_from(hosts.len()).unwrap_or(u64::MAX)),
         ),
-        json_entry("hosted_replica_count", &(hosted_replica_count)),
-        json_entry("unavailable_replica_count", &(unavailable_replica_count)),
+        json_entry("desired_replica_count", &(desired_replicas)),
+        json_entry("assigned_replica_count", &(assigned_replicas)),
+        json_entry("healthy_replica_count", &(healthy_replicas)),
     ])
 }
 #[cfg(feature = "telemetry")]
@@ -14403,11 +14608,9 @@ fn sanitize_soracloud_public_runtime_headers(
     for value in &headers.get_all(axum::http::header::CONNECTION) {
         for token in value.as_bytes().split(|byte| *byte == b',') {
             let token = token.trim_ascii();
+            // Empty list elements carry no meaning, and recipients must accept them.
             if token.is_empty() {
-                return Err(SoracloudRuntimeExecutionError::new(
-                    SoracloudRuntimeExecutionErrorKind::InvalidRequest,
-                    "Soracloud public runtime request contains an invalid Connection option",
-                ));
+                continue;
             }
             let name = HeaderName::from_bytes(token).map_err(|_| {
                 SoracloudRuntimeExecutionError::new(
@@ -15365,44 +15568,6 @@ fn effective_proxy_signed_query_routing_decision(
         );
     }
     resolved_route
-}
-#[cfg(feature = "connect")]
-#[derive(Debug)]
-struct HostedHttpProxyCandidatePeers {
-    peers: Vec<PeerId>,
-    loop_prevention_drops: usize,
-}
-#[cfg(feature = "connect")]
-fn hosted_http_proxy_candidate_peer_ids(
-    app: &AppState,
-    local_peer_id: &PeerId,
-    authoritative_peer_ids: &[PeerId],
-    visited_peer_ids: &[PeerId],
-) -> HostedHttpProxyCandidatePeers {
-    let exclusion_set: BTreeSet<_> = visited_peer_ids.iter().cloned().collect();
-    let mut loop_prevention_drops = 0usize;
-    let mut peers = app.online_peers.with_snapshot(|online_peers| {
-        authoritative_peer_ids
-            .iter()
-            .filter(|peer_id| *peer_id != local_peer_id)
-            .filter(|peer_id| online_peers.iter().any(|online| online.id() == *peer_id))
-            .filter(|peer_id| {
-                if exclusion_set.contains(peer_id) {
-                    loop_prevention_drops = loop_prevention_drops.saturating_add(1);
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    });
-    peers.sort_by_key(ToString::to_string);
-    peers.dedup();
-    HostedHttpProxyCandidatePeers {
-        peers,
-        loop_prevention_drops,
-    }
 }
 #[cfg(feature = "connect")]
 fn torii_proxy_candidate_peer_ids(
@@ -19425,15 +19590,20 @@ fn torii_proxy_p2p_response_body_limit(
     // Control's configured plaintext cap is authoritative. Keep generated
     // responses below that exact source boundary; larger application envelopes
     // are available only through local or configured HTTP-bridge transport.
-    let application_limit = torii_proxy_response_body_limit(app, request);
+    torii_proxy_response_body_limit(app, request)
+        .min(torii_proxy_p2p_carrier_body_limit(network))
+        .max(1)
+}
+/// Largest HTTP body that one Control message carries beside its envelope.
+#[cfg(feature = "connect")]
+fn torii_proxy_p2p_carrier_body_limit(network: &iroha_core::IrohaNetwork) -> usize {
     let carrier_overhead = TORII_PROXY_NETWORK_MESSAGE_OVERHEAD_BYTES_V1
         .checked_add(TORII_PROXY_REQUEST_RELAY_OVERHEAD_BYTES_V1)
         .expect("fixed Torii proxy carrier overhead fits usize");
-    let transport_limit = network
+    network
         .topic_plaintext_frame_cap(iroha_p2p::network::message::Topic::Control)
         .saturating_sub(carrier_overhead)
-        .max(1);
-    application_limit.min(transport_limit).max(1)
+        .max(1)
 }
 #[cfg(feature = "connect")]
 async fn post_torii_proxy_control_until_deadline(
@@ -22053,12 +22223,18 @@ async fn execute_incoming_torii_proxy_request_with_admission(
         )),
         _ => None,
     };
+    #[cfg(feature = "app_api")]
+    let hosted = matches!(
+        &proxy_request.request,
+        ToriiProxyRequestKindV1::HostedHttp(_)
+    );
     let deadline = budget_observed_at + remaining_budget;
     tokio::time::timeout_at(
         deadline,
         Box::pin(execute_incoming_torii_proxy_request_with_admission_inner(
             app,
             proxy_request,
+            deadline,
             immediate_sender_peer_id,
             pre_admitted_fanout,
             proxy_memory,
@@ -22078,6 +22254,11 @@ async fn execute_incoming_torii_proxy_request_with_admission(
                 reason,
             )
         } else {
+            #[cfg(feature = "app_api")]
+            if hosted {
+                // The tenant may have received the request before the deadline passed.
+                return hosted_http::HostedHttpFailure::MayHaveExecuted(reason).into_response();
+            }
             torii_proxy_error_response(
                 StatusCode::REQUEST_TIMEOUT,
                 "proxy_deadline_exceeded",
@@ -22091,6 +22272,7 @@ async fn execute_incoming_torii_proxy_request_with_admission(
 async fn execute_incoming_torii_proxy_request_with_admission_inner(
     app: &SharedAppState,
     proxy_request: ToriiProxyRequestV1,
+    deadline: tokio::time::Instant,
     immediate_sender_peer_id: Option<PeerId>,
     pre_admitted_fanout: Option<QueryFanoutMemoryReservation>,
     proxy_memory: Option<ToriiProxyMemoryReservation>,
@@ -22164,16 +22346,15 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
     #[cfg(feature = "app_api")]
     if matches!(
         &proxy_request.request,
-        ToriiProxyRequestKindV1::Read(_) | ToriiProxyRequestKindV1::ReadFanout(_)
+        ToriiProxyRequestKindV1::Read(_)
+            | ToriiProxyRequestKindV1::ReadFanout(_)
+            | ToriiProxyRequestKindV1::HostedHttp(_)
     ) && !immediate_sender_peer_id
         .as_ref()
         .is_some_and(|peer| torii_proxy_authenticated_peer_is_trusted(app.as_ref(), peer))
     {
-        return torii_proxy_error_response(
-            StatusCode::FORBIDDEN,
-            "untrusted_proxy_ingress",
-            "delegated Torii reads require a registered or consensus-authorized ingress peer",
-        );
+        let (status, code, message) = IncomingProxyRefusal::UntrustedIngress.answer();
+        return torii_proxy_error_response(status, code, message);
     }
     // Fanout request variants carry the potentially large signed-query byte
     // vector. Dispatch them by ownership before the legacy proxy context clone
@@ -22412,76 +22593,8 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
             }
         }
         #[cfg(feature = "app_api")]
-        ToriiProxyRequestKindV1::HostedHttp(hosted_request) => {
-            let uri = match hosted_request.query_string.as_deref() {
-                Some(query) => format!("{}?{query}", hosted_request.request_path),
-                None => hosted_request.request_path.clone(),
-            };
-            match (
-                uri.parse::<axum::http::Uri>(),
-                axum::http::Method::from_bytes(hosted_request.method.as_bytes()),
-                hosted_request
-                    .remote_ip
-                    .as_deref()
-                    .map(str::parse::<IpAddr>)
-                    .transpose(),
-            ) {
-                (Err(error), _, _) => torii_proxy_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_proxy_request",
-                    format!("failed to decode proxied hosted HTTP URI: {error}"),
-                ),
-                (_, Err(error), _) => torii_proxy_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_proxy_request",
-                    format!("failed to decode proxied hosted HTTP method: {error}"),
-                ),
-                (_, _, Err(error)) => torii_proxy_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_proxy_request",
-                    format!("failed to decode proxied hosted HTTP remote IP: {error}"),
-                ),
-                (Ok(uri), Ok(method), Ok(_remote_ip)) => {
-                    match resolve_exact_hosted_http_runtime_target(
-                        app,
-                        &hosted_request.service_name,
-                        &hosted_request.service_version,
-                        hosted_request.replica_slot,
-                    ) {
-                        Ok(mut target) => {
-                            if let Err(error) = require_hosted_http_proxy_commitment(
-                                &hosted_request.headers,
-                                &target,
-                            ) {
-                                return soracloud_local_read_error_response(error);
-                            }
-                            target.route_match.request_path = hosted_request.request_path;
-                            match proxy_soracloud_public_hosted_http_locally(
-                                app,
-                                &method,
-                                &uri,
-                                &torii_proxy_headers_to_header_map(&hosted_request.headers),
-                                Bytes::from(hosted_request.body),
-                                &target,
-                            )
-                            .await
-                            {
-                                Ok(mut response) => {
-                                    if let Err(error) = overwrite_soracloud_served_revision_headers(
-                                        &mut response,
-                                        &target,
-                                    ) {
-                                        return soracloud_local_read_error_response(error);
-                                    }
-                                    response
-                                }
-                                Err(error) => soracloud_local_read_error_response(error),
-                            }
-                        }
-                        Err(error) => soracloud_local_read_error_response(error),
-                    }
-                }
-            }
+        ToriiProxyRequestKindV1::HostedHttp(hosted) => {
+            hosted_http::execute_for_peer(app, hosted, deadline).await
         }
         #[cfg(not(feature = "app_api"))]
         ToriiProxyRequestKindV1::Read(_) => {
@@ -22498,32 +22611,61 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
     }
 }
 
+/// Why this node refuses a peer's request without executing any of it.
 #[cfg(feature = "connect")]
-fn reject_incoming_torii_proxy_request_capacity(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IncomingProxyRefusal {
+    /// This node, the peer, the service or the client has the most open requests allowed.
+    Capacity,
+    /// The ledger does not list the sender, so it may not delegate requests.
+    #[cfg(feature = "app_api")]
+    UntrustedIngress,
+}
+#[cfg(feature = "connect")]
+impl IncomingProxyRefusal {
+    /// The status, reject code and message of the refusal.
+    fn answer(self) -> (StatusCode, &'static str, &'static str) {
+        match self {
+            Self::Capacity => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "proxy_capacity_exceeded",
+                "Torii proxy memory capacity is exhausted",
+            ),
+            #[cfg(feature = "app_api")]
+            Self::UntrustedIngress => (
+                StatusCode::FORBIDDEN,
+                "untrusted_proxy_ingress",
+                "delegated reads and hosted requests require a registered or consensus-authorized ingress peer",
+            ),
+        }
+    }
+}
+/// Answer a peer's request with a refusal, without waiting for the network.
+#[cfg(feature = "connect")]
+fn refuse_incoming_torii_proxy_request(
     network: &iroha_core::IrohaNetwork,
     peer: &Peer,
     request_id: Hash,
     deadline_unix_ms: u64,
+    refusal: IncomingProxyRefusal,
 ) {
     if let Err(error) = validate_torii_proxy_deadline(deadline_unix_ms) {
         iroha_logger::debug!(
             %request_id,
             peer_id = %peer.id(),
+            ?refusal,
             %error,
-            "dropping Torii proxy capacity response for an invalid authenticated deadline"
+            "dropping Torii proxy refusal for an invalid authenticated deadline"
         );
         return;
     }
-    let reject_code = "proxy_capacity_exceeded";
-    let payload = ErrorEnvelope::new(
-        reject_code,
-        "Torii proxy memory capacity is exhausted".to_owned(),
-    );
+    let (status, reject_code, message) = refusal.answer();
+    let payload = ErrorEnvelope::new(reject_code, message.to_owned());
     let mut body = Vec::new();
     norito::core::to_bytes_in(&payload, &mut body)
-        .expect("the fixed Torii proxy capacity response must encode");
+        .expect("a fixed Torii proxy refusal must encode");
     let snapshot = ToriiProxyHttpResponseV1 {
-        status_code: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+        status_code: status.as_u16(),
         headers: vec![
             iroha_core::torii_proxy::ToriiProxyHeaderV1 {
                 name: "content-type".to_owned(),
@@ -22559,8 +22701,9 @@ fn reject_incoming_torii_proxy_request_capacity(
         iroha_logger::warn!(
             %request_id,
             peer_id = %peer.id(),
+            ?refusal,
             %admission,
-            "dropping nonblocking Torii proxy capacity response at exact P2P admission"
+            "dropping nonblocking Torii proxy refusal at exact P2P admission"
         );
     }
 }
@@ -22570,7 +22713,7 @@ async fn process_incoming_torii_proxy_request(
     network: iroha_core::IrohaNetwork,
     peer: Peer,
     proxy_request: Arc<ToriiProxyRequestV1>,
-    proxy_memory: ToriiProxyMemoryReservation,
+    proxy_memory: Option<ToriiProxyMemoryReservation>,
 ) {
     let request_id = proxy_request.request_id;
     let deadline_unix_ms = proxy_request.deadline_unix_ms;
@@ -22590,7 +22733,7 @@ async fn process_incoming_torii_proxy_request(
             &app,
             proxy_request,
             Some(sender_peer_id),
-            Some(proxy_memory.clone()),
+            proxy_memory.clone(),
         )
         .await
     } else {
@@ -22755,7 +22898,7 @@ fn attach_torii_proxy_network(
     app: SharedAppState,
     network: iroha_core::IrohaNetwork,
     shutdown_signal: ShutdownSignal,
-) -> Result<[ToriiCriticalWorker; 2], &'static str> {
+) -> Result<[ToriiCriticalWorker; 3], &'static str> {
     proxy_network_workers::start(app, network, shutdown_signal)
 }
 #[cfg(feature = "app_api")]
@@ -22844,28 +22987,6 @@ fn soracloud_local_read_conflict_maps_to_http_conflict() {
         ),
     );
     assert_eq!(response.status(), StatusCode::CONFLICT);
-}
-#[cfg(feature = "app_api")]
-fn hosted_http_request_hash(
-    scope: &str,
-    service_name: &str,
-    service_version: Option<&str>,
-    remote_ip: Option<IpAddr>,
-    method: &axum::http::Method,
-    uri: &axum::http::Uri,
-) -> [u8; 32] {
-    // A nested decoder's layout must never change which disk receives a write.
-    let payload = norito::encode_canonical(&(
-        scope,
-        service_name,
-        service_version,
-        remote_ip.map(|ip| ip.to_string()),
-        method.as_str(),
-        uri.path(),
-        uri.query(),
-    ))
-    .expect("hosted-http request hash payload should encode");
-    *blake3_hash(&payload).as_bytes()
 }
 #[cfg(feature = "app_api")]
 fn hosted_http_placement_has_active_peer_binding(
@@ -23100,6 +23221,8 @@ fn authoritative_hosted_http_revision(
 struct ResolvedHostedHttpTarget {
     commitment: String,
     route_match: soracloud::HostedHttpRouteMatch,
+    /// Scheme that clients of the service's public route use.
+    public_scheme: &'static str,
     replica_slot: u16,
     assigned_peer_id: PeerId,
     local_listen_base_url: Option<String>,
@@ -23229,13 +23352,135 @@ fn resolve_local_hosted_http_replica_runtime(
                 })
         }))
 }
+/// Return the listener of a replica on this node, if its runtime still matches the ledger.
+#[cfg(feature = "app_api")]
+fn local_hosted_http_listener(
+    app: &SharedAppState,
+    (service_name, service_version): (&str, &str),
+    placement: &iroha_data_model::soracloud::SoraInrouReplicaPlacementV1,
+    admitted_bundle_hash: &iroha_crypto::Hash,
+    process_generation: u64,
+) -> Result<String, SoracloudRuntimeExecutionError> {
+    let runtime =
+        resolve_local_hosted_http_replica_runtime(app, service_name, service_version, placement)?
+            .filter(|runtime| !runtime.listen_base_url.is_empty())
+            .ok_or_else(|| {
+                SoracloudRuntimeExecutionError::new(
+                    SoracloudRuntimeExecutionErrorKind::Unavailable,
+                    format!(
+                        "hosted Soracloud replica {} for service `{service_name}` revision `{service_version}` has no matching healthy local runtime",
+                        placement.replica_slot
+                    ),
+                )
+            })?;
+    ensure_matching_hosted_http_materialized_bundle_hash(
+        service_name,
+        service_version,
+        placement.replica_slot,
+        &admitted_bundle_hash.to_string(),
+        &runtime.materialized_bundle_hash,
+        process_generation,
+        runtime.process_generation,
+    )?;
+    Ok(runtime.listen_base_url)
+}
+/// Report whether hosting nodes accept the hosted requests that this node forwards.
+///
+/// They apply the same rule to the sender, so this node can tell before it forwards anything.
+#[cfg(feature = "app_api")]
+fn hosted_http_ingress_is_registered(
+    app: &AppState,
+    view: &iroha_core::state::StateView<'_>,
+) -> bool {
+    app.local_peer_id.as_ref().is_some_and(|local| {
+        torii_proxy_peer_is_registered(
+            view.world(),
+            [
+                view.commit_topology.as_slice(),
+                view.prev_commit_topology.as_slice(),
+            ],
+            local,
+        )
+    })
+}
+/// Name what keeps this node from forwarding a request to `peer`, if anything does.
+///
+/// `is_registered` is the answer of [`hosted_http_ingress_is_registered`]. Target choice,
+/// readiness and dispatch share this rule, so none of them counts on a peer that would refuse.
+#[cfg(feature = "app_api")]
+fn hosted_http_peer_obstacle(
+    app: &AppState,
+    is_registered: bool,
+    peer: &PeerId,
+) -> Option<&'static str> {
+    if !is_registered {
+        return Some(
+            "the ledger does not list this node as a peer, so hosting nodes refuse its requests",
+        );
+    }
+    let is_connected = app
+        .online_peers
+        .with_snapshot(|online| online.iter().any(|connected| connected.id() == peer));
+    (!is_connected).then_some("this node has no connection to the hosting node")
+}
+/// Name what keeps this node from handing a request to the replica right now, if anything does.
+///
+/// The ledger row alone cannot tell: a host writes it only when something changes, so the row of
+/// a crashed host stays healthy. A lost connection, or a local runtime that withdrew its
+/// listener, shows the failure at once.
+#[cfg(feature = "app_api")]
+fn hosted_http_replica_obstacle(
+    app: &SharedAppState,
+    is_registered: bool,
+    service: (&str, &str),
+    placement: &iroha_data_model::soracloud::SoraInrouReplicaPlacementV1,
+    admitted_bundle_hash: &iroha_crypto::Hash,
+    process_generation: u64,
+) -> Option<String> {
+    let peer = match placement.peer_id.parse::<PeerId>() {
+        Ok(peer) => peer,
+        Err(error) => return Some(format!("the hosting node's peer id is invalid: {error}")),
+    };
+    if app.local_peer_id.as_ref() == Some(&peer) {
+        return local_hosted_http_listener(
+            app,
+            service,
+            placement,
+            admitted_bundle_hash,
+            process_generation,
+        )
+        .err()
+        .map(|error| error.message);
+    }
+    hosted_http_peer_obstacle(app, is_registered, &peer).map(ToOwned::to_owned)
+}
+/// Return the scheme of the service's public route, or refuse a service without one.
+///
+/// The hosting node applies this too, so no peer can reach a route that is not public.
+#[cfg(feature = "app_api")]
+fn hosted_http_public_scheme(
+    service: &iroha_data_model::soracloud::SoraServiceManifestV1,
+) -> Result<&'static str, SoracloudRuntimeExecutionError> {
+    service
+        .route
+        .as_ref()
+        .filter(|route| {
+            route.visibility == iroha_data_model::soracloud::SoraRouteVisibilityV1::Public
+        })
+        .map(soracloud::public_route_scheme)
+        .ok_or_else(|| {
+            SoracloudRuntimeExecutionError::new(
+                SoracloudRuntimeExecutionErrorKind::Unavailable,
+                "the hosted Soracloud service has no public route",
+            )
+        })
+}
 #[cfg(feature = "app_api")]
 fn resolve_hosted_http_runtime_target(
     app: &SharedAppState,
     route_match: &soracloud::HostedHttpRouteMatch,
-    remote_ip: Option<IpAddr>,
+    affinity: &HostedHttpAffinity,
     method: &axum::http::Method,
-    uri: &axum::http::Uri,
     body: &[u8],
 ) -> Result<ResolvedHostedHttpTarget, SoracloudRuntimeExecutionError> {
     let service_name = route_match.service_name.clone();
@@ -23267,6 +23512,7 @@ fn resolve_hosted_http_runtime_target(
             )
         })?;
     let admitted_bundle_hash = bundle.container.bundle_hash;
+    let public_scheme = hosted_http_public_scheme(&bundle.service)?;
     let placements = app
         .inrou_routes
         .resolve(&state_view, &service_name, &service_version, now_ms)
@@ -23290,35 +23536,26 @@ fn resolve_hosted_http_runtime_target(
         &admitted_bundle_hash,
         &placements,
     );
-    let digest = hosted_http_request_hash(
-        "soracloud:hosted-http-replica:v1",
-        &service_name,
-        Some(&service_version),
-        remote_ip,
-        method,
-        uri,
-    );
-    // Hash over the admitted slot universe. Removing an unhealthy replica from a
-    // shorter list must not reassign a write or body-bearing read to another disk.
-    let replicas = bundle.service.replicas.get();
-    let slot = u16::from_le_bytes([digest[0], digest[1]]) % replicas + 1;
+    let slot = affinity.slot(&service_name, bundle.service.replicas.get());
     let may_change_replica = hosted_http_can_change_replica(method, body);
+    let is_registered = hosted_http_ingress_is_registered(app, &state_view);
     drop(state_view);
     if may_change_replica {
-        // Prefer an online peer to a known disconnected one. A local snapshot
+        // Prefer a node that can take the request to one that is known not to. A local snapshot
         // still has to prove the exact generation and listener below.
-        app.online_peers.with_snapshot(|online| {
-            healthy.sort_by_cached_key(|(placement, _)| {
-                let connected = placement.peer_id.parse::<PeerId>().is_ok_and(|peer| {
-                    app.local_peer_id.as_ref() == Some(&peer)
-                        || online.iter().any(|connected| connected.id() == &peer)
-                });
-                (
-                    !connected,
-                    placement.replica_slot < slot,
-                    placement.replica_slot,
-                )
-            });
+        let may_serve = |peer: &PeerId| {
+            app.local_peer_id.as_ref() == Some(peer)
+                || hosted_http_peer_obstacle(app, is_registered, peer).is_none()
+        };
+        healthy.sort_by_cached_key(|(placement, _)| {
+            (
+                !placement
+                    .peer_id
+                    .parse::<PeerId>()
+                    .is_ok_and(|peer| may_serve(&peer)),
+                placement.replica_slot < slot,
+                placement.replica_slot,
+            )
         });
     } else {
         healthy.retain(|(placement, _)| placement.replica_slot == slot);
@@ -23332,27 +23569,13 @@ fn resolve_hosted_http_runtime_target(
             )
         })?;
         let local_listen_base_url = if app.local_peer_id.as_ref() == Some(&assigned_peer_id) {
-            match resolve_local_hosted_http_replica_runtime(
+            match local_hosted_http_listener(
                 app,
-                &service_name,
-                &service_version,
+                (&service_name, &service_version),
                 &placement,
-            )
-            .and_then(|runtime| {
-                let runtime = runtime
-                    .filter(|runtime| !runtime.listen_base_url.is_empty())
-                    .ok_or_else(no_healthy_replica)?;
-                ensure_matching_hosted_http_materialized_bundle_hash(
-                    &service_name,
-                    &service_version,
-                    placement.replica_slot,
-                    &admitted_bundle_hash.to_string(),
-                    &runtime.materialized_bundle_hash,
-                    process_generation,
-                    runtime.process_generation,
-                )?;
-                Ok(runtime.listen_base_url)
-            }) {
+                &admitted_bundle_hash,
+                process_generation,
+            ) {
                 Ok(url) => Some(url),
                 Err(error) => {
                     local_error = Some(error);
@@ -23365,6 +23588,7 @@ fn resolve_hosted_http_runtime_target(
         return Ok(ResolvedHostedHttpTarget {
             commitment: hosted_http_target_commitment(&placement, &runtime, process_generation)?,
             route_match: route_match.clone(),
+            public_scheme,
             replica_slot: placement.replica_slot,
             assigned_peer_id,
             local_listen_base_url,
@@ -23416,10 +23640,9 @@ fn resolve_hosted_http_target_at_peer(
             ),
         ));
     }
-    let admitted_bundle_hash = world
+    let bundle = world
         .soracloud_service_revisions()
         .get(&(service_name.to_owned(), service_version.to_owned()))
-        .map(|bundle| bundle.container.bundle_hash)
         .ok_or_else(|| {
             SoracloudRuntimeExecutionError::new(
                 SoracloudRuntimeExecutionErrorKind::Internal,
@@ -23428,6 +23651,8 @@ fn resolve_hosted_http_target_at_peer(
                 ),
             )
         })?;
+    let admitted_bundle_hash = bundle.container.bundle_hash;
+    let public_scheme = hosted_http_public_scheme(&bundle.service)?;
     let Some(placement) = app
         .inrou_routes
         .resolve(&state_view, service_name, service_version, now_ms)
@@ -23481,36 +23706,13 @@ fn resolve_hosted_http_target_at_peer(
     let materialized_bundle_hash = admitted_bundle_hash.to_string();
     drop(state_view);
     let local_listen_base_url = if app.local_peer_id.as_ref() == Some(&assigned_peer_id) {
-        let local_runtime =
-            resolve_local_hosted_http_replica_runtime(app, service_name, service_version, &placement)?
-                .ok_or_else(|| {
-                    SoracloudRuntimeExecutionError::new(
-                        SoracloudRuntimeExecutionErrorKind::Unavailable,
-                        format!(
-                            "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has no matching healthy local runtime"
-                        ),
-                    )
-                })?;
-        ensure_matching_hosted_http_materialized_bundle_hash(
-            service_name,
-            service_version,
-            replica_slot,
-            &materialized_bundle_hash,
-            &local_runtime.materialized_bundle_hash,
+        Some(local_hosted_http_listener(
+            app,
+            (service_name, service_version),
+            &placement,
+            &admitted_bundle_hash,
             process_generation,
-            local_runtime.process_generation,
-        )?;
-        let listen_base_url = local_runtime.listen_base_url;
-        if listen_base_url.is_empty() {
-            return Err(SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                format!(
-                    "hosted Soracloud replica {replica_slot} for service `{service_name}` revision `{service_version}` has an empty local listener"
-                ),
-            ));
-        }
-
-        Some(listen_base_url)
+        )?)
     } else {
         None
     };
@@ -23522,6 +23724,7 @@ fn resolve_hosted_http_target_at_peer(
             process_generation,
             request_path: String::new(),
         },
+        public_scheme,
         replica_slot,
         assigned_peer_id,
         local_listen_base_url,
@@ -23676,425 +23879,6 @@ where
     })
 }
 #[cfg(feature = "app_api")]
-async fn proxy_soracloud_public_hosted_http_locally(
-    app: &SharedAppState,
-    method: &axum::http::Method,
-    uri: &axum::http::Uri,
-    headers: &HeaderMap,
-    body: Bytes,
-    target: &ResolvedHostedHttpTarget,
-) -> Result<Response, SoracloudRuntimeExecutionError> {
-    use http_body_util::BodyExt as _;
-    let route_match = &target.route_match;
-    let listen_base_url = target.local_listen_base_url.as_deref().ok_or_else(|| {
-        SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            "hosted Soracloud target has no local listener",
-        )
-    })?;
-    struct AbortConnectionOnDrop(tokio::task::JoinHandle<std::thread::Result<()>>);
-    impl Drop for AbortConnectionOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-
-    // Re-sanitize at the final tenant boundary because authenticated peer proxy
-    // envelopes are independently attacker-controlled inputs.
-    let headers = sanitize_soracloud_public_runtime_headers(headers)?;
-    let reqwest_method =
-        reqwest::Method::from_bytes(method.as_str().as_bytes()).map_err(|error| {
-            SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::InvalidRequest,
-                format!("unsupported request method: {error}"),
-            )
-        })?;
-    let mut upstream_url = reqwest::Url::parse(listen_base_url).map_err(|error| {
-        SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            format!("invalid hosted listener URL: {error}"),
-        )
-    })?;
-    upstream_url.set_path(route_match.request_path.as_str());
-    upstream_url.set_query(uri.query());
-    if upstream_url.scheme() != "http" {
-        return Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            format!(
-                "hosted Soracloud service `{}` revision `{}` listener URL must use http for loopback proxying",
-                route_match.service_name, route_match.service_version
-            ),
-        ));
-    }
-    let Some(host) = upstream_url.host_str() else {
-        return Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            "hosted listener URL is missing a host",
-        ));
-    };
-    let Some(port) = upstream_url.port_or_known_default() else {
-        return Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Internal,
-            "hosted listener URL is missing a port",
-        ));
-    };
-    let stream = tokio::net::TcpStream::connect((host, port))
-        .await
-        .map_err(|error| {
-            SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                format!(
-                    "hosted Soracloud service `{}` revision `{}` proxy failed: {error}",
-                    route_match.service_name, route_match.service_version
-                ),
-            )
-        })?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(HyperTokioIo(stream))
-        .await
-        .map_err(|error| {
-            SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                format!(
-                    "hosted Soracloud service `{}` revision `{}` proxy failed: {error}",
-                    route_match.service_name, route_match.service_version
-                ),
-            )
-        })?;
-    // Cancellation or a changed target must also close a connection awaiting response headers.
-    let connection_guard =
-        AbortConnectionOnDrop(spawn_soracloud_hosted_connection_driver(connection));
-    let mut path_and_query = upstream_url.path().to_owned();
-    if path_and_query.is_empty() {
-        path_and_query.push('/');
-    }
-    if let Some(query) = upstream_url.query() {
-        path_and_query.push('?');
-        path_and_query.push_str(query);
-    }
-    let mut builder = Request::builder()
-        .method(reqwest_method.as_str())
-        .uri(path_and_query);
-    let display_host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    let host_header = if upstream_url.port().is_some() {
-        format!("{display_host}:{port}")
-    } else {
-        display_host
-    };
-    builder = builder.header(axum::http::header::HOST, host_header);
-    for (name, value) in &headers {
-        if name == axum::http::header::HOST || name == axum::http::header::CONTENT_LENGTH {
-            continue;
-        }
-        builder = builder.header(name, value);
-    }
-    let upstream_request = builder
-        .body(http_body_util::Full::new(body))
-        .map_err(|error| {
-            SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::InvalidRequest,
-                format!("failed to build hosted HTTP proxy request: {error}"),
-            )
-        })?;
-    // No state lock spans I/O. Check again after the asynchronous connection setup
-    // and just before handing any application bytes to the connection.
-    revalidate_hosted_http_target(app, target)?;
-    let upstream_response = sender
-        .send_request(upstream_request)
-        .await
-        .map_err(|error| {
-            SoracloudRuntimeExecutionError::new(
-                SoracloudRuntimeExecutionErrorKind::Unavailable,
-                format!(
-                    "hosted Soracloud service `{}` revision `{}` proxy failed: {error}",
-                    route_match.service_name, route_match.service_version
-                ),
-            )
-        })?;
-    revalidate_hosted_http_target(app, target)?;
-    let status = upstream_response.status();
-    let response_headers = upstream_response.headers().clone();
-    let response_body = Body::from_stream(http_body_util::BodyDataStream::new(
-        upstream_response.into_body(),
-    ));
-    let mut builder = Response::builder().status(status);
-    for (name, value) in &response_headers {
-        if name == axum::http::header::CONTENT_LENGTH
-            || name == axum::http::header::TRANSFER_ENCODING
-            || name == axum::http::header::CONNECTION
-        {
-            continue;
-        }
-        builder = builder.header(name, value);
-    }
-    let response = builder
-        .body(response_body)
-        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
-
-    let (parts, body) = response.into_parts();
-
-    let guarded_body = body.map_frame(move |frame| {
-        let _connection_guard = &connection_guard;
-        frame
-    });
-    Ok(Response::from_parts(parts, Body::new(guarded_body)))
-}
-#[cfg(all(feature = "app_api", feature = "connect"))]
-fn hosted_http_peer_deadline(snapshot: &ToriiProxyHttpResponseV1) -> bool {
-    // The peer's execution timer may expire after dispatch. A committed tenant
-    // response can use the same status and reject code and must pass through.
-    if snapshot.status_code != StatusCode::REQUEST_TIMEOUT.as_u16()
-        || snapshot
-            .headers
-            .iter()
-            .any(|header| header.name.eq_ignore_ascii_case(HOSTED_HTTP_TARGET_HEADER))
-    {
-        return false;
-    }
-    let mut codes = snapshot
-        .headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("x-iroha-reject-code"));
-    codes
-        .next()
-        .is_some_and(|header| header.value.as_slice() == b"proxy_deadline_exceeded")
-        && codes.next().is_none()
-}
-
-#[cfg(all(feature = "app_api", feature = "connect"))]
-async fn execute_hosted_http_proxy_request(
-    app: &SharedAppState,
-    target: &ResolvedHostedHttpTarget,
-    method: &axum::http::Method,
-    uri: &axum::http::Uri,
-    headers: &HeaderMap,
-    body: Bytes,
-    remote_ip: Option<IpAddr>,
-) -> Result<Option<Response>, Response> {
-    let mut forwarded_headers =
-        match soracloud_public_runtime_headers_to_torii_proxy_headers(headers) {
-            Ok(headers) => headers,
-            Err(error) => return Err(soracloud_local_read_error_response(error)),
-        };
-    let Some(local_peer_id) = app.local_peer_id.as_ref() else {
-        return Ok(None);
-    };
-    let Some(_network) = app.p2p.as_ref() else {
-        return Ok(None);
-    };
-    let proxy_memory = match acquire_torii_proxy_memory(app) {
-        Ok(reservation) => reservation,
-        Err(response) => return Err(response),
-    };
-    forwarded_headers.push(iroha_core::torii_proxy::ToriiProxyHeaderV1 {
-        name: HOSTED_HTTP_TARGET_HEADER.to_owned(),
-        value: target.commitment.as_bytes().to_vec(),
-    });
-    let request_kind = ToriiProxyRequestKindV1::HostedHttp(ToriiHostedHttpProxyRequestV1 {
-        service_name: target.route_match.service_name.clone(),
-        service_version: target.route_match.service_version.clone(),
-        replica_slot: target.replica_slot,
-        request_path: target.route_match.request_path.clone(),
-        method: method.as_str().to_owned(),
-        query_string: uri.query().map(ToOwned::to_owned),
-        headers: forwarded_headers,
-        body: body.to_vec(),
-        remote_ip: remote_ip.map(|ip| ip.to_string()),
-    });
-    let request = match new_torii_proxy_request(app.as_ref(), request_kind) {
-        Ok(request) => request,
-        Err(response) => return Err(response),
-    };
-    let candidates = hosted_http_proxy_candidate_peer_ids(
-        app.as_ref(),
-        local_peer_id,
-        std::slice::from_ref(&target.assigned_peer_id),
-        &request.visited_peer_ids,
-    );
-    iroha_logger::debug!(
-        request_id = %request.request_id,
-        service_name = %target.route_match.service_name,
-        service_version = %target.route_match.service_version,
-        replica_slot = target.replica_slot,
-        proxy_candidate_count = candidates.peers.len(),
-        loop_prevention_drops = candidates.loop_prevention_drops,
-        "Soracloud hosted-HTTP proxy prepared peer candidates"
-    );
-    let [peer_id] = candidates.peers.as_slice() else {
-        return Err(torii_proxy_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "route_unavailable",
-            format!(
-                "no authoritative hosting peer is available for hosted Soracloud service `{}` revision `{}` replica {}",
-                target.route_match.service_name,
-                target.route_match.service_version,
-                target.replica_slot
-            ),
-        ));
-    };
-    let request_id = request.request_id;
-    let request = match SharedToriiProxyAttemptRequest::new(
-        request,
-        app.torii_proxy_http_ingress_envelope
-            .forwarding_transient_bytes,
-    ) {
-        Ok(request) => request,
-        Err(error) => {
-            return Err(torii_proxy_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "proxy_capacity_exceeded",
-                error,
-            ));
-        }
-    };
-    // One exact assignment has one peer. A timeout after admission is ambiguous.
-    // Never replay it or reinterpret a tenant's 502/503/504 as a routing directive.
-    revalidate_hosted_http_target(app, target).map_err(soracloud_local_read_error_response)?;
-    let outcome =
-        execute_torii_proxy_request_via_peer(app, peer_id.clone(), request.into_arc()).await;
-    mark_torii_proxy_request_completed(app, request_id).await;
-    let outcome = outcome.and_then(|snapshot| {
-        if hosted_http_peer_deadline(&snapshot) {
-            Err(ToriiProxyAttemptError::after_dispatch(
-                "hosting peer exhausted its execution deadline",
-            ))
-        } else {
-            Ok(snapshot)
-        }
-    });
-    match outcome {
-        Ok(snapshot) => {
-            require_hosted_http_proxy_commitment(&snapshot.headers, target)
-                .map_err(soracloud_local_read_error_response)?;
-            Ok(Some(hold_torii_proxy_memory_in_response_body(
-                torii_proxy_snapshot_to_response(snapshot),
-                proxy_memory,
-            )))
-        }
-        Err(error) => {
-            iroha_logger::warn!(
-                peer_id = %peer_id,
-                service_name = %target.route_match.service_name,
-                service_version = %target.route_match.service_version,
-                replica_slot = target.replica_slot,
-                %error,
-                "Soracloud hosted-HTTP proxy attempt failed"
-            );
-            let response = if error.may_have_reached_authority() {
-                torii_proxy_error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "hosted_http_outcome_unknown",
-                    "The hosting peer may have executed the request. No retry was attempted.",
-                )
-            } else {
-                torii_proxy_error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "route_unavailable",
-                    "The assigned hosting peer could not accept the request.",
-                )
-            };
-            Err(hold_torii_proxy_memory_in_response_body(
-                response,
-                proxy_memory,
-            ))
-        }
-    }
-}
-#[cfg(all(feature = "app_api", not(feature = "connect")))]
-async fn execute_hosted_http_proxy_request(
-    _app: &SharedAppState,
-    _target: &ResolvedHostedHttpTarget,
-    _method: &axum::http::Method,
-    _uri: &axum::http::Uri,
-    _headers: &HeaderMap,
-    _body: Bytes,
-    _remote_ip: Option<IpAddr>,
-) -> Result<Option<Response>, Response> {
-    Ok(None)
-}
-#[cfg(feature = "app_api")]
-async fn proxy_soracloud_public_hosted_http(
-    State(app): State<SharedAppState>,
-    method: axum::http::Method,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-    body: Bytes,
-    route_match: soracloud::HostedHttpRouteMatch,
-    remote_ip: Option<IpAddr>,
-) -> Response {
-    let target = match resolve_hosted_http_runtime_target(
-        &app,
-        &route_match,
-        remote_ip,
-        &method,
-        &uri,
-        &body,
-    ) {
-        Ok(target) => target,
-        Err(error) => return soracloud_local_read_error_response(error),
-    };
-    if target.local_listen_base_url.is_some() {
-        return match proxy_soracloud_public_hosted_http_locally(
-            &app, &method, &uri, &headers, body, &target,
-        )
-        .await
-        {
-            Ok(mut response) => {
-                if let Err(error) =
-                    overwrite_soracloud_served_revision_headers(&mut response, &target)
-                {
-                    soracloud_local_read_error_response(error)
-                } else {
-                    response.headers_mut().remove(HOSTED_HTTP_TARGET_HEADER);
-                    response
-                }
-            }
-            Err(error) => soracloud_local_read_error_response(error),
-        };
-    }
-    let local_peer_id = app.local_peer_id.as_ref().map(ToString::to_string);
-    let assigned_peer_id_string = target.assigned_peer_id.to_string();
-    if local_peer_id.as_deref() == Some(assigned_peer_id_string.as_str()) {
-        return soracloud_local_read_error_response(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            format!(
-                "hosted Soracloud service `{}` revision `{}` replica {} has no active local loopback listener",
-                target.route_match.service_name,
-                target.route_match.service_version,
-                target.replica_slot
-            ),
-        ));
-    }
-    match execute_hosted_http_proxy_request(&app, &target, &method, &uri, &headers, body, remote_ip)
-        .await
-    {
-        Ok(Some(mut response)) => {
-            if let Err(error) = validate_soracloud_served_revision_headers(&response, &target)
-                .and_then(|()| revalidate_hosted_http_target(&app, &target))
-            {
-                soracloud_local_read_error_response(error)
-            } else {
-                response.headers_mut().remove(HOSTED_HTTP_TARGET_HEADER);
-                response
-            }
-        }
-        Ok(None) => soracloud_local_read_error_response(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            format!(
-                "authoritative hosting peer `{}` for hosted Soracloud service `{}` revision `{}` replica {} is unreachable from this ingress node",
-                target.assigned_peer_id,
-                target.route_match.service_name,
-                target.route_match.service_version,
-                target.replica_slot
-            ),
-        )),
-        Err(response) => response,
-    }
-}
-#[cfg(feature = "app_api")]
 fn current_public_ingress_ledger_time_ms(app: &SharedAppState) -> u64 {
     let latest_block_ms = app.state.view().query_ledger_time_ms();
     let wall_clock_ms = SystemTime::now()
@@ -24215,129 +23999,7 @@ fn rewrite_taira_mon_public_runtime_headers(
     rewrite_soradns_public_runtime_headers(headers, &resolved)
 }
 #[cfg(feature = "app_api")]
-async fn execute_soracloud_public_runtime_request(
-    app: SharedAppState,
-    method: axum::http::Method,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-    remote_ip: IpAddr,
-    body: Bytes,
-) -> Response {
-    let headers = match rewrite_taira_mon_public_runtime_headers(&app, &headers) {
-        Ok(headers) => headers,
-        Err(response) => return response,
-    };
-    let rate_key = limits::key_from_headers(
-        &headers,
-        Some(remote_ip),
-        Some("v1/soracloud/public-runtime"),
-        None,
-    );
-    if !app.soracloud_public_rate_limiter.allow(&rate_key).await {
-        return Response::builder()
-            .status(StatusCode::TOO_MANY_REQUESTS)
-            .header(axum::http::header::RETRY_AFTER, "1")
-            .body(Body::from("Soracloud public runtime rate limit exceeded"))
-            .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
-    }
-    let public_runtime_permit = match app.soracloud_public_inflight.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(Body::from("Soracloud public runtime is busy"))
-                .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
-        }
-    };
-    let host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let Some(route_match) =
-        soracloud::resolve_public_route(&app, host, method.as_str(), uri.path())
-    else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    // Authentication, rate identity, and routing consume platform headers before
-    // this projection. Tenant runtimes receive only end-to-end application data.
-    let headers = match sanitize_soracloud_public_runtime_headers(&headers) {
-        Ok(headers) => headers,
-        Err(error) => return soracloud_local_read_error_response(error),
-    };
-    let route_match = match route_match {
-        soracloud::PublicRouteMatch::HostedHttp(route_match) => {
-            let response = proxy_soracloud_public_hosted_http(
-                State(app),
-                method,
-                uri,
-                headers,
-                body,
-                route_match,
-                Some(remote_ip),
-            )
-            .await;
-            return hold_soracloud_public_permit_in_response_body(response, public_runtime_permit);
-        }
-        soracloud::PublicRouteMatch::LocalRead(route_match) => route_match,
-        soracloud::PublicRouteMatch::OrderedMailbox(_) => {
-            // Preserve the route reservation even when a less specific HTTP route exists.
-            // TODO: submit a ledger transaction once Core can verify its effect certificate.
-            return torii_proxy_error_response(
-                StatusCode::NOT_IMPLEMENTED,
-                "ordered_mailbox_disabled",
-                "Ordered service updates cannot be committed. No message was enqueued.",
-            );
-        }
-    };
-    let (observed_height, observed_block_hash) = {
-        let state_view = app.state.view();
-        (
-            u64::try_from(state_view.height()).unwrap_or(u64::MAX),
-            state_view.latest_block_hash().map(Hash::from),
-        )
-    };
-    let request_headers = canonicalize_soracloud_local_read_headers(&headers);
-    let mut request = SoracloudLocalReadRequest {
-        observed_height,
-        observed_block_hash,
-        service_name: route_match.service_name,
-        service_version: route_match.service_version,
-        handler_name: route_match.handler_name,
-        handler_class: route_match.handler_class,
-        request_method: method.as_str().to_owned(),
-        request_path: uri.path().to_owned(),
-        handler_path: route_match.handler_path,
-        request_query: uri.query().map(ToOwned::to_owned),
-        request_headers,
-        request_body: body.to_vec(),
-        request_commitment: Hash::new(b""),
-    };
-    request.request_commitment = soracloud_local_read_request_commitment(&request);
-    let execution = match app.soracloud_runtime.as_ref() {
-        Some(runtime) => {
-            execute_soracloud_local_read_off_reactor(Arc::clone(runtime), request).await
-        }
-        None => Err(SoracloudRuntimeExecutionError::new(
-            SoracloudRuntimeExecutionErrorKind::Unavailable,
-            "Soracloud runtime is unavailable on this ingress node",
-        )),
-    };
-    match execution {
-        Ok(response) => soracloud_local_read_response(response),
-        Err(error) => soracloud_local_read_error_response(error),
-    }
-}
-#[cfg(feature = "app_api")]
-async fn handler_soracloud_public_local_read(
-    State(app): State<SharedAppState>,
-    method: axum::http::Method,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    body: Bytes,
-) -> Response {
-    execute_soracloud_public_runtime_request(app, method, uri, headers, remote.ip(), body).await
-}
+use hosted_http::{HostedHttpAffinity, handler_soracloud_public_local_read};
 #[cfg(feature = "app_api")]
 async fn handler_soracloud_status(
     State(app): State<SharedAppState>,
@@ -24411,7 +24073,6 @@ async fn handler_soracloud_status(
     ]);
     let (service_health, runtime_pressure, runtime_manager) =
         soracloud_runtime_status_sections(&app);
-    let hosted_http_topology = soracloud_hosted_http_topology_section(&app);
     let resource_pressure = json_object(vec![
         json_entry("queue_active", &(queue_active)),
         json_entry("queue_queued", &(queue_queued)),
@@ -24427,6 +24088,7 @@ async fn handler_soracloud_status(
             source: Box::new(source),
         }
     })?;
+    let hosted_http_topology = soracloud_hosted_http_topology_section(&control_plane);
     let payload = json_object(vec![
         json_entry("schema_version", &(1_u16)),
         json_entry("service_health", &(service_health)),
@@ -36449,6 +36111,7 @@ pub struct Torii {
     query_queue_timeout: Duration,
     soracloud_public_max_inflight: usize,
     soracloud_public_max_response_bytes: usize,
+    soracloud_hosted_http: iroha_config::parameters::actual::SoracloudHostedHttp,
     soracloud_mutation_max_inflight: usize,
     soracloud_mutation_max_body_bytes: usize,
     rate_limiter: limits::RateLimiter,
@@ -39889,6 +39552,7 @@ impl Torii {
         mount_catalog_route_rows!(
             builder, soracloud_gateway;
             LOCAL_ROOT => unauthenticated_any(handler_soracloud_public_local_read);
+            LOCAL_ROOT_SLASH => unauthenticated_any(handler_soracloud_public_local_read);
             LOCAL_PATH => unauthenticated_any(handler_soracloud_public_local_read);
         );
     }
@@ -41929,6 +41593,7 @@ ingress,
             query_queue_timeout: config.query_queue_timeout,
             soracloud_public_max_inflight: config.soracloud_public_max_inflight.get(),
             soracloud_public_max_response_bytes,
+            soracloud_hosted_http: config.soracloud_hosted_http,
             soracloud_mutation_max_inflight: config.soracloud_mutation_max_inflight.get(),
             soracloud_mutation_max_body_bytes,
             rate_limiter: rl,
@@ -42215,6 +41880,10 @@ ingress,
             self.soracloud_public_max_inflight.max(1),
         )?;
         validate_semaphore_permits(
+            "soracloud_hosted_http.proxy_max_inflight",
+            self.soracloud_hosted_http.proxy_max_inflight.get(),
+        )?;
+        validate_semaphore_permits(
             "soracloud.mutation_max_inflight",
             self.soracloud_mutation_max_inflight.max(1),
         )?;
@@ -42475,19 +42144,22 @@ ingress,
         }
         let allowed_headers =
             Self::parse_cors_headers("cors.allowed_headers", &self.cors.allowed_headers)?;
-        let exposed_headers =
+        let mut exposed_headers =
             Self::parse_cors_headers("cors.exposed_headers", &self.cors.exposed_headers)?;
+        // A page has to learn why Torii refused its request, whatever else the operator exposes.
+        let reject_code = HeaderName::from_static("x-iroha-reject-code");
+        if !exposed_headers.contains(&reject_code) {
+            exposed_headers.push(reject_code);
+        }
         let mut layer = CorsLayer::new()
             .allow_origin(origins)
+            .expose_headers(exposed_headers)
             .max_age(Duration::from_secs(self.cors.max_age_secs));
         if !methods.is_empty() {
             layer = layer.allow_methods(methods);
         }
         if !allowed_headers.is_empty() {
             layer = layer.allow_headers(allowed_headers);
-        }
-        if !exposed_headers.is_empty() {
-            layer = layer.expose_headers(exposed_headers);
         }
         Ok(Some(layer))
     }
@@ -42636,12 +42308,47 @@ ingress,
             *self.state.network_id_ref(),
             Some(self.da_receipt_signer.clone()),
         );
+        let largest_unverified_body = self
+            .transaction_max_content_len
+            .max(self.soracloud_mutation_max_body_bytes);
+        let unverified_body_shares =
+            shares::Shares::new(u64::try_from(largest_unverified_body).unwrap_or(u64::MAX));
+        let unverified_body_memory = largest_unverified_body
+            .checked_mul(UNVERIFIED_BODY_POOL_BODIES)
+            .and_then(ByteWeightedMemoryPool::new)
+            .ok_or_else(|| {
+                ToriiBuildError::invalid_configuration(
+                    "max_content_len",
+                    "unverified request bodies exceed the platform address space",
+                )
+            })?;
         let soracloud_public_inflight_total = validate_semaphore_permits(
             "soracloud.public_max_inflight",
             self.soracloud_public_max_inflight.max(1),
         )?;
-        let soracloud_public_inflight =
-            Arc::new(tokio::sync::Semaphore::new(soracloud_public_inflight_total));
+        let hosted_http = &self.soracloud_hosted_http;
+        let soracloud_public_lane = tenant_lane::TenantLane::new(tenant_lane::LaneLimits {
+            total: soracloud_public_inflight_total,
+            per_service: hosted_http.max_inflight_per_service.get(),
+            per_client: hosted_http.max_inflight_per_client.get(),
+        });
+        #[cfg(feature = "connect")]
+        let (soracloud_forward_lane, soracloud_hosting_lane) = {
+            let limits = tenant_lane::LaneLimits {
+                total: validate_semaphore_permits(
+                    "soracloud_hosted_http.proxy_max_inflight",
+                    hosted_http.proxy_max_inflight.get(),
+                )?,
+                per_service: hosted_http.proxy_max_inflight_per_service.get(),
+                per_client: hosted_http.max_inflight_per_client.get(),
+            };
+            let per_peer = hosted_http.proxy_max_inflight_per_peer.get();
+            // Two lanes, so that nodes which forward to each other cannot starve each other.
+            (
+                tenant_lane::PeerLane::new(limits, per_peer),
+                tenant_lane::PeerLane::new(limits, per_peer),
+            )
+        };
         let soracloud_mutation_inflight_total = validate_semaphore_permits(
             "soracloud.mutation_max_inflight",
             self.soracloud_mutation_max_inflight.max(1),
@@ -42936,7 +42643,14 @@ ingress,
             #[cfg(feature = "app_api")]
             tx_history_access_policy: self.tx_history_access_policy.clone(),
             telemetry: self.telemetry.clone(),
-            soracloud_public_inflight,
+            unverified_body_memory,
+            unverified_body_shares,
+            soracloud_public_lane,
+            #[cfg(feature = "connect")]
+            soracloud_forward_lane,
+            #[cfg(feature = "connect")]
+            soracloud_hosting_lane,
+            soracloud_hosted_http: self.soracloud_hosted_http,
             #[cfg(feature = "app_api")]
             inrou_routes: Default::default(),
             #[cfg(feature = "app_api")]
@@ -43241,7 +42955,7 @@ ingress,
         let onboarding_api_token = tower::layer::util::Identity::new();
         let cors_layer = cors_layer.map_or_else(
             || tower::util::Either::Right(tower::layer::util::Identity::new()),
-            tower::util::Either::Left,
+            |cors| tower::util::Either::Left(tenant_gateway::OwnResponsesCorsLayer(cors)),
         );
         let global_layers = tower::ServiceBuilder::new()
             // The deployment-wide API-token policy is runtime configuration rather
@@ -45840,6 +45554,9 @@ mod native_transaction_proxy_tests;
 
 #[cfg(test)]
 mod anonymous_ballot_test_support;
+
+#[cfg(test)]
+mod kaigi_call_fixture;
 
 #[cfg(test)]
 mod service_checked_writer_test_support;

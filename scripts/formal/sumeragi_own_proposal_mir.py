@@ -512,7 +512,7 @@ bb36: _89 = const true; _60 = move (_61.1: @Option<message::TimeoutCert>); drop(
 bb37: _72 = &mut Core.fresh_build; _71 = @Option::<FreshBuild>::as_mut(move _72) => bb38;
 bb38: _70 = @Option::<&mut FreshBuild>::and_then::<ProposalAdmission, {closure on_payload_authored::{closure#0}}>(move _71, const ZeroSized: {closure on_payload_authored::{closure#0}}) => bb39;
 bb39: _73 = discriminant(_70); switchInt(move _73) -> [1: bb40, 0: bb50, otherwise: bb65];
-bb40: _88 = const true; _69 = move ((_70 as Some).0: proposal_admission::ProposalAdmission); _75 = &_69; _74 = ProposalAdmission::superseded(move _75) => bb41;
+bb40: _88 = const true; _69 = move ((_70 as Some).0: proposal_admission::ProposalAdmission); _75 = &_69; _74 = ProposalAdmission::defer_reservation(move _75) => bb41;
 bb41: switchInt(move _74) -> [0: bb44, otherwise: bb42];
 bb42: _76 = propose::<impl Core>::wait_for_work(copy _1, copy _2, const false, const false) => bb43;
 bb43: drop(_69) => bb49;
@@ -1061,8 +1061,8 @@ structure AuthoredIn where
   otherResult : Bool
   /-- `fresh_build.admission.take()` is `Some`. -/
   admission : Bool
-  /-- The original owner reports that publication superseded the selection. -/
-  superseded : Bool
+  /-- The original owner requests a retry before reservation. -/
+  deferReservation : Bool
   /-- The local retry wake computed by `wait_for_work(req, false, false)`. -/
   retryWake : UInt64
   /-- The authored body. -/
@@ -1084,7 +1084,7 @@ def authoredCandidate (i : AuthoredIn) : Option (Nat × Option TcHead) :=
 
 /-- Only a current candidate reaches `propose_block` with its stored justification. -/
 def onPayloadAuthored (i : AuthoredIn) : Option (Nat × Option TcHead) :=
-  if i.superseded then none else authoredCandidate i
+  if i.deferReservation then none else authoredCandidate i
 
 /-- `RecordedProposal`. -/
 structure Recorded where

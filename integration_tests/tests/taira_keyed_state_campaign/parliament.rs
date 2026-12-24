@@ -39,6 +39,9 @@ mod bootstrap;
 mod controls;
 #[path = "parliament/decision.rs"]
 mod decision;
+#[cfg(feature = "privacy-release-evidence")]
+#[path = "parliament/kaigi.rs"]
+mod kaigi;
 #[path = "parliament/policy.rs"]
 mod policy;
 #[path = "parliament/recovery.rs"]
@@ -583,6 +586,15 @@ pub(super) fn predecessor_with_citizens<const N: usize>(epoch: u64) -> Result<Fi
 }
 
 fn campaign<const N: usize>(epoch: u64, cut: CampaignCut) -> Result<Fixture> {
+    campaign_with::<N>(epoch, cut, |builder, _| Ok(builder))
+}
+
+/// Like [`campaign`], with more signed genesis instructions. `extend` gets the genesis owner.
+fn campaign_with<const N: usize>(
+    epoch: u64,
+    cut: CampaignCut,
+    extend: impl FnOnce(NetworkBuilder, &KeyPair) -> Result<NetworkBuilder>,
+) -> Result<Fixture> {
     ensure!(
         matches!((N, epoch), (16, 8 | 3600) | (32, 8)),
         "unexpected campaign citizen or epoch profile"
@@ -611,7 +623,8 @@ fn campaign<const N: usize>(epoch: u64, cut: CampaignCut) -> Result<Fixture> {
     let citizens: [KeyPair; N] = std::array::from_fn(|_| KeyPair::random());
     let escrow = AccountId::new(KeyPair::random().public_key().clone());
     let genesis = dkg_genesis_owner()?;
-    let (network, runtime) = builder(&citizens, &genesis, &escrow, epoch)?.build_blocking();
+    let builder = extend(builder(&citizens, &genesis, &escrow, epoch)?, &genesis)?;
+    let (network, runtime) = builder.build_blocking();
     let original = network.native_genesis_provisioning_bundle()?;
     let private = PrivateDirectory::open_or_create(network.env_dir().join("parliament-private"))?;
     let configs = PrivateDirectory::open_or_create(private.path().join("citizens"))?;

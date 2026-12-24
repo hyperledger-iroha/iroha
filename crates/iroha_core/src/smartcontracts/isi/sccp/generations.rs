@@ -19,6 +19,7 @@ use crate::{
 use iroha_allocation::{AllocationBudget, AllocationRefusal, AllocationReservation};
 use iroha_data_model::{
     block::BlockHeader,
+    isi::error::InstructionExecutionError,
     parameter::system::ConsensusMode,
     sccp::{
         events::{
@@ -609,6 +610,26 @@ fn publish_record(
             .insert(id, ());
     } else {
         stx.world.sccp_destination_pending_generations.remove(id);
+    }
+    Ok(())
+}
+
+/// Reopen the destination-progress gate (§4.8 L5) of the ended generations a new deployment
+/// pinned at generation `pinned` can still accept. Their clearance speaks only for the
+/// deployments that existed when it was granted, so their liability must follow this one too.
+/// The caller owns rollback on error.
+pub(super) fn reopen_destinations(
+    stx: &mut StateTransaction<'_, '_>,
+    pinned: u64,
+) -> Result<(), InstructionExecutionError> {
+    let current = *store::committee_current::get(&*stx.world);
+    let cleared = store::committee_generations::range(&*stx.world, pinned..=current)
+        .filter(|(_, generation)| generation.dest_cleared_lc.is_some())
+        .map(|(id, generation)| (*id, generation.clone()))
+        .collect::<Vec<_>>();
+    for (id, mut generation) in cleared {
+        generation.dest_cleared_lc = None;
+        store::committee_generations::insert(stx, id, generation)?;
     }
     Ok(())
 }

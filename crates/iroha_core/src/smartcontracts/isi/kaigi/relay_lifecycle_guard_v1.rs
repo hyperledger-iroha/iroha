@@ -1,10 +1,10 @@
 //! Keep live Kaigi relay routes bound to their registered HPKE keys.
 
 use super::{
-    AccountId, Error, IndexedKaigiDependency, KAIGI_DEPENDENCY_ACTIVE_CALL, StateTransaction,
-    relay_error, validate_indexed_kaigi_dependency,
+    AccountId, Error, IndexedKaigiDependency, KAIGI_DEPENDENCY_ACTIVE_CALL, RouteRelays,
+    StateTransaction, relay_error, validate_indexed_kaigi_dependency,
 };
-use mv::storage::StorageReadOnly;
+use crate::state::range_bounds::index_members;
 
 /// Reject changing a relay's route while a live call's usable manifest names its exact ID.
 ///
@@ -21,36 +21,40 @@ pub(super) fn ensure_no_active_manifest_reference(
     relay_id: &AccountId,
     operation: &str,
 ) -> Result<(), Error> {
-    let Some(dependencies) = state_transaction
-        .world
-        .kaigi_account_dependencies
-        .get(relay_id)
-    else {
-        return Ok(());
-    };
     let now_ms = state_transaction.block_unix_timestamp_ms();
-    for dependency in dependencies {
-        if dependency.0 != KAIGI_DEPENDENCY_ACTIVE_CALL {
+    for dependency in index_members(
+        &state_transaction.world.kaigi_account_dependencies,
+        relay_id,
+    ) {
+        if dependency.0 < KAIGI_DEPENDENCY_ACTIVE_CALL {
             continue;
         }
-        let IndexedKaigiDependency::ActiveCall(record) =
+        let indexed =
             validate_indexed_kaigi_dependency(&state_transaction.world, relay_id, dependency)
                 .map_err(|error| {
                     state_transaction
                         .world
                         .attempt_error_to_instruction_error(error)
-                })?
-        else {
-            return Err(Error::InvariantViolation(
-                "Kaigi active-call dependency changed kind during relay preflight".into(),
-            ));
+                })?;
+        let (call, route) = match &indexed {
+            IndexedKaigiDependency::ActiveCall(record) => (
+                &record.id,
+                record.relay_manifest.as_ref().map(RouteRelays::from),
+            ),
+            IndexedKaigiDependency::TypedCall(call) => {
+                (&call.id, call.relay_route.as_ref().map(RouteRelays::from))
+            }
+            IndexedKaigiDependency::RelayRegistration | IndexedKaigiDependency::RelayFeedback => {
+                return Err(Error::InvariantViolation(
+                    "Kaigi active-call dependency changed kind during relay preflight".into(),
+                ));
+            }
         };
-        if record.relay_manifest.as_ref().is_some_and(|manifest| {
-            manifest.expiry_ms > now_ms && manifest.hops.iter().any(|hop| &hop.relay_id == relay_id)
+        if route.is_some_and(|route| {
+            route.expiry_ms > now_ms && route.hops.iter().any(|hop| hop.relay_id == relay_id)
         }) {
             return Err(relay_error(format!(
-                "cannot {operation} relay {relay_id}: active Kaigi {} manifest still references its registered HPKE key",
-                record.id
+                "cannot {operation} relay {relay_id}: active Kaigi {call} manifest still references its registered HPKE key"
             )));
         }
     }
@@ -407,15 +411,14 @@ mod tests {
                 &Name::from_str("a-missing-call").expect("missing call name"),
             )
             .expect("missing call metadata key");
+            let missing = (
+                KAIGI_DEPENDENCY_ACTIVE_CALL,
+                domain.clone(),
+                missing_call_key,
+            );
             stx.world
                 .kaigi_account_dependencies
-                .get_mut(&relay)
-                .expect("relay dependency bucket")
-                .insert((
-                    KAIGI_DEPENDENCY_ACTIVE_CALL,
-                    domain.clone(),
-                    missing_call_key,
-                ));
+                .insert((relay.clone(), missing), ());
             let registration =
                 load_relay_registration(stx, &domain, &relay).expect("relay registration");
             let mut rotated = registration.clone();

@@ -1,8 +1,16 @@
 //! Pure exact-original and homogeneous-frame rejection tests, never an admitted Send.
 
 use super::*;
-use iroha_pasta::PastaAffine;
+use crate::{
+    a_relation::native::support::{
+        internal_public, omega_instances, push_pallas, terminal_digest, trivial_vesta_words,
+        vesta_words,
+    },
+    operation_relation::objects::signed_message_native,
+};
+use iroha_pasta::{Fq, PastaAffine};
 use iroha_plonk_gadgets::bytes::p_bytes_native;
+use iroha_plonk_recursion::{AccumulatorT, FoldInput, K};
 
 fn original(mask: u8) -> Inputs {
     let state = StateWitness {
@@ -558,27 +566,6 @@ fn exact_four_object_context_preserves_signed_request_and_total_fee_slot() {
         assert!(object_digest(kind, &raw[..raw.len() - 1]).is_err());
     }
 }
-#[test]
-fn original_bounds_reject_missing_oversized_and_over_domain_tables() {
-    let config = ReadConfig {
-        maximum_bytes: 16,
-        maximum_rows: 1 << 16,
-        coset_cache: iroha_plonk::keys::CosetCachePolicy::OnDemand,
-        msm_budget: MemoryBudget::DEFAULT,
-    };
-    assert_eq!(original_bounds(&[], 1 << 16, config), Err(Error::Artifact));
-    assert_eq!(
-        original_bounds(&[0; 17], 1 << 16, config),
-        Err(Error::Artifact)
-    );
-    assert_eq!(
-        original_bounds(&[0; 16], (1 << 16) + 1, config),
-        Err(Error::Artifact)
-    );
-    assert_eq!(original_bounds(&[0; 16], 1 << 16, config), Ok(()));
-    // Passing these bounds alone never parses or admits an original proving key.
-}
-
 #[test]
 fn identity_generator_claims_preserve_public_word_and_frame_encoding() {
     let p = iroha_plonk::transcript::decode_generator::<Ep>(&[0; 32]).unwrap();

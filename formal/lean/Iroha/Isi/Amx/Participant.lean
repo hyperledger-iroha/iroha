@@ -45,6 +45,8 @@ structure Participant where
   held : List Held
   contexts : List Epoch
   custody : AccountId
+  /-- Logical history of funded obligations. Closed rows outlive their native storage
+  here so the trace can state agreement across time. `Amx.Resident.rows` models publication. -/
   escrows : List Escrow
   deriving DecidableEq, Repr
 
@@ -76,8 +78,13 @@ def custodyOf (custody : AccountId) (l : TransferLeg) : AssetKey :=
 structure PKernel (A : Type) where
   /-- `native_amx_leg_supported`: no party or asset of the leg is enrolled in retail monetary. -/
   supported : A → AssetKey → AccountId → Bool
+  /-- Check the original payer, payee, scoped asset and amount before custody funding.
+  An incoming or holding-limit denial returns `some false`. A failed validation or a local
+  resource refusal yields no vote. The model abstracts both failures as `none`. -/
+  delivery : A → Ledger → TransferLeg → Option Bool
   charges : A → Ledger → Move → List Move × A
-  admit : Bool → A → Ledger → Move → Bool
+  /-- The separate policy of the debit from payer to protected custody. -/
+  fundingAllowed : A → Ledger → Move → Bool
   apply : Bool → A → Move → A
   transcript : Bool → A → Move → Bool
 
@@ -110,7 +117,7 @@ structure PCtx (A : Type) where
   /-- Global genesis and H2 successor authenticate this coordinator tracker for the parent. -/
   coordinator : Nat → Nat → Option Tracker
   opening : Participant → PEntry → Escrow → Nat
-  /-- Remaining intrinsic checks of the canonical participant graph. -/
+  /-- Remaining intrinsic checks of the canonical graph on its resident projection. -/
   graphOk : Participant → Bool
 
 variable {A : Type}
@@ -197,13 +204,14 @@ isi "iroha.sumeragi.amx.register_participant.v1" where
 
 /-! ## The sealed movement -/
 
-/-- `execute_verified_amx_movement` below its capability checks. -/
+/-- `execute_verified_amx_movement` below its capability checks. Only funding rechecks
+debit policy. Both directions require a transcript and a checked ledger movement. -/
 def transfer (ctx : PCtx A) (funding : Bool) (m : Move) : Prog (PState A) Unit := do
   let w ← view
   let fees := ctx.kernel.charges w.fam.asset w.ledger m
   ledgers (fees.1.map moveEvent)
   let v ← view
-  require (m.2.2 != 0 && ctx.kernel.admit funding fees.2 v.ledger m) .policy
+  require (m.2.2 != 0 && (!funding || ctx.kernel.fundingAllowed fees.2 v.ledger m)) .policy
   require (ctx.kernel.transcript funding fees.2 m) .policy
   ledgers [moveEvent m]
   setFam { w.fam with asset := ctx.kernel.apply funding fees.2 m }
@@ -211,7 +219,8 @@ def transfer (ctx : PCtx A) (funding : Bool) (m : Move) : Prog (PState A) Unit :
 def Transferred (ctx : PCtx A) (funding : Bool) (m : Move) (w w' : World (PState A)) : Prop :=
   let fees := ctx.kernel.charges w.fam.asset w.ledger m
   ∃ l₁ l₂, replay (fees.1.map moveEvent) w.ledger = .ok l₁ ∧ m.2.2 ≠ 0 ∧
-    ctx.kernel.admit funding fees.2 l₁ m = true ∧ ctx.kernel.transcript funding fees.2 m = true ∧
+    (!funding || ctx.kernel.fundingAllowed fees.2 l₁ m) = true ∧
+    ctx.kernel.transcript funding fees.2 m = true ∧
     l₁.move m.1 m.2.1 m.2.2 = .ok l₂ ∧
     w' = ⟨l₂, w.authz, { w.fam with asset := ctx.kernel.apply funding fees.2 m }⟩
 

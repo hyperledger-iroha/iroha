@@ -126,6 +126,8 @@ spec:
         app: soranet-relay
     spec:
       automountServiceAccountToken: false
+      # Longer than an orderly stop with the default shutdown.drain_timeout_millis.
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -148,6 +150,9 @@ spec:
             - -c
             - |
               umask 077
+              # The secrets are mounted here. The runtime cannot create the directory itself,
+              # because the relay sees this volume read-only.
+              mkdir -p /config/secrets
               cp /var/run/soranet-relay-config-source/relay.json /config/relay.json
               cp /var/run/soranet-relay-secret-source/admin-token /private/admin-token
               cp /var/run/soranet-relay-secret-source/compliance-hash-salt.hex /private/compliance-hash-salt.hex

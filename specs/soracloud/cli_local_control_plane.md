@@ -25,6 +25,27 @@ hashes decoded through Norito JSON, including each hash literal's type tag and
 checksum. Bare hexadecimal strings and malformed literals fail before artifact
 publication or mutation signing.
 
+A rollback, a rollout step and a config or secret change name the state that
+their signer observed, in `precondition`, `expected_updated_sequence` or
+`expected_generation`. A client reads these values from the status.
+`expected_generation` is `config_generation` for a config and
+`secret_generation` for a secret. It is zero if the service never had an entry
+of that class. The requests have the same fields on every network, but
+`hosting_rules_active` in the status decides what their provenance signature
+covers:
+
+- `true`: the signature covers the observed state, and Torii drafts the
+  instruction of the [hosting rules](manifest_schemas.md#hosting-rules). The
+  ledger refuses it if the state has changed.
+- `false`: the signature covers the baseline payload, and Torii drafts the
+  baseline instruction. Neither names the observed state. Torii compares it with
+  the committed state of its node and answers 409 if they differ. This check is
+  only advice, because the state can change before the transaction executes.
+
+Torii answers 401 to a signature for the other rules. If the network activates
+the hosting rules after the draft, the ledger refuses the baseline instruction,
+and the client has to read the status and sign again.
+
 Aggregate, status, config, secret, health, training, model, host, and agent
 GETs use the same exact-network canonical account boundary. The CLI signs the
 final method, path, sorted query, and empty body with its configured NetworkId
@@ -60,6 +81,14 @@ generic embedded store; a storage-disabled validator returns not found.
 - `HttpService + Inrou` manifests and split-plane apps are shipping surfaces on
   an explicitly enabled host. The default-disabled or unqualified posture
   fails closed without advertising or materializing them.
+- Guests need the hosting rules of the governed addition
+  `iroha.soracloud.hosting.v1`. A new network selects them in genesis with
+  `--runtime-foundation soracloud-hosting`. A running network activates them
+  through a change set. Until then every host reports its hosting as `Fenced`,
+  names this reason in `last_error` and withdraws an advert that it still has on
+  the ledger, so that no placement stays with it. The CLI refuses an Inrou
+  release before it signs or pays for anything.
+  Every other command works before and after the activation.
 - Hosted topology uses authoritative longest-prefix routing.
 - Readiness requires a successful HTTP response from the declared healthcheck
   path. The supervisor owns the listener while the guest boots. The launch
@@ -69,19 +98,53 @@ generic embedded store; a storage-disabled validator returns not found.
   `lease_volumes`.
 - `PersistentRootLeaseVolume` is required for `HttpService + Inrou`, must mount
   at `/`, and is materialized per replica and revision. A new revision boots
-  its own signed base. A rollback can reuse that revision's prior root.
+  its own signed base. The host keeps the root of the directly preceding
+  revision, so a rollback to it reuses that root. An older revision starts from
+  its signed base again. Plan disk space for two roots per hosted service.
 - Non-root `ServiceLeaseVolume` and `ConfidentialLeaseVolume` attachments are
   private to a replica and persist across compatible atomic upgrades and
   rollbacks within one lease. Rolling back code preserves newer data writes.
   Applications must support the resulting on-disk schema. A new lease gets
-  new disks. Replicas cannot share disks or initiate outbound connections.
+  new disks. After a lease ends, the host keeps its disks for
+  `soracloud_runtime.inrou.ended_lease_retention_ms` (7 days by default), so
+  that an operator can still recover data, and then removes them. This time is
+  measured in committed ledger time, so the host clock cannot shorten it. Ended
+  leases together use at most `soracloud_runtime.inrou.max_storage_bytes`.
+  Beyond that the host first removes their root disks, earliest lease first,
+  because no guest can boot from them again. Data that a workload must be able
+  to recover therefore belongs on a data volume. If the data volumes alone are
+  still too large, the volumes of the lease that ended last stay, and each
+  earlier lease keeps its volumes only if they fit beside those of later ones.
+  A large lease never costs another one its volumes just by being removed. The
+  host records its highest
+  ledger height in `inrou_ledger_height.json`. While it rebuilds its ledger
+  below that height, it removes no disk and no egress record. Replicas cannot
+  share disks or initiate outbound connections.
+- Guest disks are sparse, and the validator keeps its own state on the same
+  host. A guest therefore starts only if the filesystem has free space for
+  everything that its disks can still grow by. The refusal names both sizes and
+  how much ended leases, preceding root disks and interrupted disks hold and
+  until when. The host does not remove any of them early to make room.
+  The check covers the guest of one validator. If several validators share a
+  filesystem, plan it for the sum of their `max_storage_bytes`.
   A missing initialization marker alone never permits formatting a data disk.
   The host verifies the image is unwritten, rechecks the descriptor before
   launch and supplies `inrou.mkfs=<filesystem UUID>` on that boot's kernel
   command line. The guest checks this exact disk authorization before
   formatting, even if the root retains its original setup script. An existing
   filesystem must match its expected UUID before the daemon can restore a
-  missing marker after a healthy boot.
+  missing marker after a healthy boot. A power loss during the first formatting
+  can leave a written disk without a superblock. No guest ever mounted such a
+  disk, so the host starts a new one and keeps the last interrupted one beside it
+  as `lease.raw.interrupted-format`. It refuses a filesystem with another UUID
+  and logs which `lease.raw` the operator must delete to start over.
+  In rare cases the superblock with the expected UUID reaches the disk before
+  the rest of the new filesystem. The guest then fails at every start, because it
+  cannot mount the volume. The host cannot prove that such a disk never held
+  data: the marker is written only after the first healthy probe, and a guest can
+  store data before that. It therefore keeps the disk. If the volume never served
+  a healthy guest, or its data is not needed, the operator stops the node,
+  deletes that `lease.raw` and starts the node again.
   Shared authoritative writes can use client-submitted IVM transactions.
   Confidential volumes require application-encrypted or FHE payloads. The
   local ext4 disk itself provides no secrecy from the host operator.
@@ -96,9 +159,50 @@ generic embedded store; a storage-disabled validator returns not found.
   restore a previously unavailable slot on the original host.
 - The daemon rechecks authority after fetching artifacts and before publishing
   health. An unrelated block can reuse verified artifacts. A changed launch
-  target forces replanning, with quarantine after three unsuccessful passes.
+  target forces replanning. A service that changes its own target three times
+  during one pass waits for the next pass, and the others continue.
   A healthy report requires an owned running worker and the matching open
   usage reporter. Disk handoff waits for confirmed shutdown of the old worker.
+  While a shutdown is unconfirmed, also that of a failed launch, the host is
+  withdrawn and starts no guest. It retries in every pass, and services that
+  need no guest continue.
+- A host brings every other service up to date and reports the replica as
+  `Hydrating` before it launches a guest. Neither validator startup nor a pass
+  waits for the guest to boot. Each pass probes a booting guest once, and the
+  replica stays `Hydrating`, with a process but without a listener, so it gets
+  no request. The first healthy probe verifies the disks, records that they are
+  formatted and publishes the listener. A guest without a healthy probe within
+  its start grace is stopped and started again later, like a failed one. A guest
+  that is stopped while it boots gets no stop grace, because it has no work to
+  finish.
+- The daemon starts a guest through its own program file. If an update removes or
+  replaces that file, running guests continue, but no guest can start until the
+  daemon restarts. `last_error` and each waiting replica then say so. Restart the
+  daemon soon after an update.
+- At shutdown the daemon does not finish the preparation of a guest. It stops
+  before the next artifact and before the next file of an archive, and keeps the
+  previous contents.
+- A guest that exits, loses its bridge or fails six health probes in a row is
+  withdrawn from routing, stopped and started again. The first restart waits 5
+  seconds. Each further failure doubles the wait, up to 5 minutes, until a
+  probe succeeds or the launch plan changes. Exhausted egress is not a failed
+  probe, also when it is spent while the probe runs. The replica reports
+  `Degraded` with the reason while it waits.
+- The host charges each response byte before it sends it. A response that does
+  not fit in the rest of the window gets that rest and then ends. The counter on
+  disk is reserved ahead: it is raised by up to 1 MiB at a time, never beyond
+  the window, and the following responses spend that block in memory. Small
+  responses therefore do not each cause a synchronized write on the validator's
+  disk. The exact counter in memory never exceeds the one on disk, and reports,
+  windows and lease checks use only the exact one.
+  - A clean stop writes the exact counter. A terminal report waits until that
+    write has succeeded, because a final counter cannot change.
+  - After a crash the counter resumes from the disk. The tenant pays for at most
+    one unspent block per crash. No byte is ever sent unpaid.
+  - If the counter cannot be written, nothing is charged or sent and the request
+    ends. The replica reports `Unavailable` with the reason. The next request
+    and the next pass try the write again, and no restart is needed. Only a
+    counter that diverged or reached its end stops the metering for good.
 - At runtime, each mounted volume is exposed as:
   - `SORACLOUD_LEASE_VOLUME_<NAME>_DIR`
   - `SORACLOUD_LEASE_VOLUME_<NAME>_MOUNT_PATH`
@@ -209,14 +313,16 @@ fails verification.
   - projects manifest synchronization and artifact publication locally
   - does not run build scripts, publish artifacts, query Torii, or submit a
     transaction
-- `iroha soracloud app release`
-  - is the sole first-release app mutation command and requires `--torii-url`
+- `iroha soracloud app release` and `iroha soracloud app upgrade`
+  - `app release` deploys an app that is not on the ledger yet. `app upgrade`
+    replaces the app's current revision and every service in it. Both require
+    `--torii-url` and accept the same receipts
   - `--dry-run` resolves the build and release plan only; its report remains
     blocked because nothing was built, published, submitted, reconciled, or
     live-verified
   - without `--dry-run`, runs the manifest-adjacent build-and-sync entrypoint,
     runs the local doctor, publishes immutable artifacts, signs and submits one
-    deploy mutation, reconciles authoritative status, and verifies exact live
+    app mutation, reconciles authoritative status, and verifies exact live
     route/health responses
 - `iroha soracloud service sync-manifests`
   - recomputes `container.bundle_hash`, the service-side referenced container
@@ -241,32 +347,64 @@ fails verification.
     same service plan that `plan` reports, including routes, counts, and
     workspace scripts
   - without `--dry-run`, executes the root rebuild + manifest-sync entrypoint in place
-- `iroha soracloud service deploy-workspace`
-  - resolves `deploy.sh` adjacent to one container/service manifest pair
-  - requires `--sorafs-retention-epoch` and forwards that exact value as
-    `SORAFS_RETENTION_EPOCH` together with `TORII_URL` and optional `API_TOKEN`
-    into the generated root script
-  - `--dry-run` prints the resolved working directory, script path, and the
-    same service plan that `plan` reports, including routes, counts, and
-    workspace scripts
-- `iroha soracloud service upgrade-workspace`
-  - resolves `upgrade.sh` adjacent to one container/service manifest pair
-  - requires `--sorafs-retention-epoch` and forwards that exact value as
-    `SORAFS_RETENTION_EPOCH` together with `TORII_URL` and optional `API_TOKEN`
-    into the generated root script
-  - `--dry-run` prints the resolved working directory, script path, and the
-    same service plan that `plan` reports, including routes, counts, and
-    workspace scripts
+- `iroha soracloud service deploy-workspace` and
+  `iroha soracloud service upgrade-workspace`
+  - run the workspace's `build-and-sync.sh`, then deploy or upgrade in the same
+    process, so the caller's configuration, signer and fee payer cover every
+    transaction
+  - take the same arguments and receipts as `service deploy` and
+    `service upgrade`, and pass none of them to the build script
+  - `--dry-run` prints the resolved working directory, build script and the
+    same service plan that `plan` reports. It needs no client configuration
 
-Both workspace commands forward absolute `--inrou-host-receipt` paths or a
-single `--inrou-preseed-receipt` and the optional `--receipt-out` unchanged to
-the generated script. The direct mutation validates the evidence.
+Every command that submits a transaction resolves the client configuration and
+`--fee-payer` first. If either is missing it stops before it builds, changes a
+file or contacts a server. The selected payer covers the SoraFS pins and the
+mutation.
+
+Commands that edit, build or submit a service name both manifests with
+`--container` and `--service`. No default manifest path exists.
+
+Generated `release.sh`, `deploy.sh` and `upgrade.sh` read these variables and
+check them before they build:
+
+| Variable | Meaning |
+| --- | --- |
+| `IROHA_BIN`, `IROHA_BIN_SHA256` | Absolute path and exact digest of the CLI |
+| `IROHA_CONFIG` | Absolute path of the client configuration that signs |
+| `IROHA_FEE_PAYER` | `authority` or `sponsor` |
+| `IROHA_FEE_PROGRAM`, `IROHA_FEE_PROGRAM_REVISION` | Exact sponsor program, for `sponsor` only |
+| `TORII_URL`, `SORAFS_RETENTION_EPOCH` | Target node and retention identity |
+| `API_TOKEN_FILE` | Optional private file with the listener token |
+
+The scripts pass further arguments to the CLI, for example `--receipt-out`.
 
 ## Network-Backed Commands
 
 All service deploy, upgrade, rollback, rollout, status, config, secret, HF
-lease, training-job, model registry/status, app release, and app status
-commands are Torii-backed and require `--torii-url`.
+lease, training-job, model registry/status, app release, app upgrade, and app
+status commands are Torii-backed and require `--torii-url`.
+
+Torii drafts the instructions of each mutation and the CLI signs them. The CLI
+knows the exact instruction types of every endpoint. It signs nothing if a draft
+holds any other type.
+
+Before it packages or pins anything, a release applies Core's own rules to
+committed status. It stops if:
+
+- the version was already admitted
+- an upgrade changes a field that every revision in a lease keeps: runtime,
+  execution plane, route, replica count, placement targets, lease volumes,
+  state bindings or guest images
+- a required config or secret is missing, or two names cannot share one file
+  layout
+- the account that signs holds neither `CanManageSoracloud` nor the direct
+  grants that replace it for an upgrade: `release`, `config` if the release
+  writes configs or is a public guest service, and `secret` if it writes secrets
+- the ledger state of the service is inconsistent
+
+Status lists only recent audit events. A version that left this list is
+rejected at admission, after its pins are paid for.
 
 Every `HttpService + Inrou` publication qualifies the exact artifacts before
 the online mutation. The roster contains three or four distinct validator
@@ -283,6 +421,28 @@ For rolling preseed, keep the publisher key on the build machine. Use
 usual workspace inputs and retention epoch, repeated
 `--inrou-preseed-placement VALIDATOR,PEER`, the common
 `--inrou-preseed-max-capacity-bytes`, and `--receipt-out /absolute/fresh-directory`.
+Pass `--torii-url` to check the plan against the running network: its hosts
+must be able to hold every replica. An upgrade always needs it, because the
+plan then keeps the deployed guest images. If their bytes are unchanged, a new
+retention epoch or publisher key does not replace them and hosts need no new
+trust settings. Changed bytes stop the command, because one lease keeps one
+guest platform. Deploy a new image as a service with another name. A kept image
+also keeps its first retention epoch, so choose one that covers the service's
+whole life.
+
+The output lists each guest image with its manifest digest, content CID and the
+exact configuration that every selected host needs before its daemon starts:
+
+```toml
+[soracloud_runtime.inrou]
+trusted_guest_manifest_digest_hex = "<digest>"
+trusted_guest_content_cid = "<cid>"
+```
+
+The digest covers the publisher account and the retention epoch as well as the
+files. If a host trusts another digest for the same content, the error names
+these two causes.
+
 The publisher signs the network ID, complete roster, capacity and ordered
 artifact inventory. The output status is `awaiting_host_receipts`. Transfer
 the directory, including `plan.json` and the numbered payloads and manifests,
@@ -309,7 +469,8 @@ owner-only `--receipt-out` file. Select one mode per host.
 
 The online listener serves one connection at a time on
 `.inrou-preseed-v1.sock` (0600) inside a qualified, provider-disabled store.
-A fenced host cannot accept uploads. Both ends verify the effective user.
+A fenced host cannot accept uploads. If the listener fails, the daemon opens it
+again after a delay and keeps validating. Both ends verify the effective user.
 The CLI verifies the publisher plan locally. It signs a fresh challenge,
 network, exact destination, capacity, artifact hashes and logical CAR file
 order with the validator key. The daemon checks this signature within
@@ -371,13 +532,15 @@ If capacity changes after pinning, those pins may remain without a deployment.
 
 The status fields `inrou_requirements` and `inrou_placement` describe the
 current revision's scheduling inputs and unexpired reservations, respectively.
+Both are null for a service without an Inrou revision, like `inrou_readiness`.
 The CLI requires a common committed height for all Inrou scheduling inputs
 and projects both placement and upgrade terms at the next block. A lease
 expiring at that height releases its assigned slots and stops competing for
 new ones. Its service name stays occupied and an upgrade cannot extend the
-lapsed lease. Until expiry, unavailable, suspended and exhausted reservations
-still count against capacity. Torii omits `inrou_placement` when no slots are
-reserved. Only `inrou_readiness` reports whether the revision can serve.
+lapsed lease. Until expiry, unavailable and exhausted reservations
+still count against capacity. `inrou_placement` is present from admission and
+lists no slot until one is reserved. Only `inrou_readiness` reports whether the
+revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
 
 - `iroha soracloud service deploy`
   - validates a single `SoraDeploymentBundleV1` locally and submits it to
@@ -389,35 +552,49 @@ reserved. Only `inrou_readiness` reports whether the revision can serve.
     `POST /v1/soracloud/upgrade`
   - returns the same local route and workspace-script projection that
     `plan` reports, plus the live mutation response
-- `iroha soracloud app release`
-  - composes the manifest-adjacent build-and-sync path, local doctor, immutable
-    artifact publication, and one canonical deploy submission
-  - is the first-release app mutation path for single-service and split apps
-  - returns the same root app `manifest_path`, root `workspace_dir`, root
+- `iroha soracloud app release` and `iroha soracloud app upgrade`
+  - compose the manifest-adjacent build-and-sync path, local doctor, immutable
+    artifact publication, and one signed submission to
+    `POST /v1/soracloud/apps/deploy` or `POST /v1/soracloud/apps/upgrade`
+  - an upgrade signs the exact current app revision and the exact current
+    revision of each service, so a concurrent release makes it fail
+  - return the same root app `manifest_path`, root `workspace_dir`, root
     `workspace_scripts`, root `hostname`, the frontend publish projection, the
     top-level app `routes` split, one manifest-derived service entry per app
     service, authoritative status, and exact live-verification results
-  - retains the submission receipt and exits unsuccessfully if Torii reports
+  - retain the submission receipt and exit unsuccessfully if Torii reports
     a different app manifest (`revision_unconfirmed`) or the committed app
     still lacks healthy replicas (`committed_pending_readiness`). Inspect
     `app status` before retrying. Live route checks run only after the
     committed app and all Inrou revisions match and report ready.
 - `iroha soracloud wait --receipt /private/release.json --torii-url URL --timeout-secs 120`
-  - For an Inrou `service deploy`, `service upgrade`, or `app release`, add
-    `--receipt-out /private/release.json` to the original command. Use a new
-    absolute file in an existing owner-only directory. The CLI saves the
-    publisher-signed network, transaction and expected revisions after commit
-    and before the first follow-up status read.
+  - For an Inrou `service deploy`, `service upgrade`, `service rollback`,
+    `app release` or `app upgrade`, add `--receipt-out /private/release.json`
+    to the original command. Use a new absolute file in an existing owner-only
+    directory. The CLI saves the publisher-signed network, transaction and
+    expected revisions before the first follow-up status read. It also saves
+    them if the transaction was sent or accepted but its result is unknown. Run `wait`
+    then, and do not submit the release again. A refused transaction leaves no
+    receipt.
   - With the same network, authority and signing key, `wait` issues only
     authenticated status GETs. It retries absent or stale snapshots until
     the app manifest (if present) and every Inrou version, manifest hash,
     process generation and replica count match the receipt and every desired
     replica reports healthy. It performs no live route probe.
+  - It also retries refused connections, HTTP 429 and HTTP 5xx, so a restarting
+    node does not end it. Malformed status and every other refusal stop the
+    command.
+  - Until the release is visible it also reads the global state of the
+    transaction and prints it as `transaction_state`. A committed `Rejected` or
+    `Expired` state ends the command at once with an error: that transaction can
+    never take effect, so submit the release again with a new receipt file.
   - One deadline covers all polls (default 120 seconds, range 1–3600).
-    On timeout the CLI prints the transaction and last observations with
-    missing replica counts, returns nonzero and leaves the receipt available
-    for another `wait`. Counts remain unknown for unconfirmed revisions.
-    Malformed status and authentication failures stop the command.
+    On timeout the CLI prints the transaction, the last failed read and the
+    last observation, returns nonzero and leaves the receipt available for
+    another `wait`. The observation gives the lease state, the remaining runtime
+    balance and, for each replica slot, its state, the reason why it does not
+    serve, its host and its remaining egress bytes. Counts remain unknown for
+    unconfirmed revisions.
 - `iroha soracloud service status`
   - accepts `--service-name` directly or resolves the filter from
     `--container` plus `--service`
@@ -427,14 +604,21 @@ reserved. Only `inrou_readiness` reports whether the revision can serve.
   - reports `inrou_readiness` for the current Inrou revision. The CLI checks
     its service version, both manifest hashes, process generation and replica
     count. `ready` requires a healthy runtime report for every desired replica.
-    Direct deploy and upgrade return `response.deployment_status` as
-    `revision_unconfirmed`, `committed_pending_readiness`, or `ready`.
+    Direct deploy and upgrade return `response.deployment_status`, and rollback
+    returns `deployment_status`, as `revision_unconfirmed`,
+    `committed_pending_readiness`, or `ready`.
   - when driven by `--container` plus `--service`, also keeps the same local
     route and workspace-script projection that `plan` reports
 - `iroha soracloud service config-*` and `iroha soracloud service secret-*`
   - accept `--service-name` directly or resolve the owning service from
     `--container` plus `--service`
   - keep service-scoped material operations aligned with manifest workspaces
+  - a write reads status first and signs `config_generation` or
+    `secret_generation` as the generation that it replaces, so a concurrent
+    write makes the transaction fail. While `hosting_rules_active` is false the
+    CLI signs the baseline write, which names no generation
+  - with `--api-token-file` a failed `config-set` prints no detail, because the
+    error could repeat the value. It still names a transaction that may commit
   - when driven by `--container` plus `--service`, attach the same local
     `service_plan` projection that `plan` reports
 - `iroha soracloud service rollback` and `iroha soracloud service rollout`
@@ -442,10 +626,19 @@ reserved. Only `inrou_readiness` reports whether the revision can serve.
     `--container` plus `--service`
   - require rollback callers to select an already-admitted revision with
     `--target-version`; no revision is inferred from audit history
+  - read status first and sign the exact current revision (`rollback`) or the
+    exact rollout sequence (`rollout`), so a concurrent change makes the
+    transaction fail
+  - sign the baseline step while `hosting_rules_active` is false in status. That
+    step names no observed state, so nothing protects it from a concurrent
+    change. Use it to finish or abandon an active rollout, because the
+    activation of the hosting rules waits for that
+  - rollback starts a new process generation. For an Inrou service it accepts
+    `--receipt-out` for `soracloud wait`
   - keep rollback and rollout control aligned with manifest workspaces
   - when driven by `--container` plus `--service`, attach the same local
     `service_plan` projection that `plan` reports
-- `iroha soracloud hf join`, `hf-status`, `hf-lease-renew`, and `hf-lease-leave`
+- `iroha soracloud hf join`, `hf status`, `hf lease-renew`, and `hf lease-leave`
   - accept `--service-name` directly or resolve the bound service from
     `--container` plus `--service` when a service name applies
   - keep HF shared-lease membership aligned with manifest workspaces
@@ -462,8 +655,8 @@ reserved. Only `inrou_readiness` reports whether the revision can serve.
   - keep training-job control aligned with manifest workspaces
   - when driven by `--container` plus `--service`, attach the same local
     `service_plan` projection that `plan` reports
-- `iroha soracloud model artifact-*`, `model-weight-*`,
-  `model-upload-register`, and `model-upload-status`
+- `iroha soracloud model artifact-*`, `model weight-*`,
+  `model upload-register`, and `model upload-status`
   - accept `--service-name` directly or resolve the owning service from
     `--container` plus `--service` when a service name applies
   - keep model registry and uploaded-model status control aligned with
@@ -483,6 +676,18 @@ reserved. Only `inrou_readiness` reports whether the revision can serve.
   - marks the report blocked while an Inrou service is absent, its revision
     differs from the committed app, or any of its replicas lacks a matching
     healthy report. The local `app doctor` only checks workspace inputs.
+
+### Refusals before authentication
+
+Torii reads the body of a signed request before it can check the signature.
+None of these answers changes any state.
+
+| Status | `x-iroha-reject-code` | Meaning |
+| --- | --- | --- |
+| 400 | `request_body_incomplete` | The connection ended within the body. |
+| 408 | `request_body_timeout` | The body did not arrive in time. |
+| 413 | `request_payload_too_large` | The body exceeds the route's limit. |
+| 503 | `request_body_capacity` | Other unchecked bodies fill the pool, or this client address holds its share of it. Send the request again. |
 
 ## Hosted Service Lease Volumes
 
@@ -526,7 +731,7 @@ root, nested paths, and service, materialization, or system paths are rejected.
 Admission accepts at most 32 non-root volumes, exactly matching the V1 launcher
 device-slot budget.
 
-## Inrou Smoke
+## Inrou Runtime
 
 Inrou V1 has one runtime backend: one Linux KVM `PortableVm`. Backend,
 accelerator, concurrency, and supplementary-group configuration selectors are
@@ -552,14 +757,57 @@ validator can continue only after the supervisor locks the configured slot,
 proves no worker cgroup remains and confirms the dedicated identity is vacant.
 The runtime requests host withdrawal and placement reconciliation and withholds
 local replicas even while stale assignments remain committed. Invalid runtime
-configuration, uncertain worker custody and failed signer qualification still
-prevent normal startup. Hosting on Linux still requires a root supervisor.
-If the guest preseed passes but the assigned application fails preseed
-verification during initial reconciliation, startup verifies worker absence,
-fences hosting and retries once without local Inrou workloads. Independent
-IVM failures still abort startup. A fenced host recovers unreported usage
-from its durable counters and submits a terminal report only after the exact
-on-chain assignment loses eligibility, even if the service version is unchanged.
+configuration, damaged local state and failed signer qualification still prevent
+normal startup. Hosting on Linux still requires a root supervisor.
+
+Consensus never depends on a tenant's process. If the supervisor cannot prove
+that no earlier guest is left, the validator starts with hosting fenced. It then
+launches and advertises nothing, reports neither replica states nor final usage,
+and removes no guest file, because that guest may still use its disks and its
+slot. It requests host withdrawal, and `last_error` names the cause. The daemon
+repeats the check every 30 seconds. Once the check proves that no guest is left,
+the normal hosting checks run, and hosting starts without a restart if they pass.
+
+A daemon that crashes, or is killed before its guest stops, leaves a worker
+cgroup and a listener firewall chain in its slot. The guest is already dead:
+its watchdog holds the supervisor's pidfd and kills the whole worker cgroup when
+the supervisor exits. The next start takes the exclusive slot lock, which proves
+the previous supervisor is gone. It kills that slot's worker cgroups and removes
+each one that is proven empty. It then waits until no process has the dedicated
+identity, because a killed process keeps its entry until its parent reaps it, and
+removes the slot's own firewall chain. All of this takes at most 30 seconds. It
+never touches a sibling slot or anything it does not recognize, and reports what
+it could not resolve. Unproven worker death fences hosting until it is proven. An
+unresolved chain fences hosting until restart.
+
+On shutdown a hosting daemon unpublishes its local replicas, asks the guest to
+power down for `stop_grace`, then forces and verifies the stop within 60 seconds.
+The operator's `stop_grace` applies here even when the workload asked for longer.
+Give the service manager at least `stop_grace` plus 60 seconds before it sends
+`SIGKILL`; a shorter limit costs the guest its orderly shutdown.
+
+A failure that belongs to one service or apartment stays with it. Examples are
+an application without a matching operator preseed, an artifact that cannot be
+fetched, a missing revision, damaged local state, ledger rows of the service
+that contradict each other, or a usage counter that contradicts the ledger. The
+node withdraws that service, stops its guest, keeps its durable usage counters
+and retries on every pass. Startup, the other services and the host
+advertisement continue. The runtime snapshot lists the reasons in
+`service_failures` and `apartment_failures`.
+
+An error that the node cannot attribute to one service withdraws every local
+guest and is reported as `last_error`. The sum of all reservations of a host is
+such a case: if the ledger cannot calculate it, no assignment is certain. During
+startup the node fences hosting and retries once without local Inrou workloads;
+an error that recurs aborts startup.
+`hosting` in the snapshot is `Disabled`, `Fenced`, `Hosting` or `Stopping`.
+`last_error` says why the node starts no guest. If it can start guests, it names
+the failed maintenance of the latest pass, if any.
+Startup discards the snapshot of the previous process, because its claims are not
+evidence about the new one. Once no earlier guest is left, a fenced host recovers
+unreported usage from its durable counters. It submits a terminal report only
+after the exact on-chain assignment loses eligibility, even if the service
+version is unchanged.
 
 When an Inrou application bundle is already cached, the runtime checks its
 length against the cache budget and the current operator-preseed manifests.
@@ -615,8 +863,13 @@ QEMU namespace has only loopback and no external interface. Each bounded bridge
 session opens one socket through an attested network-namespace descriptor to
 one concrete loopback backend, then re-attests the namespaces, minimal root,
 cgroup membership, and endpoint before traffic. QMP and the broker receive no
-traffic before attestation. Pre-existing firewall ownership state fails closed
-for explicit operator cleanup.
+traffic before attestation. An installed chain that differs from the exact owned
+rules is refused and left unchanged.
+
+The bridge ends a session after 5 minutes without traffic in either direction,
+and as soon as either side closes its connection. Torii closes a connection only
+to cancel the request, so an abandoned request frees its slot at once. The guest
+may already have acted on it; see [Outcomes](#outcomes).
 
 The bridge durably charges response bytes, including HTTP health probes, before
 writing them. A reporter can have at most 1 GiB outstanding above its
@@ -647,19 +900,69 @@ limits including bounded QEMU overhead. Its launch barrier verifies a private
 token and exact procfs/cgroup membership before exec. Startup, QMP, bridge,
 shutdown, and cleanup all use bounded deadlines.
 
-The portable smoke checks guest preparation, root disk custody and reuse of
-lease disks. It then requests the ignored guest boot and HTTP health test.
-All four tests live in `irohad_lib`. The runner requires a passing result
-for each exact test name.
+### Guest qualification
 
-**Guest boot remains blocked.** The Rust test harness cannot arm the
-first-instruction self-exec dispatcher required by the Linux supervisor.
-Only the root-custodied stock `iroha3d` or `iroha3d_taira` can do that.
-The full profile must stay unsuccessful until a stock daemon demonstrates
-the guest boot, health response, resource limits and worker shutdown.
-For a separate diagnostic on an existing disposable four-validator Taira
-devnet, `python3 scripts/taira_devnet.py check` revalidates the retained
-restart record and current routed guest identities.
+`scripts/inrou_guest_qualification.py` is the only qualification of real guests.
+`iroha taira inrou-guest-qualification --source-root <checkout>`,
+`cargo xtask inrou-guest-qualification`, the manual workflow
+`.github/workflows/inrou_guest_qualification.yml` and the full readiness profile
+all run this file with the caller's arguments. It needs a dedicated root
+Linux/KVM x86_64 host with the sealed runtime closure installed. It refuses to
+start while any Inrou process, cgroup or filter rule exists there, or while a
+network runs in its managed directory. No Rust test boots a guest: only the
+root-custodied stock daemon can arm the supervisor's self-exec dispatcher, so
+the harness drives stock daemons.
+
+1. `taira_devnet.py up` starts four `iroha3d_taira` validators, preseeds the
+   authenticated artifacts, submits the signed deployment and proves four
+   distinct routed replicas. It then restarts one validator gracefully and
+   proves the same durable data after a new guest boot. A replica reports
+   `Hydrating` with "the Inrou guest is starting" until its guest serves, so every
+   step after a launch waits for four answering replicas first.
+2. For every validator the harness reads the worker's processes, cgroup limits,
+   uid, capabilities, seccomp mode, namespaces, interfaces and routes from the
+   kernel. No guest shares a namespace with the validator or with another guest.
+   Every disk that holds an open or mapped file of the VMM has the I/O limit. The
+   slot's filter chain must be installed, as shown by the listing that later
+   proves its absence. A connection that works from the host must fail from the
+   worker's network namespace. The worker listener must accept root and refuse any
+   other user.
+3. Through each validator's own bridge it reads `/attestation-v1` from the
+   guest. The canary server reports the limits and hardening that the guest
+   kernel applies, and the harness compares them with the signed manifest. The
+   report holds no secret and accepts no input.
+4. It kills a different validator with `SIGKILL`. The watchdog must empty that
+   worker within 30 seconds. While that validator is down, the harness changes one
+   byte of the guest kernel that it had unpacked. The restarted validator must
+   reclaim its slot and serve the same durable marker with the boot sequence
+   advanced by one. A launch never trusts an unpacked image: it writes the images
+   again from the authenticated store, so the kernel must have its signed digest
+   again. The other three guests must keep running unchanged.
+5. It stops the network and requires that no Inrou process, cgroup or filter
+   rule remains.
+
+The evidence file must not exist beforehand. It is written once, after every
+step has passed, and names the source revision, the program digests and what was
+observed on each host. A failed or interrupted run stops the network, keeps its
+files and writes no evidence. The first Ctrl-C, `SIGTERM` or `SIGHUP` starts that
+teardown and later ones do not cut it short. Linux/AArch64 has no guest
+qualification yet, because the Taira canary image is x86_64 only.
+
+A validator that is killed cannot release its owner slot. Its next start does
+that. When it does not start again, this command releases the slot (0 to 3) by the
+same rule:
+
+```bash
+iroha taira stopped-owner-maintenance --dead-owner-slot 2
+```
+
+It runs as root and takes the slot's lock first, so it refuses the slot of a
+validator that is still alive. It kills what is left of the worker, then removes
+its cgroup and filter chain, and refuses a chain that somebody else has changed. A
+failed qualification runs it for every slot that is still occupied and reports
+what remains.
+
+### Guest images
 
 Preparation requires Python and e2fsprogs. The preparer checks Debian's HTTPS
 `SHA512SUMS` against the repository pin for the selected architecture and
@@ -672,15 +975,22 @@ the working copy used by e2fsprogs also leave all-zero chunks unallocated on
 filesystems that support sparse files.
 
 ```bash
-eval "$(python3 scripts/ci/prepare_inrou_portable_guest_assets.py --print-env)"
-cargo xtask soracloud-inrou-smoke portable
+GUEST_ASSETS="$(python3 scripts/ci/prepare_inrou_portable_guest_assets.py)"
+cargo xtask inrou-guest-qualification --guest-assets-dir "$GUEST_ASSETS" \
+  --evidence /private/runtime/inrou-guest-qualification.json
 ```
 
-The smoke-only `IROHA_INROU_PORTABLE_KERNEL_IMAGE`,
-`IROHA_INROU_PORTABLE_ROOTFS_IMAGE`, and optional
-`IROHA_INROU_PORTABLE_INITRD_IMAGE` variables supply local guest assets; they
-do not select shipping behavior. Shipping enablement comes only from the exact
-`soracloud_runtime.inrou` configuration.
+The preparer prints only the directory path on standard output. It removes
+`guest-assets.json` before a rebuild and publishes it last, after checking that
+the edited `/etc/fstab` and the copied boot files match the guest image. The
+marker names the kernel, root filesystem and initrd relative to the directory:
+
+```json
+{"guest_isa": "x86_64", "initrd": "initrd-x86_64.img", "kernel": "vmlinux-x86_64", "rootfs": "rootfs-x86_64.ext4", "schema_version": 1}
+```
+
+These local guest assets do not select shipping behavior. Shipping enablement
+comes only from the exact `soracloud_runtime.inrou` configuration.
 
 PortableVm atomically copies the verified base image into a standalone mutable
 raw root disk. Its authenticated replica-and-base-image binding is persisted
@@ -689,8 +999,8 @@ On first launch the copy reads the admitted base length and checks for EOF.
 All-zero chunks can occupy holes in the new disk. Its logical length still
 counts in full against the lease. The runtime syncs the validated staging
 file before renaming it into place and then syncs the parent directory.
-The sandbox never needs the host base-image path, and startup never gives root
-`qemu-img` a guest-mutated root image to parse. Each root remains bound to the
+The sandbox never needs the host base-image path, and no tool on the host ever
+parses a guest-mutated root image. Each root remains bound to the
 signed revision, bundle and guest image. A non-root disk's sidecar and ext4
 UUID bind the service, lease start, replica, placement incarnation, validator,
 peer, guest ISA, volume name, kind, path, capacity, storage class, generation
@@ -733,8 +1043,8 @@ for their four-peer tests. A sandbox socket restriction fails those tests.
 Local runs build the locked `iroha3d` and `iroha` programs and use the
 paths Cargo reported. If release inputs are present, the network resolver
 authenticates the selected programs and rejects incomplete release inputs.
-On non-Linux systems the full profile records guest boot as blocked before
-requesting any guest downloads.
+On non-Linux systems the full profile records the guest qualification as blocked
+before it requests any guest downloads.
 
 The focused worker checks include the following regressions.
 
@@ -744,6 +1054,9 @@ The focused worker checks include the following regressions.
 - `ensure_inrou_portable_lease_disks_create_reusable_raw_images`
 - `hosted_http_readiness_requires_guest_health_even_with_a_live_listener`
 - `inrou_bridge_caps_unconfirmed_egress_across_restart_until_commit`
+- `small_inrou_responses_share_one_durable_write_and_a_restart_never_undercharges`
+- `an_inrou_window_is_spent_to_its_last_byte_and_bounds_the_durable_block`
+- `durable_inrou_egress_persistence_failure_exposes_no_response_bytes`
 - `durable_inrou_egress_restart_finalizes_a_replaced_revision_with_its_last_precharge`
 - `build_inrou_user_data_never_formats_existing_portable_block_mounts`
 - `ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy`
@@ -759,6 +1072,222 @@ four-replica canary require separate evidence.
 - `launch_barrier_refuses_release_before_child_spawn`
 - `anonymous_launch_barrier_requires_exact_gate_and_ack_tokens`
 - `inrou_owner_firewall_setup_drains_preexisting_public_connections`
+
+The full and load profiles also check that the deployment is observed. They
+need `--prometheus-url URL`, and `--prometheus-job NAME` if the scrape job of
+the nodes is not `iroha`. Without the URL the step is blocked.
+
+### Metrics and alerts
+
+Every node with the SoraCloud runtime exports these series after its first
+pass. None names a tenant.
+
+| Series | Meaning |
+|---|---|
+| `soracloud_hosting_state{state}` | 1 for the current state: `disabled`, `fenced`, `hosting` or `stopping` |
+| `soracloud_last_clean_pass_timestamp_seconds` | End of the last pass without a node-wide error |
+| `soracloud_runtime_passes_total{result}` | Passes that ended with `success` or `failure` |
+| `soracloud_failed_workloads{kind}` | Services and apartments that this node could not run |
+| `soracloud_local_replicas{health}` | Replicas assigned to this node, by last observed health |
+| `soracloud_local_replicas_without_egress` | Running replicas that can send no response: they wait for their next committed egress checkpoint, or their local counter cannot be written |
+| `soracloud_local_lease_remaining_blocks` | Blocks until the first lease of a service with a replica here ends, or 0 without one |
+| `soracloud_service_leases{status}` | All services on the ledger with an `active`, `exhausted` or `expired` lease |
+| `soracloud_service_egress_remaining_percent` | Smallest share of its egress allowance that an active service has left, or 100 without one |
+| `soracloud_guest_starts_total{result}` | Guest starts, counted when the guest first serves or fails |
+| `soracloud_guest_replacements_total{reason}` | Running guests replaced after an `exit`, a lost `bridge` or failed `probes` |
+
+`SoracloudLeaseEnding` alerts when fewer than 14,400 blocks of a lease remain.
+Only an upgrade to a revision with a longer `lease_duration_blocks` extends a
+lease, and only before it ends. A service that stops loses its replicas, so its
+local series end with it. The two ledger-wide series still report it:
+`SoracloudAllowanceEnding` alerts when a service has less than 10 percent of its
+egress allowance left, `SoracloudServiceExhausted` while one has none, and
+`SoracloudServiceExpired` for one day after a lease has ended. Expired services
+stay on the ledger, so their count never returns to zero.
+
+Refused and failed hosted requests appear in `torii_http_requests_total` under
+the `error_code` values listed in [Outcomes](#outcomes). Load
+`dashboards/alerts/soracloud_rules.yml` into Prometheus and
+`dashboards/grafana/soracloud_hosting.json` into Grafana.
+
+`scripts/ci/check_soracloud_observability.py` checks a deployment through the
+Prometheus API and accepts no written evidence. It fails unless every target of
+the job is scraped, exports all series and had a clean pass in the last 15
+minutes, at least four nodes host guests (`--hosts`), no workload failed, and
+every rule is loaded as checked in and is quiet. It does not check Grafana or
+where alerts are delivered.
+
+## Hosted HTTP Ingress
+
+A client sends a hosted request to any Torii node. Torii matches the host and
+the longest route prefix first, and then checks whether that service can serve.
+A service with an exhausted lease or inactive volumes keeps its paths and
+answers 503. Its paths never fall through to a shorter route of another service.
+A service whose lease has lapsed holds no route, neither here nor on the ledger.
+Its paths go to the next holder, and without one Torii answers 404.
+
+Hosted routes begin with `/api` on every host name that reaches a node. A route
+therefore shares its browser origin with everything else that its host serves.
+Give each tenant host names of its own, and never the host name of the node's
+API. Otherwise a tenant's pages can call `/v1` as that origin, and its cookies
+and `Clear-Site-Data` apply there too. Torii does not check this.
+
+The replica runs on the receiving node or on a peer. Limits, headers and
+failures are the same in both cases. The exceptions are streams and slow
+bodies, described below.
+
+### Outcomes
+
+Torii sends each request to one replica at most once. Every failure that Torii
+writes carries its code in `x-iroha-reject-code`.
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| 503 | `hosted_http_not_dispatched` | The application did not receive the request. The client may send it again. |
+| 504 | `hosted_http_outcome_unknown` | The application may have executed the request. There is no `Retry-After`. |
+| 502 | `hosted_http_response_too_large`, `hosted_http_streaming_unsupported`, `hosted_http_response_invalid` | The application answered, but Torii cannot deliver the answer. |
+| 400, 408, 413, 431 | `hosted_http_request_invalid`, `hosted_http_request_timeout`, `hosted_http_request_too_large` | Torii refused the request before dispatch, here or at the hosting node. Repeating an invalid request does not help. |
+| 503 | `soracloud_public_busy` | The node, this service on it, or the client has the most open requests allowed. |
+
+An answer that the application has given stands. A deployment change after
+dispatch does not replace it.
+
+### What passes through
+
+Torii returns the application's status, body, content type, CORS headers and
+`OPTIONS` answers unchanged, including 4xx and 5xx. It removes hop-by-hop
+headers, the headers that a `Connection` header names, and every header in
+Torii's own namespaces (such as `x-iroha-*`), in both directions. It adds the
+served-revision headers to the response. An application therefore sets its own
+CORS policy.
+
+The operator's `torii.cors` applies to every response that Torii itself writes,
+also under `/api`. A page can then read the status and `x-iroha-reject-code` of
+a refusal. A preflight goes to the application if its service can receive
+requests, and Torii never answers in its place. If no service owns the path, or
+its lease or volumes are inactive, Torii answers under its own policy.
+
+The application receives three headers that only Torii writes:
+
+- `x-forwarded-for`: the client address
+- `x-forwarded-host`: the host that the client used, with its port if it sent
+  one. Torii refuses a repeated or malformed `Host` with 400.
+- `x-forwarded-proto`: the scheme of the public route
+
+### Which replica serves a client
+
+A client keeps one replica slot per service. The slot follows from the
+`x-iroha-soracloud-affinity` header if the client sends it, and otherwise from
+the client address. The method, path and query take no part. The header holds
+1 to 128 visible ASCII characters. Torii refuses a malformed or repeated value
+with 400, and never forwards it to the application. The header chooses only
+among replicas that the request can already reach, so it grants nothing.
+
+Replica disks are private. This gives the following consistency:
+
+- While a slot serves, one key's reads see that key's earlier writes.
+- Two different keys can meet different replicas, so one client may not see
+  what another wrote.
+- If the slot cannot serve, a `GET` or `HEAD` without a body goes to another
+  healthy replica and can return older data. Every other request fails with
+  503 instead of writing to a different disk.
+- Clients behind one address share a slot. A client whose address changes can
+  move to another slot. Send the header to avoid both.
+- A change of the replica count moves keys.
+
+Data that every client must see belongs in the ledger, not on a replica disk.
+
+`iroha taira` proves that four distinct replicas answer by varying this header.
+Varying the query does not change the replica.
+
+### Limits
+
+`[torii.soracloud_hosted_http]` and the `torii.soracloud_public_*` settings
+have working defaults:
+
+| Setting | Default |
+| --- | --- |
+| `soracloud_hosted_http.max_request_bytes` | 960 KiB |
+| `soracloud_public_max_response_bytes` | 960 KiB |
+| `soracloud_public_max_inflight` | 128 |
+| `soracloud_hosted_http.max_inflight_per_service` | 16 |
+| `soracloud_hosted_http.max_inflight_per_client` | 8 at the gateway and in each direction between nodes |
+| `soracloud_hosted_http.body_read_timeout_ms` | 10 seconds |
+| `soracloud_hosted_http.body_hold_timeout_ms` | 120 seconds |
+| `soracloud_hosted_http.proxy_max_inflight` | 32 in each direction |
+| `soracloud_hosted_http.proxy_max_inflight_per_service` | 16 in each direction |
+| `soracloud_hosted_http.proxy_max_inflight_per_peer` | 16 in each direction |
+| `soracloud_hosted_http.proxy_body_timeout_ms` | 15 seconds |
+
+A peer message carries at most 960 KiB of body. Torii applies this ceiling to
+local replicas too, because a client cannot tell where its replica runs. A
+larger configured value has no effect.
+
+The addresses of one IPv6 /64 count as one client, and so do all requests
+without a client address. Behind a reverse proxy, list the proxy in
+`torii.transport.trusted_proxy_cidrs`. Otherwise all its clients share one
+address, and so one share.
+
+A client and a service get the same share whichever node hosts the replica. A
+request that goes to another node counts on the way there and again at the
+hosting node. `max_inflight_per_client` must be smaller than
+`torii.soracloud_public_max_inflight`, `max_inflight_per_service`,
+`proxy_max_inflight_per_service`, `proxy_max_inflight_per_peer` and
+`proxy_max_inflight`. Torii refuses other values, because one slow client could
+then use up what others share.
+
+Hosted requests hold their own permits on the receiving node and on the hosting
+node. They never take permits from transactions, queries or other proxied
+reads. A response body, including a stream, returns its permit when it ends or
+after `body_hold_timeout_ms`. A client that leaves does not end a request that
+another node executes. The request keeps its place on the way there until that
+node has answered or the request's deadline has passed.
+
+Streams such as `text/event-stream` work only when the replica runs on the
+receiving node. The hosting node refuses to send one through a peer, with
+`hosted_http_streaming_unsupported`. It answers the same way when a body is not
+complete within `proxy_body_timeout_ms`. An application that needs live updates
+through any node has to offer polling.
+
+### Hosted HTTP status
+
+`GET /v1/soracloud/status` reports one `inrou_readiness` object per service. Its
+`slots` list has one entry for each desired replica:
+
+- `state`: `Ready`, `Unassigned`, `HostUnavailable`, `EgressExhausted`,
+  `Unreported`, `Hydrating`, `Degraded`, `Unavailable`, `ConfigOutdated` or
+  `Unreachable`
+- `reason`: text for people, absent when the slot is ready
+- `validator_account_id` and `peer_id`: the assigned host
+- `remaining_egress_bytes`: what the slot may still send in this reporting epoch
+
+A host reports its health only when something changes, so an old healthy report
+proves nothing about a host that has crashed. A slot is therefore `Ready` only
+if the answering node can hand it a request now. It either runs the replica
+itself with a matching listener, or it is connected to the host and is itself a
+registered peer or a validator. Hosting nodes refuse what any other node
+forwards, and `reason` then names the missing registration. Two nodes can give
+different answers.
+
+`topology` counts `desired_replica_count`, `assigned_replica_count` and
+`healthy_replica_count` separately. If the ledger state of one service is
+inconsistent, `service_errors` names that service and the others are still
+listed. Do not plan placements from a snapshot with such an error, because the
+hosts that the named service reserves are unknown.
+
+`runtime_manager.snapshot` describes the node's own replicas without paths,
+process ids, listener addresses or environment values. `hosting` is `Disabled`,
+`Fenced`, `Hosting` or `Stopping`. A `Fenced` node is configured to host but
+runs no guest, because the network has not activated the hosting rules or the
+node cannot prove that hosting is safe. `failed_services` and
+`failed_apartments` name what the node cannot run. `last_pass_clean` is false
+after an error of the node itself and while the node cannot start a guest. The
+reasons can name host paths, so only the node's log and its local snapshot file
+show them.
+
+The service configuration status is separate. Only an account that manages
+Soracloud, or that holds a `Config` or `Release` grant for the service, can
+read it.
 
 ## Hosted-Service Workflow
 

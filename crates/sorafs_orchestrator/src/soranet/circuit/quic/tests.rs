@@ -2,6 +2,7 @@
 
 use super::super::ReadDeadline;
 use super::{MAX_ANSWERS, MAX_LIFETIME, ReadConnector, RelayTarget, destination};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::FutureExt;
 use iroha_crypto::soranet::certificate::RelayEndpointV2;
 use quinn::{Endpoint, rustls::RootCertStore};
@@ -101,7 +102,7 @@ async fn dns_preserves_preference_and_rejects_the_entire_unsafe_answer_set() {
     })
     .await
     .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(error.kind(), ErrorKind::HostUnreachable);
     assert!(!format!("{error:?}").contains("resolver details"));
 }
 
@@ -139,6 +140,39 @@ fn failure<T>(result: io::Result<T>) -> ErrorKind {
         Ok(_) => panic!("unexpected admission"),
         Err(error) => error.kind(),
     }
+}
+
+#[test]
+fn an_unqualified_transport_binds_no_reader_socket() {
+    let refused = super::client_endpoint().unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Unsupported);
+    assert!(refused.to_string().contains("requalification"));
+}
+
+#[test]
+fn tls_roots_come_from_a_bounded_pem_file() {
+    let pem = |name: &str| {
+        let leaf = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
+        let der = STANDARD.encode(leaf.cert.der());
+        format!("-----BEGIN CERTIFICATE-----\n{der}\n-----END CERTIFICATE-----\n")
+    };
+    let two = pem("a.example") + &pem("b.example");
+    assert_eq!(super::tls_roots(two.as_bytes()).unwrap().len(), 2);
+    let damaged = two.replacen("MII", "!!!", 1);
+    let oversized = " ".repeat(super::MAX_ROOTS_BYTES + 1);
+    for refused in ["", "no certificate", damaged.as_str(), oversized.as_str()] {
+        assert_eq!(
+            failure(super::tls_roots(refused.as_bytes())),
+            ErrorKind::InvalidData
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_system_resolver_returns_addresses_of_a_name() {
+    // A literal needs no name server.
+    let answer = super::resolve("127.0.0.1".into()).await.unwrap();
+    assert_eq!(answer, [IpAddr::from(Ipv4Addr::LOCALHOST)]);
 }
 
 #[tokio::test]

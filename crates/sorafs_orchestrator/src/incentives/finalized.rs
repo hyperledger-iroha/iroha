@@ -11,6 +11,7 @@ use thiserror::Error;
 pub const MAX_FINALIZED_EPOCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEASUREMENTS: usize = 65_536;
 const MAX_VERIFIERS: usize = 64;
+const MAX_MISSED_REASON_BYTES: usize = 256;
 
 /// Trust inputs pinned independently of an epoch report in the approved reward configuration.
 #[derive(Debug, Clone, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
@@ -27,6 +28,10 @@ pub struct RelayEpochPolicyV1 {
     pub measurement_verifiers: Vec<AccountId>,
     /// Exact number of distinct signed flows expected from each verifier per relay and epoch.
     pub measurements_per_verifier: u32,
+    /// Lowest confidence that a verifier may sign for a usable measurement (`1‒1000` per mille).
+    pub measurement_confidence_floor_per_mille: u16,
+    /// Lowest payable share of scheduled measurements with a usable proof (`1‒1000` per mille).
+    pub verified_share_floor_per_mille: u16,
 }
 
 impl RelayEpochPolicyV1 {
@@ -36,6 +41,8 @@ impl RelayEpochPolicyV1 {
             || self.epoch_secs == 0
             || !(1..=MAX_VERIFIERS).contains(&self.measurement_verifiers.len())
             || self.measurements_per_verifier == 0
+            || !(1..=1_000).contains(&self.measurement_confidence_floor_per_mille)
+            || !(1..=1_000).contains(&self.verified_share_floor_per_mille)
             || self.measurements_per_verifier as usize
                 > MAX_MEASUREMENTS / self.measurement_verifiers.len()
             || self
@@ -52,6 +59,11 @@ impl RelayEpochPolicyV1 {
         }
         Ok(())
     }
+
+    /// Measurements scheduled for one relay and epoch. `validate` bounds the product.
+    pub(super) fn scheduled_measurements(&self) -> usize {
+        self.measurement_verifiers.len() * self.measurements_per_verifier as usize
+    }
 }
 
 /// Independent auditor input. The caller supplies actual signed proofs, never byte totals.
@@ -67,6 +79,21 @@ pub struct RelayEpochEvidenceV1 {
     pub compliance: RelayComplianceStatusV1,
     /// All signed measurement records for this relay and epoch.
     pub proofs: Vec<RelayBandwidthProofV1>,
+    /// Scheduled measurements that produced no usable proof, one entry per affected verifier.
+    pub missed: Vec<MissedMeasurementsV1>,
+}
+
+/// Scheduled measurements the auditor signs for as missing. They count as zero bytes.
+#[derive(
+    Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, NoritoSerialize, NoritoDeserialize,
+)]
+pub struct MissedMeasurementsV1 {
+    /// Verifier whose scheduled measurements are missing.
+    pub verifier_id: AccountId,
+    /// Number of scheduled measurements without a usable proof.
+    pub count: u32,
+    /// Why they are missing (1‒256 bytes).
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
@@ -100,15 +127,49 @@ pub enum EpochError {
     /// Invalid temporal binding.
     #[error("epoch is still open or its time bounds or uptime are invalid")]
     Window,
+    /// The payout calculation left the supported numeric range.
+    #[error("relay reward calculation failed: {0}")]
+    Calculation(#[from] soranet_incentives::RelayIncentiveError),
     /// Missing, duplicate, disordered, out-of-window or untrusted measurements.
     #[error("invalid signed measurement set for the finalized relay epoch")]
     Measurements,
+    /// The verifier signed less confidence than the approved policy requires.
+    #[error(
+        "a measurement is below the approved confidence floor; leave it out and list it as missed"
+    )]
+    MeasurementConfidence,
     /// Invalid evidence owner signature.
     #[error("invalid relay epoch auditor signature")]
     Signature,
     /// Invalid wire encoding or resource bounds.
     #[error("invalid or oversized canonical finalized relay epoch")]
     Encoding,
+}
+
+/// Measurements that satisfy the pinned schedule, before the bandwidth target is applied.
+struct CheckedMeasurements {
+    ids: Vec<[u8; 32]>,
+    // Saturating totals in roster order. Each is capped before use.
+    bytes_by_verifier: Vec<u128>,
+    // Zero without proofs.
+    lowest_confidence_per_mille: u16,
+}
+
+impl CheckedMeasurements {
+    /// Sum the verified bytes, capping each verifier at its equal share of the target.
+    /// One verifier cannot stand in for the others or push the epoch out of range.
+    fn verified_bytes(&self, target: u128) -> u128 {
+        let verifiers = self.bytes_by_verifier.len() as u128;
+        self.bytes_by_verifier
+            .iter()
+            .zip(0_u128..)
+            .map(|(bytes, index)| {
+                // The remainder goes to the first roster entries, so the shares sum to the target.
+                let share = target / verifiers + u128::from(index < target % verifiers);
+                (*bytes).min(share)
+            })
+            .sum()
+    }
 }
 
 impl RelayEpochStatementV1 {
@@ -125,11 +186,11 @@ impl RelayEpochStatementV1 {
         ))
     }
 
-    fn metrics(
+    fn check(
         &self,
         policy: &RelayEpochPolicyV1,
         now: u64,
-    ) -> Result<RelayEpochMetricsV1, EpochError> {
+    ) -> Result<CheckedMeasurements, EpochError> {
         let data = &self.evidence;
         // The SRCv2 relay identifier is its raw Ed25519 public key.
         if data.relay_id == [0; 32]
@@ -154,16 +215,36 @@ impl RelayEpochStatementV1 {
         {
             return Err(EpochError::Window);
         }
-        // The expected total and allocation come from the independently pinned schedule.
-        // A valid signature over a subset of the epoch cannot satisfy it.
-        let per_verifier = policy.measurements_per_verifier as usize;
-        if data.proofs.len() != policy.measurement_verifiers.len() * per_verifier {
+        // The expected total and allocation come from the independently pinned schedule. Each
+        // scheduled measurement needs a proof or an explicit, signed statement that it is missing.
+        let roster = policy.measurement_verifiers.len();
+        if data.proofs.len() > policy.scheduled_measurements() {
             return Err(EpochError::Measurements);
         }
-        let mut remaining = [per_verifier; MAX_VERIFIERS];
-        let mut ids = Vec::with_capacity(data.proofs.len());
-        let mut bytes = 0u128;
-        let mut confidence = 1_000u16;
+        let mut remaining = vec![policy.measurements_per_verifier; roster];
+        let mut previous = None;
+        for entry in &data.missed {
+            let index = policy
+                .measurement_verifiers
+                .iter()
+                .position(|account| account == &entry.verifier_id)
+                .ok_or(EpochError::Measurements)?;
+            // Roster order makes the statement canonical and rules out a repeated verifier.
+            if previous.is_some_and(|last| last >= index)
+                || entry.count == 0
+                || entry.reason.trim().is_empty()
+                || entry.reason.len() > MAX_MISSED_REASON_BYTES
+            {
+                return Err(EpochError::Measurements);
+            }
+            previous = Some(index);
+            remaining[index] = remaining[index]
+                .checked_sub(entry.count)
+                .ok_or(EpochError::Measurements)?;
+        }
+        let mut ids: Vec<[u8; 32]> = Vec::with_capacity(data.proofs.len());
+        let mut bytes_by_verifier = vec![0_u128; roster];
+        let mut lowest_confidence = None;
         for proof in &data.proofs {
             let index = policy
                 .measurement_verifiers
@@ -173,7 +254,8 @@ impl RelayEpochStatementV1 {
             remaining[index] = remaining[index]
                 .checked_sub(1)
                 .ok_or(EpochError::Measurements)?;
-            if proof.relay_id != data.relay_id
+            if proof.network_id != self.network_id
+                || proof.relay_id != data.relay_id
                 || proof.epoch != data.epoch
                 || !(start..end).contains(&proof.issued_at_unix)
                 || ids
@@ -192,22 +274,43 @@ impl RelayEpochStatementV1 {
             {
                 return Err(EpochError::Measurements);
             }
+            let confidence = proof.confidence.confidence_per_mille;
+            if confidence < policy.measurement_confidence_floor_per_mille {
+                return Err(EpochError::MeasurementConfidence);
+            }
+            lowest_confidence =
+                Some(lowest_confidence.map_or(confidence, |c: u16| c.min(confidence)));
             ids.push(proof.measurement_id);
-            bytes = bytes
-                .checked_add(proof.verified_bytes)
-                .ok_or(EpochError::Measurements)?;
-            confidence = confidence.min(proof.confidence.confidence_per_mille);
+            bytes_by_verifier[index] =
+                bytes_by_verifier[index].saturating_add(proof.verified_bytes);
         }
+        if remaining.iter().any(|count| *count != 0) {
+            return Err(EpochError::Measurements);
+        }
+        Ok(CheckedMeasurements {
+            ids,
+            bytes_by_verifier,
+            lowest_confidence_per_mille: lowest_confidence.unwrap_or(0),
+        })
+    }
+
+    fn metrics(
+        &self,
+        policy: &RelayEpochPolicyV1,
+        bandwidth_target_bytes: u128,
+        now: u64,
+    ) -> Result<RelayEpochMetricsV1, EpochError> {
+        let checked = self.check(policy, now)?;
         Ok(RelayEpochMetricsV1 {
-            relay_id: data.relay_id,
-            epoch: data.epoch,
-            uptime_seconds: data.uptime_seconds,
+            relay_id: self.evidence.relay_id,
+            epoch: self.evidence.epoch,
+            uptime_seconds: self.evidence.uptime_seconds,
             scheduled_uptime_seconds: self.epoch_secs,
-            verified_bandwidth_bytes: bytes,
-            compliance: data.compliance,
+            verified_bandwidth_bytes: checked.verified_bytes(bandwidth_target_bytes),
+            compliance: self.evidence.compliance,
             reward_score: 0,
-            confidence_floor_per_mille: confidence,
-            measurement_ids: ids,
+            confidence_floor_per_mille: checked.lowest_confidence_per_mille,
+            measurement_ids: checked.ids,
             metadata: Metadata::default(),
         })
     }
@@ -215,7 +318,8 @@ impl RelayEpochStatementV1 {
 
 impl FinalizedRelayEpochV1 {
     /// Close one epoch after independently reviewing completeness, uptime and compliance.
-    /// The configured auditor must sign and all measurements must verify.
+    /// The configured auditor must sign, all measurements must verify and every scheduled
+    /// measurement without a proof must be listed as missed.
     pub fn finalize(
         policy: &RelayEpochPolicyV1,
         budget_approval_id: Digest32,
@@ -230,6 +334,12 @@ impl FinalizedRelayEpochV1 {
         evidence
             .proofs
             .sort_unstable_by_key(|proof| proof.measurement_id);
+        evidence.missed.sort_by_key(|entry| {
+            policy
+                .measurement_verifiers
+                .iter()
+                .position(|account| account == &entry.verifier_id)
+        });
         let statement = RelayEpochStatementV1 {
             chain_id: policy.chain_id.clone(),
             network_id: policy.network_id,
@@ -238,7 +348,7 @@ impl FinalizedRelayEpochV1 {
             finalized_at_unix: now,
             evidence,
         };
-        statement.metrics(policy, now)?;
+        statement.check(policy, now)?;
         let signature = Signature::try_new(auditor.private_key(), &statement.digest()?)
             .map_err(|_| EpochError::Signature)?;
         let report = Self {
@@ -262,10 +372,18 @@ impl FinalizedRelayEpochV1 {
         )
     }
 
+    /// Reviewed evidence. Authenticate it with [`Self::verify`] before relying on it.
+    #[must_use]
+    pub fn evidence(&self) -> &RelayEpochEvidenceV1 {
+        &self.statement.evidence
+    }
+
     /// Authenticate the complete report and recompute all scored measurement inputs.
+    /// `bandwidth_target_bytes` is the approved target that bounds each verifier's share.
     pub fn verify(
         &self,
         policy: &RelayEpochPolicyV1,
+        bandwidth_target_bytes: u128,
         budget: Digest32,
         now: u64,
     ) -> Result<(RelayEpochMetricsV1, Digest32), EpochError> {
@@ -282,7 +400,11 @@ impl FinalizedRelayEpochV1 {
         self.signature
             .verify(&policy.auditor, &digest)
             .map_err(|_| EpochError::Signature)?;
-        Ok((self.statement.metrics(policy, now)?, digest))
+        Ok((
+            self.statement
+                .metrics(policy, bandwidth_target_bytes, now)?,
+            digest,
+        ))
     }
 }
 
@@ -308,6 +430,8 @@ pub(crate) mod fixtures {
             auditor: key(40).public_key().clone(),
             measurement_verifiers: vec![AccountId::new(key(41).public_key().clone())],
             measurements_per_verifier: 1,
+            measurement_confidence_floor_per_mille: 900,
+            verified_share_floor_per_mille: 500,
         }
     }
 
@@ -320,6 +444,7 @@ pub(crate) mod fixtures {
         let verifier = key(41);
         let proof = RelayBandwidthProofV1::try_sign(
             RelayBandwidthProofPayloadV1 {
+                network_id: policy().network_id,
                 relay_id,
                 measurement_id: [measurement; 32],
                 epoch,
@@ -342,6 +467,7 @@ pub(crate) mod fixtures {
             uptime_seconds: 3_600,
             compliance: RelayComplianceStatusV1::Clean,
             proofs: vec![proof],
+            missed: Vec::new(),
         }
     }
 
@@ -381,7 +507,7 @@ mod tests {
         let wire = norito::encode_canonical(&first).unwrap();
         assert_eq!(wire, norito::encode_canonical(&second).unwrap());
         let decoded: FinalizedRelayEpochV1 = norito::decode_canonical(&wire).unwrap();
-        let (metrics, _) = decoded.verify(&schedule, [9; 32], 7_200).unwrap();
+        let (metrics, _) = decoded.verify(&schedule, 2_000, [9; 32], 7_200).unwrap();
         assert_eq!(metrics.verified_bandwidth_bytes, 1_234);
         assert_eq!(metrics.measurement_ids, [[1; 32], [2; 32]]);
         assert_eq!(metrics.confidence_floor_per_mille, 970);
@@ -407,7 +533,7 @@ mod tests {
         schedule.measurement_verifiers.push(account.clone());
         let close = |e| FinalizedRelayEpochV1::finalize(&schedule, [9; 32], e, &key(40), 14_400);
         assert!(close(data.clone()).is_err());
-        assert!(subset.verify(&schedule, [9; 32], 14_400).is_err());
+        assert!(subset.verify(&schedule, 1_000, [9; 32], 14_400).is_err());
         data.proofs.extend(evidence([2; 32], 3, 500, 2).proofs);
         assert!(close(data.clone()).is_err());
         let mut payload = data.proofs[1].payload();
@@ -415,7 +541,7 @@ mod tests {
         data.proofs[1] = RelayBandwidthProofV1::try_sign(payload, other.private_key()).unwrap();
         close(data)
             .unwrap()
-            .verify(&schedule, [9; 32], 14_400)
+            .verify(&schedule, 1_000, [9; 32], 14_400)
             .unwrap();
         schedule.measurements_per_verifier = 0;
         assert!(schedule.validate().is_err());
@@ -427,20 +553,20 @@ mod tests {
     fn finality_requires_pinned_authorities_closed_window_and_exact_approval() {
         let mut epoch = report([2; 32], 3, 500, [9; 32]);
         let mut trust = policy();
-        assert!(epoch.verify(&trust, [8; 32], 14_400).is_err());
-        assert!(epoch.verify(&trust, [9; 32], 14_399).is_err());
+        assert!(epoch.verify(&trust, 1_000, [8; 32], 14_400).is_err());
+        assert!(epoch.verify(&trust, 1_000, [9; 32], 14_399).is_err());
         trust.network_id =
             NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
                 iroha_crypto::Hash::new(b"different-genesis"),
             ));
-        assert!(epoch.verify(&trust, [9; 32], 14_400).is_err());
+        assert!(epoch.verify(&trust, 1_000, [9; 32], 14_400).is_err());
         trust = policy();
         trust.chain_id = "different-chain".into();
-        assert!(epoch.verify(&trust, [9; 32], 14_400).is_err());
+        assert!(epoch.verify(&trust, 1_000, [9; 32], 14_400).is_err());
         trust = policy();
         trust.auditor = key(43).public_key().clone();
         assert!(matches!(
-            epoch.verify(&trust, [9; 32], 14_400),
+            epoch.verify(&trust, 1_000, [9; 32], 14_400),
             Err(EpochError::Signature)
         ));
         trust.auditor = key(41).public_key().clone();
@@ -448,18 +574,18 @@ mod tests {
         trust = policy();
         trust.measurement_verifiers = vec![AccountId::new(key(43).public_key().clone())];
         assert!(matches!(
-            epoch.verify(&trust, [9; 32], 14_400),
+            epoch.verify(&trust, 1_000, [9; 32], 14_400),
             Err(EpochError::Measurements)
         ));
         epoch.statement.evidence.uptime_seconds -= 1;
         assert!(matches!(
-            epoch.verify(&policy(), [9; 32], 14_400),
+            epoch.verify(&policy(), 1_000, [9; 32], 14_400),
             Err(EpochError::Signature)
         ));
     }
 
     #[test]
-    fn auditor_cannot_finalize_partial_duplicate_tampered_or_overflowing_evidence() {
+    fn auditor_cannot_finalize_partial_duplicate_tampered_or_misplaced_evidence() {
         let close =
             |data| FinalizedRelayEpochV1::finalize(&policy(), [9; 32], data, &key(40), 7_200);
         for signer in [key(40), key(41)] {
@@ -495,11 +621,16 @@ mod tests {
         data.proofs[0].verified_bytes += 1;
         assert!(close(data).is_err());
         let mut data = sample.clone();
-        data.proofs
-            .extend(evidence([1; 32], 1, u128::MAX, 2).proofs);
-        assert!(close_pair(data).is_err());
-        let mut data = sample.clone();
         data.relay_id = [2; 32];
+        assert!(close(data).is_err());
+        // A valid measurement of the same relay identity on another network.
+        let mut data = sample.clone();
+        let mut payload = data.proofs[0].payload();
+        payload.network_id = NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"other")),
+        );
+        data.proofs[0] = RelayBandwidthProofV1::try_sign(payload, key(41).private_key()).unwrap();
+        assert!(data.proofs[0].verify_signature().is_ok());
         assert!(close(data).is_err());
         let mut data = sample.clone();
         data.epoch = 0;
@@ -507,5 +638,144 @@ mod tests {
         let mut data = sample;
         data.uptime_seconds = 3_601;
         assert!(close(data).is_err());
+    }
+
+    fn missed(seed: u8, count: u32, reason: &str) -> MissedMeasurementsV1 {
+        MissedMeasurementsV1 {
+            verifier_id: AccountId::new(key(seed).public_key().clone()),
+            count,
+            reason: reason.into(),
+        }
+    }
+
+    /// Two verifiers with two measurements each. `bytes` lists `(verifier seed, verified bytes)`.
+    fn pair_schedule(bytes: &[(u8, u128)]) -> (RelayEpochPolicyV1, RelayEpochEvidenceV1) {
+        let mut schedule = policy();
+        schedule
+            .measurement_verifiers
+            .push(AccountId::new(key(44).public_key().clone()));
+        schedule.measurements_per_verifier = 2;
+        let mut data = evidence([1; 32], 1, 0, 1);
+        let template = data.proofs.remove(0).payload();
+        for (index, (seed, verified_bytes)) in bytes.iter().enumerate() {
+            let signer = key(*seed);
+            let mut payload = template.clone();
+            payload.measurement_id = [u8::try_from(index).unwrap() + 1; 32];
+            payload.verified_bytes = *verified_bytes;
+            payload.verifier_id = AccountId::new(signer.public_key().clone());
+            data.proofs
+                .push(RelayBandwidthProofV1::try_sign(payload, signer.private_key()).unwrap());
+        }
+        (schedule, data)
+    }
+
+    fn settle(
+        schedule: &RelayEpochPolicyV1,
+        data: RelayEpochEvidenceV1,
+        target: u128,
+    ) -> Result<RelayEpochMetricsV1, EpochError> {
+        let report = FinalizedRelayEpochV1::finalize(schedule, [9; 32], data, &key(40), 7_200)?;
+        Ok(report.verify(schedule, target, [9; 32], 7_200)?.0)
+    }
+
+    #[test]
+    fn one_verifier_cannot_supply_more_than_its_share_or_block_the_epoch() {
+        // A single `u128::MAX` proof used to overflow the sum and make the epoch unpayable.
+        let (schedule, data) =
+            pair_schedule(&[(41, u128::MAX), (41, u128::MAX), (44, 100), (44, 23)]);
+        let metrics = settle(&schedule, data, 1_001).unwrap();
+        assert_eq!(metrics.verified_bandwidth_bytes, 501 + 123);
+        // Full participation reaches exactly the target, including an uneven remainder.
+        let (schedule, data) = pair_schedule(&[(41, 900), (41, 900), (44, 900), (44, 900)]);
+        assert_eq!(
+            settle(&schedule, data, 1_001)
+                .unwrap()
+                .verified_bandwidth_bytes,
+            1_001
+        );
+    }
+
+    #[test]
+    fn missed_measurements_must_be_signed_and_lower_the_verified_share() {
+        let (schedule, partial) = pair_schedule(&[(41, 400), (41, 400), (44, 400)]);
+        // An unexplained gap is refused rather than treated as zero.
+        assert!(matches!(
+            settle(&schedule, partial.clone(), 1_000),
+            Err(EpochError::Measurements)
+        ));
+        let mut stated = partial.clone();
+        stated.missed = vec![missed(44, 1, "verifier offline")];
+        let metrics = settle(&schedule, stated.clone(), 1_000).unwrap();
+        assert_eq!(metrics.measurement_ids.len(), 3);
+        assert_eq!(metrics.verified_bandwidth_bytes, 500 + 400);
+        // The auditor's signature covers the statement.
+        let mut report =
+            FinalizedRelayEpochV1::finalize(&schedule, [9; 32], stated, &key(40), 7_200).unwrap();
+        report.statement.evidence.missed[0].reason.push('!');
+        assert!(matches!(
+            report.verify(&schedule, 1_000, [9; 32], 7_200),
+            Err(EpochError::Signature)
+        ));
+        for invalid in [
+            vec![missed(44, 2, "too many")],
+            vec![missed(44, 0, "none")],
+            vec![missed(44, 1, " ")],
+            vec![missed(44, 1, &"x".repeat(257))],
+            vec![missed(45, 1, "not on the roster")],
+            vec![missed(41, 1, "already proven")],
+        ] {
+            let mut data = partial.clone();
+            data.missed = invalid;
+            assert!(settle(&schedule, data, 1_000).is_err());
+        }
+    }
+
+    #[test]
+    fn measurement_below_the_confidence_floor_is_refused_and_can_be_listed_as_missed() {
+        let (schedule, sample) = pair_schedule(&[(41, 400), (41, 400), (44, 400), (44, 400)]);
+        let with_confidence = |value: u16| {
+            let mut data = sample.clone();
+            let mut payload = data.proofs[3].payload();
+            payload.confidence.confidence_per_mille = value;
+            data.proofs[3] =
+                RelayBandwidthProofV1::try_sign(payload, key(44).private_key()).unwrap();
+            data
+        };
+        let floor = schedule.measurement_confidence_floor_per_mille;
+        let metrics = settle(&schedule, with_confidence(floor), 1_000).unwrap();
+        assert_eq!(metrics.measurement_ids.len(), 4);
+        assert_eq!(metrics.confidence_floor_per_mille, floor);
+
+        let mut weak = with_confidence(floor - 1);
+        assert!(matches!(
+            settle(&schedule, weak.clone(), 1_000),
+            Err(EpochError::MeasurementConfidence)
+        ));
+        // Naming it as missed next to the proof exceeds the schedule. The proof has to go.
+        weak.missed = vec![missed(44, 1, "confidence below the approved floor")];
+        assert!(settle(&schedule, weak.clone(), 1_000).is_err());
+        weak.proofs.pop();
+        let metrics = settle(&schedule, weak, 1_000).unwrap();
+        assert_eq!(metrics.measurement_ids.len(), 3);
+        assert_eq!(metrics.verified_bandwidth_bytes, 500 + 400);
+    }
+
+    #[test]
+    fn missed_statement_is_canonical_and_can_cover_the_whole_schedule() {
+        let (schedule, mut data) = pair_schedule(&[]);
+        data.missed = vec![missed(44, 2, "outage"), missed(41, 2, "outage")];
+        let close = |data| {
+            FinalizedRelayEpochV1::finalize(&schedule, [9; 32], data, &key(40), 7_200).unwrap()
+        };
+        let first = close(data.clone());
+        data.missed.reverse();
+        assert_eq!(
+            norito::encode_canonical(&first).unwrap(),
+            norito::encode_canonical(&close(data)).unwrap()
+        );
+        let (metrics, _) = first.verify(&schedule, 1_000, [9; 32], 7_200).unwrap();
+        assert_eq!(metrics.confidence_floor_per_mille, 0);
+        assert_eq!(metrics.verified_bandwidth_bytes, 0);
+        assert!(metrics.measurement_ids.is_empty());
     }
 }

@@ -25,7 +25,7 @@ use iroha_data_model::{
         Grant, Revoke,
         sorafs::{
             ApplySorafsRepairTaskAction, CompleteReplicationOrder, RegisterPinManifest,
-            SorafsRepairClaimV1, SorafsRepairFailV1, SorafsRepairTaskActionV1,
+            RetirePinManifest, SorafsRepairClaimV1, SorafsRepairFailV1, SorafsRepairTaskActionV1,
             SubmitSorafsRepairTask,
         },
     },
@@ -163,11 +163,12 @@ fn report_failure(
     chain: &mut CertifiedTestChain,
     provider: ProviderId,
     digest: ManifestDigest,
+    ticket: &str,
     time_ms: u64,
 ) {
     let report = RepairReportV1 {
         version: REPAIR_REPORT_VERSION_V1,
-        ticket_id: RepairTicketId(TICKET.into()),
+        ticket_id: RepairTicketId(ticket.into()),
         auditor_account: account(2).to_string(),
         submitted_at_unix: time_ms / 1_000,
         evidence: RepairEvidenceV1 {
@@ -183,10 +184,12 @@ fn report_failure(
         },
         notes: None,
     };
-    let submit =
-        SubmitSorafsRepairTask::new([0xe3; 32], norito::encode_canonical(&report).unwrap());
+    let submit = SubmitSorafsRepairTask::new(
+        *blake3::hash(ticket.as_bytes()).as_bytes(),
+        norito::encode_canonical(&report).unwrap(),
+    );
     let claim = ApplySorafsRepairTaskAction::new(
-        TICKET.into(),
+        ticket.into(),
         1,
         SorafsRepairTaskActionV1::Claim(SorafsRepairClaimV1 {
             lease_duration_ms: REPAIR_LEDGER_MIN_LEASE_MS_V1,
@@ -194,7 +197,7 @@ fn report_failure(
         }),
     );
     let fail = ApplySorafsRepairTaskAction::new(
-        TICKET.into(),
+        ticket.into(),
         2,
         SorafsRepairTaskActionV1::Fail(SorafsRepairFailV1 {
             lease_generation: 1,
@@ -239,6 +242,7 @@ fn open_issuer(chain: &CertifiedTestChain, policy: Policy) -> Worker {
         root: PrivateDirectory::open(&policy.journal_dir).unwrap(),
         policy,
         cursor: None,
+        copy: None,
         notices: Default::default(),
         state: chain.state().clone(),
         queue: Arc::new(Queue::from_config(
@@ -263,9 +267,14 @@ fn certified_failure() -> Fixture {
 }
 
 fn certified_failure_with_expiry(expiring: Option<ProviderId>) -> Fixture {
+    certified_failure_at(wall_ms().unwrap(), expiring)
+}
+
+/// A failure that was certified three seconds before `now_ms`.
+fn certified_failure_at(now_ms: u64, expiring: Option<ProviderId>) -> Fixture {
     // Exercise the last millisecond of a second. Crossing into the next second
     // would change the retention epoch when the peer rebuilds the manifest.
-    let now = wall_ms().unwrap() / 1_000 * 1_000 - 1;
+    let now = now_ms / 1_000 * 1_000 - 1;
     let (issuer_key, mut scope, mut policy) = super::tests::fixture();
     let domain = DomainId::parse_fully_qualified("app.recovery-test").unwrap();
     let fee_asset =
@@ -308,14 +317,20 @@ fn certified_failure_with_expiry(expiring: Option<ProviderId>) -> Fixture {
         .map_err(|error| error.error)
         .unwrap();
     let (lost, spare, original) = register_and_complete_placement(&mut chain, now - 7_000);
-    report_failure(&mut chain, lost, original.manifest_digest, now - 3_000);
+    report_failure(
+        &mut chain,
+        lost,
+        original.manifest_digest,
+        TICKET,
+        now - 3_000,
+    );
 
     scope.network = chain.network_id();
     scope.manifest = *original.manifest_digest.as_bytes();
     scope.provider = *lost.as_bytes();
     policy.copies = [(scope.manifest, scope.provider)].into();
     policy.valid_from_unix_ms = now - 9_000;
-    policy.valid_until_unix_ms = now + 600_000;
+    policy.valid_until_unix_ms = wall_ms().unwrap() + 600_000;
     let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
     let worker = issuer(&chain, &issuer_key, policy, dir.path());
     Fixture {
@@ -328,7 +343,19 @@ fn certified_failure_with_expiry(expiring: Option<ProviderId>) -> Fixture {
     }
 }
 
+fn signed(worker: &Worker, scope: &Scope) -> Attempt {
+    match worker.prepare(scope, TICKET.into()).unwrap() {
+        Preparation::Signed(attempt) => attempt,
+        Preparation::Refused(reason) => panic!("no recovery plan: {reason}"),
+        Preparation::Skipped => panic!("the recovery cut moved"),
+    }
+}
+
 fn grant(chain: &mut CertifiedTestChain, scope: &Scope, granted: bool) {
+    grant_at(chain, scope, granted, wall_ms().unwrap());
+}
+
+fn grant_at(chain: &mut CertifiedTestChain, scope: &Scope, granted: bool, time_ms: u64) {
     let permission = Permission::from(CanIssueSorafsReplicationOrder);
     let instruction = if granted {
         Grant::account_permission(permission, scope.authority.clone()).into()
@@ -336,7 +363,7 @@ fn grant(chain: &mut CertifiedTestChain, scope: &Scope, granted: bool) {
         Revoke::account_permission(permission, scope.authority.clone()).into()
     };
     let (_, last_ms) = certified_tip(&chain.state().view()).unwrap();
-    let signed = chain.sign(&key(5), [instruction], wall_ms().unwrap().max(last_ms));
+    let signed = chain.sign(&key(5), [instruction], time_ms.max(last_ms));
     assert_eq!(chain.commit(vec![signed]), [true]);
 }
 
@@ -350,7 +377,20 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
         original,
         _dir,
     } = certified_failure();
-    assert_eq!(worker.tick().unwrap(), Outcome::Waiting);
+    // A copy that cannot be replaced yet is reported with the cause, and only once.
+    let Outcome::Refused {
+        after: None,
+        reason,
+    } = worker.tick().unwrap()
+    else {
+        panic!("a lost copy waits without a report");
+    };
+    assert!(
+        reason.contains("CanIssueSorafsReplicationOrder"),
+        "{reason}"
+    );
+    assert_eq!(worker.copy, Some((scope.manifest, scope.provider)));
+    assert_eq!(worker.tick().unwrap(), Outcome::Idle);
     assert!(
         Slot::open_under(&worker.root, &scope)
             .unwrap()
@@ -458,19 +498,19 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
         worker
             .observe_replacement(&scope, &attempt, application, deadline)
             .unwrap(),
-        Outcome::Idle
+        Standing::Current(Outcome::Idle)
     );
     assert_eq!(
         worker
             .observe_replacement(&scope, &attempt, application, deadline + 1)
             .unwrap(),
-        Outcome::ReplicaOverdue(*id.as_bytes())
+        Standing::Current(Outcome::ReplicaOverdue(*id.as_bytes()))
     );
     assert_eq!(
         worker
             .observe_replacement(&scope, &attempt, application, deadline + 2)
             .unwrap(),
-        Outcome::Idle
+        Standing::Current(Outcome::Idle)
     );
     native::complete_replacement(&mut chain, &original, id, spare);
     assert_eq!(
@@ -482,7 +522,7 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
 }
 
 #[test]
-fn revoked_preparation_cannot_dispatch_and_a_certified_rejection_never_counts_as_applied() {
+fn a_certified_rejection_never_counts_as_applied_and_permits_one_fresh_attempt() {
     let Fixture {
         mut worker,
         mut chain,
@@ -491,7 +531,7 @@ fn revoked_preparation_cannot_dispatch_and_a_certified_rejection_never_counts_as
         ..
     } = certified_failure();
     grant(&mut chain, &scope, true);
-    let attempt = worker.prepare(&scope, TICKET.into()).unwrap().unwrap();
+    let attempt = signed(&worker, &scope);
     Slot::open_under(&worker.root, &scope)
         .unwrap()
         .store(&attempt)
@@ -520,10 +560,431 @@ fn revoked_preparation_cannot_dispatch_and_a_certified_rejection_never_counts_as
     // A grant can disappear between local queue acceptance and execution.
     grant(&mut chain, &scope, false);
     assert_eq!(chain.commit(vec![attempt.transaction.clone()]), [false]);
-    worker.cursor = None;
-    assert!(worker.tick().is_err());
-    let slot = Slot::open_under(&worker.root, &scope).unwrap();
-    assert!(slot.dispatched(&attempt).unwrap());
-    assert!(slot.application(&attempt).unwrap().is_none());
-    assert_eq!(slot.read().unwrap().unwrap(), attempt);
+    worker.policy.interval_secs = 3_600;
+    for reported in [Outcome::Ended(End::Rejected), Outcome::Idle] {
+        assert_eq!(worker.tick().unwrap(), reported);
+    }
+    // Without the grant there is no fresh plan after the pause, so the chain does not grow.
+    worker.policy.interval_secs = 0;
+    assert!(matches!(
+        worker.tick().unwrap(),
+        Outcome::Refused {
+            after: Some(End::Rejected),
+            ..
+        }
+    ));
+    assert_eq!(worker.tick().unwrap(), Outcome::Idle);
+    assert_eq!(Attempts::open(&worker.root, &scope).unwrap().count(), 1);
+    worker.policy.interval_secs = 1;
+    let rejected = |root: &PrivateDirectory| {
+        let slot = Slot::open_under(root, &scope).unwrap();
+        assert!(slot.dispatched(&attempt).unwrap());
+        assert!(slot.application(&attempt).unwrap().is_none());
+        assert_eq!(slot.read().unwrap().unwrap(), attempt);
+    };
+    rejected(&worker.root);
+
+    grant(&mut chain, &scope, true);
+    let next = retry(&mut worker, &scope);
+    rejected(&worker.root);
+    assert_eq!(next.ticket_id, attempt.ticket_id);
+    assert_ne!(next.transaction, attempt.transaction);
+    assert_eq!(chain.commit(vec![next.transaction]), [true]);
+    assert_eq!(worker.tick().unwrap(), Outcome::Applied);
+    assert_eq!(worker.tick().unwrap(), Outcome::Idle);
+    assert_eq!(Attempts::open(&worker.root, &scope).unwrap().count(), 2);
+}
+
+/// Wait out the first one-second pause and return the second attempt.
+fn retry(worker: &mut Worker, scope: &Scope) -> Attempt {
+    for _ in 0..100 {
+        match worker.tick().unwrap() {
+            Outcome::Submitted => {
+                let attempts = Attempts::open(&worker.root, scope).unwrap();
+                assert_eq!(attempts.count(), 2);
+                assert!(
+                    worker.notices.is_empty(),
+                    "the same end of this attempt is news"
+                );
+                let attempt = attempts.current().read().unwrap().unwrap();
+                assert!(attempts.current().dispatched(&attempt).unwrap());
+                return attempt;
+            }
+            Outcome::Idle | Outcome::Ended(_) => std::thread::sleep(Duration::from_millis(50)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    panic!("no fresh attempt");
+}
+
+/// Sign the same order with a lifetime ending exactly at `last_ms`.
+fn with_last_valid_ms(attempt: &Attempt, last_ms: u64) -> Attempt {
+    const TTL_MS: u64 = 120_000;
+    let signed = &attempt.transaction;
+    let Executable::Instructions(instructions) = signed.instructions() else {
+        panic!("native instruction");
+    };
+    let mut builder = TransactionBuilder::new(
+        *signed.network_id().unwrap(),
+        signed.authority().clone(),
+        signed.fee_payment_intent().clone(),
+    )
+    .with_instructions(instructions.iter().cloned());
+    builder.set_creation_time(Duration::from_millis(last_ms - TTL_MS));
+    builder.set_ttl(Duration::from_millis(TTL_MS));
+    let (issuer_key, ..) = super::tests::fixture();
+    Attempt {
+        transaction: builder.try_sign(issuer_key.private_key()).unwrap(),
+        ..attempt.clone()
+    }
+}
+
+#[test]
+fn a_lost_submission_is_replaced_only_after_a_certified_block_outlives_it() {
+    let Fixture {
+        mut worker,
+        mut chain,
+        scope,
+        _dir,
+        ..
+    } = certified_failure();
+    grant(&mut chain, &scope, true);
+    let planned = signed(&worker, &scope);
+    let (_, tip_ms) = certified_tip(&chain.state().view()).unwrap();
+    let lost = with_last_valid_ms(&planned, tip_ms);
+    {
+        // The marker became durable, then the process and its queue disappeared.
+        let slot = Slot::open_under(&worker.root, &scope).unwrap();
+        slot.store(&lost).unwrap();
+        assert!(slot.mark_dispatch(&lost).unwrap());
+    }
+    // The local clock has passed the lifetime, but an equal block time proves nothing.
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(wall_ms().unwrap() > tip_ms);
+    for _ in 0..2 {
+        assert_eq!(worker.tick().unwrap(), Outcome::Waiting);
+    }
+    assert_eq!(Attempts::open(&worker.root, &scope).unwrap().count(), 1);
+    assert_eq!(worker.queue.queued_len(), 0);
+
+    // The next block, whatever it carries, closes every later position to it.
+    grant(&mut chain, &scope, false);
+    assert!(matches!(
+        worker.tick().unwrap(),
+        Outcome::Refused {
+            after: Some(End::Lapsed),
+            ..
+        }
+    ));
+    grant(&mut chain, &scope, true);
+    let next = retry(&mut worker, &scope);
+    let queued: Vec<_> = worker
+        .queue
+        .all_transactions(&chain.state().view())
+        .map(|entry| entry.external().unwrap().clone())
+        .collect();
+    assert_eq!(queued, [next.transaction.clone()]);
+    // Restart keeps the whole chain and never dispatches either attempt again.
+    let policy = worker.policy.clone();
+    drop(worker);
+    let mut worker = open_issuer(&chain, policy);
+    assert_eq!(worker.tick().unwrap(), Outcome::Waiting);
+    assert_eq!(chain.commit(queued), [true]);
+    assert_eq!(worker.tick().unwrap(), Outcome::Applied);
+    assert_eq!(worker.queue.queued_len(), 0);
+    let first = Slot::open_under(&worker.root, &scope).unwrap();
+    assert_eq!(first.read().unwrap(), Some(lost));
+}
+
+#[test]
+fn an_undispatched_attempt_can_lapse_on_the_local_clock() {
+    let Fixture {
+        mut worker,
+        mut chain,
+        scope,
+        _dir,
+        ..
+    } = certified_failure();
+    grant(&mut chain, &scope, true);
+    let planned = signed(&worker, &scope);
+    let (_, tip_ms) = certified_tip(&chain.state().view()).unwrap();
+    let unsent = with_last_valid_ms(&planned, tip_ms);
+    Slot::open_under(&worker.root, &scope)
+        .unwrap()
+        .store(&unsent)
+        .unwrap();
+    let next = retry(&mut worker, &scope);
+    assert_ne!(next.transaction, unsent.transaction);
+    let first = Slot::open_under(&worker.root, &scope).unwrap();
+    assert!(!first.dispatched(&unsent).unwrap());
+}
+
+#[test]
+fn an_expired_replacement_needs_a_new_failure_report_before_a_fresh_attempt() {
+    const NEXT_TICKET: &str = "REP-SECOND-FINDING";
+    // The whole ingest window of the first replacement lies in the past.
+    let window_ms = 1_000
+        * u64::from(
+            iroha_data_model::sorafs::pin_registry::
+                SORAFS_AUTO_REPLICATION_ORDER_INGEST_DEADLINE_SECS_V1,
+        );
+    let start = wall_ms().unwrap() - window_ms - 120_000;
+    let Fixture {
+        mut worker,
+        mut chain,
+        scope,
+        original,
+        _dir,
+        ..
+    } = certified_failure_at(start, None);
+    grant_at(&mut chain, &scope, true, start);
+    let attempt = {
+        let view = chain.state().view();
+        let (tip, planned_ms) = certified_tip(&view).unwrap();
+        let order = plan_automatic_replication_recovery(
+            &view,
+            &scope.authority,
+            TICKET,
+            (scope.manifest, scope.provider),
+            worker.policy.valid_from_unix_ms,
+            planned_ms,
+            planned_ms / 1_000,
+        )
+        .unwrap();
+        let (issuer_key, ..) = super::tests::fixture();
+        Attempt {
+            ticket_id: TICKET.into(),
+            planned_at_unix_ms: planned_ms,
+            height: tip.height,
+            block_hash: tip.block_hash,
+            transaction: chain.sign(&issuer_key, [order.into()], planned_ms),
+        }
+    };
+    {
+        let slot = Slot::open_under(&worker.root, &scope).unwrap();
+        slot.store(&attempt).unwrap();
+        assert!(slot.mark_dispatch(&attempt).unwrap());
+    }
+    assert_eq!(chain.commit(vec![attempt.transaction.clone()]), [true]);
+    assert_eq!(worker.tick().unwrap(), Outcome::Applied);
+
+    // The spare never completes, and the first block after the deadline expires its order.
+    let id = ReplicationOrderId::new(ReplicationOrderV1::recovery_id(&scope.manifest, TICKET));
+    let order = |chain: &CertifiedTestChain| {
+        let view = chain.state().view();
+        view.world().replication_orders().get(&id).unwrap().clone()
+    };
+    let deadline_ms = order(&chain).deadline_epoch * 1_000;
+    assert_eq!(
+        deadline_ms,
+        attempt.planned_at_unix_ms / 1_000 * 1_000 + window_ms
+    );
+    let later = chain.sign(
+        &key(5),
+        [
+            Grant::account_permission(Permission::from(CanIssueSorafsReplicationOrder), account(6))
+                .into(),
+        ],
+        deadline_ms + 1_000,
+    );
+    assert_eq!(chain.commit_at(deadline_ms + 2_000, vec![later]), [true]);
+    assert!(matches!(
+        order(&chain).status,
+        ReplicationOrderStatus::Expired(_)
+    ));
+
+    // The same report cannot justify a second order. The notice is not repeated at once.
+    assert!(matches!(
+        worker.tick().unwrap(),
+        Outcome::Refused {
+            after: Some(End::Expired),
+            ..
+        }
+    ));
+    for _ in 0..2 {
+        assert_eq!(worker.tick().unwrap(), Outcome::Idle);
+    }
+    assert_eq!(Attempts::open(&worker.root, &scope).unwrap().count(), 1);
+    assert_eq!(worker.queue.queued_len(), 0);
+
+    let lost = ProviderId::new(scope.provider);
+    report_failure(
+        &mut chain,
+        lost,
+        original.manifest_digest,
+        NEXT_TICKET,
+        deadline_ms + 6_000,
+    );
+    let next = retry(&mut worker, &scope);
+    assert_eq!(next.ticket_id, NEXT_TICKET);
+    assert_eq!(chain.commit(vec![next.transaction]), [true]);
+    assert!((0..3).any(|_| worker.tick().unwrap() == Outcome::Applied));
+}
+
+#[test]
+fn the_pause_doubles_and_an_operator_notice_returns_only_after_a_while() {
+    let Fixture {
+        mut worker,
+        chain,
+        scope,
+        _dir,
+        ..
+    } = certified_failure();
+    let attempt = |age_ms: u64| Attempt {
+        ticket_id: TICKET.into(),
+        planned_at_unix_ms: 1,
+        height: 1,
+        block_hash: [1; 32],
+        transaction: chain.sign(&key(2), [], wall_ms().unwrap() - age_ms),
+    };
+    worker.policy.interval_secs = 10;
+    for (attempts, pause_secs) in [
+        (1, 10),
+        (2, 20),
+        (3, 40),
+        (9, 2_560),
+        (10, 3_600),
+        (16, 3_600),
+    ] {
+        let due = |age_secs: u64| {
+            worker
+                .may_retry(&attempt(age_secs * 1_000), attempts)
+                .unwrap()
+        };
+        assert!(
+            !due(pause_secs - 2) && due(pause_secs),
+            "attempt {attempts}"
+        );
+    }
+
+    let copy = (scope.manifest, scope.provider);
+    let refused = |reason: &str| Outcome::Refused {
+        after: None,
+        reason: reason.into(),
+    };
+    for outcome in [
+        Outcome::Exhausted,
+        refused("no spare"),
+        Outcome::ReplicaOverdue([1; 32]),
+        Outcome::Ended(End::Lapsed),
+    ] {
+        assert_eq!(worker.notify(&scope, outcome.clone()), outcome);
+        assert_eq!(worker.notify(&scope, outcome.clone()), Outcome::Idle);
+        let (_, reported) = worker.notices.get_mut(&copy).unwrap().last_mut().unwrap();
+        *reported = reported.checked_sub(OPERATOR_NOTICE_INTERVAL).unwrap();
+        // The pause after a lapsed attempt ends by itself.
+        let repeated = if outcome == Outcome::Ended(End::Lapsed) {
+            Outcome::Idle
+        } else {
+            outcome.clone()
+        };
+        assert_eq!(worker.notify(&scope, outcome), repeated);
+    }
+
+    // Tickets of one copy that are refused in turn do not repeat each other's notices.
+    for reason in ["no spare", "used ticket"] {
+        assert_eq!(worker.notify(&scope, refused(reason)), refused(reason));
+    }
+    for reason in ["no spare", "used ticket"] {
+        assert_eq!(worker.notify(&scope, refused(reason)), Outcome::Idle);
+    }
+    for other in 0..2 * MAX_COPY_NOTICES {
+        worker.notify(&scope, refused(&format!("reason {other}")));
+    }
+    assert_eq!(worker.notices[&copy].len(), MAX_COPY_NOTICES);
+    // Once the copy moves on, the same refusal is news again.
+    worker.notify(&scope, Outcome::Ended(End::Lapsed));
+    assert_eq!(
+        worker.notify(&scope, refused("no spare")),
+        refused("no spare")
+    );
+}
+
+#[test]
+fn a_closed_window_is_reported_and_a_retired_pin_is_not() {
+    let Fixture {
+        mut worker,
+        mut chain,
+        scope,
+        original,
+        _dir,
+        ..
+    } = certified_failure();
+    grant(&mut chain, &scope, true);
+    let open_until = worker.policy.valid_until_unix_ms;
+    worker.policy.valid_until_unix_ms = wall_ms().unwrap();
+    assert!(matches!(
+        worker.prepare(&scope, TICKET.into()).unwrap(),
+        Preparation::Refused(reason) if reason.contains("authorization window")
+    ));
+    worker.policy.valid_until_unix_ms = open_until;
+    signed(&worker, &scope);
+
+    // The submitter gives the payload up. The old ticket then calls for no action.
+    let retire = RetirePinManifest {
+        digest: original.manifest_digest,
+        reason: None,
+    };
+    let (_, tip_ms) = certified_tip(&chain.state().view()).unwrap();
+    let signed = chain.sign(&key(2), [retire.into()], wall_ms().unwrap().max(tip_ms));
+    assert_eq!(chain.commit(vec![signed]), [true]);
+    assert!(matches!(
+        worker.prepare(&scope, TICKET.into()).unwrap(),
+        Preparation::Skipped
+    ));
+    assert_eq!(worker.tick().unwrap(), Outcome::Waiting);
+    assert!(worker.notices.is_empty());
+}
+
+#[test]
+fn a_copy_whose_attempts_are_used_up_is_reported_and_signed_no_more() {
+    let Fixture {
+        mut worker,
+        mut chain,
+        scope,
+        _dir,
+        ..
+    } = certified_failure();
+    grant(&mut chain, &scope, true);
+    let planned = signed(&worker, &scope);
+    let (_, tip_ms) = certified_tip(&chain.state().view()).unwrap();
+    let unsent = with_last_valid_ms(&planned, tip_ms);
+    let mut attempts = Attempts::open(&worker.root, &scope).unwrap();
+    attempts.current().store(&unsent).unwrap();
+    while !attempts.exhausted() {
+        attempts
+            .succeed(&worker.root)
+            .unwrap()
+            .store(&unsent)
+            .unwrap();
+    }
+    let used = attempts.count();
+    drop(attempts);
+    assert_eq!(worker.tick().unwrap(), Outcome::Exhausted);
+    assert_eq!(worker.tick().unwrap(), Outcome::Idle);
+    assert_eq!(worker.queue.queued_len(), 0);
+    assert_eq!(Attempts::open(&worker.root, &scope).unwrap().count(), used);
+
+    // An operator then replaces the copy by hand. That ends the notices.
+    let (order, tip_ms) = {
+        let view = chain.state().view();
+        let (_, tip_ms) = certified_tip(&view).unwrap();
+        let order = plan_automatic_replication_recovery(
+            &view,
+            &scope.authority,
+            TICKET,
+            (scope.manifest, scope.provider),
+            worker.policy.valid_from_unix_ms,
+            tip_ms,
+            tip_ms / 1_000,
+        )
+        .unwrap();
+        (order, tip_ms)
+    };
+    let (issuer_key, ..) = super::tests::fixture();
+    let manual = chain.sign(&issuer_key, [order.into()], wall_ms().unwrap().max(tip_ms));
+    assert_eq!(chain.commit(vec![manual]), [true]);
+    worker.notices.clear();
+    assert_eq!(worker.tick().unwrap(), Outcome::Idle);
+    assert!(worker.notices.is_empty());
 }

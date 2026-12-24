@@ -1,16 +1,22 @@
 //! Minimal metrics tracking for the relay daemon.
-use crate::{config::RelayMode, scheduler::CellClass};
-use iroha_crypto::soranet::handshake::HandshakeSuite;
+use crate::config::RelayMode;
+use iroha_crypto::soranet::{constant_rate::TickKind, handshake::HandshakeSuite};
 use iroha_data_model::soranet::vpn::VpnSessionReceiptV1;
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
+mod kaigi;
+mod lifecycle;
+mod private_read;
+pub use kaigi::{KaigiMetrics, KaigiMetricsSnapshot};
+pub use lifecycle::{LifecycleMetrics, LifecycleMetricsSnapshot};
+pub use private_read::{PrivateReadMetrics, PrivateReadMetricsSnapshot};
 /// Maximum retained dynamic label series for each first-release metric family.
 const DYNAMIC_METRIC_SERIES_MAX_V1: usize = 256;
 /// Maximum bytes inspected while normalizing an untrusted metric label.
@@ -49,7 +55,6 @@ pub struct TokenOutcomeKey {
 pub enum VpnRuntimeState {
     Disabled = 0,
     Active = 1,
-    Stubbed = 2,
 }
 impl VpnRuntimeState {
     /// Return a human-readable label for the runtime state.
@@ -57,14 +62,12 @@ impl VpnRuntimeState {
         match self {
             Self::Disabled => "disabled",
             Self::Active => "active",
-            Self::Stubbed => "stubbed",
         }
     }
     /// Decode a runtime state from a stored u8 sentinel.
     fn from_u8(value: u8) -> Self {
         match value {
             1 => Self::Active,
-            2 => Self::Stubbed,
             _ => Self::Disabled,
         }
     }
@@ -81,6 +84,7 @@ pub struct Metrics {
     throttled_cooldown: AtomicU64,
     throttled_emergency: AtomicU64,
     active_remote_cooldowns: AtomicU64,
+    untracked_remotes: AtomicU64,
     handshake_mode_counts: [AtomicU64; 2],
     handshake_bytes: AtomicU64,
     puzzle_solve_count: AtomicU64,
@@ -94,19 +98,13 @@ pub struct Metrics {
     constant_rate_profile: Mutex<Option<String>>,
     constant_rate_neighbors: AtomicU64,
     constant_rate_active_neighbors: AtomicU64,
-    constant_rate_queue_depth: AtomicU64,
-    constant_rate_queue_control: AtomicU64,
-    constant_rate_queue_interactive: AtomicU64,
-    constant_rate_queue_bulk: AtomicU64,
-    constant_rate_saturation_percent: AtomicU64,
-    constant_rate_dummy_lanes: AtomicU64,
-    constant_rate_dummy_ratio: AtomicU64,
     constant_rate_slot_rate_hz: AtomicU64,
-    constant_rate_ceiling_hits: AtomicU64,
-    constant_rate_low_dummy_events: AtomicU64,
-    constant_rate_congestion_events: AtomicU64,
-    constant_rate_congestion_drops: AtomicU64,
-    constant_rate_degraded: AtomicBool,
+    constant_rate_payload_cells: AtomicU64,
+    constant_rate_repairs: AtomicU64,
+    constant_rate_cover_cells: AtomicU64,
+    constant_rate_late_slots: AtomicU64,
+    constant_rate_blocked_slots: AtomicU64,
+    constant_rate_closures: Mutex<BTreeMap<&'static str, u64>>,
     vpn_runtime_state: AtomicU8,
     vpn_session_meter_label: Mutex<Option<String>>,
     vpn_byte_meter_label: Mutex<Option<String>>,
@@ -140,6 +138,9 @@ pub struct Metrics {
     vpn_receipt_egress_bytes: AtomicU64,
     vpn_receipt_cover_bytes: AtomicU64,
     vpn_receipt_uptime_secs: AtomicU64,
+    kaigi: KaigiMetrics,
+    lifecycle: LifecycleMetrics,
+    private_read: Arc<PrivateReadMetrics>,
 }
 impl Default for Metrics {
     fn default() -> Self {
@@ -153,6 +154,7 @@ impl Default for Metrics {
             throttled_cooldown: AtomicU64::new(0),
             throttled_emergency: AtomicU64::new(0),
             active_remote_cooldowns: AtomicU64::new(0),
+            untracked_remotes: AtomicU64::new(0),
             handshake_mode_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             handshake_bytes: AtomicU64::new(0),
             puzzle_solve_count: AtomicU64::new(0),
@@ -166,19 +168,13 @@ impl Default for Metrics {
             constant_rate_profile: Mutex::new(None),
             constant_rate_neighbors: AtomicU64::new(0),
             constant_rate_active_neighbors: AtomicU64::new(0),
-            constant_rate_queue_depth: AtomicU64::new(0),
-            constant_rate_queue_control: AtomicU64::new(0),
-            constant_rate_queue_interactive: AtomicU64::new(0),
-            constant_rate_queue_bulk: AtomicU64::new(0),
-            constant_rate_saturation_percent: AtomicU64::new(0),
-            constant_rate_dummy_lanes: AtomicU64::new(0),
-            constant_rate_dummy_ratio: AtomicU64::new(0.0f64.to_bits()),
             constant_rate_slot_rate_hz: AtomicU64::new(0.0f64.to_bits()),
-            constant_rate_ceiling_hits: AtomicU64::new(0),
-            constant_rate_low_dummy_events: AtomicU64::new(0),
-            constant_rate_congestion_events: AtomicU64::new(0),
-            constant_rate_congestion_drops: AtomicU64::new(0),
-            constant_rate_degraded: AtomicBool::new(false),
+            constant_rate_payload_cells: AtomicU64::new(0),
+            constant_rate_repairs: AtomicU64::new(0),
+            constant_rate_cover_cells: AtomicU64::new(0),
+            constant_rate_late_slots: AtomicU64::new(0),
+            constant_rate_blocked_slots: AtomicU64::new(0),
+            constant_rate_closures: Mutex::new(BTreeMap::new()),
             vpn_runtime_state: AtomicU8::new(VpnRuntimeState::Disabled as u8),
             vpn_session_meter_label: Mutex::new(None),
             vpn_byte_meter_label: Mutex::new(None),
@@ -212,6 +208,9 @@ impl Default for Metrics {
             vpn_receipt_egress_bytes: AtomicU64::new(0),
             vpn_receipt_cover_bytes: AtomicU64::new(0),
             vpn_receipt_uptime_secs: AtomicU64::new(0),
+            kaigi: KaigiMetrics::default(),
+            lifecycle: LifecycleMetrics::default(),
+            private_read: Arc::default(),
         }
     }
 }
@@ -248,17 +247,14 @@ impl Metrics {
     pub fn set_active_remote_cooldowns(&self, count: u64) {
         self.active_remote_cooldowns.store(count, Ordering::Relaxed);
     }
+    pub fn set_untracked_remotes(&self, total: u64) {
+        self.untracked_remotes.store(total, Ordering::Relaxed);
+    }
     pub fn set_descriptor_commit_hex(&self, commit: Option<String>) {
         let mut guard = recover_metrics_lock(&self.descriptor_commit);
         *guard = commit;
     }
-    pub fn set_constant_rate_profile(
-        &self,
-        profile: &str,
-        neighbor_cap: u64,
-        tick_millis: f64,
-        dummy_floor: u64,
-    ) {
+    pub fn set_constant_rate_profile(&self, profile: &str, neighbor_cap: u64, tick_millis: f64) {
         {
             let mut guard = recover_metrics_lock(&self.constant_rate_profile);
             *guard = Some(profile.to_string());
@@ -271,60 +267,33 @@ impl Metrics {
             1000.0 / tick_millis
         };
         store_f64(&self.constant_rate_slot_rate_hz, slot_rate_hz);
-        self.constant_rate_dummy_lanes
-            .store(dummy_floor, Ordering::Relaxed);
-        let denom = neighbor_cap.max(1) as f64;
-        store_f64(
-            &self.constant_rate_dummy_ratio,
-            (dummy_floor as f64 / denom).min(1.0),
-        );
-        self.constant_rate_degraded.store(false, Ordering::Relaxed);
     }
     pub fn set_constant_rate_active_neighbors(&self, count: u64) {
         self.constant_rate_active_neighbors
             .store(count, Ordering::Relaxed);
     }
-    pub fn set_constant_rate_queue_depth(&self, depth: u64) {
-        self.constant_rate_queue_depth
-            .store(depth, Ordering::Relaxed);
+    /// Count one cell that the strict schedule sent.
+    pub fn record_constant_rate_cell(&self, kind: TickKind) {
+        let counter = match kind {
+            TickKind::Data => &self.constant_rate_payload_cells,
+            TickKind::Repair => &self.constant_rate_repairs,
+            TickKind::Cover => &self.constant_rate_cover_cells,
+        };
+        saturating_add(counter, 1);
     }
-    pub fn set_constant_rate_queue_depths(&self, control: u64, interactive: u64, bulk: u64) {
-        self.constant_rate_queue_control
-            .store(control, Ordering::Relaxed);
-        self.constant_rate_queue_interactive
-            .store(interactive, Ordering::Relaxed);
-        self.constant_rate_queue_bulk.store(bulk, Ordering::Relaxed);
+    /// Count strict slots that passed before the relay could use them.
+    pub fn record_constant_rate_late_slots(&self, slots: u64) {
+        saturating_add(&self.constant_rate_late_slots, slots);
     }
-    pub fn set_constant_rate_saturation_percent(&self, percent: u64) {
-        self.constant_rate_saturation_percent
-            .store(percent, Ordering::Relaxed);
+    /// Count one strict slot left empty because QUIC still held the last cell.
+    pub fn record_constant_rate_blocked_slot(&self) {
+        saturating_add(&self.constant_rate_blocked_slots, 1);
     }
-    pub fn set_constant_rate_dummy_lanes(&self, lanes: u64) {
-        self.constant_rate_dummy_lanes
-            .store(lanes, Ordering::Relaxed);
-    }
-    pub fn set_constant_rate_dummy_ratio(&self, ratio: f64) {
-        store_f64(&self.constant_rate_dummy_ratio, ratio.clamp(0.0, 1.0));
-    }
-    pub fn record_constant_rate_low_dummy(&self) {
-        self.constant_rate_low_dummy_events
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn set_constant_rate_degraded(&self, degraded: bool) {
-        self.constant_rate_degraded
-            .store(degraded, Ordering::Relaxed);
-    }
-    pub fn record_constant_rate_ceiling_hit(&self) {
-        self.constant_rate_ceiling_hits
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn record_constant_rate_congestion_event(&self, _buffer_space_bytes: u64) {
-        self.constant_rate_congestion_events
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn record_constant_rate_congestion_drop(&self, _class: CellClass) {
-        self.constant_rate_congestion_drops
-            .fetch_add(1, Ordering::Relaxed);
+    /// Count one strict circuit that ended for `reason`.
+    pub fn record_constant_rate_closure(&self, reason: &'static str) {
+        let mut closures = recover_metrics_lock(&self.constant_rate_closures);
+        let count = closures.entry(reason).or_insert(0);
+        *count = count.saturating_add(1);
     }
     pub fn set_vpn_runtime_state(&self, state: VpnRuntimeState) {
         self.vpn_runtime_state.store(state as u8, Ordering::Relaxed);
@@ -436,9 +405,6 @@ impl Metrics {
             saturating_add(&self.vpn_data_egress_frames, frames);
         }
     }
-    pub fn record_vpn_bytes(&self, bytes: u64) {
-        saturating_add(&self.vpn_bytes, bytes);
-    }
     pub fn record_vpn_ingress(&self, bytes: u64, is_cover: bool) {
         saturating_add(&self.vpn_bytes, bytes);
         saturating_add(&self.vpn_ingress_bytes, bytes);
@@ -489,6 +455,18 @@ impl Metrics {
             u64::from(receipt.uptime_secs),
         );
     }
+    /// Counters of the Kaigi exit route.
+    pub fn kaigi(&self) -> &KaigiMetrics {
+        &self.kaigi
+    }
+    /// Counters for what the relay could not complete or record in time.
+    pub fn lifecycle(&self) -> &LifecycleMetrics {
+        &self.lifecycle
+    }
+    /// Counters of the private-read service.
+    pub fn private_read(&self) -> &Arc<PrivateReadMetrics> {
+        &self.private_read
+    }
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             success: self.success.load(Ordering::Relaxed),
@@ -500,6 +478,7 @@ impl Metrics {
             throttled_cooldown: self.throttled_cooldown.load(Ordering::Relaxed),
             throttled_emergency: self.throttled_emergency.load(Ordering::Relaxed),
             active_remote_cooldowns: self.active_remote_cooldowns.load(Ordering::Relaxed),
+            untracked_remotes: self.untracked_remotes.load(Ordering::Relaxed),
             handshake_mode_counts: [
                 self.handshake_mode_counts[0].load(Ordering::Relaxed),
                 self.handshake_mode_counts[1].load(Ordering::Relaxed),
@@ -519,29 +498,13 @@ impl Metrics {
             constant_rate_active_neighbors: self
                 .constant_rate_active_neighbors
                 .load(Ordering::Relaxed),
-            constant_rate_queue_depth: self.constant_rate_queue_depth.load(Ordering::Relaxed),
-            constant_rate_queue_control: self.constant_rate_queue_control.load(Ordering::Relaxed),
-            constant_rate_queue_interactive: self
-                .constant_rate_queue_interactive
-                .load(Ordering::Relaxed),
-            constant_rate_queue_bulk: self.constant_rate_queue_bulk.load(Ordering::Relaxed),
-            constant_rate_saturation_percent: self
-                .constant_rate_saturation_percent
-                .load(Ordering::Relaxed),
-            constant_rate_dummy_lanes: self.constant_rate_dummy_lanes.load(Ordering::Relaxed),
-            constant_rate_dummy_ratio: load_f64(&self.constant_rate_dummy_ratio),
             constant_rate_slot_rate_hz: load_f64(&self.constant_rate_slot_rate_hz),
-            constant_rate_ceiling_hits: self.constant_rate_ceiling_hits.load(Ordering::Relaxed),
-            constant_rate_low_dummy_events: self
-                .constant_rate_low_dummy_events
-                .load(Ordering::Relaxed),
-            constant_rate_congestion_events: self
-                .constant_rate_congestion_events
-                .load(Ordering::Relaxed),
-            constant_rate_congestion_drops: self
-                .constant_rate_congestion_drops
-                .load(Ordering::Relaxed),
-            constant_rate_degraded: self.constant_rate_degraded.load(Ordering::Relaxed),
+            constant_rate_payload_cells: self.constant_rate_payload_cells.load(Ordering::Relaxed),
+            constant_rate_repairs: self.constant_rate_repairs.load(Ordering::Relaxed),
+            constant_rate_cover_cells: self.constant_rate_cover_cells.load(Ordering::Relaxed),
+            constant_rate_late_slots: self.constant_rate_late_slots.load(Ordering::Relaxed),
+            constant_rate_blocked_slots: self.constant_rate_blocked_slots.load(Ordering::Relaxed),
+            constant_rate_closures: recover_metrics_lock(&self.constant_rate_closures).clone(),
             vpn_session_meter_label: recover_metrics_lock(&self.vpn_session_meter_label).clone(),
             vpn_byte_meter_label: recover_metrics_lock(&self.vpn_byte_meter_label).clone(),
             vpn_sessions: self.vpn_sessions.load(Ordering::Relaxed),
@@ -574,6 +537,9 @@ impl Metrics {
             vpn_receipt_egress_bytes: self.vpn_receipt_egress_bytes.load(Ordering::Relaxed),
             vpn_receipt_cover_bytes: self.vpn_receipt_cover_bytes.load(Ordering::Relaxed),
             vpn_receipt_uptime_secs: self.vpn_receipt_uptime_secs.load(Ordering::Relaxed),
+            kaigi: self.kaigi.snapshot(),
+            lifecycle: self.lifecycle.snapshot(),
+            private_read: self.private_read.snapshot(),
         }
     }
     pub fn render_prometheus(&self, mode: RelayMode, proxy_queue_depth: u64) -> String {
@@ -648,61 +614,6 @@ impl Metrics {
             value = snapshot.constant_rate_active_neighbors
         );
         help_and_type!(
-            "# HELP soranet_constant_rate_queue_depth Tracked constant-rate handshake queue depth (active neighbors).",
-            "# TYPE soranet_constant_rate_queue_depth gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_queue_depth{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_queue_depth
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_queue_depth_class Constant-rate queue depth per traffic class.",
-            "# TYPE soranet_constant_rate_queue_depth_class gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_queue_depth_class{{{labels},class=\"control\"}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_queue_control
-        );
-        metric_line!(
-            "soranet_constant_rate_queue_depth_class{{{labels},class=\"interactive\"}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_queue_interactive
-        );
-        metric_line!(
-            "soranet_constant_rate_queue_depth_class{{{labels},class=\"bulk\"}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_queue_bulk
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_saturation_percent Saturation percentage relative to the constant-rate neighbor cap.",
-            "# TYPE soranet_constant_rate_saturation_percent gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_saturation_percent{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_saturation_percent
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_dummy_lanes Dummy constant-rate lanes maintained by the relay.",
-            "# TYPE soranet_constant_rate_dummy_lanes gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_dummy_lanes{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_dummy_lanes
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_dummy_ratio Ratio of dummy lanes relative to the neighbor cap.",
-            "# TYPE soranet_constant_rate_dummy_ratio gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_dummy_ratio{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_dummy_ratio
-        );
-        help_and_type!(
             "# HELP soranet_constant_rate_slot_rate_hz Slot rate derived from the constant-rate tick interval.",
             "# TYPE soranet_constant_rate_slot_rate_hz gauge"
         );
@@ -712,50 +623,50 @@ impl Metrics {
             value = snapshot.constant_rate_slot_rate_hz
         );
         help_and_type!(
-            "# HELP soranet_constant_rate_ceiling_hits_total Times the constant-rate neighbor cap auto-disabled due to saturation.",
-            "# TYPE soranet_constant_rate_ceiling_hits_total counter"
+            "# HELP soranet_constant_rate_cells_total Constant-rate cells sent, by kind.",
+            "# TYPE soranet_constant_rate_cells_total counter"
         );
-        metric_line!(
-            "soranet_constant_rate_ceiling_hits_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_ceiling_hits
-        );
+        for (kind, value) in [
+            ("payload", snapshot.constant_rate_payload_cells),
+            ("repair", snapshot.constant_rate_repairs),
+            ("cover", snapshot.constant_rate_cover_cells),
+        ] {
+            metric_line!(
+                "soranet_constant_rate_cells_total{{{labels},kind=\"{kind}\"}} {value}",
+                labels = labels,
+                kind = kind,
+                value = value
+            );
+        }
         help_and_type!(
-            "# HELP soranet_constant_rate_low_dummy_events_total Times the constant-rate dummy ratio fell below the configured minimum.",
-            "# TYPE soranet_constant_rate_low_dummy_events_total counter"
+            "# HELP soranet_constant_rate_skipped_slots_total Constant-rate slots without a cell because the host was late or the path was blocked.",
+            "# TYPE soranet_constant_rate_skipped_slots_total counter"
         );
-        metric_line!(
-            "soranet_constant_rate_low_dummy_events_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_low_dummy_events
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_degraded Whether the constant-rate lane manager is running in degraded mode.",
-            "# TYPE soranet_constant_rate_degraded gauge"
-        );
-        metric_line!(
-            "soranet_constant_rate_degraded{{{labels}}} {value}",
-            labels = labels,
-            value = u64::from(snapshot.constant_rate_degraded)
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_congestion_events_total Times the datagram buffer reported congestion before emitting a constant-rate cell.",
-            "# TYPE soranet_constant_rate_congestion_events_total counter"
-        );
-        metric_line!(
-            "soranet_constant_rate_congestion_events_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_congestion_events
-        );
-        help_and_type!(
-            "# HELP soranet_constant_rate_congestion_drops_total Queued constant-rate cells dropped after congestion signals.",
-            "# TYPE soranet_constant_rate_congestion_drops_total counter"
-        );
-        metric_line!(
-            "soranet_constant_rate_congestion_drops_total{{{labels}}} {value}",
-            labels = labels,
-            value = snapshot.constant_rate_congestion_drops
-        );
+        for (cause, value) in [
+            ("late", snapshot.constant_rate_late_slots),
+            ("blocked", snapshot.constant_rate_blocked_slots),
+        ] {
+            metric_line!(
+                "soranet_constant_rate_skipped_slots_total{{{labels},cause=\"{cause}\"}} {value}",
+                labels = labels,
+                cause = cause,
+                value = value
+            );
+        }
+        if !snapshot.constant_rate_closures.is_empty() {
+            help_and_type!(
+                "# HELP soranet_constant_rate_closures_total Strict constant-rate circuits that ended, by reason.",
+                "# TYPE soranet_constant_rate_closures_total counter"
+            );
+            for (reason, value) in &snapshot.constant_rate_closures {
+                metric_line!(
+                    "soranet_constant_rate_closures_total{{{labels},reason=\"{reason}\"}} {value}",
+                    labels = labels,
+                    reason = reason,
+                    value = value
+                );
+            }
+        }
         let vpn_session_label = snapshot
             .vpn_session_meter_label
             .as_deref()
@@ -771,11 +682,7 @@ impl Metrics {
             "# HELP soranet_vpn_runtime_status VPN runtime state (1 for the active state label).",
             "# TYPE soranet_vpn_runtime_status gauge"
         );
-        for state in [
-            VpnRuntimeState::Disabled,
-            VpnRuntimeState::Active,
-            VpnRuntimeState::Stubbed,
-        ] {
+        for state in [VpnRuntimeState::Disabled, VpnRuntimeState::Active] {
             metric_line!(
                 "soranet_vpn_runtime_status{{{labels},state=\"{state}\"}} {value}",
                 labels = vpn_labels,
@@ -1055,6 +962,9 @@ impl Metrics {
                 value = snapshot.vpn_receipt_uptime_secs
             );
         }
+        snapshot.kaigi.render(&mut output, labels);
+        snapshot.lifecycle.render(&mut output, labels);
+        snapshot.private_read.render(&mut output, labels);
         help_and_type!(
             "# HELP soranet_padding_cells_sent_total Padding cells emitted by the relay.",
             "# TYPE soranet_padding_cells_sent_total counter"
@@ -1146,6 +1056,15 @@ impl Metrics {
             "soranet_abuse_remote_cooldowns{{{labels}}} {value}",
             labels = labels,
             value = snapshot.active_remote_cooldowns
+        );
+        help_and_type!(
+            "# HELP soranet_handshake_untracked_remote_total Handshake attempts admitted without a quota because the client table was full.",
+            "# TYPE soranet_handshake_untracked_remote_total counter"
+        );
+        metric_line!(
+            "soranet_handshake_untracked_remote_total{{{labels}}} {value}",
+            labels = labels,
+            value = snapshot.untracked_remotes
         );
         help_and_type!(
             "# HELP soranet_proxy_policy_queue_depth Downgrade events queued for proxy remediation.",
@@ -1327,6 +1246,8 @@ pub struct MetricsSnapshot {
     pub throttled_emergency: u64,
     /// Active cooldowns keyed by remote.
     pub active_remote_cooldowns: u64,
+    /// Attempts admitted without a quota because the client table was full.
+    pub untracked_remotes: u64,
     /// Handshake mode counts (entry/middle/exit).
     pub handshake_mode_counts: [u64; 2],
     /// Bytes consumed during handshakes.
@@ -1353,32 +1274,20 @@ pub struct MetricsSnapshot {
     pub constant_rate_neighbors: u64,
     /// Active neighbors contributing to constant-rate lanes.
     pub constant_rate_active_neighbors: u64,
-    /// Aggregate constant-rate queue depth.
-    pub constant_rate_queue_depth: u64,
-    /// Control lane queue depth.
-    pub constant_rate_queue_control: u64,
-    /// Interactive lane queue depth.
-    pub constant_rate_queue_interactive: u64,
-    /// Bulk lane queue depth.
-    pub constant_rate_queue_bulk: u64,
-    /// Saturation percent for constant-rate queues.
-    pub constant_rate_saturation_percent: u64,
-    /// Dummy lanes currently configured.
-    pub constant_rate_dummy_lanes: u64,
-    /// Dummy ratio observed across lanes.
-    pub constant_rate_dummy_ratio: f64,
     /// Slot rate observed in Hz.
     pub constant_rate_slot_rate_hz: f64,
-    /// Times the constant-rate ceiling was hit.
-    pub constant_rate_ceiling_hits: u64,
-    /// Events where dummy ratio fell below threshold.
-    pub constant_rate_low_dummy_events: u64,
-    /// Constant-rate congestion events.
-    pub constant_rate_congestion_events: u64,
-    /// Constant-rate congestion drops.
-    pub constant_rate_congestion_drops: u64,
-    /// Whether constant-rate is operating in degraded mode.
-    pub constant_rate_degraded: bool,
+    /// Strict cells that carried a new transition.
+    pub constant_rate_payload_cells: u64,
+    /// Strict cells that repeated a transition the peer had not received.
+    pub constant_rate_repairs: u64,
+    /// Strict cells without payload.
+    pub constant_rate_cover_cells: u64,
+    /// Strict slots that passed before the relay could use them.
+    pub constant_rate_late_slots: u64,
+    /// Strict slots left empty because QUIC still held the last cell.
+    pub constant_rate_blocked_slots: u64,
+    /// Strict circuits that ended, by reason.
+    pub constant_rate_closures: BTreeMap<&'static str, u64>,
     /// Runtime state of the VPN overlay.
     pub vpn_runtime_state: VpnRuntimeState,
     /// Optional session meter label for VPN billing.
@@ -1445,6 +1354,12 @@ pub struct MetricsSnapshot {
     pub vpn_receipt_cover_bytes: u64,
     /// Session uptime recorded in receipts (seconds).
     pub vpn_receipt_uptime_secs: u64,
+    /// Kaigi exit route counters.
+    pub kaigi: KaigiMetricsSnapshot,
+    /// What the relay could not complete or record in time.
+    pub lifecycle: LifecycleMetricsSnapshot,
+    /// Circuits of the private-read service.
+    pub private_read: PrivateReadMetricsSnapshot,
 }
 #[cfg(test)]
 mod tests {
@@ -1473,7 +1388,7 @@ mod tests {
         metrics.record_token_outcome("issuer", "relay", "accepted");
         metrics.set_descriptor_commit_hex(Some("commit".to_owned()));
         metrics.record_downgrade("no overlapping handshake suite");
-        metrics.set_constant_rate_profile("core", 8, 5.0, 4);
+        metrics.set_constant_rate_profile("core", 8, 5.0);
         metrics.set_vpn_meter_labels("vpn.session", "vpn.bytes");
 
         let snapshot = metrics.snapshot();
@@ -1579,8 +1494,8 @@ mod tests {
     #[test]
     fn vpn_metrics_saturate_instead_of_wrapping() {
         let metrics = Metrics::new();
-        metrics.record_vpn_bytes(u64::MAX);
-        metrics.record_vpn_bytes(1);
+        metrics.record_vpn_ingress(u64::MAX, false);
+        metrics.record_vpn_egress(1, false);
         metrics.record_vpn_frame_ingress_count(u64::MAX, false);
         metrics.record_vpn_frame_ingress(false);
         let snapshot = metrics.snapshot();
@@ -1604,25 +1519,26 @@ mod tests {
         metrics.record_handshake_cooldown_throttle();
         metrics.record_emergency_throttle();
         metrics.set_active_remote_cooldowns(3);
+        metrics.set_untracked_remotes(5);
         metrics.record_padding_cell_sent(512);
         metrics.record_padding_cell_sent(256);
         metrics.record_padding_cell_throttled();
-        metrics.set_constant_rate_profile("core", 8, 5.0, 4);
+        metrics.set_constant_rate_profile("core", 8, 5.0);
         metrics.set_constant_rate_active_neighbors(2);
-        metrics.set_constant_rate_queue_depth(2);
-        metrics.set_constant_rate_queue_depths(1, 2, 3);
-        metrics.set_constant_rate_saturation_percent(50);
-        metrics.set_constant_rate_dummy_lanes(3);
-        metrics.set_constant_rate_dummy_ratio(0.5);
-        metrics.record_constant_rate_ceiling_hit();
-        metrics.record_constant_rate_low_dummy();
-        metrics.set_constant_rate_degraded(true);
-        metrics.record_constant_rate_congestion_event(0);
-        metrics.record_constant_rate_congestion_drop(CellClass::Bulk);
-        metrics.set_vpn_runtime_state(VpnRuntimeState::Stubbed);
+        for kind in [
+            TickKind::Data,
+            TickKind::Cover,
+            TickKind::Repair,
+            TickKind::Cover,
+        ] {
+            metrics.record_constant_rate_cell(kind);
+        }
+        metrics.record_constant_rate_late_slots(5);
+        metrics.record_constant_rate_blocked_slot();
+        metrics.record_constant_rate_closure("peer_silent");
+        metrics.set_vpn_runtime_state(VpnRuntimeState::Active);
         metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
         metrics.record_vpn_session();
-        metrics.record_vpn_bytes(1_500);
         metrics.record_vpn_ingress(300, false);
         metrics.record_vpn_ingress(50, true);
         metrics.record_vpn_egress(200, false);
@@ -1648,9 +1564,11 @@ mod tests {
             client_voucher_hash: [0x22; 32],
         });
         metrics.record_token_outcome("deadbeef", "cafebabe", "accepted");
+        metrics.kaigi().record_opened();
         let rendered = metrics.render_prometheus(RelayMode::Middle, 2);
         let label_block =
             "mode=\"middle\",constant_rate_profile=\"core\",constant_rate_neighbors=\"8\"";
+        assert!(rendered.contains(&format!("soranet_kaigi_routes_active{{{label_block}}} 1")));
         assert!(rendered.contains(&format!(
             "soranet_handshake_success_total{{{label_block}}} 2"
         )));
@@ -1667,44 +1585,20 @@ mod tests {
             "soranet_constant_rate_active_neighbors{{{label_block}}} 2"
         )));
         assert!(rendered.contains(&format!(
-            "soranet_constant_rate_queue_depth{{{label_block}}} 2"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_queue_depth_class{{{label_block},class=\"control\"}} 1"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_queue_depth_class{{{label_block},class=\"interactive\"}} 2"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_queue_depth_class{{{label_block},class=\"bulk\"}} 3"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_saturation_percent{{{label_block}}} 50"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_dummy_lanes{{{label_block}}} 3"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_dummy_ratio{{{label_block}}} 0.5"
-        )));
-        assert!(rendered.contains(&format!(
             "soranet_constant_rate_slot_rate_hz{{{label_block}}} 200"
         )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_ceiling_hits_total{{{label_block}}} 1"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_low_dummy_events_total{{{label_block}}} 1"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_degraded{{{label_block}}} 1"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_congestion_events_total{{{label_block}}} 1"
-        )));
-        assert!(rendered.contains(&format!(
-            "soranet_constant_rate_congestion_drops_total{{{label_block}}} 1"
-        )));
+        for (series, label, value) in [
+            ("cells", "kind=\"payload\"", 1),
+            ("cells", "kind=\"repair\"", 1),
+            ("cells", "kind=\"cover\"", 2),
+            ("skipped_slots", "cause=\"late\"", 5),
+            ("skipped_slots", "cause=\"blocked\"", 1),
+            ("closures", "reason=\"peer_silent\"", 1),
+        ] {
+            let line =
+                format!("soranet_constant_rate_{series}_total{{{label_block},{label}}} {value}");
+            assert!(rendered.contains(&line), "{line}");
+        }
         assert!(rendered.contains(&format!(
             "soranet_handshake_pow_difficulty{{{label_block}}} 12"
         )));
@@ -1716,6 +1610,9 @@ mod tests {
         )));
         assert!(rendered.contains(&format!(
             "soranet_handshake_throttled_emergency_total{{{label_block}}} 1"
+        )));
+        assert!(rendered.contains(&format!(
+            "soranet_handshake_untracked_remote_total{{{label_block}}} 5"
         )));
         assert!(rendered.contains(&format!(
             "soranet_padding_cells_sent_total{{{label_block}}} 2"
@@ -1754,7 +1651,7 @@ mod tests {
             "{label_block},vpn_session_meter=\"vpn.session\",vpn_byte_meter=\"vpn.egress.bytes\""
         );
         assert!(rendered.contains(&format!(
-            "soranet_vpn_runtime_status{{{labels},state=\"stubbed\"}} 1",
+            "soranet_vpn_runtime_status{{{labels},state=\"active\"}} 1",
             labels = vpn_label_block
         )));
         assert!(rendered.contains(&format!(
@@ -1774,7 +1671,7 @@ mod tests {
             labels = vpn_label_block
         )));
         assert!(rendered.contains(&format!(
-            "soranet_vpn_bytes_total{{{labels}}} 2070",
+            "soranet_vpn_bytes_total{{{labels}}} 570",
             labels = vpn_label_block
         )));
         assert!(rendered.contains(&format!(

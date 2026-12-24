@@ -161,7 +161,7 @@ fn windows_local_identity_frame_preserves_all_volume_and_file_id_bits() {
     binding.init_lock_identity = expected;
     binding.slot_identities = [expected; 2];
     let bytes = encode_two_slot_value(&binding, "full Windows local binding").unwrap();
-    let decoded: TwoSlotBindingMaterialV1 = decode_two_slot_value(&bytes,
-        "full Windows local binding").unwrap();
+    let decoded: TwoSlotBindingMaterialV1 =
+        decode_two_slot_value(&bytes, "full Windows local binding").unwrap();
     assert_eq!(decoded, binding);
 }

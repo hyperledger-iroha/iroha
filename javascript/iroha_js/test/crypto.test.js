@@ -876,8 +876,9 @@ test("final Kaigi authorization preserves complete context and bigint and consum
     assert.deepEqual(args.slice(1, 7), [input.callId.domainId, input.callId.callName,
       input.hostId, input.subjectId, input.participationSequence, input.action]);
     assert.deepEqual(args[7], input.activeCommitment);
-    assert.strictEqual(args[8], input.blinding);
-    assert.deepEqual(args[8], Buffer.alloc(32, 0x11));
+    assert.deepEqual(args[8], Buffer.alloc(0));
+    assert.strictEqual(args[9], input.blinding);
+    assert.deepEqual(args[9], Buffer.alloc(32, 0x11));
     return kaigiAuthorizationResultV1(args[7]);
   }});
   const result = crypto.buildKaigiAuthorizationProofV1(input);
@@ -894,14 +895,44 @@ test("Kaigi join omits global state and host end requires the whole roster", () 
   const { activeCommitment: _stored, ...input } = kaigiAuthorizationInputV1();
   const crypto = cryptoApiWithBinding({buildKaigiAuthorizationProofV1: (...args) => {
     assert.equal(args[7].length, args[6] === "join" ? 0 : 32);
+    assert.equal(args[8].length, args[6] === "hostEnd" ? 32 : 0);
     return kaigiAuthorizationResultV1(Buffer.alloc(32, 3));
   }});
   const joined = crypto.buildKaigiAuthorizationProofV1({...input, action: "join"});
   assert.deepEqual(joined.preRosterRoot, Buffer.alloc(32, 3));
   const hostEnd = {...input, participationSequence: 0n, subjectId: input.hostId, action: "hostEnd"};
-  assert.throws(() => crypto.buildKaigiAuthorizationProofV1(hostEnd), /preRosterRoot/u);
-  assert.throws(() => crypto.buildKaigiAuthorizationProofV1({...hostEnd, preRosterRoot: Buffer.alloc(32, 1)}), /inconsistent/u);
+  const hostCommitment = Buffer.alloc(32, 1);
+  assert.throws(() => crypto.buildKaigiAuthorizationProofV1({...hostEnd, hostCommitment}), /preRosterRoot/u);
+  assert.throws(() => crypto.buildKaigiAuthorizationProofV1({...hostEnd, hostCommitment, preRosterRoot: Buffer.alloc(32, 1)}), /inconsistent/u);
   assert.throws(() => crypto.buildKaigiAuthorizationProofV1({...input, action: "leave"}), /activeCommitment/u);
+});
+
+test("Kaigi host end takes the stored host commitment and no other action does", () => {
+  const { activeCommitment: _stored, ...input } = kaigiAuthorizationInputV1();
+  const root = Buffer.alloc(32, 3);
+  const end = {...input, participationSequence: 0n, subjectId: input.hostId, action: "hostEnd", preRosterRoot: root};
+  const crypto = cryptoApiWithBinding({buildKaigiAuthorizationProofV1: (...args) => {
+    // A host without the check would return the commitment that a wrong secret opens.
+    assert.deepEqual(args[8], stored);
+    return kaigiAuthorizationResultV1(root);
+  }});
+  let stored = Buffer.alloc(32, 1);
+  const proven = crypto.buildKaigiAuthorizationProofV1({...end, blinding: Buffer.alloc(32, 0x11), hostCommitment: stored});
+  assert.deepEqual(proven.commitment, stored);
+  stored = Buffer.alloc(32, 2);
+  assert.throws(() => crypto.buildKaigiAuthorizationProofV1({
+    ...end, blinding: Buffer.alloc(32, 0x11), hostCommitment: stored,
+  }), /inconsistent/u);
+  for (const [change, message] of [
+    [{}, /hostCommitment/u],
+    [{hostCommitment: Buffer.alloc(31)}, /hostCommitment/u],
+    [{hostCommitment: Buffer.alloc(32, 0xff)}, /hostCommitment/u],
+    [{action: "hostCreate", hostCommitment: Buffer.alloc(32, 1)}, /only a Kaigi hostEnd takes hostCommitment/u],
+  ]) {
+    const refused = {...end, blinding: Buffer.alloc(32, 0x11), ...change};
+    assert.throws(() => crypto.buildKaigiAuthorizationProofV1(refused), message);
+    assert.deepEqual(refused.blinding, Buffer.alloc(32));
+  }
 });
 
 test("final Kaigi authorization rejects lossy or retired inputs and clears blinding before returning", () => {

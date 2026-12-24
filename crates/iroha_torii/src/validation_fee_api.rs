@@ -21,6 +21,7 @@ use iroha_data_model::{
         InstructionBox,
         governance::{ProposeValidationFeePayoutLifecycle, ProposeValidationFeePolicy},
     },
+    sumeragi_finality::SumeragiFinalityProof,
     validation_fee::{ValidationFeePolicyRegistryV1, ValidationFeePolicySnapshotCommitmentV1},
 };
 use iroha_torii_shared::validation_fee_api::{
@@ -472,9 +473,8 @@ pub async fn handler_proposal_detail(
     Ok(JsonBody(ValidationFeeProposalDetailV1 {
         version: VALIDATION_FEE_PROPOSAL_API_VERSION_V1,
         proposal,
-        current_height: u64::try_from(app.state.committed_height())
-            .unwrap_or(u64::MAX)
-            .to_string(),
+        // The height of the view that produced the record, not of a block committed since.
+        current_height: view.height().to_string(),
         governance_certificate,
     }))
 }
@@ -564,6 +564,46 @@ pub async fn handler_proposal_draft(
         tx_instructions: vec![instruction],
     }))
 }
+/// Build the longest consecutive finality page that one client accepts.
+///
+/// The page starts at the client's checkpoint and stops before the first proof that would
+/// exceed `max_bytes`, so ordinary full blocks shorten a page instead of refusing it. The
+/// client resumes from the last returned height. Only a checkpoint whose own successor
+/// cannot fit is refused, because a page that ends where it began makes no progress.
+fn bounded_finality_page(
+    checkpoint_height: u64,
+    page_tip: u64,
+    max_bytes: usize,
+    mut proof_at: impl FnMut(u64) -> Result<SumeragiFinalityProof, Error>,
+) -> Result<Vec<SumeragiFinalityProof>, Error> {
+    let mut page = Vec::new();
+    let mut block_bytes = 0_usize;
+    for height in checkpoint_height..=page_tip {
+        let proof = proof_at(height)?;
+        block_bytes = block_bytes.saturating_add(proof.block_wire.len());
+        page.push(proof);
+        // The frame is never smaller than the blocks it carries.
+        if block_bytes > max_bytes {
+            break;
+        }
+    }
+    while norito::core::encoded_frame_len(&page)
+        .map_err(|error| inconsistent(format!("finality chain cannot be encoded: {error}")))?
+        > max_bytes
+    {
+        page.pop();
+        if page.is_empty() {
+            break;
+        }
+    }
+    if page.len() < 2 && checkpoint_height < page_tip || page.is_empty() {
+        return Err(Error::AppConflict {
+            code: "validation_fee_finality_page_too_large",
+            message: "The next finality proof exceeds the response byte budget.".to_owned(),
+        });
+    }
+    Ok(page)
+}
 /// Return one bounded finality page for the current validation-fee registry.
 pub async fn handler_current_policy_proof(
     State(app): State<SharedAppState>,
@@ -593,11 +633,28 @@ pub async fn handler_current_policy_proof(
             "trusted checkpoint is newer than the observed ledger tip",
         ));
     }
-    let evaluated_height = validation_fee_policy_proof_page_tip(
+    let page_tip = validation_fee_policy_proof_page_tip(
         request.trusted_checkpoint_height,
         observed_ledger_tip_height,
     )
     .ok_or_else(|| bad_request("trusted checkpoint cannot begin a finality page"))?;
+    let finality_chain = bounded_finality_page(
+        request.trusted_checkpoint_height,
+        page_tip,
+        VALIDATION_FEE_POLICY_PROOF_MAX_FINALITY_CHAIN_BYTES,
+        |height| {
+            iroha_core::sumeragi::finality::build_proof(&state_view, height).map_err(|error| {
+                inconsistent(format!(
+                    "finality proof at height {height} is unavailable: {error}"
+                ))
+            })
+        },
+    )?;
+    let evaluated = finality_chain
+        .last()
+        .ok_or_else(|| inconsistent("finality chain is empty"))?;
+    // The registry and its witness belong to the last height this page reaches.
+    let evaluated_height = evaluated.height();
     // A hot registry may have compacted since this page tip. Only the exact original
     // certified corpus can open the historical registry commitment.
     let registry =
@@ -633,34 +690,8 @@ pub async fn handler_current_policy_proof(
             "retained policy witness differs from the historical protected registry",
         ));
     }
-    let proof_count = evaluated_height
-        .checked_sub(request.trusted_checkpoint_height)
-        .and_then(|gap| gap.checked_add(1))
-        .and_then(|count| usize::try_from(count).ok())
-        .ok_or_else(|| bad_request("trusted checkpoint is newer than the evaluated block"))?;
     let chain = iroha_core::sumeragi::certified_chain::CertifiedChain::new(&proof_view)
         .map_err(|error| inconsistent(format!("native finality source is unavailable: {error}")))?;
-    let mut finality_chain = Vec::with_capacity(proof_count);
-    for height in request.trusted_checkpoint_height..=evaluated_height {
-        finality_chain.push(
-            iroha_core::sumeragi::finality::build_proof(&proof_view, height).map_err(|error| {
-                inconsistent(format!(
-                    "finality proof at height {height} is unavailable: {error}"
-                ))
-            })?,
-        );
-    }
-    let finality_encoded_bytes = norito::core::encoded_frame_len(&finality_chain)
-        .map_err(|error| inconsistent(format!("finality chain cannot be encoded: {error}")))?;
-    if finality_encoded_bytes > VALIDATION_FEE_POLICY_PROOF_MAX_FINALITY_CHAIN_BYTES {
-        return Err(Error::AppConflict {
-            code: "validation_fee_finality_page_too_large",
-            message: "The bounded finality page exceeds the response byte budget.".to_owned(),
-        });
-    }
-    let evaluated = finality_chain
-        .last()
-        .ok_or_else(|| inconsistent("finality chain is empty"))?;
     let evaluated_native = chain.committed(evaluated_height).map_err(|error| {
         inconsistent(format!(
             "evaluated native commitment is unavailable: {error}"
@@ -695,15 +726,21 @@ fn authorize_retail_account(
     requested: &AccountId,
     authenticated: &AccountId,
 ) -> Result<(), Error> {
-    if requested == authenticated
-        || crate::routing::is_live_multisig_signatory_in_world(world, requested, authenticated)
-            .unwrap_or(false)
-        || iroha_core::retail_fee::is_account_issuer_for_primary_alias(
-            world,
-            authenticated,
-            requested,
-        )
-        .map_err(|error| fee_read_transport_error(error, inconsistent))?
+    if requested == authenticated {
+        return Ok(());
+    }
+    // An unregistered wallet has neither signatories nor an issuer. It gets the same answer
+    // as any other wallet the caller may not read. A failed read is this node's own fault
+    // and stays retryable: it decides nothing about the caller.
+    if world.account(requested).is_ok()
+        && (crate::routing::is_live_multisig_signatory_in_world(world, requested, authenticated)
+            .map_err(|error| inconsistent(format!("wallet signatories are unreadable: {error}")))?
+            || iroha_core::retail_fee::is_account_issuer_for_primary_alias(
+                world,
+                authenticated,
+                requested,
+            )
+            .map_err(|error| fee_read_transport_error(error, inconsistent))?)
     {
         return Ok(());
     }
@@ -722,9 +759,14 @@ pub async fn handler_retail_quote(
     authorize_retail_account(state.world(), &request.account_id, &verified.account)?;
     let height =
         u64::try_from(state.height()).map_err(|_| inconsistent("ledger height overflow"))?;
-    let now_ms = state.query_ledger_time_ms();
-    let assessment = iroha_core::retail_fee::quote(state.world(), height, now_ms, &request)
-        .map_err(|error| fee_read_transport_error(error, quote_unavailable))?;
+    let (now_ms, assessment) = iroha_core::retail_fee::quote_at_clock(
+        state.world(),
+        height,
+        state.query_ledger_time_ms(),
+        crate::utils::unix_now_ms(),
+        &request,
+    )
+    .map_err(|error| fee_read_transport_error(error, quote_unavailable))?;
     let policy = iroha_core::retail_fee::policy_at(state.world(), height, now_ms)
         .map_err(|error| fee_read_transport_error(error, inconsistent))?
         .ok_or_else(|| quote_unavailable("fee policy is not active"))?;
@@ -761,7 +803,10 @@ pub async fn handler_retail_status(
     authorize_retail_account(state.world(), &account, &verified.account)?;
     let height =
         u64::try_from(state.height()).map_err(|_| inconsistent("ledger height overflow"))?;
-    let now_ms = state.query_ledger_time_ms();
+    // Project the time a quote made now would use; an idle chain's last block can be old.
+    let now_ms = state
+        .query_ledger_time_ms()
+        .max(crate::utils::unix_now_ms());
     let policy = iroha_core::retail_fee::policy_at(state.world(), height, now_ms)
         .map_err(|error| fee_read_transport_error(error, inconsistent))?
         .ok_or_else(|| quote_unavailable("fee policy is not active"))?;
@@ -1266,6 +1311,115 @@ mod tests {
             public_proposal_record(&view, Some(&compacted), proposal_id, proposal).unwrap(),
             hot
         );
+    }
+
+    #[test]
+    fn full_blocks_shorten_a_finality_page_without_refusing_it() {
+        use iroha_core::{
+            state::World,
+            sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+        };
+        let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000))
+            .expect("signed finality-page genesis");
+        for height in 2..=6 {
+            chain.commit_at(height * 1_000, Vec::new());
+        }
+        let view = chain.state().view();
+        let proof = |height| iroha_core::sumeragi::finality::build_proof(&view, height).unwrap();
+        let page = |checkpoint, tip, max_bytes| {
+            bounded_finality_page(checkpoint, tip, max_bytes, |height| Ok(proof(height)))
+        };
+        let frame = |heights: std::ops::RangeInclusive<u64>| {
+            norito::core::encoded_frame_len(&heights.map(proof).collect::<Vec<_>>()).unwrap()
+        };
+        let heights = |page: Vec<SumeragiFinalityProof>| {
+            page.iter()
+                .map(SumeragiFinalityProof::height)
+                .collect::<Vec<_>>()
+        };
+        let refused = |page| {
+            matches!(
+                page,
+                Err(Error::AppConflict {
+                    code: "validation_fee_finality_page_too_large",
+                    ..
+                })
+            )
+        };
+        assert_eq!(
+            heights(page(2, 6, usize::MAX).unwrap()),
+            (2..=6).collect::<Vec<_>>()
+        );
+        // The exact frame bound keeps its last proof and one byte less drops it.
+        assert_eq!(heights(page(2, 6, frame(2..=4)).unwrap()), [2, 3, 4]);
+        assert_eq!(heights(page(2, 6, frame(2..=4) - 1).unwrap()), [2, 3]);
+        // A client that resumes from each returned height reaches the tip.
+        let budget = frame(2..=4);
+        let mut checkpoint = 2;
+        for _ in 0..4 {
+            checkpoint = *heights(page(checkpoint, 6, budget).unwrap())
+                .last()
+                .unwrap();
+        }
+        assert_eq!(checkpoint, 6);
+        // The checkpoint alone answers only a client that is already at the tip.
+        assert_eq!(heights(page(6, 6, frame(6..=6)).unwrap()), [6]);
+        assert!(refused(page(6, 6, frame(6..=6) - 1)));
+        assert!(refused(page(2, 6, frame(2..=2))));
+    }
+
+    #[test]
+    fn wallet_reads_refuse_strangers_and_keep_local_failures_retryable() {
+        let (chain, _, owner, _, recipient, _) =
+            crate::routing::validation_fee_torii_ingress_tests::native_fee_fixture();
+        let stranger = AccountId::new(
+            iroha_crypto::KeyPair::from_seed(vec![91; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        let refused = |result: Result<(), Error>| {
+            matches!(
+                result,
+                Err(Error::AppForbidden {
+                    code: "retail_fee_account_mismatch",
+                    ..
+                })
+            )
+        };
+        {
+            let view = chain.state().view();
+            assert!(view.world().account(&stranger).is_err());
+            authorize_retail_account(view.world(), &owner, &owner).expect("a wallet reads itself");
+            assert!(refused(authorize_retail_account(
+                view.world(),
+                &stranger,
+                &recipient
+            )));
+        }
+        // A retained multisig row that this node cannot decode refuses nobody.
+        let now = (chain.height() + 1) * 1_000;
+        let key: iroha_model_base::state_path::StatePath =
+            format!("multisig/account/{}", iroha_crypto::HashOf::new(&owner))
+                .parse()
+                .unwrap();
+        chain.setup_world_at(now, |stx| {
+            assert!(refused(authorize_retail_account(
+                &stx.world, &owner, &recipient
+            )));
+            stx.world
+                .smart_contract_state_mut_for_testing()
+                .insert(key.clone(), b"unreadable multisig state".to_vec());
+            assert!(matches!(
+                authorize_retail_account(&stx.world, &owner, &recipient),
+                Err(Error::AppServiceUnavailable {
+                    code: "validation_fee_state_inconsistent",
+                    ..
+                })
+            ));
+            stx.world
+                .smart_contract_state_mut_for_testing()
+                .remove(key.clone());
+        });
     }
 
     #[test]

@@ -140,18 +140,18 @@ class NoritoCodecContractsTest(unittest.TestCase):
             (GATE.validate_encoding, GATE.FRAMES, None, "return Err(Error::ChecksumMismatch);", "return Ok(());", "encoding.frame_rejects:ChecksumMismatch"),
             (GATE.validate_encoding, GATE.FRAMES, None, "serialize_result?;", "let _ = serialize_result;", "encoding.frame_preserves_child_error"),
             (GATE.validate_codegen, GATE.DERIVE, None, "let _norito_depth = norito::core::EncodeValueDepthGuard::enter()?;", "let _norito_depth = ();", "codegen.binary_depth_guard"),
-            (GATE.validate_codegen, GATE.ATTRS, None, 'path.path.is_ident("u8")', 'path.path.is_ident("u16")', "codegen.raw_array_is_u8_only"),
-            (GATE.validate_codegen, GATE.DERIVE, None, "rust_discriminant.checked_add(1)", "Some(rust_discriminant)", "codegen.explicit_enum_indices"),
-            (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json", "w.ensure_document_depth()?;", "let _ = &w;", "codegen.json_document_depth"),
+            (GATE.validate_codegen, GATE.DERIVE, "u8_array_len", 'path.path.is_ident("u8")', 'path.path.is_ident("u16")', "codegen.raw_array_is_u8_only"),
+            (GATE.validate_codegen, GATE.ENUM_INDEX, None, "rust_discriminant.checked_add(1)", "Some(rust_discriminant)", "codegen.explicit_enum_indices"),
+            (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json_struct", "w.ensure_document_depth()?;", "let _ = &w;", "codegen.json_document_depth"),
             (GATE.validate_codegen, GATE.DERIVE, "derive_fast_from_json_fallback", "w.deserialize_value()", "todo!()", "codegen.json_document_depth"),
             (GATE.validate_codegen, GATE.JSON_PARSER, "deserialize_value", "self.ensure_document_depth()?;", "let _ = &self;", "codegen.json_document_depth"),
-            (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json", "return Err(norito::json::Error::unknown_field(w.last_key()).into());", "w.skip_value()?;", "codegen.strict_json_rejection"),
-            (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json_write", "dyn norito::json::JsonWriteSink", "dyn std::fmt::Write", "codegen.bounded_json_sink"),
+            (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json_struct", "return Err(norito::json::Error::unknown_field(w.last_key()).into());", "w.skip_value()?;", "codegen.strict_json_rejection"),
+            (GATE.validate_codegen, GATE.DERIVE, "expand_fast_json_write", "dyn norito::json::JsonWriteSink", "dyn std::fmt::Write", "codegen.bounded_json_sink"),
             (GATE.validate_codegen, GATE.JSON_WRITER, None, "norito::json::BoundedJsonError::Unsupported", "norito::json::BoundedJsonError::DepthLimit", "codegen.bounded_json_helper_rejection"),
             (GATE.validate_codegen, GATE.JSON_BOUNDED, "write_json_field_value", "value.json_serialize_to(output)", "Ok(())", "codegen.bounded_json_field_dispatch"),
             (GATE.validate_codegen, GATE.JSON_PARSER, "required_field", "Error::missing_field(key)", "Error::unknown_field(key)", "codegen.structured_missing_fields"),
             (GATE.validate_codegen, GATE.JSON_BOUNDED, "write_json_named_field", "write_json_field_value(value, output)", "Ok(())", "codegen.bounded_json_field_dispatch"),
-            (GATE.validate_codegen, GATE.DERIVE, "derive_fast_json_write", "attrs.named_field_writer(&key, quote!(&self.#fname))", "quote!()", "codegen.bounded_json_field_dispatch"),
+            (GATE.validate_codegen, GATE.DERIVE, "named_struct_writer", "named_field_writer(&attrs, &key, quote!(&self.#name))", "quote!()", "codegen.bounded_json_field_dispatch"),
             (GATE.validate_codegen, GATE.JSON_PARSER, "visit_indexed_object_fields", "Err(_) if deny_unknown_fields", "Err(_) if false", "codegen.strict_indexed_fields"),
             (GATE.validate_codegen, GATE.DERIVE, "derive_struct_json_deserialize", "#(#entries),*], #deny_unknown_fields", "#(#entries),*], false", "codegen.strict_indexed_fields"),
             (GATE.validate_codegen, GATE.JSON_PARSER, "parse_tagged_fields", "else if deny_unknown_fields", "else if false", "codegen.strict_enum_envelope"),
@@ -165,7 +165,7 @@ class NoritoCodecContractsTest(unittest.TestCase):
                 self.assert_rejected(validator, self.mutated(path, old, new, owner), diagnostic)
 
     def test_comment_cannot_restore_a_removed_type_classifier(self) -> None:
-        sources = self.mutated(GATE.ATTRS, 'path.path.is_ident("u8")', 'path.path.is_ident("u16") /* path.path.is_ident("u8") */')
+        sources = self.mutated(GATE.DERIVE, 'path.path.is_ident("u8")', 'path.path.is_ident("u16") /* path.path.is_ident("u8") */')
         self.assert_rejected(GATE.validate_codegen, sources, "codegen.raw_array_is_u8_only")
 
     def test_missing_owner_is_not_hidden_by_a_test_copy(self) -> None:

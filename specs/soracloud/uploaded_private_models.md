@@ -131,8 +131,8 @@ mount/network/IPC/UTS/PID/cgroup namespace, loopback-only connector, and exact
 cgroup-v2 CPU/memory/swap/pids/I/O preflight. The minimal root exposes no host
 `/run`, broad `/sys`, Unix socket, or unrelated descriptor. PortableVM V1
 accepts only `Isolated` networking; `Open` and `Allowlist` are rejected.
-Production mode also rejects broad runtime egress, missing fail-closed egress
-budgets, and any host-local Hugging Face execution path outside Inrou.
+Production mode also rejects any host-local Hugging Face execution path outside
+Inrou.
 Production profiles should state the runtime fee payer explicitly; `authority`
 is the deterministic development default.
 

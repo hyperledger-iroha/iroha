@@ -137,6 +137,7 @@ isi "iroha.transfer" / "Asset" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_user_numeric_asset_source_authority(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_transfer_asset(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(super) fn ensure_receiving_account(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_receiving_id_was_not_given_up(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn resolve_numeric_asset_transfer_scope(",
     "crates/iroha_core/src/retail_fee.rs::pub(crate) fn record_payment(",
     "crates/iroha_core/src/retail_fee.rs::fn settle_balance_until(",

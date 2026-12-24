@@ -296,6 +296,103 @@ impl CouncilHistory {
     }
 }
 
+/// Current provider admission as the executing ledger sees it.
+///
+/// Block execution can reach neither Kura nor the finality evidence that the lookups below
+/// authenticate. It does not need them: an executed transition checked every head in this
+/// World before storing it. What can still change afterwards is a revocation, the admission's
+/// own lifetime, the provider's owner, and a council rotation that does not preserve earlier
+/// admissions. A reader outside block execution must use an authenticated lookup instead.
+///
+/// One value serves all candidates of one decision and walks the council history at most once.
+pub(crate) struct ExecutedAdmissionsV1<'world, W> {
+    world: &'world W,
+    now_secs: u64,
+    council: Option<ExecutedCouncil>,
+}
+
+struct ExecutedCouncil {
+    current_revision: u64,
+    /// The earliest policy known to share the current council's admission authority.
+    earliest: (AdmissionHistoryRecordV1, ProviderAdmissionCouncilPolicyV1),
+    /// An older policy exists, and the transition away from it changed that authority.
+    superseded_earlier: bool,
+}
+
+impl<'world, W: WorldReadOnly> ExecutedAdmissionsV1<'world, W> {
+    /// Read admissions at `now_secs`, the deterministic time of the executing block.
+    pub(crate) fn new(world: &'world W, now_secs: u64) -> Self {
+        Self {
+            world,
+            now_secs,
+            council: None,
+        }
+    }
+
+    /// Whether `provider` holds an admission it may use now.
+    ///
+    /// # Errors
+    /// The retained records are malformed or contradict each other, or this node could not
+    /// finish decoding them ([`ProviderAdmissionErrorV1::Deferred`]).
+    pub(crate) fn admits(&mut self, provider: ProviderId) -> Result<bool, Error> {
+        let Some(head) = read_head(self.world, Some(provider))? else {
+            return Ok(false);
+        };
+        let owner = head.owner.as_ref().ok_or(Error::Rejected)?;
+        if head.revoked || self.world.provider_owners().get(&provider) != Some(owner) {
+            return Ok(false);
+        }
+        let envelope: ProviderAdmissionEnvelopeV1 = decode_frame(&head.material)?;
+        if envelope.proposal.provider_id != *provider.as_bytes()
+            || envelope.admission_revision != head.revision
+        {
+            return Err(Error::Rejected);
+        }
+        if !(envelope.issued_at..envelope.retention_epoch).contains(&self.now_secs) {
+            return Ok(false);
+        }
+        self.council_honours(head.network_id, envelope.policy_revision)
+    }
+
+    /// Whether every council change since `revision` preserved the admissions made under it.
+    fn council_honours(&mut self, network_id: [u8; 32], revision: u64) -> Result<bool, Error> {
+        let world = self.world;
+        let council = match &mut self.council {
+            Some(council) => council,
+            empty => {
+                let Some(head) = read_head(world, None)? else {
+                    return Ok(false);
+                };
+                let policy = decode_policy(&head)?;
+                empty.insert(ExecutedCouncil {
+                    current_revision: policy.revision,
+                    earliest: (head, policy),
+                    superseded_earlier: false,
+                })
+            }
+        };
+        if council.earliest.0.network_id != network_id
+            || revision == 0
+            || revision > council.current_revision
+        {
+            return Err(Error::Rejected);
+        }
+        while !council.superseded_earlier && council.earliest.1.revision > revision {
+            let (head, policy) = &council.earliest;
+            let earlier = previous_record(world, None, head)?;
+            let earlier_policy = decode_policy(&earlier)?;
+            match policy.validate_admission_preserving_successor(&earlier_policy) {
+                Ok(()) => council.earliest = (earlier, earlier_policy),
+                Err(ProviderAdmissionCouncilPolicyValidationErrorV1::AdmissionAuthorityChanged) => {
+                    council.superseded_earlier = true;
+                }
+                Err(error) => return Err(policy_error(error)),
+            }
+        }
+        Ok(council.earliest.1.revision <= revision)
+    }
+}
+
 enum AdmissionLookup<'a> {
     Direct,
     Candidate(&'a mut CouncilHistory),

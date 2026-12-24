@@ -1,18 +1,18 @@
 # zk-X509 complete-relation proof geometry
 
-The selected first-release codec totals **9,420,938 bytes**, within the unchanged
+The selected first-release codec totals **9,436,144 bytes**, within the unchanged
 9,437,184-byte cap. Activation remains unavailable pending complete native KAT,
 adversarial, independent soundness/privacy, and resource qualification. Geometry
-is not release evidence. All 49 registrations, 5,811 MAIN trace columns, 136
+is not release evidence. All 49 registrations, 5,831 MAIN trace columns, 136
 queries, hiding coefficients, FRI folds, degree bounds and hash widths remain.
 
 | Exact codec bound | Bytes |
 | --- | ---: |
-| MAIN aggregate including DEEP | 7,908,768 |
+| MAIN aggregate including DEEP | 7,931,808 |
 | CA aggregate including DEEP | 1,498,816 |
-| Claim and outer framing | 13,354 |
-| Complete X5S1 | 9,420,938 |
-| Remaining cap headroom | 16,246 |
+| MAIN, CA and outer frames including original openings | 5,520 |
+| Complete X5S1 | 9,436,144 |
+| Remaining cap headroom | 1,040 |
 
 `stark/proof_size_redesign_tests.rs` derives these sizes from the actual layouts
 and codec. `scripts/check_zk_x509_proof_geometry.py` independently counts roots,
@@ -54,11 +54,12 @@ The wire, transcript, leaf hashing and frontier accounting share one immutable
 layout; proof bytes cannot select a fallback. The joined leaf marker `u16::MAX`
 cannot alias an individual group index. Base and auxiliary roles remain distinct.
 
-Retaining every native coefficient would require 17,018,207,808 payload bytes,
-already above the unchanged 12 GiB ceiling. The MAIN owner instead retains
-84,422,208 bytes of original mask coefficients and reconstructs columns from its
-closed phase owners. Commitment passes retain at most eight clearing coefficient
-and LDE columns and one wiping digest state per common-domain row. The quotient
+Retaining every masked native coefficient would require 17,086,655,808 payload
+bytes, above the 12 GiB ceiling. The MAIN plan charges 84,712,768 bytes of
+original masks. It retains masked RFC coefficients from the first commitment
+and reconstructs the other columns from their phase owners. Initial commitment
+can coalesce two eight-column batches for hashing within its extra allocation
+allowance, with one wiping digest state per common-domain row. The quotient
 stage evaluates one registration in interleaved stripes of at most 524,288 rows;
 it folds coefficients modulo the stripe polynomial before FFT, preserving the
 original full-domain values, native translations and final quotient IFFT.
@@ -113,13 +114,34 @@ copies into its existing output columns and needs only the shifted forward FFT.
 The uncached suffix performs an inverse FFT, scales coefficient `k` by the ratio
 of the new and old shifts to power `k`, and applies the forward FFT in place. Fixed
 polynomials have degree below their native domain, which fits every stripe;
-masked witness polynomials still use the original folded evaluation. This saves
-427,819,008 fixed-matrix bytes at the RFC registration. The ledger charges one
-native-column allocation overlap when padding a smaller fixed domain and counts
-2,046 public recovery IFFTs for the complete joint profile, down from 7,202 without
-the bounded fixed prefix. The ordinary MAIN-only forecast has 1,896 recoveries.
+masked witness polynomials still use the original folded evaluation. The ledger
+charges one native-column allocation overlap when padding a smaller fixed
+domain. With the P-256 arithmetic basis and bounded fixed prefix,
+`joint_public_fixed_prefix_uses_only_capacity_left_by_original_private_cache`
+counts 684 public recovery IFFTs for the joint profile, down from 7,205.
+The ordinary MAIN-only forecast has 1,884 recoveries.
 These operations are included in diagnostic receipts; the forecast is not a
 latency qualification.
+
+Mixed DEEP replay validates each original shape and every coefficient before
+evaluating either opening. It reuses that validation only for the same
+immutable borrows within one call. The weighted pass checks every individual
+claim before updating either accumulator. A new pass validates again.
+
+For complete eight-column masked batches at native logs 18 and 19 and
+common log 22, a device allowance for all eight columns admits a single
+Metal dispatch for 136 to 272 selected rows. Query replay releases the
+CPU matrix before preparing the read-only pages and gathers the selected
+fields only after validating completed outputs. Smaller allowances keep
+the pruned CPU route for these shapes. Uncertain completion remains fatal.
+
+For composition and paired FRI trees of at least 4,096 leaves, the initial
+reduction retains the ordered digest at every aligned 128-leaf subtree.
+Replay reconstructs the selected subtrees, compares each digest, then
+authenticates the entire upper tree and original root. Smaller trees replay
+in full. The MAIN plan charges 65,504 retained digests (3,144,192 bytes)
+plus their owners through finalization. Joined trace commitments use their
+own cuts.
 
 Binary FRI authenticates each ordered `(low, high)` pair in one 64-byte leaf,
 including the terminal tree. Every query still discloses both values and uses
@@ -135,8 +157,8 @@ quotient degree 2,632,330 fits six chunks of 589,824 coefficients. Binding-sink
 optional selection has degree three, correcting its previous degree-two ledger.
 Both corrections are reflected in descriptors and profile digests.
 
-The RFC temporal relation now has 285 base, 280 auxiliary and 102 fixed columns,
-with 1,681 residues of degree at most four. Its 72 fixed time slots form a complete
+The RFC relation has 285 base, 280 auxiliary and 148 fixed columns,
+with 2,179 local residues of degree at most four. Its 72 fixed time slots form a complete
 census of authenticated DER time-node identities, including optional certificate
 and revoked-entry slots. Fifteen byte positions bind each decimal date, its actual
 DER time tag, terminal `Z` and UTC padding. Seven calendar phases enforce bounded

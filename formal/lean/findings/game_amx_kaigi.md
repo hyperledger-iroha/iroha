@@ -23,27 +23,59 @@ and [restore](../../../crates/iroha_core/src/smartcontracts/isi/kaigi/relay_rest
 The proofs cover the time and descriptor conditions in the model. They assume ordered
 block times and do not verify snapshot I/O or native startup.
 
-## A certified AMX Commit can be refused by the destination's transfer policy
+## A receipt can register an account ID again that a rekey gave up
 
-`PrepareAmxV1` votes `Yes` when the payer's balance covers the leg and neither party is enrolled in
-retail maintenance (`sumeragi/amx/native.rs:750-772`). It prepares the debit into custody but never
-the delivery. `SettleAmxV1` then runs the delivery through the complete transfer policy of the
-escrow custody class (`smartcontracts/isi/asset.rs:5918`, `RetainedNumericAssetMovementPurpose::NativeAmx`
-with `NumericAssetTransferControlPolicy::Enforce`): holding limits, UID limits, usage and
-transparency policies, controls on the custody account. A refusal aborts the settlement
-(`native.rs:925`), and nothing but a certified decision can close the escrow.
+**Source review** on 2026-12-23: confirmed by reading, not reproduced on a node. **Fixed** by `iroha.kaigi.sessions.v1` (rows 1 and 2 below; a root is exposed until its governance activates that addition) and by the restore checks of the same change (row 3, for every root). Rust tests: `a_transfer_cannot_bring_a_given_up_id_back` and `a_given_up_id_that_came_back_is_nobody_in_the_call` in `crates/iroha_core/src/smartcontracts/isi/kaigi/session/tests.rs`; their run is **Pending**.
 
-State: root P voted `Yes` for a leg of 10 units to account B; before settlement B reaches its holding
-limit, or B's data-space usage policy changes. The coordinator commits, the other legs settle, and
-P's settlement is refused for as long as the policy stands; the recipient or the asset's
-administrator decides when, and whether, the transaction becomes complete. No leg is ever settled
-both ways and no unit is lost (`Amx.never_both`, `Amx.all_or_none`, `Amx.settle_solvent`).
-`Amx.Veto.commit_vetoed_counterexample` gives the state in which every protocol check passes and the
-instruction fails.
+A rekey keeps the old ID in the persisted history, and registration by instruction refuses that ID
+(`ensure_account_id_is_not_retired_rekey_predecessor`, `kaigi.rs`). Implicit creation does not ask:
+`ensure_receiving_account` (`account_admission.rs`) creates an account for whoever receives an asset,
+and the default admission policy allows it for a single-key ID.
 
-Reserve the delivery at Prepare (check and hold the destination's limits), or let a certified
-decision deliver through a custody class that only conservation and the account's existence can
-refuse, as finality-owned movements of other protocols already do.
+State: account A hosts a call and replaces its key, so its ID becomes B. Anybody transfers one unit to
+A. Both IDs of one lineage are now registered, and `resolve_persisted_kaigi_rekey_successor` refuses the
+whole lineage ("does not have one registered terminal successor"). Then:
+
+1. B can no longer admit or remove anybody, set a route, record usage or end the call, and neither can
+   the holder of the old key. A member of such a lineage can no longer join or leave. While the alias of
+   the rekey record has an active lease, nobody at all can change the call. After the lease ends, an
+   account outside the lineage can finalize the call once it has expired.
+2. The old key signs for A again. If its holder takes an alias for A and rekeys A to C, then A has two
+   successors. The history of A, B and C is then ambiguous, and every Kaigi handler refuses all three.
+3. A restore refused such a State: `validate_private_participation_lineages` for a private call, and
+   `validate_rebuilt_kaigi_relay_registry` for a registered relay. One transfer could so keep nodes from
+   restoring a snapshot.
+
+`Kaigi.GivenUp.former_id_counterexample` gives the state of row 1 and its four outcomes.
+`Kaigi.GivenUp.lineage_locked_out` and `host_check_refuses` state the refusal for every call, body and
+signer of the lineage, and `ambiguous_refuses` states row 2. Row 3 is read from the restore code and is
+not modelled.
+
+Under a root that selects the addition, a receipt cannot register such an ID
+(`ensure_receiving_id_was_not_given_up`, model `Asset.Admission.given_up_refused`), and an ID that came
+back before the activation cannot be rekeyed (`ensure_rekeyed_id_was_not_given_up`, model
+`Account.Rekey.Whole.before_not_given_up`). Typed calls follow the history to its last ID and ignore the
+others. Calls that metadata still holds keep the baseline rule: a lineage that was locked out before the
+activation stays locked out of them.
+
+## AMX payment policy at Prepare
+
+Checking a recipient's holding limit for the first time at settlement can strand a funded
+leg after the other data spaces have already paid. The participant checks the full payment
+to the intended recipient during `PrepareAmxV1`, alongside the owner's current direct grant.
+An incoming or holding-limit denial produces a `No` with no debit. A validation fault, resource
+refusal or failed custody debit produces no vote. A successful `Yes` binds the protected amount,
+asset, scope and parties to the transaction.
+
+Only a certified Global decision can release that original escrow. Commit pays the bound
+recipient and Abort refunds the original payer. A later change to ordinary transfer policy
+cannot veto either movement. The posting still requires an existing account, sufficient custody,
+checked arithmetic, fees and a valid transcript.
+
+[`settle_policy_independent`](../Iroha/Isi/Amx/Veto.lean) proves that changing payment and
+funding admission checks preserves the settlement result. The [executable examples](../Amx/Examples.lean)
+exercise rejection before funding, both outcomes after a grant and policy change, duplicate
+delivery, a missing receiver and insufficient custody.
 
 ## Cancelled game transfers exhaust a world's identity retention
 

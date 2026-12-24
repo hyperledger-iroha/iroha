@@ -37,7 +37,7 @@ npm run dev:frontend
 ## Deploy API service on Soracloud
 
 ```bash
-iroha soracloud service deploy \
+iroha --config "$HOME/private/client.toml" --fee-payer authority soracloud service deploy \
   --container ../container_manifest.json \
   --service ../service_manifest.json \
   --bundle-file ./build/webapp-api.to \

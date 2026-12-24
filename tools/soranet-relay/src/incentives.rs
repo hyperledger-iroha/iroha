@@ -1,14 +1,13 @@
 //! Relay incentive helpers used to aggregate blinded measurement proofs and uptime reports.
 //!
 //! The accumulator provides a lightweight in-process view over the measurements required by
-//! SNNet-7 so the relay runtime can surface Norito-friendly `RelayEpochMetricsV1` payloads for the
-//! treasury pipeline. It deduplicates measurement flows, tracks the minimum confidence across
-//! samples, and packages the results into the canonical data-model structures.
+//! SNNet-7. It deduplicates measurement flows and tracks the minimum confidence across samples.
+//! The relay runtime turns an [`EpochSummary`] into the `RelayEpochMetricsV1` payload of the
+//! treasury pipeline.
 use iroha_data_model::soranet::{
     incentives::{MeasurementId, RelayBandwidthProofV1},
-    prelude::{RelayComplianceStatusV1, RelayEpochMetricsV1, RelayId},
+    prelude::RelayId,
 };
-use iroha_model_base::metadata::Metadata;
 use thiserror::Error;
 /// Default number of simultaneously retained incentive epochs.
 pub const INCENTIVE_DEFAULT_ACTIVE_EPOCHS: usize = 16;
@@ -21,15 +20,15 @@ pub const INCENTIVE_MAX_RETAINED_MEASUREMENTS_V1: usize = 65_536;
 /// Capacity failures surfaced by the bounded incentive accumulator.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum IncentiveCapacityError {
-    /// Too many distinct epochs are already resident.
-    #[error("active incentive epoch capacity {limit} reached")]
-    ActiveEpochs { limit: usize },
+    /// The epoch is older than every retained epoch and can no longer change.
+    #[error("incentive epoch {epoch} is closed; the oldest open epoch is {oldest}")]
+    ClosedEpoch { epoch: u32, oldest: u32 },
+    /// A proof names an epoch that is not near the current one.
+    #[error("incentive epoch {epoch} is outside the open window around epoch {current}")]
+    EpochOutsideWindow { epoch: u32, current: u32 },
     /// One epoch reached its configured measurement-ID ceiling.
     #[error("incentive measurement capacity {limit} reached for epoch {epoch}")]
     MeasurementsPerEpoch { epoch: u32, limit: usize },
-    /// The aggregate retained measurement-ID corridor is full.
-    #[error("aggregate incentive measurement capacity {limit} reached")]
-    AggregateMeasurements { limit: usize },
     /// A bounded collection could not reserve its admitted storage.
     #[error("incentive accumulator memory capacity is unavailable")]
     Allocation,
@@ -44,6 +43,23 @@ pub enum BandwidthProofIngest {
     /// The proof targets another relay.
     ForeignRelay,
 }
+/// Event that asks for a snapshot file of an epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotKind {
+    /// The epoch or the relay has ended.
+    Uptime,
+    /// A verifier measured the relay.
+    Measurement,
+}
+impl SnapshotKind {
+    const ALL: [Self; 2] = [Self::Uptime, Self::Measurement];
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Uptime => "uptime",
+            Self::Measurement => "measurement",
+        }
+    }
+}
 /// Per-epoch accumulation of relay performance signals.
 #[derive(Debug, Default)]
 struct RelayEpochAccumulator {
@@ -54,14 +70,11 @@ struct RelayEpochAccumulator {
     /// allocation on admission.
     measurement_ids: Vec<MeasurementId>,
     confidence_floor_per_mille: u16,
+    /// Snapshots that no file holds yet, by [`SnapshotKind`].
+    owed_snapshots: [bool; SnapshotKind::ALL.len()],
+    snapshot_failures: u64,
 }
 impl RelayEpochAccumulator {
-    fn update_uptime(&mut self, uptime_seconds: u64, scheduled_uptime_seconds: u64) {
-        self.uptime_seconds = self.uptime_seconds.saturating_add(uptime_seconds);
-        self.scheduled_uptime_seconds = self
-            .scheduled_uptime_seconds
-            .saturating_add(scheduled_uptime_seconds);
-    }
     fn ingest_prepared(&mut self, proof: &RelayBandwidthProofV1, position: usize) {
         self.measurement_ids.insert(position, proof.measurement_id);
         self.verified_bandwidth_bytes = self
@@ -74,43 +87,18 @@ impl RelayEpochAccumulator {
                 .min(proof.confidence.confidence_per_mille)
         };
     }
-    fn into_metrics(
-        self,
-        relay_id: RelayId,
-        epoch: u32,
-        compliance: RelayComplianceStatusV1,
-        reward_score: u64,
-        metadata: Metadata,
-    ) -> RelayEpochMetricsV1 {
-        let confidence_floor = if self.measurement_ids.is_empty() {
-            0
-        } else {
-            self.confidence_floor_per_mille.min(1_000)
-        };
-        RelayEpochMetricsV1 {
-            relay_id,
-            epoch,
-            uptime_seconds: self.uptime_seconds,
-            scheduled_uptime_seconds: self.scheduled_uptime_seconds,
-            verified_bandwidth_bytes: self.verified_bandwidth_bytes,
-            compliance,
-            reward_score,
-            confidence_floor_per_mille: confidence_floor,
-            measurement_ids: self.measurement_ids,
-            metadata,
-        }
-    }
 }
 /// Aggregates blinded measurement proofs and uptime counters for a specific relay.
+///
+/// Only the newest epochs are open. A new epoch closes the oldest one, whose
+/// samples the snapshot log already holds. A closed epoch never opens again.
 #[derive(Debug)]
 pub struct RelayPerformanceAccumulator {
     relay_id: RelayId,
     /// Sorted by epoch for deterministic snapshots and bounded binary search.
     epochs: Vec<(u32, RelayEpochAccumulator)>,
-    total_measurements: usize,
     max_active_epochs: usize,
     max_measurements_per_epoch: usize,
-    max_total_measurements: usize,
 }
 /// Snapshot of the relay performance accumulator for telemetry export.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +115,10 @@ pub struct EpochSummary {
     pub confidence_floor_per_mille: u16,
     /// Measurement identifiers contributing to the epoch summary.
     pub measurement_ids: Vec<MeasurementId>,
+    /// Snapshots of the epoch that no file holds yet.
+    pub unwritten_snapshots: usize,
+    /// Attempts to write a snapshot of the epoch that failed.
+    pub snapshot_failures: u64,
 }
 impl RelayPerformanceAccumulator {
     /// Creates a new accumulator bound to the supplied relay identifier.
@@ -153,45 +145,22 @@ impl RelayPerformanceAccumulator {
         Self {
             relay_id,
             epochs: Vec::new(),
-            total_measurements: 0,
             max_active_epochs,
             max_measurements_per_epoch,
-            max_total_measurements: max_active_epochs * max_measurements_per_epoch,
         }
     }
-    /// Returns the relay identifier tracked by this accumulator.
-    #[must_use]
-    pub const fn relay_id(&self) -> RelayId {
-        self.relay_id
-    }
-    /// Records uptime counters for a given epoch.
-    #[cfg(test)]
-    pub fn record_uptime(
+    /// Find the accumulator of `epoch`, or open it and close the oldest epoch
+    /// when there is no room for both.
+    fn open_epoch(
         &mut self,
         epoch: u32,
-        uptime_seconds: u64,
-        scheduled_uptime_seconds: u64,
-    ) {
-        let _ = self.try_record_uptime(epoch, uptime_seconds, scheduled_uptime_seconds);
-    }
-    /// Records uptime while surfacing bounded-allocation/capacity failures.
-    pub fn try_record_uptime(
-        &mut self,
-        epoch: u32,
-        uptime_seconds: u64,
-        scheduled_uptime_seconds: u64,
-    ) -> Result<(), IncentiveCapacityError> {
+    ) -> Result<&mut RelayEpochAccumulator, IncentiveCapacityError> {
         let index = match self
             .epochs
             .binary_search_by_key(&epoch, |(epoch, _)| *epoch)
         {
             Ok(index) => index,
-            Err(index) => {
-                if self.epochs.len() >= self.max_active_epochs {
-                    return Err(IncentiveCapacityError::ActiveEpochs {
-                        limit: self.max_active_epochs,
-                    });
-                }
+            Err(index) if self.epochs.len() < self.max_active_epochs => {
                 self.epochs
                     .try_reserve_exact(1)
                     .map_err(|_| IncentiveCapacityError::Allocation)?;
@@ -199,111 +168,115 @@ impl RelayPerformanceAccumulator {
                     .insert(index, (epoch, RelayEpochAccumulator::default()));
                 index
             }
+            Err(0) => {
+                return Err(IncentiveCapacityError::ClosedEpoch {
+                    epoch,
+                    oldest: self.epochs[0].0,
+                });
+            }
+            Err(index) => {
+                self.epochs.remove(0);
+                self.epochs
+                    .insert(index - 1, (epoch, RelayEpochAccumulator::default()));
+                index - 1
+            }
         };
-        self.epochs[index]
-            .1
-            .update_uptime(uptime_seconds, scheduled_uptime_seconds);
+        Ok(&mut self.epochs[index].1)
+    }
+    /// Returns the relay identifier tracked by this accumulator.
+    #[must_use]
+    pub const fn relay_id(&self) -> RelayId {
+        self.relay_id
+    }
+    /// Records that the relay ran for `uptime_seconds` more of an epoch, of
+    /// which `elapsed_seconds` have passed so far.
+    ///
+    /// Time that the relay missed shows as the difference between the two.
+    /// Uptime never exceeds the time that has passed, also when the wall clock
+    /// is set back and the relay runs through the same minutes twice.
+    pub fn try_record_service(
+        &mut self,
+        epoch: u32,
+        uptime_seconds: u64,
+        elapsed_seconds: u64,
+    ) -> Result<(), IncentiveCapacityError> {
+        let accumulator = self.open_epoch(epoch)?;
+        accumulator.scheduled_uptime_seconds =
+            accumulator.scheduled_uptime_seconds.max(elapsed_seconds);
+        accumulator.uptime_seconds = accumulator
+            .uptime_seconds
+            .saturating_add(uptime_seconds)
+            .min(accumulator.scheduled_uptime_seconds);
         Ok(())
     }
-    /// Adds a blinded bandwidth proof to the accumulator.
+    /// Tells what [`Self::try_ingest_bandwidth_proof_at`] would do, and changes nothing.
     ///
-    /// Returns `true` when the proof was accepted (i.e., not a duplicate and targeting this relay).
-    #[cfg(test)]
-    pub fn ingest_bandwidth_proof(&mut self, proof: &RelayBandwidthProofV1) -> bool {
-        matches!(
-            self.try_ingest_bandwidth_proof(proof),
-            Ok(BandwidthProofIngest::Accepted)
-        )
-    }
-    /// Adds a proof while distinguishing duplicate, foreign, and capacity
-    /// outcomes without mutating counters on rejection.
-    pub fn try_ingest_bandwidth_proof(
-        &mut self,
+    /// # Errors
+    /// Reports the limit that keeps the proof out.
+    pub fn check_bandwidth_proof_at(
+        &self,
         proof: &RelayBandwidthProofV1,
+        current: u32,
     ) -> Result<BandwidthProofIngest, IncentiveCapacityError> {
         if proof.relay_id != self.relay_id {
             return Ok(BandwidthProofIngest::ForeignRelay);
         }
-        match self
-            .epochs
-            .binary_search_by_key(&proof.epoch, |(epoch, _)| *epoch)
-        {
-            Ok(index) => {
-                let accumulator = &mut self.epochs[index].1;
-                let position = match accumulator
-                    .measurement_ids
-                    .binary_search(&proof.measurement_id)
-                {
-                    Ok(_) => return Ok(BandwidthProofIngest::Duplicate),
-                    Err(position) => position,
-                };
-                if accumulator.measurement_ids.len() >= self.max_measurements_per_epoch {
-                    return Err(IncentiveCapacityError::MeasurementsPerEpoch {
-                        epoch: proof.epoch,
-                        limit: self.max_measurements_per_epoch,
-                    });
-                }
-                if self.total_measurements >= self.max_total_measurements {
-                    return Err(IncentiveCapacityError::AggregateMeasurements {
-                        limit: self.max_total_measurements,
-                    });
-                }
-                accumulator
-                    .measurement_ids
-                    .try_reserve_exact(1)
-                    .map_err(|_| IncentiveCapacityError::Allocation)?;
-                accumulator.ingest_prepared(proof, position);
-            }
-            Err(index) => {
-                if self.epochs.len() >= self.max_active_epochs {
-                    return Err(IncentiveCapacityError::ActiveEpochs {
-                        limit: self.max_active_epochs,
-                    });
-                }
-                if self.total_measurements >= self.max_total_measurements {
-                    return Err(IncentiveCapacityError::AggregateMeasurements {
-                        limit: self.max_total_measurements,
-                    });
-                }
-                let mut accumulator = RelayEpochAccumulator::default();
-                accumulator
-                    .measurement_ids
-                    .try_reserve_exact(1)
-                    .map_err(|_| IncentiveCapacityError::Allocation)?;
-                accumulator.ingest_prepared(proof, 0);
-                self.epochs
-                    .try_reserve_exact(1)
-                    .map_err(|_| IncentiveCapacityError::Allocation)?;
-                self.epochs.insert(index, (proof.epoch, accumulator));
-            }
+        let epoch = proof.epoch;
+        let late = usize::try_from(current.saturating_sub(epoch)).unwrap_or(usize::MAX);
+        if late >= self.max_active_epochs || epoch > current.saturating_add(1) {
+            return Err(IncentiveCapacityError::EpochOutsideWindow { epoch, current });
         }
-        self.total_measurements += 1;
-        Ok(BandwidthProofIngest::Accepted)
-    }
-    /// Finalises metrics for the supplied epoch, producing a `RelayEpochMetricsV1` payload.
-    ///
-    /// The epoch entry is removed from the accumulator to avoid double-accounting.
-    pub fn finalize_epoch(
-        &mut self,
-        epoch: u32,
-        compliance: RelayComplianceStatusV1,
-        reward_score: u64,
-        metadata: Metadata,
-    ) -> RelayEpochMetricsV1 {
-        let accumulator = match self
+        let measured = match self
             .epochs
             .binary_search_by_key(&epoch, |(epoch, _)| *epoch)
         {
-            Ok(index) => {
-                let (_, accumulator) = self.epochs.remove(index);
-                self.total_measurements = self
-                    .total_measurements
-                    .saturating_sub(accumulator.measurement_ids.len());
-                accumulator
+            Ok(index) => &self.epochs[index].1.measurement_ids,
+            Err(0) if self.epochs.len() >= self.max_active_epochs => {
+                return Err(IncentiveCapacityError::ClosedEpoch {
+                    epoch,
+                    oldest: self.epochs[0].0,
+                });
             }
-            Err(_) => RelayEpochAccumulator::default(),
+            Err(_) => return Ok(BandwidthProofIngest::Accepted),
         };
-        accumulator.into_metrics(self.relay_id, epoch, compliance, reward_score, metadata)
+        if measured.binary_search(&proof.measurement_id).is_ok() {
+            return Ok(BandwidthProofIngest::Duplicate);
+        }
+        if measured.len() >= self.max_measurements_per_epoch {
+            return Err(IncentiveCapacityError::MeasurementsPerEpoch {
+                epoch,
+                limit: self.max_measurements_per_epoch,
+            });
+        }
+        Ok(BandwidthProofIngest::Accepted)
+    }
+    /// Adds a proof for an epoch near `current`.
+    ///
+    /// A verifier may report late, and its clock may run ahead by up to one
+    /// epoch. Any other epoch is refused, so a proof cannot close the epochs
+    /// that this relay still measures.
+    ///
+    /// # Errors
+    /// Reports the limit that keeps the proof out. No counter has changed then.
+    pub fn try_ingest_bandwidth_proof_at(
+        &mut self,
+        proof: &RelayBandwidthProofV1,
+        current: u32,
+    ) -> Result<BandwidthProofIngest, IncentiveCapacityError> {
+        let checked = self.check_bandwidth_proof_at(proof, current)?;
+        if checked != BandwidthProofIngest::Accepted {
+            return Ok(checked);
+        }
+        let accumulator = self.open_epoch(proof.epoch)?;
+        accumulator
+            .measurement_ids
+            .try_reserve_exact(1)
+            .map_err(|_| IncentiveCapacityError::Allocation)?;
+        let position = accumulator
+            .measurement_ids
+            .partition_point(|measured| *measured < proof.measurement_id);
+        accumulator.ingest_prepared(proof, position);
+        Ok(BandwidthProofIngest::Accepted)
     }
     fn try_summary(
         epoch: u32,
@@ -319,9 +292,62 @@ impl RelayPerformanceAccumulator {
             uptime_seconds: accumulator.uptime_seconds,
             scheduled_uptime_seconds: accumulator.scheduled_uptime_seconds,
             verified_bandwidth_bytes: accumulator.verified_bandwidth_bytes,
-            confidence_floor_per_mille: accumulator.confidence_floor_per_mille,
+            // A verifier may state more than certainty.
+            confidence_floor_per_mille: accumulator.confidence_floor_per_mille.min(1_000),
             measurement_ids,
+            unwritten_snapshots: accumulator
+                .owed_snapshots
+                .iter()
+                .filter(|owed| **owed)
+                .count(),
+            snapshot_failures: accumulator.snapshot_failures,
         })
+    }
+    fn held_epoch(&mut self, epoch: u32) -> Option<&mut RelayEpochAccumulator> {
+        let index = self
+            .epochs
+            .binary_search_by_key(&epoch, |(epoch, _)| *epoch)
+            .ok()?;
+        Some(&mut self.epochs[index].1)
+    }
+    /// Take the counters of an epoch for a snapshot file. The file is owed until
+    /// [`Self::settle_snapshot`], and forgotten when the epoch closes.
+    pub(crate) fn owe_snapshot(
+        &mut self,
+        epoch: u32,
+        kind: SnapshotKind,
+    ) -> Result<Option<EpochSummary>, IncentiveCapacityError> {
+        if let Some(accumulator) = self.held_epoch(epoch) {
+            accumulator.owed_snapshots[kind as usize] = true;
+        }
+        self.summary(epoch)
+    }
+    /// Note that a file holds the snapshot with this many measurements. A file that misses a
+    /// later measurement settles nothing.
+    pub(crate) fn settle_snapshot(&mut self, epoch: u32, kind: SnapshotKind, measurements: usize) {
+        if let Some(accumulator) = self.held_epoch(epoch)
+            && accumulator.measurement_ids.len() == measurements
+        {
+            accumulator.owed_snapshots[kind as usize] = false;
+        }
+    }
+    /// Count a failed attempt to write a snapshot.
+    pub(crate) fn fail_snapshot(&mut self, epoch: u32) {
+        if let Some(accumulator) = self.held_epoch(epoch) {
+            accumulator.snapshot_failures = accumulator.snapshot_failures.saturating_add(1);
+        }
+    }
+    /// Snapshots of the open epochs that no file holds yet, oldest first.
+    pub(crate) fn owed_snapshots(&self) -> Vec<(u32, SnapshotKind)> {
+        self.epochs
+            .iter()
+            .flat_map(|(epoch, accumulator)| {
+                SnapshotKind::ALL
+                    .into_iter()
+                    .filter(move |kind| accumulator.owed_snapshots[*kind as usize])
+                    .map(move |kind| (*epoch, kind))
+            })
+            .collect()
     }
     /// Returns one epoch snapshot without cloning unrelated epochs.
     pub fn summary(&self, epoch: u32) -> Result<Option<EpochSummary>, IncentiveCapacityError> {
@@ -381,6 +407,9 @@ mod tests {
             .into_parts();
         RelayBandwidthProofV1::new(
             iroha_data_model::soranet::incentives::RelayBandwidthProofPayloadV1 {
+                network_id: iroha_data_model::NetworkId::from_genesis_hash(
+                    iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new([1])),
+                ),
                 relay_id: RELAY,
                 measurement_id: measurement,
                 epoch,
@@ -399,13 +428,25 @@ mod tests {
             verifier_key,
         )
     }
+    /// Hand in a proof while its epoch is the current one.
+    fn ingested(
+        accumulator: &mut RelayPerformanceAccumulator,
+        proof: &RelayBandwidthProofV1,
+    ) -> bool {
+        let checked = accumulator.check_bandwidth_proof_at(proof, proof.epoch);
+        let ingest = accumulator.try_ingest_bandwidth_proof_at(proof, proof.epoch);
+        assert_eq!(checked, ingest, "the check foretells the result");
+        ingest == Ok(BandwidthProofIngest::Accepted)
+    }
+    fn summary(accumulator: &RelayPerformanceAccumulator, epoch: u32) -> Option<EpochSummary> {
+        accumulator.summary(epoch).expect("bounded allocation")
+    }
     #[test]
     fn accepts_unique_measurements() {
         let mut accumulator = RelayPerformanceAccumulator::new(RELAY);
-        assert!(accumulator.ingest_bandwidth_proof(&proof([1; 32], 5, 512, 900)));
-        assert!(accumulator.ingest_bandwidth_proof(&proof([2; 32], 5, 1_024, 850)));
-        let metrics =
-            accumulator.finalize_epoch(5, RelayComplianceStatusV1::Clean, 10, Metadata::default());
+        assert!(ingested(&mut accumulator, &proof([1; 32], 5, 512, 900)));
+        assert!(ingested(&mut accumulator, &proof([2; 32], 5, 1_024, 850)));
+        let metrics = summary(&accumulator, 5).expect("epoch exists");
         assert_eq!(metrics.verified_bandwidth_bytes, 1_536);
         assert_eq!(metrics.measurement_ids.len(), 2);
         assert_eq!(metrics.confidence_floor_per_mille, 850);
@@ -413,100 +454,192 @@ mod tests {
     #[test]
     fn rejects_duplicate_measurements() {
         let mut accumulator = RelayPerformanceAccumulator::new(RELAY);
-        assert!(accumulator.ingest_bandwidth_proof(&proof([3; 32], 5, 512, 900)));
-        assert!(!accumulator.ingest_bandwidth_proof(&proof([3; 32], 5, 256, 800)));
-        let metrics =
-            accumulator.finalize_epoch(5, RelayComplianceStatusV1::Clean, 10, Metadata::default());
+        assert!(ingested(&mut accumulator, &proof([3; 32], 5, 512, 900)));
+        assert!(!ingested(&mut accumulator, &proof([3; 32], 5, 256, 800)));
+        let metrics = summary(&accumulator, 5).expect("epoch exists");
         assert_eq!(metrics.verified_bandwidth_bytes, 512);
         assert_eq!(metrics.confidence_floor_per_mille, 900);
+    }
+    #[test]
+    fn a_summary_never_states_more_than_certainty() {
+        let mut accumulator = RelayPerformanceAccumulator::new(RELAY);
+        assert!(ingested(&mut accumulator, &proof([1; 32], 5, 512, 1_500)));
+        let metrics = summary(&accumulator, 5).expect("epoch exists");
+        assert_eq!(metrics.confidence_floor_per_mille, 1_000);
     }
     #[test]
     fn rejects_foreign_relay_proofs() {
         let mut accumulator = RelayPerformanceAccumulator::new(RELAY);
         let mut foreign = proof([4; 32], 5, 256, 900);
         foreign.relay_id = [1_u8; 32];
-        assert!(!accumulator.ingest_bandwidth_proof(&foreign));
-        let metrics =
-            accumulator.finalize_epoch(5, RelayComplianceStatusV1::Clean, 0, Metadata::default());
-        assert_eq!(metrics.verified_bandwidth_bytes, 0);
-        assert_eq!(metrics.measurement_ids.len(), 0);
-    }
-    #[test]
-    fn uptime_updates_accumulate() {
-        let mut accumulator = RelayPerformanceAccumulator::new(RELAY);
-        accumulator.record_uptime(7, 100, 120);
-        accumulator.record_uptime(7, 80, 150);
-        let metrics =
-            accumulator.finalize_epoch(7, RelayComplianceStatusV1::Clean, 5, Metadata::default());
-        assert_eq!(metrics.uptime_seconds, 180);
-        assert_eq!(metrics.scheduled_uptime_seconds, 270);
+        assert!(!ingested(&mut accumulator, &foreign));
+        assert_eq!(summary(&accumulator, 5), None);
     }
     #[test]
     fn uptime_overflow_saturates() {
         let mut accumulator = RelayPerformanceAccumulator::new(RELAY);
-        accumulator.record_uptime(7, u64::MAX, u64::MAX - 1);
-        accumulator.record_uptime(7, 1, 2);
-        let metrics =
-            accumulator.finalize_epoch(7, RelayComplianceStatusV1::Clean, 0, Metadata::default());
+        for uptime in [u64::MAX, 1] {
+            accumulator
+                .try_record_service(7, uptime, u64::MAX)
+                .expect("open epoch");
+        }
+        let metrics = summary(&accumulator, 7).expect("epoch exists");
         assert_eq!(metrics.uptime_seconds, u64::MAX);
         assert_eq!(metrics.scheduled_uptime_seconds, u64::MAX);
     }
     #[test]
     fn bandwidth_overflow_saturates() {
         let mut accumulator = RelayPerformanceAccumulator::new(RELAY);
-        assert!(accumulator.ingest_bandwidth_proof(&proof([1; 32], 9, u128::MAX, 900,)));
-        assert!(accumulator.ingest_bandwidth_proof(&proof([2; 32], 9, 1, 850)));
-        let metrics =
-            accumulator.finalize_epoch(9, RelayComplianceStatusV1::Clean, 0, Metadata::default());
+        assert!(ingested(
+            &mut accumulator,
+            &proof([1; 32], 9, u128::MAX, 900)
+        ));
+        assert!(ingested(&mut accumulator, &proof([2; 32], 9, 1, 850)));
+        let metrics = summary(&accumulator, 9).expect("epoch exists");
         assert_eq!(metrics.verified_bandwidth_bytes, u128::MAX);
         assert_eq!(metrics.confidence_floor_per_mille, 850);
     }
     #[test]
-    fn exact_measurement_and_epoch_corridors_fail_before_mutation() {
+    fn exact_measurement_corridor_fails_before_mutation() {
         let mut accumulator = RelayPerformanceAccumulator::with_limits(RELAY, 2, 2);
         assert_eq!(
-            accumulator.try_ingest_bandwidth_proof(&proof([2; 32], 5, 20, 900)),
+            accumulator.try_ingest_bandwidth_proof_at(&proof([2; 32], 5, 20, 900), 5),
             Ok(BandwidthProofIngest::Accepted)
         );
         assert_eq!(
-            accumulator.try_ingest_bandwidth_proof(&proof([1; 32], 5, 10, 800)),
+            accumulator.try_ingest_bandwidth_proof_at(&proof([1; 32], 5, 10, 800), 5),
             Ok(BandwidthProofIngest::Accepted)
         );
         assert_eq!(
-            accumulator.try_ingest_bandwidth_proof(&proof([3; 32], 5, 30, 700)),
+            accumulator.try_ingest_bandwidth_proof_at(&proof([3; 32], 5, 30, 700), 5),
             Err(IncentiveCapacityError::MeasurementsPerEpoch { epoch: 5, limit: 2 })
         );
-        assert_eq!(
-            accumulator.try_ingest_bandwidth_proof(&proof([4; 32], 6, 40, 700)),
-            Ok(BandwidthProofIngest::Accepted)
-        );
-        assert_eq!(
-            accumulator.try_ingest_bandwidth_proof(&proof([5; 32], 7, 50, 700)),
-            Err(IncentiveCapacityError::ActiveEpochs { limit: 2 })
-        );
-        let summary = accumulator
-            .summary(5)
-            .expect("bounded summary allocation")
-            .expect("epoch exists");
+        let summary = summary(&accumulator, 5).expect("epoch exists");
         assert_eq!(summary.measurement_ids, vec![[1; 32], [2; 32]]);
         assert_eq!(summary.verified_bandwidth_bytes, 30);
-        assert_eq!(accumulator.epochs.len(), 2);
-        assert_eq!(accumulator.total_measurements, 3);
     }
     #[test]
-    fn finalization_releases_aggregate_and_epoch_capacity() {
-        let mut accumulator = RelayPerformanceAccumulator::with_limits(RELAY, 1, 1);
+    fn service_time_shows_what_the_relay_missed() {
+        let mut accumulator = RelayPerformanceAccumulator::new(RELAY);
+        let mut record = |uptime, elapsed| {
+            accumulator
+                .try_record_service(7, uptime, elapsed)
+                .expect("open epoch");
+            let summary = summary(&accumulator, 7).expect("epoch exists");
+            (summary.uptime_seconds, summary.scheduled_uptime_seconds)
+        };
+        assert_eq!(record(60, 1_260), (60, 1_260), "started 20 minutes late");
+        assert_eq!(record(60, 1_320), (120, 1_320));
+        assert_eq!(record(60, 900), (180, 1_320), "clock set back");
         assert_eq!(
-            accumulator.try_ingest_bandwidth_proof(&proof([1; 32], 5, 10, 900)),
-            Ok(BandwidthProofIngest::Accepted)
+            record(3_600, 3_600),
+            (3_600, 3_600),
+            "never above the epoch"
         );
-        let finalized =
-            accumulator.finalize_epoch(5, RelayComplianceStatusV1::Clean, 0, Metadata::default());
-        assert_eq!(finalized.measurement_ids, vec![[1; 32]]);
-        assert_eq!(accumulator.total_measurements, 0);
+    }
+    fn open_epochs(accumulator: &RelayPerformanceAccumulator) -> Vec<u32> {
+        accumulator.epochs.iter().map(|(epoch, _)| *epoch).collect()
+    }
+    #[test]
+    fn a_relay_that_never_restarts_keeps_accepting_new_epochs() {
+        let mut accumulator = RelayPerformanceAccumulator::with_limits(RELAY, 3, 2);
+        for epoch in 0..40 {
+            assert_eq!(accumulator.try_record_service(epoch, 60, 60), Ok(()));
+            for id in 1..=2 {
+                assert_eq!(
+                    accumulator
+                        .try_ingest_bandwidth_proof_at(&proof([id; 32], epoch, 10, 900), epoch),
+                    Ok(BandwidthProofIngest::Accepted)
+                );
+            }
+            assert!(accumulator.epochs.len() <= 3);
+        }
+        assert_eq!(open_epochs(&accumulator), [37, 38, 39]);
+        for summary in accumulator.summaries() {
+            assert_eq!(summary.uptime_seconds, 60);
+            assert_eq!(summary.verified_bandwidth_bytes, 20);
+        }
+    }
+    #[test]
+    fn a_snapshot_is_owed_until_a_file_holds_every_measurement() {
+        use SnapshotKind::{Measurement, Uptime};
+        let mut accumulator = RelayPerformanceAccumulator::with_limits(RELAY, 2, 2);
+        assert!(accumulator.owe_snapshot(7, Uptime).unwrap().is_none());
+        accumulator.try_record_service(7, 60, 60).unwrap();
+        assert_eq!(accumulator.owed_snapshots(), []);
+
+        assert!(ingested(&mut accumulator, &proof([1; 32], 7, 10, 900)));
+        let first = accumulator.owe_snapshot(7, Measurement).unwrap().unwrap();
+        assert_eq!((first.unwritten_snapshots, first.snapshot_failures), (1, 0));
+        assert!(ingested(&mut accumulator, &proof([2; 32], 7, 10, 900)));
+        accumulator.owe_snapshot(7, Measurement).unwrap();
+        // The second circuit fails to write. The file of the first one misses its measurement.
+        accumulator.fail_snapshot(7);
+        accumulator.settle_snapshot(7, Measurement, first.measurement_ids.len());
+        accumulator.owe_snapshot(7, Uptime).unwrap();
         assert_eq!(
-            accumulator.try_ingest_bandwidth_proof(&proof([2; 32], 6, 20, 800)),
-            Ok(BandwidthProofIngest::Accepted)
+            accumulator.owed_snapshots(),
+            [(7, Uptime), (7, Measurement)]
+        );
+        accumulator.settle_snapshot(7, Measurement, 2);
+        assert_eq!(accumulator.owed_snapshots(), [(7, Uptime)]);
+        let left = accumulator.summary(7).unwrap().unwrap();
+        assert_eq!((left.unwritten_snapshots, left.snapshot_failures), (1, 1));
+
+        // Epoch 7 leaves the window, so nothing can write it any more.
+        for epoch in [8, 9] {
+            accumulator.try_record_service(epoch, 60, 60).unwrap();
+        }
+        assert_eq!(accumulator.owed_snapshots(), []);
+        accumulator.fail_snapshot(7);
+        accumulator.settle_snapshot(7, Uptime, 2);
+        assert_eq!(open_epochs(&accumulator), [8, 9]);
+    }
+    #[test]
+    fn closed_epochs_stay_closed() {
+        let mut accumulator = RelayPerformanceAccumulator::with_limits(RELAY, 2, 2);
+        for epoch in [5, 7, 8] {
+            assert_eq!(accumulator.try_record_service(epoch, 60, 60), Ok(()));
+        }
+        let closed = |epoch| Err(IncentiveCapacityError::ClosedEpoch { epoch, oldest: 7 });
+        assert_eq!(accumulator.try_record_service(5, 60, 60), closed(5));
+        assert_eq!(
+            accumulator.try_ingest_bandwidth_proof_at(&proof([1; 32], 6, 10, 900), 7),
+            Err(IncentiveCapacityError::ClosedEpoch {
+                epoch: 6,
+                oldest: 7
+            })
+        );
+        assert_eq!(open_epochs(&accumulator), [7, 8]);
+    }
+    #[test]
+    fn proofs_cannot_close_the_epochs_being_measured() {
+        let mut accumulator = RelayPerformanceAccumulator::with_limits(RELAY, 3, 4);
+        for epoch in [98, 99, 100] {
+            assert_eq!(accumulator.try_record_service(epoch, 60, 60), Ok(()));
+        }
+        for epoch in [0, 97, 102, 1_000, u32::MAX] {
+            assert_eq!(
+                accumulator.try_ingest_bandwidth_proof_at(&proof([1; 32], epoch, 10, 900), 100),
+                Err(IncentiveCapacityError::EpochOutsideWindow {
+                    epoch,
+                    current: 100
+                })
+            );
+        }
+        assert_eq!(open_epochs(&accumulator), [98, 99, 100]);
+        for epoch in [98, 100, 101] {
+            assert_eq!(
+                accumulator.try_ingest_bandwidth_proof_at(&proof([1; 32], epoch, 10, 900), 100),
+                Ok(BandwidthProofIngest::Accepted)
+            );
+        }
+        assert_eq!(open_epochs(&accumulator), [99, 100, 101]);
+        let mut foreign = proof([2; 32], 0, 10, 900);
+        foreign.relay_id = [1; 32];
+        assert_eq!(
+            accumulator.try_ingest_bandwidth_proof_at(&foreign, 100),
+            Ok(BandwidthProofIngest::ForeignRelay)
         );
     }
 }

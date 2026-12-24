@@ -7,10 +7,10 @@ use iroha::data_model::isi::sccp::SubmitSccpForgeryEvidenceV1;
 impl TonDestination {
     pub(crate) fn monitor_connect(
         config: &iroha_sccp_wallet::config::SccpClientConfig,
-        minter: TonAccountV1,
+        deployment: &SccpTonDeploymentV1,
         destination: DestinationV1,
     ) -> Result<Self> {
-        Self::connect(config, "", minter, destination)
+        Self::connect(config, "", deployment, destination)
     }
 
     pub(crate) fn monitor_observe(&self) -> Result<MonitorObservation> {

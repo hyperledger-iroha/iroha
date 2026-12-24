@@ -2933,6 +2933,9 @@ enum SmokeDiagnosticPhaseV1 {
     PreparedLegCompletion,
     AvailabilityCertification,
     RestrictedUpload,
+    /// Promotion, then the fixed `prepared_operation::UNAUDITED_WINDOW` that shows Prepare staying pending.
+    /// The window belongs to the diagnostic; a payment with approvals does not wait it out.
+    UnauditedPrepareWait,
     AuditorApproval,
     PrepareCertification,
     PrepareRegistration,
@@ -2963,6 +2966,7 @@ impl SmokeDiagnosticPhaseV1 {
             Self::PreparedLegCompletion => "prepared_leg_completion",
             Self::AvailabilityCertification => "availability_certification",
             Self::RestrictedUpload => "restricted_upload",
+            Self::UnauditedPrepareWait => "unaudited_prepare_wait",
             Self::AuditorApproval => "auditor_approval",
             Self::PrepareCertification => "prepare_certification",
             Self::PrepareRegistration => "prepare_registration",
@@ -4062,8 +4066,8 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             "prepared-artifact-sizes.json",
             &operation.artifact_sizes()?,
         )?);
-        let upload_timing =
-            SmokeDiagnosticSpanV1::start(SmokeDiagnosticPhaseV1::RestrictedUpload, None);
+        let unaudited_timing =
+            SmokeDiagnosticSpanV1::start(SmokeDiagnosticPhaseV1::UnauditedPrepareWait, None);
         // Run the public SDK before any audit approvals. It promotes the exact
         // persisted certificate, asks for no Prepare vote while the committees report
         // Collecting, and returns the Prepare round pending when its short window ends.
@@ -4071,7 +4075,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
         // authenticates the exact Collecting material, and only approvals change before
         // retry.
         operation.await_independent_audit(&runtime)?;
-        upload_timing.complete();
+        unaudited_timing.complete();
         assert_no_partial_visibility(&network, final_manifest.bundle_id, "collecting")?;
         let state = capture_fault_state_snapshot(&network, "smoke-collecting")?;
         ensure_fault_ledger_unchanged_before_finality(&before, &state)?;

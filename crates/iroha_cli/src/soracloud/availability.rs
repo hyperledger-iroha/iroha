@@ -12,9 +12,20 @@ use iroha_core::soracloud_runtime::{
 
 use super::*;
 
+/// How far the hosts must be prepared when a release is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// Artifacts are not distributed yet. A new service may name hosts that are not advertised
+    /// or that still trust another guest, because the plan tells their operators what to trust.
+    Preseed,
+    /// The next step pays for SoraFS pins. Every host must be able to start its replica.
+    Publish,
+}
+
 /// V1 assigns one replica per validator for the whole lease, including while unavailable.
 /// A different guest, a free spare, or an old healthy report cannot replace a retained disk.
 pub(super) fn preflight<'a>(
+    stage: Stage,
     targets: &BTreeSet<SoraInrouPlacementTargetV1>,
     snapshot: &NetworkControlPlaneSnapshotV1,
     candidates: impl IntoIterator<
@@ -24,7 +35,24 @@ pub(super) fn preflight<'a>(
         ),
     >,
 ) -> Result<()> {
-    let hosts = require_active_inrou_qualification_targets(targets, &snapshot.active_inrou_hosts)?;
+    let hosts = match stage {
+        Stage::Publish => {
+            require_active_inrou_qualification_targets(targets, &snapshot.active_inrou_hosts)?
+        }
+        Stage::Preseed => snapshot
+            .active_inrou_hosts
+            .iter()
+            .map(|host| (&host.validator_account_id, host))
+            .collect(),
+    };
+    // The hosts that such a service reserves are unknown, so no placement can be predicted.
+    if let Some(error) = snapshot.service_errors.first() {
+        return Err(eyre!(
+            "service `{}` has inconsistent ledger state: {}",
+            error.service_name,
+            error.error
+        ));
+    }
     let mut reserved = BTreeMap::new();
     let mut current = BTreeMap::new();
     let mut pending = BTreeMap::new();
@@ -138,6 +166,9 @@ pub(super) fn preflight<'a>(
                     eyre!("Inrou upgrade `{name}` has no current service snapshot")
                 })?;
                 let placements = retained_slots(status, bundle, expected)?;
+                revision::Deployed::find(snapshot, &service.service_name)?
+                    .ok_or_else(|| eyre!("Inrou upgrade `{name}` has no current revision"))?
+                    .check_admitted(bundle)?;
                 lease_projection::check_upgrade(status, bundle)?;
                 for slot in &placements.placements {
                     let validator = &slot.validator_account_id;
@@ -149,7 +180,7 @@ pub(super) fn preflight<'a>(
                         slot.replica_slot, slot.peer_id
                     ))?;
                     // Evaluate the candidate afresh. A smaller revision can restore an unavailable slot.
-                    costs.check_host(guest_platform, host, Some(slot.selected_guest_isa)).map_err(|reason| eyre!(
+                    costs.check_host(guest_platform, host, Some(slot.selected_guest_isa), true).map_err(|reason| eyre!(
                         "Inrou upgrade `{name}` slot {} on `{validator}` cannot serve the candidate. {reason}",
                         slot.replica_slot
                     ))?;
@@ -164,7 +195,7 @@ pub(super) fn preflight<'a>(
                 &service_name,
                 &hosts,
                 &mut reserved,
-                service_name == service.service_name,
+                (service_name == service.service_name).then_some(stage),
             )?;
         }
     }
@@ -186,8 +217,11 @@ impl PlacementDemand<'_> {
         name: &Name,
         hosts: &BTreeMap<&AccountId, &SoraInrouHostCapabilityRecordV1>,
         reserved: &mut BTreeMap<AccountId, String>,
-        require_all: bool,
+        // Set for the release being checked. Other services only consume capacity.
+        candidate: Option<Stage>,
     ) -> Result<()> {
+        let require_all = candidate.is_some();
+        let trusted = candidate != Some(Stage::Preseed);
         let mut eligible = Vec::new();
         let mut blockers = Vec::new();
         for target in self.targets {
@@ -202,9 +236,17 @@ impl PlacementDemand<'_> {
                 .get(validator)
                 .filter(|host| host.peer_id == target.peer_id)
             else {
+                // The host may still be waiting for this plan's guest. Its real ISA only breaks
+                // ties between hosts with one digest, so any published ISA can stand in for it.
+                if !trusted && let Some(isa) = self.guest_platform.guest_images.keys().next() {
+                    eligible.push((validator, *isa));
+                }
                 continue;
             };
-            match self.costs.check_host(self.guest_platform, host, None) {
+            match self
+                .costs
+                .check_host(self.guest_platform, host, None, trusted)
+            {
                 Ok(isa) => eligible.push((validator, isa)),
                 Err(reason) if require_all => blockers.push(format!("`{validator}` {reason}")),
                 Err(_) => {}
@@ -267,38 +309,9 @@ fn retained_slots<'a>(
             "Inrou upgrade `{name}` current revision or generation changed during publication"
         ));
     }
-    if revision.replicas != candidate.replicas.get()
-        || revision.lease_volumes != candidate.lease_volumes
-        || revision.state_bindings != candidate.state_bindings
-    {
+    if status.inrou_requirements.is_none() {
         return Err(eyre!(
-            "Inrou upgrade `{name}` cannot change replica count, lease volumes or state bindings"
-        ));
-    }
-    // Compare the five route coordinates projected by Torii. Derived discovery URLs
-    // can change independently and are not part of the admitted route identity.
-    let route = candidate.route.as_ref();
-    if revision.route_host.as_deref() != route.map(|r| r.host.as_str())
-        || revision.route_path_prefix.as_deref() != route.map(|r| r.path_prefix.as_str())
-        || revision.route_service_port != route.map(|r| r.service_port.get())
-        || revision.route_visibility != route.map(|r| format!("{:?}", r.visibility))
-        || revision.route_tls_mode != route.map(|r| format!("{:?}", r.tls_mode))
-    {
-        return Err(eyre!(
-            "Inrou upgrade `{name}` cannot change the service route during this lease"
-        ));
-    }
-    let requirements = status.inrou_requirements.as_ref().ok_or_else(|| {
-        eyre!("Inrou upgrade `{name}` is missing current scheduling requirements")
-    })?;
-    if requirements.placement_targets != candidate.placement_targets {
-        return Err(eyre!(
-            "Inrou upgrade `{name}` cannot change the exact placement-target allowlist during the lease"
-        ));
-    }
-    if Some(&requirements.guest_platform) != bundle.container.inrou.as_ref() {
-        return Err(eyre!(
-            "Inrou upgrade `{name}` cannot change the guest-platform manifest during the lease"
+            "Inrou upgrade `{name}` is missing current scheduling requirements"
         ));
     }
     let placements = status.inrou_placement.as_ref().ok_or_else(|| {
@@ -361,6 +374,7 @@ impl ReplicaCost {
         guest_platform: &SoraInrouManifestV1,
         host: &SoraInrouHostCapabilityRecordV1,
         assigned_isa: Option<SoraInrouGuestIsaV1>,
+        require_trusted_guest: bool,
     ) -> Result<SoraInrouGuestIsaV1> {
         let isa = host
             .supported_guest_isas
@@ -381,10 +395,19 @@ impl ReplicaCost {
             .guest_images
             .get(&isa)
             .ok_or_else(|| eyre!("candidate has no guest image for host ISA {}", isa.as_str()))?;
-        if guest.published_artifact != host.trusted_guest_artifact {
+        let (candidate, trusted) = (&guest.published_artifact, &host.trusted_guest_artifact);
+        if require_trusted_guest && candidate != trusted {
+            // Equal content with another manifest digest means that only the metadata differs.
+            let cause = if candidate.content_cid == trusted.content_cid {
+                "The image bytes are the same, but they were published with another --sorafs-retention-epoch or another publisher key"
+            } else {
+                "The image bytes differ"
+            };
             return Err(eyre!(
-                "trusted {} guest artifact differs from the candidate",
-                isa.as_str()
+                "trusted {} guest artifact differs from the candidate. {cause}. Publish the trusted artifact, or set the host's soracloud_runtime.inrou trusted_guest_manifest_digest_hex = \"{}\" and trusted_guest_content_cid = \"{}\" and restart it",
+                isa.as_str(),
+                candidate.manifest_digest_hex,
+                candidate.content_cid
             ));
         }
         if self.cpu_millis > u64::from(host.max_cpu_millis) {

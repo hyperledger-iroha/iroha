@@ -509,8 +509,7 @@ fn audio_adpcm_roundtrip() {
         ..AudioEncoderConfig::default()
     })
     .expect("decoder");
-    let channels = layout_channel_count(AudioLayout::Stereo);
-    let mut pcm = Vec::with_capacity(channels * 64);
+    let mut pcm = Vec::with_capacity(2 * 64);
     for i in 0..64 {
         let angle = (i as f32) * std::f32::consts::PI * 2.0 / 32.0;
         let sample = (angle.sin() * 12_000.0) as i16;
@@ -1962,6 +1961,32 @@ fn bundle_stream_simd_roundtrips() {
         .map(|record| record.bits & ((1u8 << record.bit_len) - 1))
         .collect();
     assert_eq!(decoded, expected);
+}
+#[test]
+fn simd_bundle_stream_frames_four_scalar_lanes() {
+    let tables = default_bundle_tables();
+    for count in 0..=9 {
+        let bundles: Vec<_> = sample_bundles().into_iter().cycle().take(count).collect();
+        let lanes: Vec<_> = (0..SIMD_BUNDLE_LANES)
+            .map(|lane| {
+                // Records are dealt to the lanes from the last one backwards.
+                let records: Vec<_> = (0..count)
+                    .filter(|idx| (count - 1 - idx) % SIMD_BUNDLE_LANES == lane)
+                    .map(|idx| bundles[idx])
+                    .collect();
+                encode_bundle_stream_scalar(tables.as_ref(), &records, 0)
+            })
+            .collect();
+        let mut expected = SIMD_BUNDLE_MAGIC.to_vec();
+        for lane in &lanes {
+            expected.extend_from_slice(&(lane.len() as u32).to_le_bytes());
+        }
+        expected.extend(lanes.concat());
+        for prefetch_distance in [0, 1, 16] {
+            let stream = encode_bundle_stream_simd(tables.as_ref(), &bundles, prefetch_distance);
+            assert_eq!(stream, expected, "{count} records");
+        }
+    }
 }
 #[test]
 fn simd_bundle_lane_len_reader_rejects_truncated_or_overflowed_offsets() {

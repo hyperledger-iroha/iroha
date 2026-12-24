@@ -4803,12 +4803,11 @@ state_test! { sync kaigi_account_dependency_index_rebuilds_from_state_snapshot
     let restored = deserialize_state_snapshot_value(snapshot).expect("restore state snapshot");
     let view = restored.world_view();
     assert!(
-        view.kaigi_account_dependencies()
-            .get(&host)
-            .is_some_and(|dependencies| dependencies.iter().any(
-                |(_, indexed_domain, indexed_key)|
-                    indexed_domain == &domain_id && indexed_key == &metadata_key
-            )),
+        view.kaigi_account_dependencies().iter().any(
+            |((account, (_, indexed_domain, indexed_key)), ())| account == &host
+                && indexed_domain == &domain_id
+                && indexed_key == &metadata_key
+        ),
         "snapshot restore must rebuild active Kaigi account dependencies"
     );
 }
@@ -21890,6 +21889,8 @@ fn sample_snapshot_inrou_replica_runtime(service_name: Name) -> SoraInrouReplica
         health_status: SoraServiceHealthStatusV1::Healthy,
         load_factor_bps: 250,
         materialized_bundle_hash: Hash::new(b"snapshot-inrou-replica-bundle"),
+        process_generation: 1,
+        config_generation: 0,
         reporting_epoch: 1,
         accounted_egress_bytes: 0,
         updated_at_ms: 1_000,
@@ -23817,20 +23818,19 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
     deserialize_state_snapshot_value(canonical)
         .expect("hosted service with its exact lease must restore");
 
-    // Updating volume material advances its generation while retaining the lease.
-    let mut updated_volume = deployment.clone();
-    updated_volume.lease_volume_states[0].authoritative_generation = 2;
-    updated_volume.validate().expect("updated volume generation is valid");
-    let updated = norito::json::to_value(&snapshot_state_from_world(world_with(
-        updated_volume.clone(), vec![deploy_event.clone()],
-    ))).expect("serialize updated volume generation");
-    deserialize_state_snapshot_value(updated).expect("live volume generations restore");
-    updated_volume.lease_volume_states[0].authoritative_generation = 0;
-    let invalid = norito::json::to_value(&snapshot_state_from_world(world_with(
-        updated_volume, vec![deploy_event.clone()],
-    ))).expect("serialize invalid zero volume generation");
-    let error = deserialize_state_snapshot_value(invalid).err().expect("zero volume generation must fail closed");
-    assert!(error.to_string().contains("authoritative_generation"), "unexpected volume generation error: {error}");
+    // Every revision declares the same volumes, so one lease has one generation of each disk.
+    for authoritative_generation in [0, 2] {
+        let mut other_generation = deployment.clone();
+        other_generation.lease_volume_states[0].authoritative_generation =
+            authoritative_generation;
+        let invalid = norito::json::to_value(&snapshot_state_from_world(world_with(
+            other_generation, vec![deploy_event.clone()],
+        ))).expect("serialize unreachable volume generation");
+        let error = deserialize_state_snapshot_value(invalid)
+            .err()
+            .expect("an unreachable volume generation must fail closed");
+        assert!(error.to_string().contains("authoritative_generation"), "unexpected volume generation error: {error}");
+    }
 
     let mut missing_lease = deployment.clone();
     missing_lease.service_lease = None;
@@ -24140,7 +24140,8 @@ state_test! { sync inrou_runtime_restore_requires_an_open_reporter_for_serving_h
                 max_memory_bytes: u64::MAX,
                 max_storage_bytes: u64::MAX,
                 advertised_at_ms: 1,
-                heartbeat_expires_at_ms: u64::MAX,
+                heartbeat_expires_at_ms:
+                    iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
             },
         );
         let deploy = sample_snapshot_service_audit_event(&bundle, 1);
@@ -24280,7 +24281,8 @@ state_test! { sync inrou_sticky_unavailable_placement_survives_pruned_capability
                 max_storage_bytes:
                     iroha_data_model::soracloud::SORA_INROU_EPHEMERAL_STORAGE_ALIGNMENT_BYTES_V1,
                 advertised_at_ms: 1,
-                heartbeat_expires_at_ms: u64::MAX,
+                heartbeat_expires_at_ms:
+                    iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
             },
         );
     let undersized_capability_snapshot = norito::json::to_value(&snapshot_state_from_world(

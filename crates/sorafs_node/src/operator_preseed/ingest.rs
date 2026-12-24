@@ -741,8 +741,15 @@ pub(crate) mod tests {
         let session = request(&store, &mut artifacts);
         let qualified = ingest_live_preseed(&store, &session, &mut artifacts, 2).unwrap();
         assert_eq!(qualified.len(), 2);
-        let index = store.root_dir().join("index.norito");
-        let before = std::fs::read(&index).unwrap();
+        let index_files = || -> std::collections::BTreeMap<_, _> {
+            std::fs::read_dir(store.root_dir().join("index"))
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+                .collect()
+        };
+        let before = index_files();
+        assert!(!before.is_empty());
         assert_eq!(
             ingest_live_preseed(&store, &session, &mut artifacts, 2).unwrap(),
             qualified
@@ -751,7 +758,7 @@ pub(crate) mod tests {
         file.rewind().unwrap();
         file.write_all(b"X").unwrap();
         assert!(ingest_live_preseed(&store, &session, &mut artifacts, 2).is_err());
-        assert_eq!(std::fs::read(&index).unwrap(), before);
+        assert_eq!(index_files(), before);
         let retained = read_operator_preseed_store_receipts(store.root_dir()).unwrap();
         assert_eq!(retained.len(), 2);
         assert!(retained.contains(&(session.clone(), json::to_vec(&session).unwrap())));

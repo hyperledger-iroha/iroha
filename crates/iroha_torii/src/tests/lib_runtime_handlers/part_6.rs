@@ -1084,8 +1084,8 @@ impl TestLocalReadRuntime {
 }
 #[cfg(feature = "app_api")]
 impl iroha_core::soracloud_runtime::SoracloudRuntimeReadHandle for TestLocalReadRuntime {
-    fn snapshot(&self) -> iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot {
-        self.snapshot.clone()
+    fn snapshot(&self) -> Arc<iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot> {
+        Arc::new(self.snapshot.clone())
     }
     fn state_dir(&self) -> PathBuf {
         self.state_dir.clone()
@@ -1182,8 +1182,8 @@ impl Drop for BlockingLocalReadReleaseGuard {
 }
 #[cfg(feature = "app_api")]
 impl iroha_core::soracloud_runtime::SoracloudRuntimeReadHandle for BlockingLocalReadRuntime {
-    fn snapshot(&self) -> iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot {
-        iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot::default()
+    fn snapshot(&self) -> Arc<iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot> {
+        Arc::new(iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot::default())
     }
     fn state_dir(&self) -> PathBuf {
         PathBuf::from("/tmp/soracloud/blocking-local-read-test")
@@ -1319,8 +1319,8 @@ struct TestMailboxRuntime {
 }
 #[cfg(feature = "app_api")]
 impl iroha_core::soracloud_runtime::SoracloudRuntimeReadHandle for TestMailboxRuntime {
-    fn snapshot(&self) -> iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot {
-        self.snapshot.clone()
+    fn snapshot(&self) -> Arc<iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot> {
+        Arc::new(self.snapshot.clone())
     }
     fn state_dir(&self) -> PathBuf {
         self.state_dir.clone()
@@ -1465,6 +1465,7 @@ fn sample_soracloud_runtime_snapshot(
         local_peer_id: None,
         services,
         apartments,
+        ..Default::default()
     }
 }
 #[cfg(feature = "app_api")]
@@ -1520,7 +1521,7 @@ fn seed_public_soracloud_world() -> World {
             placement_targets: BTreeSet::new(),
             route: Some(iroha_data_model::soracloud::SoraRouteTargetV1 {
                 host: "portal.sora".to_owned(),
-                path_prefix: "/app".to_owned(),
+                path_prefix: "/api".to_owned(),
                 service_port: std::num::NonZeroU16::new(8080).expect("port"),
                 visibility: iroha_data_model::soracloud::SoraRouteVisibilityV1::Public,
                 tls_mode: iroha_data_model::soracloud::SoraTlsModeV1::Required,
@@ -1858,8 +1859,8 @@ fn seed_authoritative_hosted_http_revision(
             max_cpu_millis: u32::MAX,
             max_memory_bytes: u64::MAX,
             max_storage_bytes: u64::MAX,
-            advertised_at_ms: 1,
-            heartbeat_expires_at_ms: u64::MAX,
+            advertised_at_ms: live_inrou_advert_window().0,
+            heartbeat_expires_at_ms: live_inrou_advert_window().1,
         };
         capability
             .validate()
@@ -1980,6 +1981,8 @@ fn seed_authoritative_hosted_http_revision(
             health_status: *health_status,
             load_factor_bps: 0,
             materialized_bundle_hash: bundle.container.bundle_hash,
+            process_generation: 1,
+            config_generation: 0,
             reporting_epoch: 1,
             accounted_egress_bytes: 0,
             updated_at_ms: 1,
@@ -2570,32 +2573,21 @@ fn seed_public_hosted_http_current_app_with_replica_plans_and_snapshot_peer_id(
     };
     let mut app = mk_hosted_http_app_with_world(world);
     seed_hosted_http_public_lane_validator(&app, &local_validator_account_id, &local_peer_id);
+    // This node is a validator too, so the hosting nodes accept what it forwards.
+    trust_hosted_http_ingress(&app, &local_peer_id);
     let app_mut = Arc::get_mut(&mut app).expect("unique app state");
     app_mut.local_peer_id = Some(local_peer_id);
     app_mut.soracloud_runtime = Some(Arc::new(runtime));
     app
 }
 #[cfg(feature = "app_api")]
-fn hosted_http_replica_test_ip<P>(
-    service_name: &str,
-    service_version: &str,
-    method: &HttpMethod,
-    uri: &axum::http::Uri,
-    predicate: P,
-) -> IpAddr
+fn hosted_http_replica_test_ip<P>(service_name: &str, predicate: P) -> IpAddr
 where
     P: Fn(usize) -> bool,
 {
     for octet in 1..=254 {
         let ip = IpAddr::from([198, 51, 100, octet]);
-        let digest = super::hosted_http_request_hash(
-            "soracloud:hosted-http-replica:v1",
-            service_name,
-            Some(service_version),
-            Some(ip),
-            method,
-            uri,
-        );
+        let digest = super::HostedHttpAffinity::Client(Some(ip)).digest(service_name);
         let bucket = usize::from(u16::from_le_bytes([digest[0], digest[1]]));
         if predicate(bucket) {
             return ip;
@@ -2608,6 +2600,23 @@ where
 enum PublicLocalReadRouteCase {
     Direct,
     TairaMonHost,
+}
+/// Signing and expiry time of a host advert that stays live for the whole test.
+#[cfg(feature = "app_api")]
+fn live_inrou_advert_window() -> (u64, u64) {
+    static WINDOW: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after the Unix epoch")
+            .as_millis();
+        let advertised_at_ms = u64::try_from(now_ms).expect("current time fits u64");
+        (
+            advertised_at_ms,
+            advertised_at_ms
+                + iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
+        )
+    })
 }
 #[cfg(feature = "app_api")]
 struct PublicLocalReadRouteSpec {
@@ -2634,7 +2643,7 @@ fn public_local_read_route_spec(case: PublicLocalReadRouteCase) -> PublicLocalRe
         result_seed: b"result",
         certified_by: SoraCertifiedResponsePolicyV1::StateCommitment,
         bound_alias: None,
-        request_uri: "/app/assets",
+        request_uri: "/api/assets",
         request_host: "portal.sora",
     };
     match case {
@@ -2645,7 +2654,7 @@ fn public_local_read_route_spec(case: PublicLocalReadRouteCase) -> PublicLocalRe
             spec.artifact_hash_seed = Some(b"mon-asset-hash");
             spec.result_seed = b"mon-result";
             spec.bound_alias = Some("portal.sora");
-            spec.request_uri = "/app/assets?fresh=1";
+            spec.request_uri = "/api/assets?fresh=1";
             spec.request_host = "portal.sora.mon.taira.sora.net:443";
         }
     }
@@ -2810,8 +2819,27 @@ fn soracloud_public_runtime_headers_remove_platform_and_hop_by_hop_metadata() {
 }
 #[test]
 #[cfg(feature = "app_api")]
+fn soracloud_public_runtime_headers_ignore_empty_connection_options() {
+    for value in ["", ",", "close,", "x-hop,", ", x-hop", "close, ,x-hop"] {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [("connection", value), ("x-hop", "1"), ("x-end", "1")] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        let sanitized = super::sanitize_soracloud_public_runtime_headers(&headers)
+            .expect("empty list elements carry no meaning");
+        assert!(!sanitized.contains_key("connection"), "{value:?}");
+        assert_eq!(
+            sanitized.contains_key("x-hop"),
+            !value.contains("x-hop"),
+            "{value:?}"
+        );
+        assert!(sanitized.contains_key("x-end"), "{value:?}");
+    }
+}
+#[test]
+#[cfg(feature = "app_api")]
 fn soracloud_public_runtime_headers_reject_invalid_connection_options() {
-    for value in [", x-hop", "x-hop,", "not a field name"] {
+    for value in ["not a field name", "x-hop, not a field name"] {
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::CONNECTION,
@@ -2935,11 +2963,11 @@ async fn run_public_local_read_route_case(case: PublicLocalReadRouteCase) {
         PublicLocalReadRouteCase::Direct => {
             assert_eq!(captured[0].service_name, "web_portal");
             assert_eq!(captured[0].handler_name, "assets");
-            assert_eq!(captured[0].request_path, "/app/assets");
+            assert_eq!(captured[0].request_path, "/api/assets");
             assert_eq!(captured[0].handler_path, "/");
         }
         PublicLocalReadRouteCase::TairaMonHost => {
-            assert_eq!(captured[0].request_path, "/app/assets");
+            assert_eq!(captured[0].request_path, "/api/assets");
             assert_eq!(captured[0].request_query.as_deref(), Some("fresh=1"));
             assert_eq!(
                 captured[0].request_headers.get("host").map(String::as_str),
@@ -2970,7 +2998,7 @@ async fn path_encoded_soradns_alias_is_not_routed() {
     let response = router
         .oneshot(
             axum::http::Request::builder()
-                .uri("/soradns/portal.sora/app/assets")
+                .uri("/soradns/portal.sora/api/assets")
                 .header(axum::http::header::HOST, "taira.sora.org")
                 .extension(crate::loopback_connect_info())
                 .body(Body::empty())

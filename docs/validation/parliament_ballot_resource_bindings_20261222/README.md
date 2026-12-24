@@ -118,6 +118,40 @@ One of the original 14 missed deploy positions still took 251.004 ms.
 This additional series failed its combined wall-clock check. Its
 observations are separate from the primary series and the CPU diagnostic.
 
+## Recheck after the source changes
+
+The [new series](recheck/timing.json) used clean source
+`00e4441e3baaa8f109d0b9d904187c2f52de4da6` on the same shared host.
+The source change includes transaction admission, queue and Norito
+changes. The VOLE and ballot proof implementations are unchanged.
+All 124 public proof identities and retry counts matched in the release,
+deploy and portable runs. All six canonical fixtures retained their
+original work stamps. The 55 controls per canonical mode and the
+[60 charged pairs](recheck/charged-peaks.json) passed.
+
+| Accelerated measurements | Calls | Maximum ms | At or above 250 ms |
+|---|---:|---:|---:|
+| Canonical release, fresh process | 186 | 104.395 | 0 |
+| Charged standalone, including launch | 248 | 122.244 | 0 |
+| Standalone release | 248 | 154.199 | 0 |
+| Standalone deploy run 1 | 248 | 87.053 | 0 |
+| Standalone deploy run 2 | 248 | 297.247 | 1 |
+| Standalone deploy run 3 | 248 | 190.611 | 0 |
+
+The maximum at the 14 previously missed positions was 190.611 ms.
+Run 2 missed at a different position, late-invalid registration at
+zero-based sample index 2. **The combined check failed on 1 of 1,426
+observations.** The wall times alone cannot explain this failure.
+
+The [new TLS](recheck/worker-tls.json), [provider](recheck/worker-provider.json),
+[constructor](recheck/worker-expansion.json), [exception](recheck/worker-exceptions.json)
+and [routing](recheck/worker-routing.json) analyses each use the new
+executables. The canonical landing pad counts changed to 862 accelerated
+and 867 portable. The instruction totals for the scheduled provider and
+constructor calls stayed equal. The Norito observer descriptor moved
+to template offset `0x50`. The [registration analysis](recheck/worker-registration.json)
+uses these new images and checks the predecessor graph for each state test.
+
 ## Evaluating the allocation and compiled paths
 
 The [memory model](../../../scripts/parliament_ballot_workspace_accounting.py)
@@ -148,6 +182,18 @@ sites require ownership and execution analysis before any native memory
 bound can be claimed. The tool makes no assumptions about the contents
 of registers on landing.
 
+The [release audit](recheck/worker-release.json) checks the rebuilt
+canonical workers, including the two extra calls. Of 16 direct sites
+per worker, 14 test the arena range. Six of the eight sites in the
+verifier subset use this test. The audit follows each argument from
+the range comparison to the native transfer and checks incoming edges
+and landing pads. Given a stable, published arena and the stated layout,
+the guard bypasses the native call for any pointer P at or above the
+heap base H with P minus H less than the heap length. The two remaining
+sites drop thread objects through the System allocator. The guard
+establishes neither their ownership nor the validity of pointers
+outside the heap. Counts refer to call sites, with no frequency bound.
+
 The [routing audit](worker-routing.json) identified six direct native
 allocation sites in each canonical verifier and ten in each charged
 verifier. Conditional on activation, flag integrity and fatal calls never
@@ -156,17 +202,28 @@ Four sites remain in each verifier. A separate analysis excludes entries
 to two panic routines and the allocation error handler. Four canonical
 sites still remain, two requiring TLS destructor-list registration and two
 requiring a wait for initialization. No charged verifier sites remain in
-this narrower analysis. Counts describe instruction addresses, with no
-claim about call frequency, native storage or unmapped indirect calls.
+this narrower analysis. Counts describe instruction addresses.
+
+On the rebuilt images the [registration audit](recheck/worker-registration.json)
+follows four destructor registration calls per canonical image. All four use
+the same Norito observer. They read its state byte and clear the
+unregistered state after success. The first insertion in an empty list
+allocates four entries of 16 bytes. Under the receipt's fresh-thread,
+ordinary success and noninterference assumptions this gives at most
+one 64-byte System request, no reallocation and one native list guard
+registration. The two wait calls require an initialization already in
+progress. With no such initial state or competing or recursive initializer,
+neither can execute. The executable TLS template occupies a separate
+6,488 bytes. Native TLS registration, allocator overhead, unresolved
+calls, unwind and teardown remain outside this bound.
 
 ## Logical inventory after the measurements
 
 The [source delta](model-update.json) binds the later accounting to the
 timed source list and analysis scripts. It changes six implementation
-inputs and six accounting tools, and adds four codec sources to the
-inventory. The resulting 185 unique paths include the tools and
-`Cargo.lock`, which is compared [by its resolved packages](#lockfile-identity).
-The original timing receipt and its 176-file manifest remain unchanged.
+inputs and four accounting tools, and adds four codec sources to the
+inventory. The resulting 185 unique paths include the tools. The
+original timing receipt and its 176-file manifest remain unchanged.
 
 The revised sequence decoder moves owned bytes through a single source
 enum. Both roster vectors still plan spans before reserving their
@@ -180,6 +237,32 @@ registration encoding and proof charge do not change. These observations preserv
 pass counts in the logical model. They do not transfer the compiled
 measurements to a new executable.
 
+The [next source delta](codec-scope.json) binds 195 paths after the
+Norito derive split. `Cargo.lock` is one of them and is compared
+[by its resolved packages](#lockfile-identity). The delta adds both derive
+manifests and eight sources
+covering field destinations, validation, slice decoding and attribute
+syntax. The fixed scalar widths, field order, enum tags, authorization
+checks and accepted sizes remain the same. The new Kaigi dispatch entries
+add six unsuccessful type tests in the gas path for a registration.
+The total for that registration remains 1,803,145 gas. The instruction
+registry also scans a changed list on cold lookup. These are changes to
+execution work outside the quoted byte and gas bounds. The remaining
+transaction change affects JSON output for IVM proofs. The crypto crate
+adds a network helper export. Neither changes the ballot wire format.
+
+Of the 92 standalone verifier inputs, only the workspace manifest and
+lockfile changed. The provider dependencies and schedule are unchanged.
+The tests reconstruct the original 92 digests from the measured manifest.
+They match the two affected analysis tools to this delta and their measured
+versions to the frozen records. Every
+numerical term in the combined logical report is unchanged. The
+[dependent](codec-scope/ideal_sampler_accounting/receipt.json)
+[reports](codec-scope/oracle_log_circuit/receipt.json) retain their
+numerical terms and qualification refusals. Use the original sources
+to replay compiled receipts. This delta supplies no measurements for
+a rebuilt executable.
+
 The updated schedule counts AES-256 key setup and outer schema hashing.
 The workspace model separates the maximum backing before decimal decode,
 before the first policy check and after bond validation. The retained
@@ -191,19 +274,47 @@ verifier correspondence and native memory obligations.
 The [expansion audit](worker-expansion.json) checks the four retained
 images against the updated key counts. It verifies the local branches
 and the address and contents of the ARM round-constant table. The
-portable path binds each direct call to its helper or stub. The scope
-starts after the 32-byte length test and stops before allocation.
+portable path binds each direct call to its helper or stub. The first
+two rows count expansion after the 32-byte length test and before allocation.
 
 | Path | Instructions per key | Instructions for 19,133 keys |
 |---|---:|---:|
 | ARM AES | 809 | 15,478,597 |
 | Portable | 6,042 | 115,601,586 |
+| ARM AES constructor outside expansion | 39 | 746,187 |
+| Portable constructor outside expansion | 38 | 727,054 |
 
 In the portable path each expansion also calls native zeroing and copy
-once each for 960 bytes. The table counts the two calls and excludes
-their stub and native bodies. The key schedule is additional to the
-provider encryption and drop counts. Instruction visits assume ordinary
-execution and the named provider. The audit does not measure elapsed time.
+once each for 960 bytes. In both modes the remaining constructor
+instructions check the length, request an aligned box, copy the
+expanded schedule into the box, publish both pointers and return.
+The entry checks include the no-op shim return. The box requests
+and copies each total 18,367,680 bytes per candidate vote. These
+requests are already in the allocation trace. The table counts call
+instructions and excludes allocator, stub and native bodies. The
+constructor is additional to encryption and drop. Instruction visits
+assume ordinary execution and the named provider. The audit does
+not measure elapsed time.
+
+The [dispatch audit](recheck/worker-dispatch.json) follows the successful
+constructor result through three callers in all four rebuilt ARM64 images.
+The fold, leaf commitment and node expansion use five direct calls to
+the fill routine between them. Both the verifier and worker graphs include
+the same calls when every reachable function's landing pads are included.
+The checker verifies the local branch destinations and incoming edges,
+including the two loop back edges in the fill routine. The data pointer
+is passed in X0. For whole batches the routine uses the function in X26.
+The short tail reloads the table from the stack and the function into X8.
+Both paths load the encryption function at byte offset 24 of the table.
+
+The caller spans start at result-address preparation and end at the
+fill call. They count 26 instructions for a fold, 27, 30 or 33 for a
+leaf, and 26 or 23 for an accelerated or portable node respectively.
+They include the two direct calls and exclude their bodies. They are
+conditional visits per path. The analysis assumes successful 32-byte
+construction, the recorded platform path, ordinary ABI behavior,
+relocation, disjoint locals and no unmodeled transfers. It cannot
+establish how often those paths run or the CPU path a host selects.
 
 ## Lockfile identity
 
@@ -214,31 +325,35 @@ use, and every check that shares the pin refused. The
 pins the 91 source and manifest files by content, together with the locked
 packages that `iroha_zkp_vole` and `iroha_parliament_ballot_proof` can reach.
 
-At that merge they were 200 of the 1,072 locked packages. Most arrive through
-Norito, a development dependency of the proof crate. The lockfile does not
-mark such dependencies, so they are included. A changed version, source,
+They are now 201 packages. Most arrive through Norito, a development
+dependency of the proof crate. The lockfile does not mark such dependencies,
+so they are included. A changed version, source,
 checksum or dependency in any of them fails the check, as does a missing or
 ambiguous dependency. Edits elsewhere in the lockfile do not. Cargo features
 are set by the manifests and are not part of the lockfile.
 
 The [measured lockfile](Cargo.lock.template) has the digest listed in the
-timed source list and resolves the same 200 packages as the current one. The
+timed source list and resolves 200 packages. The derive split added
+`norito_derive_syntax`, a workspace crate used by `norito_derive` and
+`iroha_schema_derive`. Every other package and dependency is the same. The
 [accounting test](../../../scripts/tests/check_parliament_ballot_resource_accounting_test.py)
-checks this, and checks that the other 91 files are byte for byte those of the
-timed build. It also rebuilds the whole-file identity
+checks this. Of the other 91 files only the workspace manifest differs from
+the timed build, which registers new workspace crates. The test also rebuilds
+the whole-file identity
 `ed6e4ba1cef4ff51f98f95a7fb3c5c7928f22e964118758b64c0436ec68b718d`
 recorded by the compiled receipts.
 
 The accounting report, the sampler report and the oracle report were
-regenerated with their own tools after this change. Only source identities
-and one sentence about the pin differ. All counts and bounds are the same.
-The two receipts name the receipts they replace, which commit `951c0f04f3`
-holds.
+regenerated with their own tools after this change and the derive split.
+Only source identities and one sentence about the pin differ. All counts
+and bounds are the same. The two receipts name the
+[earlier](ideal_sampler_accounting/receipt.json)
+[receipts](oracle_log_circuit/receipt.json) they follow.
 
 The [request](../../../scripts/check_parliament_ballot_request_accounting.py) and
 [prover](../../../scripts/parliament_ballot_prover_accounting.py) checks also pin the
-checker's bytes. With the earlier checker digest their inventories still gave
-the earlier pins, so no other input had changed. Their pins were then updated,
+checker's bytes. With the earlier checker digest their inventories still give
+the earlier pins, so no other input has changed. Their pins were then updated,
 and their results are the same.
 
 ## Not measured again
@@ -254,12 +369,13 @@ a binary built from the current checkout.
   [worker-expansion.json](worker-expansion.json). They need the four retained
   images, which were not available on the machine that made this change.
   Both name the earlier versions of the accounting checker and the verifier
-  schedule. The source delta lists those versions as superseded. The tests
-  recompose both sets of totals from the retained observations with the
+  schedule, which the frozen timing receipt and source delta also list. The
+  tests recompose both sets of totals from the retained observations with the
   current schedule and get the same numbers.
 - The image analyses in [worker-tls.json](worker-tls.json),
   [worker-exceptions.json](worker-exceptions.json) and
   [worker-routing.json](worker-routing.json). Their tools did not change.
+- The [recheck](recheck/timing.json) series and its image analyses.
 
 The provider audit compares the whole lockfile with the build receipt. To
 repeat it on the retained images, use a separate clone of this checkout with

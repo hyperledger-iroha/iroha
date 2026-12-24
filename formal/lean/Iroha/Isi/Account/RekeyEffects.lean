@@ -61,7 +61,22 @@ theorem before_ok {s : Retention.First} {l : Ledger} {z : Authz} {old new : Acco
   obtain ⟨_,_,h⟩ := bind_ok h
   obtain ⟨_,hn,h⟩ := bind_ok h
   obtain ⟨_,_,h⟩ := bind_ok h
+  obtain ⟨_,_,h⟩ := bind_ok h
   exact ⟨by simpa using check_ok hn,check_ok h,hc⟩
+
+/-- An ID that an earlier rekey gave up is not rekeyed once the root selects typed Kaigi calls. -/
+theorem before_not_given_up {s : Retention.First} {l : Ledger} {z : Authz} {old new : AccountId} {ds}
+    {links : List (AccountId × AccountId)} (typed : s.typedCalls = true)
+    (followed : Registry.LifecycleAccountHistory.graph s.predecessor old = .ok links)
+    (h : Retention.beforeParliament s l z old new ds = .ok ()) : links.lookup old = none := by
+  simp only [Retention.beforeParliament] at h
+  iterate 10 obtain ⟨_,_,h⟩ := bind_ok h
+  obtain ⟨_,hg,_⟩ := bind_ok h
+  cases gone : links.lookup old with
+  | none => rfl
+  | some next =>
+    rw [typed, Registry.LifecycleAccountHistory.given_up_not_rekeyable followed gone] at hg
+    cases hg
 
 /-- The scan's snapshot is the complete enumeration of the predecessor's stored balances, the
 predecessor exists, and the successor does not. -/

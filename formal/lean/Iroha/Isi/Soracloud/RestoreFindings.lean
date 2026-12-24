@@ -14,7 +14,6 @@ predicates distinguish the writer's guarantees from stronger, invalid projection
 -/
 
 namespace Iroha.Isi.Soracloud.RestoreFindings
-open Receipts.SetRuntime (RuntimeCurrent)
 open AppInfra (AppsCurrent refOk)
 open Model
 
@@ -47,9 +46,10 @@ theorem rollout_runtime_cleared {a x} {w w' : W} {d d' : Deployment}
     (h : (Advance.exec a x).run w = .ok ((), w')) (hd : w.fam.deployment x.service = some d)
     (hd' : w'.fam.deployment x.service = some d') (hv : d'.version ≠ d.version) :
     w'.fam.svc.runtime x.service = none := by
-  obtain ⟨_, _, _, _, _, d₀, hd₀, _, _, _, r, _, _, n, _, q, hq, b, _, _, _, rfl⟩ := (Advance.ok ..).1 h
+  obtain ⟨_, _, _, _, _, d₀, hd₀, _, _, _, r, _, _, _, _, _, n, _, q, hq, b, _, _, _, rfl⟩ :=
+    (Advance.ok ..).1 h
   rw [hd] at hd₀; cases hd₀
-  obtain ⟨hservice, _, _, _, _, _, _, _, _, hcase⟩ := Advance.next_spec hq
+  obtain ⟨hservice, _, _, _, _, _, _, _, _, _, hcase⟩ := Advance.next_spec hq
   have hk := hservice.trans (Iroha.Isi.Soracloud.Rollback.find_service hd)
   have hdep : q.1 = d' := Option.some.inj (((deployment_commit _ _ _ _).trans (if_pos hk)).symm.trans hd')
   rcases hcase with ⟨_, heq, _⟩ | ⟨ha, _⟩

@@ -76,9 +76,9 @@ per_provider_submitters = { "deadbeef..." = ["<i105-account-id>"] }
 
 - Register a pin manifest with the CLI. The manifest submitter must hold the configured SoraFS pin-fee asset as well as the normal transaction fee asset, and must still carry the alias proof when required:
   ```bash
-  iroha_cli app sorafs pin register \
-    --manifest /var/lib/sorafs/manifests/pin.to \
-    --config /etc/iroha/config.toml
+  iroha_cli --config /etc/iroha/config.toml --fee-payer authority \
+    app sorafs pin register \
+    --manifest /var/lib/sorafs/manifests/pin.to
   ```
   Registration is a paid public operation for the authenticated account in the
   client config; it does not require a general pin permission token. Core

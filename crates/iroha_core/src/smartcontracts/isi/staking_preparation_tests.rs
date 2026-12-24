@@ -146,6 +146,78 @@ fn bond_preparation_checks_the_deposit_lane_for_registration_and_top_ups() {
 }
 
 #[test]
+fn registration_preparation_refuses_what_current_tenures_exclude() {
+    use iroha_data_model::nexus::{
+        PublicLanePreparationOperationV1, PublicLanePreparationRequestV1,
+        PublicLanePrepareRegistrationV1,
+    };
+
+    let (chain, _, escrow) =
+        signed_incumbent_with_limits(Metadata::default(), 1_000, nonzero!(256_u32));
+    let incumbent = escrow.account();
+    let state = chain.state();
+    let mut block = state.block(original_staking_header(state));
+    let mut tx = block.transaction_for_callback_testing();
+    Mint::asset_quantity(
+        1_000_u64,
+        AssetId::new(escrow.definition().clone(), ALICE_ID.clone()),
+    )
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    let key = validator_storage_key(LaneId::SINGLE, incumbent);
+    let original = tx.world.public_lane_validators.get(&key).unwrap().clone();
+    let fresh = PeerId::new(
+        KeyPair::from_seed(vec![0x79; 32], Algorithm::BlsNormal)
+            .public_key()
+            .clone(),
+    );
+    let prepare = |tx: &StateTransaction<'_, '_>, validator: &AccountId, peer_id: &PeerId| {
+        preparation::prepare_public_lane_plan(
+            tx,
+            PublicLanePreparationRequestV1 {
+                lane_id: LaneId::SINGLE,
+                valid_for_blocks: 1,
+                operation: PublicLanePreparationOperationV1::Registration(
+                    PublicLanePrepareRegistrationV1 {
+                        validator: validator.clone(),
+                        peer_id: peer_id.clone(),
+                        amount: 1_000_u64.into(),
+                        candidate: true,
+                    },
+                ),
+            },
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    };
+    for status in [
+        PublicLaneValidatorStatus::Active,
+        PublicLaneValidatorStatus::PendingActivation(original.activation_height),
+        PublicLaneValidatorStatus::AwaitingReadiness(1),
+    ] {
+        let mut record = original.clone();
+        record.status = status;
+        tx.world.public_lane_validators.insert(key.clone(), record);
+        let refused = prepare(&tx, incumbent, &fresh).unwrap_err();
+        assert!(refused.contains("already registered for lane"), "{refused}");
+        let refused = prepare(&tx, &ALICE_ID, &original.peer_id).unwrap_err();
+        assert!(refused.contains("already retained for lane"), "{refused}");
+        prepare(&tx, &ALICE_ID, &fresh).expect("a free slot admits a fresh candidate");
+        let configured = tx.nexus.staking.max_validators;
+        tx.nexus.staking.max_validators = nonzero!(1_u32);
+        let refused = prepare(&tx, &ALICE_ID, &fresh).unwrap_err();
+        assert!(refused.contains("maximum validator capacity"), "{refused}");
+        tx.nexus.staking.max_validators = configured;
+    }
+    // Execution may retire an exit before it counts the lane, so this record excludes nobody.
+    let mut record = original;
+    record.status = PublicLaneValidatorStatus::Exiting(0);
+    tx.world.public_lane_validators.insert(key, record);
+    tx.nexus.staking.max_validators = nonzero!(1_u32);
+    prepare(&tx, &ALICE_ID, &fresh).expect("a released exit can free its slot");
+}
+
+#[test]
 fn bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity() {
     let (chain, _, escrow) =
         signed_incumbent_with_limits(delegation_fixture_terms(), 1, nonzero!(1_u32));

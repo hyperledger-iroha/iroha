@@ -212,7 +212,7 @@ fn expected_container_manifest() -> SoraContainerManifestV1 {
 fn expected_service_route() -> SoraRouteTargetV1 {
     SoraRouteTargetV1 {
         host: "portal.sora".to_string(),
-        path_prefix: "/app".to_string(),
+        path_prefix: "/api".to_string(),
         service_port: NonZeroU16::new(8080).expect("nonzero"),
         visibility: SoraRouteVisibilityV1::Public,
         tls_mode: SoraTlsModeV1::Required,

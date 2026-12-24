@@ -97,6 +97,41 @@ pub struct SorafsReputationRuntimeMetricSnapshot {
     /// Number of providers represented by the committed projection.
     pub provider_count: u32,
 }
+/// State of the SoraCloud runtime on this node. It names no tenant.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SoracloudRuntimeMetricSnapshot {
+    /// One of [`SORACLOUD_HOSTING_STATES`].
+    pub hosting: &'static str,
+    /// Services that this node could not run.
+    pub failed_services: u64,
+    /// Apartments that this node could not materialize.
+    pub failed_apartments: u64,
+    /// Local replicas in the order of [`SORACLOUD_REPLICA_HEALTH`].
+    pub local_replicas: [u64; SORACLOUD_REPLICA_HEALTH.len()],
+    /// Running local replicas that have used their response allowance.
+    pub replicas_without_egress: u64,
+    /// Blocks until the first lease of a service with a local replica ends. Zero without one.
+    pub lease_remaining_blocks: u64,
+}
+/// The leases of all hosted services in the committed State. It names no service.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SoracloudServiceLeaseMetricSnapshot {
+    /// Services that may serve.
+    pub active: u64,
+    /// Services that have used their whole egress allowance and do not serve.
+    pub exhausted: u64,
+    /// Services whose lease has ended. They stay in the State, so this count does not fall.
+    pub expired: u64,
+    /// Smallest share of its egress allowance, in percent, that an active service has left.
+    /// `None` without an active service.
+    pub least_egress_remaining_percent: Option<u64>,
+}
+/// Values of the `state` label of `soracloud_hosting_state`.
+pub const SORACLOUD_HOSTING_STATES: [&str; 4] = ["disabled", "fenced", "hosting", "stopping"];
+/// Values of the `reason` label of `soracloud_guest_replacements_total`.
+pub const SORACLOUD_REPLACEMENT_REASONS: [&str; 3] = ["exit", "bridge", "probes"];
+/// Values of the `health` label of `soracloud_local_replicas`.
+pub const SORACLOUD_REPLICA_HEALTH: [&str; 4] = ["healthy", "hydrating", "degraded", "unavailable"];
 /// Payload-free execution and finalized-projection state for hedging/billing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SorafsHedgingBillingProjectionMetricSnapshot {
@@ -2679,6 +2714,28 @@ fields {
     pub sorafs_hedging_billing_hedge_intents: gauge();
     /// Supervised hedging/billing reconciliation ticks.
     pub sorafs_hedging_billing_runtime_ticks_total: int_counter_vec(&["result"]);
+    /// Whether this node hosts Inrou guests, one series per state: disabled, fenced, hosting or stopping.
+    pub soracloud_hosting_state: gauge_vec(&["state"]);
+    /// Services and apartments that this node could not run in its last pass.
+    pub soracloud_failed_workloads: gauge_vec(&["kind"]);
+    /// Hosted replicas that the ledger assigns to this node, by last observed health.
+    pub soracloud_local_replicas: gauge_vec(&["health"]);
+    /// Running local replicas that may not answer until the ledger commits their next egress checkpoint.
+    pub soracloud_local_replicas_without_egress: gauge();
+    /// Blocks until the first lease of a service with a replica on this node ends. Zero without one.
+    pub soracloud_local_lease_remaining_blocks: gauge();
+    /// Hosted services on the ledger by the status of their lease: active, exhausted or expired.
+    pub soracloud_service_leases: gauge_vec(&["status"]);
+    /// Smallest percentage of its egress allowance that an active service has left. 100 without an active service.
+    pub soracloud_service_egress_remaining_percent: gauge();
+    /// Unix time of the last runtime pass that ended without a node-wide error.
+    pub soracloud_last_clean_pass_timestamp_seconds: gauge();
+    /// SoraCloud runtime passes by result.
+    pub soracloud_runtime_passes_total: int_counter_vec(&["result"]);
+    /// Inrou guest starts by result, counted when the guest first serves or fails.
+    pub soracloud_guest_starts_total: int_counter_vec(&["result"]);
+    /// Running Inrou guests that this node replaced, by reason.
+    pub soracloud_guest_replacements_total: int_counter_vec(&["reason"]);
     /// SoraFS reputation provider labels currently exported by the score gauge.
     pub sorafs_reputation_score_tracked_providers: raw(Arc<RwLock<BTreeSet<String>>>);
     /// SoraFS reputation low-score state from the previous accepted snapshot.
@@ -3799,7 +3856,14 @@ construct {
         sorafs_hedging_billing_ready_for_publication sorafs_hedging_billing_publication_ambiguous
         sorafs_hedging_billing_published sorafs_hedging_billing_acknowledged
         sorafs_hedging_billing_dead_letter sorafs_hedging_billing_hedge_intents
-        sorafs_hedging_billing_runtime_ticks_total torii_sorafs_fee_projection_nanos
+        sorafs_hedging_billing_runtime_ticks_total
+        soracloud_hosting_state soracloud_failed_workloads
+        soracloud_local_replicas soracloud_local_replicas_without_egress
+        soracloud_local_lease_remaining_blocks soracloud_service_leases
+        soracloud_service_egress_remaining_percent
+        soracloud_last_clean_pass_timestamp_seconds soracloud_runtime_passes_total
+        soracloud_guest_starts_total soracloud_guest_replacements_total
+        torii_sorafs_fee_projection_nanos
         torii_sorafs_disputes_total torii_sorafs_orders_issued_total
         torii_sorafs_orders_completed_total torii_sorafs_orders_failed_total
         torii_sorafs_outstanding_orders torii_sorafs_uptime_bps torii_sorafs_por_bps
@@ -4094,7 +4158,13 @@ initialize (metrics) {
         sorafs_hedging_billing_ready_for_publication sorafs_hedging_billing_publication_ambiguous
         sorafs_hedging_billing_published sorafs_hedging_billing_acknowledged
         sorafs_hedging_billing_dead_letter sorafs_hedging_billing_hedge_intents
-        sorafs_hedging_billing_runtime_ticks_total]
+        sorafs_hedging_billing_runtime_ticks_total
+        soracloud_hosting_state soracloud_failed_workloads
+        soracloud_local_replicas soracloud_local_replicas_without_egress
+        soracloud_local_lease_remaining_blocks soracloud_service_leases
+        soracloud_service_egress_remaining_percent
+        soracloud_last_clean_pass_timestamp_seconds soracloud_runtime_passes_total
+        soracloud_guest_starts_total soracloud_guest_replacements_total]
     sorafs_reputation_score_tracked_providers = Arc::new(RwLock::new(BTreeSet::new()));
     sorafs_reputation_low_score_state = Arc::new(RwLock::new(BTreeMap::new()));
     [torii_sorafs_fee_projection_nanos torii_sorafs_disputes_total
@@ -4190,12 +4260,12 @@ epilogue {
 }
 const METRIC_CATALOG_V2: &str = include_str!("metrics/catalog_v2.tsv");
 const METRIC_CATALOG_V2_HEADER: &str = "# iroha-telemetry-metric-catalog-v2";
-const METRIC_CATALOG_V2_ROWS: usize = 653;
-const METRIC_CATALOG_V2_REGISTERED: usize = 620;
-const METRIC_CATALOG_V2_BYTES: usize = 89_133;
+const METRIC_CATALOG_V2_ROWS: usize = 664;
+const METRIC_CATALOG_V2_REGISTERED: usize = 631;
+const METRIC_CATALOG_V2_BYTES: usize = 90_848;
 #[cfg(test)]
 const METRIC_CATALOG_V2_BLAKE3: &str =
-    "46c238a95695b4abc55d0e6f9ee06bf66041932985e1e16454d7bcc559b96f08";
+    "3af15ed3ee9526cceaae8a4a654d43c44fbcf952a2f64c5eadb24ff5068524a6";
 
 #[derive(Clone, Copy)]
 struct MetricSpec {
@@ -6028,6 +6098,81 @@ impl Metrics {
         };
         self.sorafs_reputation_runtime_ticks_total
             .with_label_values(&[result])
+            .inc();
+    }
+    /// Record the state of the SoraCloud runtime on this node.
+    ///
+    /// `pass` says whether a pass that just ended was clean, and when it ended.
+    pub fn record_soracloud_runtime(
+        &self,
+        snapshot: SoracloudRuntimeMetricSnapshot,
+        pass: Option<(bool, u64)>,
+    ) {
+        for state in SORACLOUD_HOSTING_STATES {
+            self.soracloud_hosting_state
+                .with_label_values(&[state])
+                .set(u64::from(state == snapshot.hosting));
+        }
+        self.soracloud_failed_workloads
+            .with_label_values(&["service"])
+            .set(snapshot.failed_services);
+        self.soracloud_failed_workloads
+            .with_label_values(&["apartment"])
+            .set(snapshot.failed_apartments);
+        for (health, replicas) in SORACLOUD_REPLICA_HEALTH.iter().zip(snapshot.local_replicas) {
+            self.soracloud_local_replicas
+                .with_label_values(&[*health])
+                .set(replicas);
+        }
+        self.soracloud_local_replicas_without_egress
+            .set(snapshot.replicas_without_egress);
+        self.soracloud_local_lease_remaining_blocks
+            .set(snapshot.lease_remaining_blocks);
+        // A series that appears with its first event hides that event from `increase`.
+        for result in ["success", "failure"] {
+            self.soracloud_runtime_passes_total
+                .with_label_values(&[result]);
+            self.soracloud_guest_starts_total
+                .with_label_values(&[result]);
+        }
+        for reason in SORACLOUD_REPLACEMENT_REASONS {
+            self.soracloud_guest_replacements_total
+                .with_label_values(&[reason]);
+        }
+        if let Some((clean, ended_at_seconds)) = pass {
+            if clean {
+                self.soracloud_last_clean_pass_timestamp_seconds
+                    .set(ended_at_seconds);
+            }
+            self.soracloud_runtime_passes_total
+                .with_label_values(&[if clean { "success" } else { "failure" }])
+                .inc();
+        }
+    }
+    /// Record the leases of all hosted services in the committed State.
+    pub fn record_soracloud_service_leases(&self, leases: SoracloudServiceLeaseMetricSnapshot) {
+        for (status, services) in [
+            ("active", leases.active),
+            ("exhausted", leases.exhausted),
+            ("expired", leases.expired),
+        ] {
+            self.soracloud_service_leases
+                .with_label_values(&[status])
+                .set(services);
+        }
+        self.soracloud_service_egress_remaining_percent
+            .set(leases.least_egress_remaining_percent.unwrap_or(100));
+    }
+    /// Count one attempt to start an Inrou guest, once the guest serves or has failed.
+    pub fn inc_soracloud_guest_start(&self, started: bool) {
+        self.soracloud_guest_starts_total
+            .with_label_values(&[if started { "success" } else { "failure" }])
+            .inc();
+    }
+    /// Count one running guest that is replaced because of `reason`.
+    pub fn inc_soracloud_guest_replacement(&self, reason: &'static str) {
+        self.soracloud_guest_replacements_total
+            .with_label_values(&[reason])
             .inc();
     }
     /// Record payload-free committed hedging/billing runtime status.

@@ -85,14 +85,14 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   let rev ← expect (addMax maxU32 d.revisions 1) .policy
   require (newRollout x.bundle d.version n).valid .malformed
   let l ← expect (switchLease w.fam d x.bundle true) .arithmetic
-  let v ← expect (buildVolumes x.bundle l (some d)) .policy
-  require (x.fmtOk && (upgradeRow x d n p cg sg rev l v).matches x.bundle) .malformed
-  let s ← expect (placeUpgrade (addRevision w.fam x.bundle (upgradeRow x d n p cg sg rev l v))
+  require (w.fam.baselineReady (upgradeRow x d n p cg sg rev l)) .policy
+  require (x.fmtOk && (upgradeRow x d n p cg sg rev l).matches x.bundle) .malformed
+  let s ← expect (placeUpgrade (addRevision w.fam x.bundle (upgradeRow x d n p cg sg rev l))
     x.bundle d.version) .policy
-  require (admitEvent (upgradeRow x d n p cg sg rev l v) .upgrade (some d.version) n
-    w.fam.env.height).valid .malformed
-  setFam (log s (admitEvent (upgradeRow x d n p cg sg rev l v) .upgrade (some d.version) n
-    w.fam.env.height))
+  require (admitEvent (upgradeRow x d n p cg sg rev l) .upgrade (some d.version) n
+    w.fam.env).valid .malformed
+  setFam (log s (admitEvent (upgradeRow x d n p cg sg rev l) .upgrade (some d.version) n
+    w.fam.env))
 
 /-- The computed pieces of one accepted upgrade. -/
 structure Plan where
@@ -103,13 +103,12 @@ structure Plan where
   sg : Nat
   rev : Nat
   lease : Option Lease
-  volumes : List VolumeState
   placed : State
 
 def Plan.row (q : Plan) (x : Args) (d : Deployment) : Deployment :=
-  upgradeRow x d q.n q.p q.cg q.sg q.rev q.lease q.volumes
-def Plan.event (q : Plan) (x : Args) (d : Deployment) (height : Nat) : ServiceEvent :=
-  admitEvent (q.row x d) .upgrade (some d.version) q.n height
+  upgradeRow x d q.n q.p q.cg q.sg q.rev q.lease
+def Plan.event (q : Plan) (x : Args) (d : Deployment) (env : Env) : ServiceEvent :=
+  admitEvent (q.row x d) .upgrade (some d.version) q.n env
 
 def Accepts (manager : Bool) (s : State) (x : Args) (d : Deployment) (q : Plan) : Prop :=
   exactMatches x.precondition d = true ∧ d.active.isNone = true ∧
@@ -122,27 +121,27 @@ def Accepts (manager : Bool) (s : State) (x : Args) (d : Deployment) (q : Plan) 
   addMax maxU32 d.revisions 1 = some q.rev ∧
   (newRollout x.bundle d.version q.n).valid = true ∧
   switchLease s d x.bundle true = some q.lease ∧
-  buildVolumes x.bundle q.lease (some d) = some q.volumes ∧ x.fmtOk = true ∧
+  s.baselineReady (q.row x d) = true ∧ x.fmtOk = true ∧
   (q.row x d).matches x.bundle = true ∧
   placeUpgrade (addRevision s x.bundle (q.row x d)) x.bundle d.version = some q.placed ∧
-  (q.event x d s.env.height).valid = true
+  (q.event x d s.env).valid = true
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
   Preflight true a x w ∧ ∃ d, w.fam.deployment x.bundle.service = some d ∧
   ∃ q, Accepts (w.authz.holds a manage) w.fam x d q ∧
-    w' = { w with fam := log q.placed (q.event x d w.fam.env.height) }
+    w' = { w with fam := log q.placed (q.event x d w.fam.env) }
 
 theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' := by
   isi_ok [exec, preflight_ok]
   constructor
   · rintro ⟨hp, d, hd, h1, h2, cur, h3, h4, p, h5, h6, h7, n, h8, cg, h9, sg, h10, h11, rev, h12,
-      h13, l, h14, v, h15, h16, h17, s, h18, h19, hw⟩
-    exact ⟨hp, d, hd, ⟨cur, p, n, cg, sg, rev, l, v, s⟩, ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10,
+      h13, l, h14, h15, h16, h17, s, h18, h19, hw⟩
+    exact ⟨hp, d, hd, ⟨cur, p, n, cg, sg, rev, l, s⟩, ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10,
       h11, h12, h13, h14, h15, h16, h17, h18, h19⟩, hw⟩
   · rintro ⟨hp, d, hd, q, ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16,
       h17, h18, h19⟩, hw⟩
     exact ⟨hp, d, hd, h1, h2, _, h3, h4, _, h5, h6, h7, _, h8, _, h9, _, h10, h11, _, h12, h13, _,
-      h14, _, h15, h16, h17, _, h18, h19, hw⟩
+      h14, h15, h16, h17, _, h18, h19, hw⟩
 
 theorem within (a x) : (exec a x).Within Effects.tables := by
   unfold exec; effects [preflight_within]
@@ -192,14 +191,14 @@ theorem place_frame {s s' : State} {b : Bundle} {o : Nat} (h : placeUpgrade s b 
 
 theorem step_service {manager x} {w w' : W} {d : Deployment} {q : Plan}
     (hq : Accepts manager w.fam x d q)
-    (hw : w' = { w with fam := log q.placed (q.event x d w.fam.env.height) }) :
+    (hw : w' = { w with fam := log q.placed (q.event x d w.fam.env) }) :
     w'.fam.deployment x.bundle.service = some (q.row x d) ∧
     (∀ k, k ≠ x.bundle.service → w'.fam.deployment k = w.fam.deployment k) ∧
     w'.fam.seq = w.fam.seq + 1 := by
   obtain ⟨_, _, _, _, _, _, _, hn, _, _, _, _, _, _, _, _, _, hs, _⟩ := hq
   obtain ⟨_, _, hsvc, _⟩ := place_frame hs
   subst hw
-  have dep : ∀ k, (log q.placed (q.event x d w.fam.env.height)).deployment k =
+  have dep : ∀ k, (log q.placed (q.event x d w.fam.env)).deployment k =
       if x.bundle.service = k then some (q.row x d) else w.fam.deployment k := by
     intro k
     show q.placed.svc.deployments.find? _ = _
@@ -264,6 +263,15 @@ theorem capacity_checked {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) 
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hb, _⟩ := hq
   exact ⟨d, q.lease, hd, switchLease_ok hb⟩
 
+/-- A canary starts only when its baseline finds its required materials in the new row, so the
+service can return to it. -/
+theorem baseline_kept {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    ∃ d', w'.fam.deployment x.bundle.service = some d' ∧ w.fam.baselineReady d' = true := by
+  obtain ⟨_, d, _, q, hq, hw⟩ := (ok ..).1 h
+  have hd' := (step_service hq hw).1
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hr, _⟩ := hq
+  exact ⟨q.row x d, hd', hr⟩
+
 isi "soracloud::UpgradeSoracloudService" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::UpgradeSoracloudService {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn admit_bundle(",
@@ -283,6 +291,7 @@ isi "soracloud::UpgradeSoracloudService" where
     "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn active(",
     "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_mutation_precondition(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_canary_baseline_materials(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_upgrade_identity(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_soracloud_service_revision_identity(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
@@ -298,6 +307,6 @@ isi "soracloud::UpgradeSoracloudService" where
   effects := [within]
   authority := [authority, scoped_terms]
   conservation := [lease_kept]
-  invariant := [advances, atomic_cutover, capacity_checked]
+  invariant := [advances, atomic_cutover, capacity_checked, baseline_kept]
 
 end Iroha.Isi.Soracloud.Upgrade

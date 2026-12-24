@@ -9,16 +9,15 @@ weight is registered from a completed training job.
 -/
 
 namespace Iroha.Isi.Soracloud.Witness
-open Receipts.SetRuntime (RuntimeCurrent)
 
 def alice : AccountId := ⟨1⟩
 
 def bundle (v : Nat) : Bundle :=
-  { service := 7, version := v, plane := .deterministic, runtime := .ivm, route := 0, volumes := []
+  { service := 7, version := v, plane := .deterministic, runtime := .ivm, route := none, volumes := []
     bindings := [], replicas := 1, targets := [], guests := [], inrouManifest := 0
     resourcesId := 1, capabilitiesId := 1, maxUnavailable := 1
-    economics := ⟨0, 1, 1, 1, 1, 1, 1⟩, canary := 0, maxFailures := 1, requiredConfigs := []
-    requiredSecrets := [], training := true, inference := false, handlers := [], bundleHash := v
+    economics := ⟨0, 1, 1, 1, 1, 1, 1⟩, canary := 0, healthWindow := 60, maxFailures := 1
+    requiredConfigs := [], requiredSecrets := [], fileExports := false, training := true, inference := false, handlers := [], bundleHash := v
     serviceHash := v, containerHash := v, cpuCost := some 1, memoryCost := some 1, ephemeral := 1
     structOk := true }
 
@@ -85,19 +84,19 @@ theorem runtime_current : RuntimeCurrent state := by
     rw [if_neg h] at this; cases this
 
 def plan : Upgrade.Plan :=
-  { cur := bundle 1, p := 2, n := 5, cg := 0, sg := 0, rev := 2, lease := none, volumes := []
+  { cur := bundle 1, p := 2, n := 5, cg := 0, sg := 0, rev := 2, lease := none
     placed := Admit.addRevision state (bundle 2)
-      (Admit.upgradeRow upgradeArgs deployment 5 2 0 0 2 none []) }
+      (Admit.upgradeRow upgradeArgs deployment 5 2 0 0 2 none) }
 
 /-- The upgrade succeeds, clears the previous runtime row and preserves currentness. -/
 theorem upgrade_succeeds : ∃ w', (Upgrade.exec alice upgradeArgs).run world = .ok ((), w') ∧
     RuntimeCurrent w'.fam ∧ w'.fam.svc.runtime 7 = none := by
   have h : (Upgrade.exec alice upgradeArgs).run world = .ok ((),
-      { world with fam := Admit.log plan.placed (plan.event upgradeArgs deployment 5) }) := by
+      { world with fam := Admit.log plan.placed (plan.event upgradeArgs deployment env) }) := by
     refine (Upgrade.ok ..).2 ⟨⟨by decide +kernel, rfl, by decide +kernel, rfl, by decide +kernel⟩,
       deployment, rfl, plan, ⟨by decide +kernel, rfl, rfl, by decide +kernel, by decide +kernel, rfl,
         by decide +kernel, by decide +kernel, rfl, rfl, by decide +kernel, by decide +kernel,
-        by decide +kernel, rfl, rfl, rfl, by decide +kernel, rfl, by decide +kernel⟩, rfl⟩
+        by decide +kernel, rfl, by decide +kernel, rfl, by decide +kernel, rfl, by decide +kernel⟩, rfl⟩
   exact ⟨_, h, RestoreFindings.upgrade_runtime_current h runtime_current⟩
 
 def weightArgs : Model.RegisterWeight.Args :=

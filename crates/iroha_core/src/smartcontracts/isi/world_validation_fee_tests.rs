@@ -3279,6 +3279,81 @@ fn enacted_validation_fee_asset_references_reject_containing_domain_unregister_a
     assert!(stx.world.asset(&unrelated_asset).is_err());
 }
 
+/// Every later block would refuse to start once such a lane is enacted.
+#[test]
+fn payout_lifecycle_requires_a_reward_lane_with_a_staking_owner() {
+    use crate::execution_attempt::ExecutionAttemptError;
+    use iroha_config::parameters::actual::LaneValidatorMode;
+    use iroha_data_model::isi::governance::ProposeValidationFeePayoutLifecycle;
+    use iroha_model_base::topology::LaneId;
+    const NOW_MS: u64 = 2_678_400_000;
+    let (chain, binding) = crate::validation_fee::tests::signed_payout_lifecycle_registry_fixture();
+    chain.setup_world_at(NOW_MS, |transaction| {
+        crate::validation_fee::tests::register_bound_payout_time_trigger(
+            transaction,
+            &binding,
+            *transaction
+                .world
+                .contract_instances
+                .get(&binding.contract_address)
+                .unwrap(),
+            "staking_owner_payout_tick",
+        );
+        let bond = transaction.gov.citizenship_bond_amount.clone();
+        transaction.world.citizens.insert(
+            ALICE_ID.clone(),
+            crate::state::CitizenshipRecord::new(ALICE_ID.clone(), bond, 1),
+        );
+        let ownerless = |error: &Error| {
+            matches!(error, Error::InvariantViolation(reason)
+                if reason.contains("requires a lane with a staking owner"))
+        };
+        let refused_everywhere =
+            |binding: &iroha_data_model::validation_fee::ValidationFeeTreasuryPayoutBindingV1,
+             transaction: &mut StateTransaction<'_, '_>| {
+                // Attempt start and enactment share this runtime check.
+                let runtime =
+                    super::validate_validation_fee_payout_lifecycle_runtime_before_effect_install(
+                        binding,
+                        transaction,
+                    );
+                assert!(
+                    matches!(&runtime, Err(ExecutionAttemptError::Rejected(error)) if ownerless(error)),
+                    "{runtime:?}"
+                );
+                let before = transaction.world.governance_proposals.iter().count();
+                let proposed = ProposeValidationFeePayoutLifecycle {
+                    payout_binding: binding.clone(),
+                }
+                .execute(&ALICE_ID, transaction);
+                assert!(matches!(&proposed, Err(error) if ownerless(error)), "{proposed:?}");
+                assert_eq!(
+                    transaction.world.governance_proposals.iter().count(),
+                    before
+                );
+            };
+        let mut absent = binding.clone();
+        absent.validator_lane_id = LaneId::new(999);
+        assert_eq!(absent.invariant_error(), None);
+        refused_everywhere(&absent, transaction);
+        // The lane exists, but its data space elects no committee from stake.
+        let elected = transaction.nexus.staking.public_validator_mode;
+        transaction.nexus.staking.public_validator_mode = LaneValidatorMode::AdminManaged;
+        refused_everywhere(&binding, transaction);
+        transaction.nexus.staking.public_validator_mode = elected;
+        super::validate_validation_fee_payout_lifecycle_runtime_before_effect_install(
+            &binding,
+            transaction,
+        )
+        .expect("a stake-elected reward lane stays eligible");
+        ProposeValidationFeePayoutLifecycle {
+            payout_binding: binding.clone(),
+        }
+        .execute(&ALICE_ID, transaction)
+        .expect("the same citizen may propose a stake-elected reward lane");
+    });
+}
+
 #[test]
 fn signed_payout_scope_refusal_cannot_publish_a_parliament_terminal_outcome() {
     use crate::execution_attempt::ExecutionAttemptError;

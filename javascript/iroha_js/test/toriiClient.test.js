@@ -14274,6 +14274,7 @@ test("getKaigiCallParticipation signs its request and returns one state's provin
   let requested;
   let requestInit;
   const client = new ToriiClient(BASE_URL, {
+    canonicalRequestAuth: { ...APPLICATION_CANONICAL_AUTH, accountId: FIXTURE_ALICE_ID },
     fetchImpl: async (url, init) => {
       requested = url;
       requestInit = init;
@@ -14336,6 +14337,7 @@ test("getKaigiCallParticipation rejects inconsistent responses and missing signe
     segments_recorded: 0,
   };
   const respondWith = (jsonData) => new ToriiClient(BASE_URL, {
+    canonicalRequestAuth: { ...APPLICATION_CANONICAL_AUTH, accountId: FIXTURE_ALICE_ID },
     fetchImpl: async () => createResponse({
       status: 200,
       jsonData,

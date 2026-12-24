@@ -387,6 +387,10 @@ internal object ParliamentProposalValidatorV1 {
             val derived = network in tonNetworks && field in setOf("ws_bound_ms", "checkpoint_stride")
             sccpUint(params[field], "$label.$field", if (derived) 0 else 1, if (derived) 0 else JSON_SAFE_MAX)
         }
+        require(
+            sccpUint(params["ws_bound_ms"], "$label.ws_bound_ms", 0) <=
+                sccpUint(params["set_retention_ms"], "$label.set_retention_ms", 1),
+        ) { "$label.set_retention_ms must be at least ws_bound_ms" }
         for (field in u32Fields) sccpUint(params[field], "$label.$field", 1, 0xffff_ffffL)
     }
 

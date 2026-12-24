@@ -1,7 +1,11 @@
 fn print_usage() {
     eprintln!("xtask usage:");
-    eprintln!("  cargo xtask soracloud-inrou-smoke portable");
-    eprintln!("    Run the first-release hosted-HTTP Inrou PortableVm smoke harness.");
+    eprintln!(
+        "  cargo xtask inrou-guest-qualification --guest-assets-dir <dir>|--inrou-canary-dir <dir> --evidence <path>"
+    );
+    eprintln!(
+        "    Boot, inspect, crash and stop real Inrou guests under stock validators. Requires a root Linux/KVM x86_64 host; --help lists every option."
+    );
     eprintln!(
         "  cargo xtask openapi [--output <path>|--output-root <dir>] [--signature-envelope <path>|--unsigned-manifest] [--signing-payload <path>]"
     );

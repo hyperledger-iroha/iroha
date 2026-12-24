@@ -125,6 +125,8 @@ structure Custody where
   amx : Option Amx
   assetEscrows : List AccountId
   vpnLeases : List AccountId
+  /-- `is_kaigi_usage_custody`: the custody account of prepaid Kaigi time, while a deposit is open. -/
+  kaigiDeposits : Option AccountId := none
   activeVpn : AccountId → Option Nat
   /-- Absent parameter, or decoded/malformed registry. Each policy contributes its canonical
   corridor ID and destination definition. The resulting escrow derivation is a hash. -/
@@ -139,7 +141,8 @@ def custody (s : Custody) (a : AccountId) : Check Unit := do
   check (!(s.contracts.any (fun (owner,pending) => owner == some a || pending == some a)))
   let amx := s.amx.any (fun r => r.custody == a || r.escrows.any (fun (src,dst,settled) =>
     settled.isNone && (src.account == a || dst == a)))
-  check (!amx && (s.gameCustody a).isNone && !s.assetEscrows.contains a && !s.vpnLeases.contains a)
+  check (!amx && (s.gameCustody a).isNone && !s.assetEscrows.contains a && !s.vpnLeases.contains a &&
+    s.kaigiDeposits != some a)
   if let some raw := s.fx then
     let policies ← need raw .malformed
     check (!policies.any (fun (corridor,asset) => s.fxAccount corridor asset == a))
@@ -170,6 +173,8 @@ structure First where
   custody : Custody
   bonds : Bonds.State
   predecessor : LifecycleAccountHistory.History
+  /-- The root selects typed Kaigi calls. -/
+  typedCalls : Bool
 
 /-- Check through old-account lookup. The source balance iterator is captured from the primary
 map; all held definitions are checked even after an earlier governed definition is found. -/
@@ -185,6 +190,7 @@ def beforeParliament (s : First) (l : Ledger) (z : Authz) (old new : AccountId)
   check ((s.custody.activeVpn old).isNone)
   check (!l.account new) .alreadyExists
   LifecycleAccountHistory.precheck s.predecessor new
+  LifecycleAccountHistory.rekeyable s.typedCalls s.predecessor old
   check (l.account old) .notFound
 
 theorem protected_role_blocks (s : Authority) (old : AccountId) (z : Authz)

@@ -5,18 +5,48 @@ use super::{
 };
 mod fetch_evidence;
 mod hedging_billing_response;
+mod private_read;
+mod reward_audit;
+mod reward_chain;
 mod reward_epoch;
 mod reward_exports;
 mod reward_finality;
+mod reward_owed;
+mod reward_recompute;
+mod reward_reconcile;
+mod reward_report;
+mod reward_shadow;
+mod reward_state;
 mod reward_submission;
+mod reward_textfile;
 use fetch_evidence::{load_manifest_envelope, resolve_manifest_root_cid};
+use private_read::PrivateReadCommand;
+use reward_audit::IncentivesServiceAuditArgs;
 use reward_epoch::{
-    IncentivesBudgetDigestArgs, IncentivesFinalizeArgs, epoch_filename, read_finalized_epoch,
-    require_submission_authority,
+    IncentivesBudgetDigestArgs, IncentivesFinalizeArgs, epoch_filename, is_epoch_file,
+    parse_epoch_filename, read_finalized_epoch, require_submission_authority,
 };
-use reward_exports::{DaemonOutput, PendingEpochExports, lock_state};
+use reward_exports::{
+    DaemonOutput, PendingContent, PendingEpochExports, PendingFile, finish_files, lock_state,
+    publish_file, stage_files, try_lock_state,
+};
 use reward_finality::RewardFinalityArgs;
-use reward_submission::{IncentivesServiceSubmissionStatusArgs, SubmissionRecord};
+use reward_owed::IncentivesServiceOwedTransfersArgs;
+use reward_reconcile::IncentivesServiceReconcileArgs;
+use reward_report::{IncentivesServiceSignReportArgs, RewardReportArgs};
+use reward_shadow::IncentivesServiceShadowRunArgs;
+use reward_state::{
+    IncentivesServiceAdoptBudgetArgs, IncentivesServiceHaltArgs, IncentivesServiceResumeArgs,
+    IncentivesState, RewardConfigState, StoredDisputeRecord, StoredDisputeStatus,
+    StoredResolutionKind, accounting_service, build_payout_service, load_accounting_state,
+    load_incentives_state, load_state_service, parse_approved_budget,
+    parse_incentives_state_snapshot, read_state_bytes, require_budget_approval_id,
+    save_incentives_state, store_payout_instruction, upsert_dispute_record,
+};
+use reward_submission::{
+    IncentivesServiceResolveSubmissionsArgs, IncentivesServiceSubmissionStatusArgs,
+    SubmissionRecord,
+};
 /// Local artifact compilation and archive packaging.
 pub mod toolkit;
 use crate::{CliOutputFormat, Run, RunContext, cli_output::print_with_optional_text};
@@ -91,7 +121,7 @@ use iroha_fs::FileMetadata;
 use iroha_model_base::chain::ChainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
-use iroha_primitives::numeric::{Numeric, Quantity};
+use iroha_primitives::numeric::Quantity;
 use iroha_service_model::soranet::{AnonymityPolicy, TransportPolicy, WriteModeHint};
 use iroha_storage_client::client::{
     SorafsGatewayFetchOptions, SorafsGatewayScoreboardOptions, StorageClient,
@@ -138,10 +168,8 @@ use sorafs_orchestrator::{
     },
     treasury::{
         AdjustmentKind, AdjustmentRequest, DisputeId, DisputeResolution, DisputeStatus,
-        EarningsDashboard, EarningsRow, LedgerAmountArithmeticError, LedgerAmountSource,
-        LedgerReconciliationReport, LedgerTransferMismatch, LedgerTransferRecord, MismatchReason,
-        PayoutInput, QuantityToNanosError, RelayPayoutService, ResolutionKind, RewardDispute,
-        RewardLedgerSnapshot, TransferKind,
+        EarningsDashboard, EarningsRow, PayoutInput, RelayPayoutService, ResolutionKind,
+        RewardDispute, RewardLedgerSnapshot,
     },
 };
 use soranet_incentives::{RelayEarningsAccumulator, RelayPayoutLedger};
@@ -560,6 +588,9 @@ pub enum Command {
     Gc(GcCommand),
     /// Orchestrate multi-provider chunk fetches via gateways.
     Fetch(FetchArgs),
+    /// Read public objects through three `SoraNet` relays, and maintain the relay directory.
+    #[command(subcommand)]
+    PrivateRead(PrivateReadCommand),
 }
 #[derive(clap::Subcommand, Debug)]
 pub enum ReserveCommand {
@@ -4062,7 +4093,7 @@ pub struct FetchArgs {
     /// Limit the number of providers participating in the session.
     #[arg(long = "max-peers", value_name = "COUNT")]
     pub max_peers: Option<usize>,
-    /// Maximum retry attempts per chunk (0 disables the cap).
+    /// Attempts per chunk, from 1 to 16, before giving up on a chunk every provider has failed.
     #[arg(long = "retry-budget", value_name = "COUNT")]
     pub retry_budget: Option<usize>,
     /// Override the default `soranet-first` transport policy (`soranet-first`, `soranet-strict`, or
@@ -5501,7 +5532,7 @@ fn anonymity_policy_label(policy: AnonymityPolicy) -> &'static str {
         AnonymityPolicy::StrictPq => "anon-strict-pq",
     }
 }
-impl_run_for_subcommand!(#[allow(clippy::too_many_lines)] Command => Pin, Alias, Replication, Storage, Gateway, Incentives, Handshake, Toolkit, GuardDirectory, Reserve, Appeals, Gar, Transparency, Moderation, Repair, Billing, Hedging, Gc, Fetch);
+impl_run_for_subcommand!(#[allow(clippy::too_many_lines)] Command => Pin, Alias, Replication, Storage, Gateway, Incentives, Handshake, Toolkit, GuardDirectory, Reserve, Appeals, Gar, Transparency, Moderation, Repair, Billing, Hedging, Gc, Fetch, PrivateRead);
 #[derive(clap::Subcommand, Debug)]
 pub enum IncentivesCommand {
     /// Print a candidate budget commitment for independent review.
@@ -5677,16 +5708,28 @@ pub enum IncentivesServiceCommand {
     Dashboard(IncentivesServiceDashboardArgs),
     /// Audit bond/payout governance readiness for relay incentives.
     Audit(IncentivesServiceAuditArgs),
-    /// Verify closed epochs and summarise simulated payout fairness.
+    /// Calculate every approved relay epoch of a window twice, without any payout.
     ShadowRun(IncentivesServiceShadowRunArgs),
-    /// Reconcile recorded payouts against XOR ledger exports.
+    /// Match recorded payouts and credits to finalized treasury transactions.
     Reconcile(IncentivesServiceReconcileArgs),
+    /// Sign a complete shadow-run or reconciliation report.
+    SignReport(IncentivesServiceSignReportArgs),
+    /// Add the next approved budget to an existing ledger.
+    AdoptBudget(IncentivesServiceAdoptBudgetArgs),
+    /// Stop every command that can issue a payout.
+    Halt(IncentivesServiceHaltArgs),
+    /// Allow payouts again after a halt.
+    Resume(IncentivesServiceResumeArgs),
     /// Report locally retained payout transaction hashes and outcomes without network access.
     SubmissionStatus(IncentivesServiceSubmissionStatusArgs),
+    /// Record the final result of unresolved submissions from verified blocks.
+    ResolveSubmissions(IncentivesServiceResolveSubmissionsArgs),
+    /// Print the recorded transfers that no finalized payment made.
+    OwedTransfers(IncentivesServiceOwedTransfersArgs),
     /// Run the treasury daemon against a directory of signed closed epochs.
     Daemon(IncentivesServiceDaemonArgs),
 }
-impl_run_for_subcommand!(IncentivesServiceCommand => Init, Process, Record, Dispute, Dashboard, Audit, ShadowRun, Reconcile, SubmissionStatus, Daemon);
+impl_run_for_subcommand!(IncentivesServiceCommand => Init, Process, Record, Dispute, Dashboard, Audit, ShadowRun, Reconcile, SignReport, AdoptBudget, Halt, Resume, SubmissionStatus, ResolveSubmissions, OwedTransfers, Daemon);
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceInitArgs {
     /// Independently obtained Parliament approval for the exact reward budget and routes.
@@ -5716,8 +5759,11 @@ impl Run for IncentivesServiceInitArgs {
                 ));
             }
             let previous = load_incentives_state(&self.state)?;
+            previous.require_running()?;
             if previous.submission_checkpoint.is_some()
                 || previous.pending_exports.is_some()
+                || !previous.pending_files.is_empty()
+                || previous.budgets.len() > 1
                 || !previous.payouts.is_empty()
                 || !previous.disputes.is_empty()
             {
@@ -5740,7 +5786,7 @@ impl Run for IncentivesServiceInitArgs {
                 "treasury or approved budget differs from the independent approval"
             ));
         }
-        let state = IncentivesState::new(&config, treasury_account);
+        let state = IncentivesState::new(&config);
         save_incentives_state(&self.state, &state)?;
         context.println(format_args!(
             "initialised incentives state at `{}`",
@@ -5768,11 +5814,16 @@ pub struct IncentivesServiceProcessArgs {
     /// Beneficiary account that receives the payout.
     #[arg(long = "beneficiary", value_name = "ACCOUNT_ID", num_args = 1..)]
     pub beneficiary: Vec<String>,
-    /// Write the Norito-encoded reward instruction to this path.
+    /// Write the Norito-encoded reward instruction to this new file.
     #[arg(long = "instruction-out", value_name = "PATH")]
     pub instruction_out: Option<PathBuf>,
-    /// Write the Norito-encoded transfer instruction to this path.
-    #[arg(long = "transfer-out", value_name = "PATH")]
+    /// Write the Norito-encoded transfer to this new file if the payout is nonzero. Required
+    /// without `--submit-transfer`.
+    #[arg(
+        long = "transfer-out",
+        value_name = "PATH",
+        conflicts_with = "submit_transfer"
+    )]
     pub transfer_out: Option<PathBuf>,
     /// Submit the resulting transfer to Torii after recording the payout.
     #[arg(long = "submit-transfer", default_value_t = false)]
@@ -5788,12 +5839,12 @@ impl Run for IncentivesServiceProcessArgs {
         if self.metrics.is_empty() {
             return Err(eyre!("at least one --metrics file must be provided"));
         }
+        require_payment_path(self.submit_transfer, self.transfer_out.as_deref())?;
         let _state_lock = lock_state(&self.state)?;
         let (mut state, mut service) = load_state_service(&self.state, &self.approved_budget)?;
-        let budget_approval_id =
-            require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
+        let budget = service.reward_engine().config().clone();
         if self.submit_transfer {
-            require_submission_authority(&state, context)?;
+            require_submission_authority(&budget, context)?;
         }
         let metrics: Vec<_> = self
             .metrics
@@ -5859,26 +5910,33 @@ impl Run for IncentivesServiceProcessArgs {
             let authorized = self
                 .finality
                 .authorize(context, &mut state, &service, &outcomes)?;
-            reward_submission::prepare(context, &state, authorized)?
+            reward_submission::prepare(context, &state, &budget, authorized)?
         } else {
             None
         };
-        if metrics_count == 1 {
-            if let Some(path) = &self.instruction_out {
-                write_norito_payload(path, &outcomes[0].instruction)?;
-            }
-            if let Some(path) = &self.transfer_out {
-                write_norito_payload(path, &outcomes[0].transfer)?;
-            }
-        }
+        let payout = state.payouts.len() as u64;
         let mut summaries = Vec::new();
         for outcome in &outcomes {
-            ensure_instruction_budget_approval(&outcome.instruction, &budget_approval_id)?;
             store_payout_instruction(&mut state, &outcome.instruction);
             let snapshot = ServiceLedgerSnapshot::from_snapshot(&outcome.ledger_snapshot);
             summaries.push(ServicePayoutSummary::new(&outcome.instruction, snapshot));
         }
+        // More than one epoch was refused above when an output file is requested.
+        let mut files = Vec::new();
+        if let Some(path) = &self.instruction_out {
+            files.push(PendingFile::new(
+                path,
+                PendingContent::Instruction { payout },
+            )?);
+        }
+        if let Some(path) = &self.transfer_out
+            && !outcomes[0].instruction.is_zero_amount()
+        {
+            files.push(PendingFile::new(path, PendingContent::Transfer { payout })?);
+        }
+        stage_files(&mut state, &service, files)?;
         reward_submission::publish(context, &self.state, &mut state, submission)?;
+        finish_files(&self.state, &mut state, &service)?;
         if summaries.len() == 1 {
             output_summary(context, &summaries[0], self.pretty)
         } else {
@@ -5909,8 +5967,13 @@ pub struct IncentivesServiceRecordArgs {
     /// Norito-encoded reward instruction to record.
     #[arg(long = "instruction", value_name = "PATH")]
     pub instruction: PathBuf,
-    /// Write the Norito-encoded transfer instruction to this path if non-zero.
-    #[arg(long = "transfer-out", value_name = "PATH")]
+    /// Write the Norito-encoded transfer to this new file if the payout is nonzero. Required
+    /// without `--submit-transfer`.
+    #[arg(
+        long = "transfer-out",
+        value_name = "PATH",
+        conflicts_with = "submit_transfer"
+    )]
     pub transfer_out: Option<PathBuf>,
     /// Submit the transfer to Torii after recording the payout.
     #[arg(long = "submit-transfer", default_value_t = false)]
@@ -5923,14 +5986,13 @@ pub struct IncentivesServiceRecordArgs {
 }
 impl Run for IncentivesServiceRecordArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        require_payment_path(self.submit_transfer, self.transfer_out.as_deref())?;
         let instruction = read_reward_instruction(&self.instruction)?;
         let _state_lock = lock_state(&self.state)?;
         let (mut state, mut service) = load_state_service(&self.state, &self.approved_budget)?;
-        let budget_approval_id =
-            require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
-        ensure_instruction_budget_approval(&instruction, &budget_approval_id)?;
+        let budget = service.reward_engine().config().clone();
         if self.submit_transfer {
-            require_submission_authority(&state, context)?;
+            require_submission_authority(&budget, context)?;
         }
         let report = read_finalized_epoch(&self.metrics)?;
         let bond = read_bond_entry(&self.bond)?;
@@ -5945,14 +6007,10 @@ impl Run for IncentivesServiceRecordArgs {
             let authorized = self
                 .finality
                 .authorize(context, &mut state, &service, &[outcome])?;
-            reward_submission::prepare(context, &state, authorized)?
+            reward_submission::prepare(context, &state, &budget, authorized)?
         } else {
             None
         };
-        let transfer_instruction = service.payout_ledger().to_transfer(&instruction);
-        if let (Some(path), Some(transfer)) = (&self.transfer_out, transfer_instruction) {
-            write_norito_payload(path, &transfer)?;
-        }
         let dashboard = service
             .earnings_dashboard()
             .map_err(|err| eyre!("failed to build earnings dashboard: {err}"))?;
@@ -5962,8 +6020,17 @@ impl Run for IncentivesServiceRecordArgs {
             .find(|row| row.relay_id == instruction.relay_id)
             .map(ServiceLedgerSnapshot::from_row)
             .ok_or_else(|| eyre!("recorded relay not present in earnings dashboard"))?;
+        let payout = state.payouts.len() as u64;
         store_payout_instruction(&mut state, &instruction);
+        let mut files = Vec::new();
+        if let Some(path) = &self.transfer_out
+            && !instruction.is_zero_amount()
+        {
+            files.push(PendingFile::new(path, PendingContent::Transfer { payout })?);
+        }
+        stage_files(&mut state, &service, files)?;
         reward_submission::publish(context, &self.state, &mut state, submission)?;
+        finish_files(&self.state, &mut state, &service)?;
         let summary = ServicePayoutSummary::new(&instruction, ledger);
         output_summary(context, &summary, self.pretty)
     }
@@ -6015,7 +6082,7 @@ pub struct IncentivesServiceDisputeFileArgs {
         conflicts_with = "adjust_credit"
     )]
     pub adjust_debit: Option<String>,
-    /// Write the Norito-encoded dispute payload to this path.
+    /// Write the Norito-encoded dispute payload to this new file.
     #[arg(long = "norito-out", value_name = "PATH")]
     pub norito_out: Option<PathBuf>,
     /// Emit pretty JSON instead of a compact payload.
@@ -6045,12 +6112,13 @@ impl Run for IncentivesServiceDisputeFileArgs {
                 requested_adjustment,
             )
             .map_err(|err| eyre!("failed to file dispute: {err}"))?;
-        if let Some(path) = &self.norito_out {
-            write_norito_payload(path, dispute.norito_record())?;
-        }
-        upsert_dispute_record(&mut state, &dispute);
+        let record = upsert_dispute_record(&mut state, &dispute)?;
         save_incentives_state(&self.state, &state)?;
-        let record = StoredDisputeRecord::from(&dispute);
+        if let Some(path) = &self.norito_out {
+            // The payload carries no payment, and the ledger already holds the dispute.
+            publish_file(path, &norito::to_bytes(dispute.norito_record())?)
+                .wrap_err_with(|| format!("dispute {} is filed, but its copy is not", record.id))?;
+        }
         output_summary(context, &record, self.pretty)
     }
 }
@@ -6086,7 +6154,7 @@ pub struct IncentivesServiceDisputeResolveArgs {
     /// Optional UNIX timestamp when the dispute was resolved (defaults to now).
     #[arg(long = "resolved-at", value_name = "SECONDS")]
     pub resolved_at: Option<u64>,
-    /// Write the Norito-encoded transfer instruction generated by the resolution (if any).
+    /// Write the Norito-encoded transfer of a credit to this new file. Required for a credit.
     #[arg(long = "transfer-out", value_name = "PATH")]
     pub transfer_out: Option<PathBuf>,
     /// Emit pretty JSON instead of a compact payload.
@@ -6097,6 +6165,14 @@ pub struct IncentivesServiceDisputeResolveArgs {
 }
 impl Run for IncentivesServiceDisputeResolveArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let credit = matches!(self.resolution, IncentivesDisputeResolutionKind::Credit);
+        if credit != self.transfer_out.is_some() {
+            return Err(eyre!(
+                "a credit needs --transfer-out, because the ledger records it only together with \
+                 its payment. No other resolution has a transfer: a debit is recorded as an \
+                 outstanding recovery"
+            ));
+        }
         let _state_lock = lock_state(&self.state)?;
         let (mut state, mut service) = load_state_service(&self.state, &self.approved_budget)?;
         let resolved_at = self.resolved_at.unwrap_or_else(unix_now);
@@ -6133,12 +6209,18 @@ impl Run for IncentivesServiceDisputeResolveArgs {
         let outcome = service
             .resolve_dispute(self.dispute_id, resolution, resolved_at)
             .map_err(|err| eyre!("failed to resolve dispute: {err}"))?;
-        if let (Some(path), Some(transfer)) = (&self.transfer_out, outcome.transfer.as_ref()) {
-            write_norito_payload(path, transfer)?;
-        }
-        upsert_dispute_record(&mut state, &outcome.dispute);
+        let record = upsert_dispute_record(&mut state, &outcome.dispute)?;
+        let files = self
+            .transfer_out
+            .iter()
+            .map(|path| {
+                let dispute = record.id;
+                PendingFile::new(path, PendingContent::Credit { dispute })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        stage_files(&mut state, &service, files)?;
         save_incentives_state(&self.state, &state)?;
-        let record = StoredDisputeRecord::from(&outcome.dispute);
+        finish_files(&self.state, &mut state, &service)?;
         output_summary(context, &record, self.pretty)
     }
 }
@@ -6170,9 +6252,8 @@ impl Run for IncentivesServiceDisputeRejectArgs {
         let dispute = service
             .reject_dispute(self.dispute_id, rejected_at, self.notes.clone())
             .map_err(|err| eyre!("failed to reject dispute: {err}"))?;
-        upsert_dispute_record(&mut state, &dispute);
+        let record = upsert_dispute_record(&mut state, &dispute)?;
         save_incentives_state(&self.state, &state)?;
-        let record = StoredDisputeRecord::from(&dispute);
         output_summary(context, &record, self.pretty)
     }
 }
@@ -6192,163 +6273,6 @@ impl Run for IncentivesServiceDashboardArgs {
         context.print_data(&summary)
     }
 }
-#[derive(clap::ValueEnum, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum IncentiveAuditScope {
-    Bond,
-    Budget,
-    All,
-}
-#[derive(clap::Args, Debug)]
-pub struct IncentivesServiceAuditArgs {
-    /// Independently obtained budget approval (required for budget and all scopes).
-    #[arg(long = "approved-budget", value_name = "HEX")]
-    pub approved_budget: Option<String>,
-    /// Path to the persisted incentives state JSON.
-    #[arg(long = "state", value_name = "PATH")]
-    pub state: PathBuf,
-    /// Daemon configuration describing relay beneficiaries and bond sources.
-    #[arg(long = "config", value_name = "PATH")]
-    pub config: PathBuf,
-    /// Audit scopes to evaluate (repeat to combine); defaults to bond checks.
-    #[arg(
-        long = "scope",
-        value_enum,
-        default_values_t = vec![IncentiveAuditScope::Bond],
-        action = clap::ArgAction::Append
-    )]
-    pub scopes: Vec<IncentiveAuditScope>,
-    /// Emit pretty JSON instead of a compact payload.
-    ///
-    /// Ignored when `--output-format json` is used.
-    #[arg(long = "pretty", default_value_t = false)]
-    pub pretty: bool,
-}
-impl Run for IncentivesServiceAuditArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let state = load_incentives_state(&self.state)?;
-        let config = load_daemon_config(&self.config, &|literal| {
-            crate::resolve_account_id(context, literal)
-        })?;
-        let (audit_bond_enabled, audit_budget_enabled) = audit_scope_flags(&self.scopes);
-        let mut summary = IncentivesAuditSummary::default();
-        if audit_bond_enabled {
-            let bond_summary = audit_bonds(&config, &state.reward_config)?;
-            summary.bond = Some(bond_summary);
-        }
-        if audit_budget_enabled {
-            let budget_summary = audit_budget(
-                &state,
-                require_budget_approval_id(self.approved_budget.as_ref())?,
-            )?;
-            summary.budget = Some(budget_summary);
-        }
-        let failures = summary.failure_count();
-        output_summary(context, &summary, self.pretty)?;
-        if failures > 0 {
-            return Err(eyre!("incentives audit found {failures} issue(s)"));
-        }
-        Ok(())
-    }
-}
-#[derive(clap::Args, Debug)]
-pub struct IncentivesServiceShadowRunArgs {
-    /// Independently obtained Parliament approval for the exact reward budget and routes.
-    #[arg(long = "approved-budget", value_name = "HEX")]
-    pub approved_budget: String,
-    /// Path to the persisted incentives state JSON.
-    #[arg(long = "state", value_name = "PATH")]
-    pub state: PathBuf,
-    /// Shadow simulation configuration mapping relays to beneficiaries and bonds.
-    #[arg(long = "config", value_name = "PATH")]
-    pub config: PathBuf,
-    /// Directory containing canonical auditor-signed relay epochs (`relay-<id>-epoch-<n>.to`).
-    #[arg(long = "metrics-dir", value_name = "PATH")]
-    pub metrics_dir: PathBuf,
-    /// Optional path to write the shadow simulation report JSON.
-    #[arg(long = "report-out", value_name = "PATH")]
-    pub report_out: Option<PathBuf>,
-    /// Emit pretty JSON instead of a compact payload.
-    ///
-    /// Ignored when `--output-format json` is used.
-    #[arg(long = "pretty", default_value_t = false)]
-    pub pretty: bool,
-}
-impl Run for IncentivesServiceShadowRunArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let state = load_incentives_state(&self.state)?;
-        let mut state_for_run = state.clone();
-        let expected_budget =
-            require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
-        let mut service = build_clean_payout_service(
-            &state_for_run,
-            parse_approved_budget(&self.approved_budget)?,
-        )?;
-        let config = load_daemon_config(&self.config, &|literal| {
-            crate::resolve_account_id(context, literal)
-        })?;
-        let iteration_summary = process_daemon_iteration(
-            &mut state_for_run,
-            &mut service,
-            &config,
-            &self.metrics_dir,
-            None,
-            Some(&expected_budget),
-        )?;
-        if iteration_summary.missing_budget_approval > 0
-            || iteration_summary.mismatched_budget_approval > 0
-        {
-            return Err(eyre!(
-                "shadow run found {} payout(s) missing or mismatching budget_approval_id",
-                iteration_summary
-                    .missing_budget_approval
-                    .saturating_add(iteration_summary.mismatched_budget_approval)
-            ));
-        }
-        if !iteration_summary.errors.is_empty() {
-            return Err(eyre!(
-                "invalid shadow-run inputs: {}",
-                iteration_summary.errors.join(", ")
-            ));
-        }
-        if iteration_summary.processed.is_empty() {
-            return Err(eyre!(
-                "shadow run requires at least one verified closed epoch"
-            ));
-        }
-        let report = build_shadow_run_summary(&iteration_summary);
-        if let Some(path) = &self.report_out {
-            let bytes = norito::json::to_vec_pretty(&report)
-                .wrap_err("failed to serialise shadow run report")?;
-            fs::write(path, &bytes).wrap_err_with(|| {
-                format!("failed to write shadow run report to `{}`", path.display())
-            })?;
-        }
-        output_summary(context, &report, self.pretty)
-    }
-}
-#[derive(clap::Args, Debug)]
-pub struct IncentivesServiceReconcileArgs {
-    /// Path to the persisted incentives state JSON.
-    #[arg(long = "state", value_name = "PATH")]
-    pub state: PathBuf,
-    /// Norito-encoded XOR ledger export to reconcile against.
-    #[arg(long = "ledger-export", value_name = "PATH")]
-    pub ledger_export: PathBuf,
-    /// Emit pretty JSON instead of a compact payload.
-    ///
-    /// Ignored when `--output-format json` is used.
-    #[arg(long = "pretty", default_value_t = false)]
-    pub pretty: bool,
-}
-impl Run for IncentivesServiceReconcileArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let (_, service) = load_accounting_state(&self.state)?;
-        let export = read_ledger_export(&self.ledger_export)?;
-        let report = service.reconcile_ledger(&export.transfers);
-        let summary = ReconciliationReportSummary::from_report(&report);
-        output_summary(context, &summary, self.pretty)
-    }
-}
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceDaemonArgs {
     /// Independently obtained Parliament approval for the exact reward budget and routes.
@@ -6366,9 +6290,9 @@ pub struct IncentivesServiceDaemonArgs {
     /// Directory where reward instructions will be written.
     #[arg(long = "instruction-out-dir", value_name = "PATH")]
     pub instruction_out_dir: Option<PathBuf>,
-    /// Directory where transfer instructions will be written.
+    /// Directory where the transfer of every nonzero payout is written.
     #[arg(long = "transfer-out-dir", value_name = "PATH")]
-    pub transfer_out_dir: Option<PathBuf>,
+    pub transfer_out_dir: PathBuf,
     /// Directory where verified reports are archived after durable payout recording.
     #[arg(long = "archive-dir", value_name = "PATH")]
     pub archive_dir: Option<PathBuf>,
@@ -6397,38 +6321,59 @@ impl Run for IncentivesServiceDaemonArgs {
                 )
             })?;
         }
-        if let Some(dir) = &self.transfer_out_dir {
-            fs::create_dir_all(dir).wrap_err_with(|| {
-                format!(
-                    "failed to create transfer output directory `{}`",
-                    dir.display()
-                )
-            })?;
-        }
+        fs::create_dir_all(&self.transfer_out_dir).wrap_err_with(|| {
+            format!(
+                "failed to create transfer output directory `{}`",
+                self.transfer_out_dir.display()
+            )
+        })?;
         if let Some(dir) = &self.archive_dir {
             fs::create_dir_all(dir).wrap_err_with(|| {
                 format!("failed to create archive directory `{}`", dir.display())
             })?;
         }
-        let poll_interval = self.poll_interval.max(1);
+        let poll_interval = Duration::from_secs(self.poll_interval.max(1));
         loop {
-            let state_lock = lock_state(&self.state)?;
+            let Some(state_lock) = try_lock_state(&self.state)? else {
+                if self.once {
+                    return Err(eyre!("another command holds the incentives state lock"));
+                }
+                // An operator command is running. Metrics go stale if it never finishes.
+                context.println("incentives state is locked; retrying at the next poll")?;
+                thread::sleep(poll_interval);
+                continue;
+            };
+            let current = load_incentives_state(&self.state)?;
+            if let Err(halted) = current.require_running() {
+                if let Some(path) = &config.metrics_textfile {
+                    reward_textfile::write(path, &current, None, unix_now())?;
+                }
+                drop(state_lock);
+                if self.once {
+                    return Err(halted);
+                }
+                context.println(format_args!("{halted}"))?;
+                thread::sleep(poll_interval);
+                continue;
+            }
             let (mut state, mut service) = load_state_service(&self.state, &self.approved_budget)?;
-            let expected_budget =
-                require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
+            let expected_budget = parse_approved_budget(&self.approved_budget)?;
             let summary = process_daemon_iteration(
                 &mut state,
                 &mut service,
                 &config,
                 &self.metrics_dir,
-                Some(DaemonOutput {
+                DaemonOutput {
                     state_path: &self.state,
                     instructions: self.instruction_out_dir.as_deref(),
-                    transfers: self.transfer_out_dir.as_deref(),
+                    transfers: &self.transfer_out_dir,
                     archive: self.archive_dir.as_deref(),
-                }),
+                },
                 Some(&expected_budget),
             )?;
+            if let Some(path) = &config.metrics_textfile {
+                reward_textfile::write(path, &state, Some(&summary), unix_now())?;
+            }
             drop(state_lock);
             log_daemon_summary(context, &summary, self.pretty)?;
             if self.once && !summary.errors.is_empty() {
@@ -6448,9 +6393,23 @@ impl Run for IncentivesServiceDaemonArgs {
             if self.once {
                 break;
             }
-            thread::sleep(Duration::from_secs(poll_interval));
+            thread::sleep(poll_interval);
         }
         Ok(())
+    }
+}
+/// A payout is either submitted or exported. Both would pay it twice, and neither would leave a
+/// closed epoch that nobody pays.
+fn require_payment_path(submit: bool, transfer_out: Option<&Path>) -> Result<()> {
+    match (submit, transfer_out) {
+        (true, Some(_)) => Err(eyre!(
+            "--submit-transfer and --transfer-out would issue the same payment twice"
+        )),
+        (false, None) => Err(eyre!(
+            "the ledger records a payout only together with its payment: pass --transfer-out for \
+             one epoch, --submit-transfer, or use the daemon"
+        )),
+        _ => Ok(()),
     }
 }
 fn resolve_manifest_inputs<C: RunContext>(
@@ -6730,65 +6689,18 @@ struct DaemonIterationSummary {
     processed: Vec<DaemonProcessedPayoutSummary>,
     skipped_missing_config: usize,
     skipped_missing_bond: usize,
+    /// Files with a wrong name or content, and reports that the reward engine refused.
+    rejected_reports: usize,
     skipped_duplicate: usize,
     missing_budget_approval: usize,
     mismatched_budget_approval: usize,
     expected_budget_approval: Option<String>,
     errors: Vec<String>,
 }
-#[derive(Debug, Default, norito::json::JsonSerialize)]
-struct IncentivesAuditSummary {
-    bond: Option<BondAuditSummary>,
-    budget: Option<BudgetAuditSummary>,
-}
-impl IncentivesAuditSummary {
-    fn failure_count(&self) -> usize {
-        let bond = self
-            .bond
-            .as_ref()
-            .map_or(0, BondAuditSummary::failure_count);
-        let budget = self
-            .budget
-            .as_ref()
-            .map_or(0, BudgetAuditSummary::failure_count);
-        bond.saturating_add(budget)
-    }
-}
-#[derive(Debug, Default, norito::json::JsonSerialize)]
-struct BondAuditSummary {
-    total_relays: usize,
-    exit_relays: usize,
-    satisfied: usize,
-    missing_bond: usize,
-    insufficient_bond: usize,
-    asset_mismatch: usize,
-    policy_minimum_exit_bond: String,
-    policy_bond_asset_id: String,
-    errors: Vec<String>,
-}
-impl BondAuditSummary {
-    fn failure_count(&self) -> usize {
-        self.missing_bond
-            .saturating_add(self.insufficient_bond)
-            .saturating_add(self.asset_mismatch)
-            .saturating_add(self.errors.len())
-    }
-}
-#[derive(Debug, Default, norito::json::JsonSerialize)]
-struct BudgetAuditSummary {
-    policy_approved: bool,
-    unauthorized_payouts: usize,
-    configured_budget_approval_id: Option<String>,
-    total_payouts: usize,
-    payouts_without_budget: usize,
-    mismatched_budget_approval: usize,
-}
-impl BudgetAuditSummary {
-    fn failure_count(&self) -> usize {
-        usize::from(!self.policy_approved)
-            .saturating_add(self.unauthorized_payouts)
-            .saturating_add(self.payouts_without_budget)
-            .saturating_add(self.mismatched_budget_approval)
+impl DaemonIterationSummary {
+    fn reject_report(&mut self, error: String) {
+        self.rejected_reports = self.rejected_reports.saturating_add(1);
+        self.errors.push(error);
     }
 }
 #[derive(Debug)]
@@ -6803,7 +6715,8 @@ struct MetricsCandidate {
 struct PayoutMetricsSnapshot {
     availability_per_mille: u16,
     bandwidth_per_mille: u16,
-    compliance_per_mille: u16,
+    compliance_multiplier_bps: u16,
+    verified_share_per_mille: u16,
     compliance_status: String,
     score_per_mille: u16,
     exit_bonus_applied: bool,
@@ -6811,6 +6724,8 @@ struct PayoutMetricsSnapshot {
 #[derive(Debug, Clone)]
 struct DaemonConfig {
     relays: HashMap<RelayId, DaemonRelayEntry>,
+    /// Prometheus textfile that the daemon refreshes on every poll.
+    metrics_textfile: Option<PathBuf>,
 }
 impl DaemonConfig {
     fn entry(&self, relay_id: &RelayId) -> Option<&DaemonRelayEntry> {
@@ -6824,10 +6739,13 @@ struct DaemonRelayEntry {
     bond_path: PathBuf,
 }
 #[derive(Debug, norito::json::JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 struct DaemonConfigFile {
     relays: Vec<DaemonRelayConfigFile>,
+    metrics_textfile: Option<String>,
 }
 #[derive(Debug, norito::json::JsonDeserialize)]
+#[norito(deny_unknown_fields)]
 struct DaemonRelayConfigFile {
     relay_id: String,
     beneficiary: String,
@@ -6853,35 +6771,6 @@ fn read_reward_instruction(path: &Path) -> Result<RelayRewardInstructionV1> {
         )
     })?;
     norito::decode_from_bytes(&bytes).wrap_err("failed to decode RelayRewardInstructionV1 payload")
-}
-fn read_ledger_export(path: &Path) -> Result<LedgerExportFile> {
-    let bytes = fs::read(path)
-        .wrap_err_with(|| format!("failed to read ledger export from `{}`", path.display()))?;
-    let export: LedgerExportFile = norito::decode_from_bytes(&bytes)
-        .map_err(|err| {
-            if matches!(err, norito::Error::SchemaMismatch) {
-                const SCHEMA_OFFSET: usize = 4 + 1 + 1;
-                const SCHEMA_LEN: usize = 16;
-                let expected = norito::schema::identity::frame_hash::<LedgerExportFile>();
-                let actual = bytes
-                    .get(SCHEMA_OFFSET..SCHEMA_OFFSET + SCHEMA_LEN)
-                    .map(|slice| {
-                        let mut buf = [0_u8; SCHEMA_LEN];
-                        buf.copy_from_slice(slice);
-                        buf
-                    })
-                    .map_or_else(|| "<missing>".to_string(), hex::encode);
-                eyre!(
-                    "schema mismatch (expected {}, got {actual})",
-                    hex::encode(expected)
-                )
-            } else {
-                eyre!(err)
-            }
-        })
-        .wrap_err("failed to decode ledger export payload")?;
-    export.ensure_current()?;
-    Ok(export)
 }
 fn write_norito_payload<T>(path: &Path, value: &T) -> Result<()>
 where
@@ -6929,109 +6818,12 @@ fn load_daemon_config(
             ));
         }
     }
-    Ok(DaemonConfig { relays })
-}
-fn audit_scope_flags(scopes: &[IncentiveAuditScope]) -> (bool, bool) {
-    let mut bond = false;
-    let mut budget = false;
-    if scopes.is_empty() {
-        return (true, false);
-    }
-    for scope in scopes {
-        match scope {
-            IncentiveAuditScope::Bond => bond = true,
-            IncentiveAuditScope::Budget => budget = true,
-            IncentiveAuditScope::All => {
-                bond = true;
-                budget = true;
-            }
-        }
-    }
-    if !bond && !budget {
-        bond = true;
-    }
-    (bond, budget)
-}
-fn audit_bonds(
-    config: &DaemonConfig,
-    reward_config: &RewardConfigState,
-) -> Result<BondAuditSummary> {
-    let policy = RelayBondPolicyV1::try_from(reward_config.policy.clone())
-        .map_err(|err| eyre!("invalid reward policy in state: {err}"))?;
-    let mut summary = BondAuditSummary {
-        total_relays: config.relays.len(),
-        policy_minimum_exit_bond: reward_config.policy.minimum_exit_bond.clone(),
-        policy_bond_asset_id: reward_config.policy.bond_asset_id.clone(),
-        ..BondAuditSummary::default()
-    };
-    for entry in config.relays.values() {
-        let bond_entry = match read_bond_entry(&entry.bond_path) {
-            Ok(entry) => entry,
-            Err(err) => {
-                summary.missing_bond = summary.missing_bond.saturating_add(1);
-                summary.errors.push(format!(
-                    "relay {} bond missing or unreadable at `{}`: {err}",
-                    entry.relay_hex,
-                    entry.bond_path.display()
-                ));
-                continue;
-            }
-        };
-        if bond_entry.exit_capable {
-            summary.exit_relays = summary.exit_relays.saturating_add(1);
-        }
-        if bond_entry.meets_exit_minimum(&policy) {
-            summary.satisfied = summary.satisfied.saturating_add(1);
-            continue;
-        }
-        if bond_entry.bond_asset_id != policy.bond_asset_id {
-            summary.asset_mismatch = summary.asset_mismatch.saturating_add(1);
-            summary.errors.push(format!(
-                "relay {} bond uses asset {} (expected {})",
-                entry.relay_hex, bond_entry.bond_asset_id, policy.bond_asset_id
-            ));
-            continue;
-        }
-        summary.insufficient_bond = summary.insufficient_bond.saturating_add(1);
-        summary.errors.push(format!(
-            "relay {} bonded {} below minimum {}",
-            entry.relay_hex, bond_entry.bonded_amount, policy.minimum_exit_bond
-        ));
-    }
-    Ok(summary)
-}
-fn audit_budget(state: &IncentivesState, expected_budget: [u8; 32]) -> Result<BudgetAuditSummary> {
-    let config = RewardConfig::try_from(state.reward_config.clone())?;
-    let mut summary = BudgetAuditSummary {
-        policy_approved: config.validate().is_ok()
-            && config.budget_approval_id == Some(expected_budget)
-            && config.treasury_account == state.treasury_account,
-        configured_budget_approval_id: state.reward_config.budget_approval_id.clone(),
-        total_payouts: state.payouts.len(),
-        ..BudgetAuditSummary::default()
-    };
-    for payout in &state.payouts {
-        if !config
-            .payout_route(payout.relay_id, payout.epoch)
-            .is_ok_and(|route| {
-                route.beneficiary == payout.beneficiary
-                    && route.bond.bond_asset_id == payout.payout_asset_id
-            })
-        {
-            summary.unauthorized_payouts = summary.unauthorized_payouts.saturating_add(1);
-        }
-        match payout.budget_approval_id {
-            Some(value) if value == expected_budget => {}
-            Some(_) => {
-                summary.mismatched_budget_approval =
-                    summary.mismatched_budget_approval.saturating_add(1);
-            }
-            None => {
-                summary.payouts_without_budget = summary.payouts_without_budget.saturating_add(1);
-            }
-        }
-    }
-    Ok(summary)
+    Ok(DaemonConfig {
+        relays,
+        metrics_textfile: file
+            .metrics_textfile
+            .map(|path| resolve_relative_path(&base_dir, path.trim())),
+    })
 }
 fn resolve_relative_path(base: &Path, value: &str) -> PathBuf {
     let path = Path::new(value);
@@ -7047,15 +6839,13 @@ fn process_daemon_iteration(
     service: &mut RelayPayoutService,
     config: &DaemonConfig,
     metrics_dir: &Path,
-    output: Option<DaemonOutput<'_>>,
+    output: DaemonOutput<'_>,
     expected_budget: Option<&[u8; 32]>,
 ) -> Result<DaemonIterationSummary> {
     if expected_budget != service.reward_engine().config().budget_approval_id.as_ref() {
         return Err(eyre!("inconsistent budget approval for epoch processing"));
     }
-    if let Some(output) = output {
-        output.recover(state, service, config, metrics_dir)?;
-    }
+    output.recover(state, service, config, metrics_dir)?;
     let first_payout = state.payouts.len();
     let mut archives = Vec::new();
     let mut summary = DaemonIterationSummary {
@@ -7078,9 +6868,7 @@ fn process_daemon_iteration(
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
-                summary
-                    .errors
-                    .push(format!("failed to read metrics directory entry: {err}"));
+                summary.reject_report(format!("failed to read metrics directory entry: {err}"));
                 continue;
             }
         };
@@ -7088,71 +6876,18 @@ fn process_daemon_iteration(
         if !path.is_file() {
             continue;
         }
-        let extension = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default();
-        if !extension.eq_ignore_ascii_case("to") {
+        if !is_epoch_file(&path) {
             continue;
         }
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        let stem = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let stem = stem.trim();
-        if !stem.starts_with("relay-") {
-            summary.errors.push(format!(
-                "metrics file `{file_name}` does not start with `relay-`; skipping"
-            ));
-            continue;
-        }
-        let relay_split = if let Some(split) = stem[6..].split_once("-epoch-") {
-            split
-        } else {
-            summary.errors.push(format!(
-                "metrics file `{file_name}` is missing `-epoch-` segment; skipping"
-            ));
-            continue;
-        };
-        let relay_hex_raw = relay_split.0;
         // Timestamped relay observations have no authority to enter the payout queue.
-        let epoch_str = relay_split.1;
-        let epoch = match epoch_str.parse::<u32>() {
-            Ok(epoch) => epoch,
-            Err(err) => {
-                summary.errors.push(format!(
-                    "metrics file `{file_name}` contains invalid epoch `{epoch_str}`: {err}"
-                ));
-                continue;
-            }
-        };
-        let normalised = match validate_hex_digest(relay_hex_raw, "metrics relay id") {
-            Ok(hex) => hex,
-            Err(err) => {
-                summary.errors.push(format!(
-                    "metrics file `{file_name}` has invalid relay id `{relay_hex_raw}`: {err}"
-                ));
-                continue;
-            }
-        };
-        let mut relay_id = [0_u8; 32];
-        if let Err(err) = decode_to_slice(&normalised, &mut relay_id) {
-            summary.errors.push(format!(
-                "metrics file `{file_name}` has undecodable relay id `{relay_hex_raw}`: {err}"
-            ));
+        let Some((relay_id, epoch)) = parse_epoch_filename(&file_name) else {
+            summary.reject_report(format!("noncanonical finalized epoch name `{file_name}`"));
             continue;
-        }
-        if file_name != epoch_filename(relay_id, epoch) {
-            summary
-                .errors
-                .push(format!("noncanonical finalized epoch name `{file_name}`"));
-            continue;
-        }
+        };
         candidates.push(MetricsCandidate {
             relay_id,
-            relay_hex: normalised,
+            relay_hex: relay_id_to_hex(relay_id),
             epoch,
             path,
             file_name,
@@ -7188,7 +6923,7 @@ fn process_daemon_iteration(
         let report = match read_finalized_epoch(&candidate.path) {
             Ok(report) => report,
             Err(err) => {
-                summary.errors.push(format!(
+                summary.reject_report(format!(
                     "failed to decode finalized epoch `{}`: {err}",
                     candidate.file_name
                 ));
@@ -7196,7 +6931,7 @@ fn process_daemon_iteration(
             }
         };
         if report.key() != (candidate.relay_id, candidate.epoch) {
-            summary.errors.push(format!(
+            summary.reject_report(format!(
                 "finalized relay or epoch differs from filename `{}`",
                 candidate.file_name
             ));
@@ -7211,7 +6946,7 @@ fn process_daemon_iteration(
             Ok(outcome) => outcome,
             Err(PayoutServiceError::Ledger(RewardLedgerError::DuplicateEpoch { .. })) => {
                 summary.skipped_duplicate = summary.skipped_duplicate.saturating_add(1);
-                if output.is_some_and(|out| out.archive.is_some()) {
+                if output.archive.is_some() {
                     archives.push((
                         candidate.file_name,
                         blake3::hash(&norito::encode_canonical(&report)?),
@@ -7220,7 +6955,7 @@ fn process_daemon_iteration(
                 continue;
             }
             Err(err) => {
-                summary.errors.push(format!(
+                summary.reject_report(format!(
                     "failed to process metrics `{}`: {err}",
                     candidate.file_name
                 ));
@@ -7242,21 +6977,17 @@ fn process_daemon_iteration(
             summary.missing_budget_approval = summary.missing_budget_approval.saturating_add(1);
         }
         store_payout_instruction(state, &outcome.instruction);
-        let metrics_snapshot = extract_payout_metrics(&outcome.instruction, &outcome.metrics);
+        let metrics_snapshot = extract_payout_metrics(&outcome.instruction, &outcome.metrics)?;
         let budget_approval_id = outcome.instruction.budget_approval_id.map(hex::encode);
         let name = format!("relay-{}-epoch-{}", relay_entry.relay_hex, candidate.epoch);
         let instruction_path = output
-            .and_then(|out| out.instructions)
+            .instructions
             .map(|dir| dir.join(format!("{name}.reward.to")).display().to_string());
-        let transfer_path = output
-            .and_then(|out| out.transfers)
-            .filter(|_| !outcome.instruction.is_zero_amount())
-            .map(|dir| {
-                dir.join(format!("{name}.transfer.to"))
-                    .display()
-                    .to_string()
-            });
-        let metrics_archived_to = if let Some(dir) = output.and_then(|out| out.archive) {
+        let transfer_path = (!outcome.instruction.is_zero_amount()).then(|| {
+            let path = output.transfers.join(format!("{name}.transfer.to"));
+            path.display().to_string()
+        });
+        let metrics_archived_to = if let Some(dir) = output.archive {
             let path = dir.join(&candidate.file_name);
             archives.push((
                 candidate.file_name,
@@ -7283,12 +7014,10 @@ fn process_daemon_iteration(
             summary.missing_budget_approval
         ));
     }
-    if let Some(output) = output {
-        output.checkpoint(state, first_payout)?;
-        if let Some(dir) = output.archive {
-            for (name, digest) in archives {
-                reward_exports::archive_report(metrics_dir, dir, &name, digest)?;
-            }
+    output.checkpoint(state, first_payout)?;
+    if let Some(dir) = output.archive {
+        for (name, digest) in archives {
+            reward_exports::archive_report(metrics_dir, dir, &name, digest)?;
         }
     }
     Ok(summary)
@@ -7307,10 +7036,11 @@ fn log_daemon_summary<C: RunContext>(
                 context.print_data(summary)?;
             } else {
                 let _ = context.println(format_args!(
-                    "Processed {} payout(s); skipped {} missing config, {} missing bond, {} duplicate.",
+                    "Processed {} payout(s); skipped {} missing config, {} missing bond, {} rejected, {} duplicate.",
                     summary.processed.len(),
                     summary.skipped_missing_config,
                     summary.skipped_missing_bond,
+                    summary.rejected_reports,
                     summary.skipped_duplicate
                 ));
                 if summary.missing_budget_approval > 0 {
@@ -7369,641 +7099,49 @@ fn log_daemon_summary<C: RunContext>(
     }
     Ok(())
 }
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-struct RewardConfigState {
-    treasury_account: AccountId,
-    payout_routes: Vec<RelayPayoutRouteV1>,
-    epoch_policy: RelayEpochPolicyV1,
-    policy: RewardPolicyState,
-    base_reward: String,
-    uptime_weight_per_mille: u16,
-    bandwidth_weight_per_mille: u16,
-    compliance_penalty_basis_points: u16,
-    bandwidth_target_bytes: u128,
-    budget_approval_id: Option<String>,
-    metrics_log_path: Option<String>,
-}
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-struct RewardPolicyState {
-    minimum_exit_bond: String,
-    bond_asset_id: String,
-    uptime_floor_per_mille: u16,
-    slash_penalty_basis_points: u16,
-    activation_grace_epochs: u16,
-}
-impl From<&RewardConfig> for RewardConfigState {
-    fn from(config: &RewardConfig) -> Self {
-        Self {
-            treasury_account: config.treasury_account.clone(),
-            payout_routes: config.payout_routes.clone(),
-            epoch_policy: config.epoch_policy.clone(),
-            policy: RewardPolicyState::from(&config.policy),
-            base_reward: config.base_reward.to_string(),
-            uptime_weight_per_mille: config.uptime_weight_per_mille,
-            bandwidth_weight_per_mille: config.bandwidth_weight_per_mille,
-            compliance_penalty_basis_points: config.compliance_penalty_basis_points,
-            bandwidth_target_bytes: config.bandwidth_target_bytes,
-            budget_approval_id: config.budget_approval_id.map(hex::encode),
-            metrics_log_path: config
-                .metrics_log_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-        }
-    }
-}
-impl TryFrom<RewardConfigState> for RewardConfig {
-    type Error = eyre::Report;
-    fn try_from(value: RewardConfigState) -> Result<Self> {
-        let RewardConfigState {
-            treasury_account,
-            payout_routes,
-            epoch_policy,
-            policy: policy_state,
-            base_reward,
-            uptime_weight_per_mille,
-            bandwidth_weight_per_mille,
-            compliance_penalty_basis_points,
-            bandwidth_target_bytes,
-            budget_approval_id,
-            metrics_log_path,
-        } = value;
-        let policy = RelayBondPolicyV1::try_from(policy_state)?;
-        let base_reward =
-            Quantity::from_str(&base_reward).map_err(|err| eyre!("invalid base_reward: {err}"))?;
-        let budget_approval_id = match budget_approval_id {
-            Some(hex_value) => {
-                let normalised =
-                    validate_hex_digest(&hex_value, "reward_config.budget_approval_id")?;
-                let mut digest = [0_u8; 32];
-                decode_to_slice(normalised, &mut digest)
-                    .map_err(|err| eyre!("invalid budget_approval_id hex: {err}"))?;
-                Some(digest)
-            }
-            None => None,
-        };
-        let metrics_log_path = metrics_log_path.map(PathBuf::from);
-        Ok(Self {
-            treasury_account,
-            payout_routes,
-            epoch_policy,
-            policy,
-            base_reward,
-            uptime_weight_per_mille,
-            bandwidth_weight_per_mille,
-            compliance_penalty_basis_points,
-            bandwidth_target_bytes,
-            budget_approval_id,
-            metrics_log_path,
-        })
-    }
-}
-impl From<&RelayBondPolicyV1> for RewardPolicyState {
-    fn from(policy: &RelayBondPolicyV1) -> Self {
-        Self {
-            minimum_exit_bond: policy.minimum_exit_bond.to_string(),
-            bond_asset_id: policy.bond_asset_id.to_string(),
-            uptime_floor_per_mille: policy.uptime_floor_per_mille,
-            slash_penalty_basis_points: policy.slash_penalty_basis_points,
-            activation_grace_epochs: policy.activation_grace_epochs,
-        }
-    }
-}
-impl TryFrom<RewardPolicyState> for RelayBondPolicyV1 {
-    type Error = eyre::Report;
-    fn try_from(value: RewardPolicyState) -> Result<Self> {
-        let minimum_exit_bond = Quantity::from_str(&value.minimum_exit_bond)
-            .map_err(|err| eyre!("invalid minimum_exit_bond: {err}"))?;
-        let bond_asset_id = AssetDefinitionId::parse_address_literal(&value.bond_asset_id)
-            .map_err(|err| eyre!("invalid bond_asset_id: {err}"))?;
-        Ok(Self {
-            minimum_exit_bond,
-            bond_asset_id,
-            uptime_floor_per_mille: value.uptime_floor_per_mille,
-            slash_penalty_basis_points: value.slash_penalty_basis_points,
-            activation_grace_epochs: value.activation_grace_epochs,
-        })
-    }
-}
-fn require_budget_approval_id(budget_hex: Option<&String>) -> Result<[u8; 32]> {
-    let budget_hex = budget_hex
-        .map(String::as_str)
-        .ok_or_else(|| eyre!("reward_config.budget_approval_id is required for incentives"))?;
-    parse_approved_budget(budget_hex)
-}
-fn parse_approved_budget(budget_hex: &str) -> Result<[u8; 32]> {
-    let normalised = validate_hex_digest(budget_hex, "reward_config.budget_approval_id")?;
-    let mut digest = [0_u8; 32];
-    decode_to_slice(normalised, &mut digest)
-        .map_err(|err| eyre!("invalid budget_approval_id hex: {err}"))?;
-    if digest == [0; 32] {
-        return Err(eyre!("reward_config.budget_approval_id must be nonzero"));
-    }
-    Ok(digest)
-}
-#[derive(Debug, Clone, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
-struct IncentivesState {
-    version: u16,
-    reward_config: RewardConfigState,
-    treasury_account: AccountId,
-    submission_checkpoint: Option<sorafs_orchestrator::incentives::RewardBudgetCheckpoint>,
-    submissions: Vec<SubmissionRecord>,
-    payouts: Vec<RelayRewardInstructionV1>,
-    pending_exports: Option<PendingEpochExports>,
-    disputes: Vec<StoredDisputeRecord>,
-}
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-#[norito(decode_from_slice)]
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha::commands::sorafs::LedgerExportFile")]
-struct LedgerExportFile {
-    version: u16,
-    transfers: Vec<LedgerTransferRecord>,
-}
-impl LedgerExportFile {
-    const VERSION: u16 = 1;
-    fn ensure_current(&self) -> Result<()> {
-        if self.version != Self::VERSION {
-            return Err(eyre!(
-                "unsupported ledger export version {} (expected {})",
-                self.version,
-                Self::VERSION
-            ));
-        }
-        Ok(())
-    }
-}
-impl IncentivesState {
-    const VERSION: u16 = 1;
-    fn new(reward_config: &RewardConfig, treasury_account: AccountId) -> Self {
-        Self {
-            version: Self::VERSION,
-            reward_config: RewardConfigState::from(reward_config),
-            treasury_account,
-            submission_checkpoint: None,
-            submissions: Vec::new(),
-            payouts: Vec::new(),
-            pending_exports: None,
-            disputes: Vec::new(),
-        }
-    }
-    fn ensure_current(&self) -> Result<()> {
-        if self.version != Self::VERSION {
-            return Err(eyre!(
-                "unsupported incentives state version {} (expected {})",
-                self.version,
-                Self::VERSION
-            ));
-        }
-        reward_submission::validate_records(self)
-    }
-}
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-#[norito(decode_from_slice)]
-struct StoredDisputeRecord {
-    id: DisputeId,
-    relay_id_hex: String,
-    epoch: u32,
-    submitted_by: AccountId,
-    requested_amount: Quantity,
-    filed_at_unix: u64,
-    reason: String,
-    requested_adjustment: Option<StoredAdjustmentRequest>,
-    status: StoredDisputeStatus,
-}
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-#[norito(decode_from_slice)]
-struct StoredAdjustmentRequest {
-    kind: StoredAdjustmentKind,
-    amount: Quantity,
-}
-impl StoredAdjustmentRequest {
-    fn to_adjustment_request(&self) -> AdjustmentRequest {
-        AdjustmentRequest {
-            kind: self.kind.into(),
-            amount: self.amount.clone(),
-        }
-    }
-}
-impl From<&AdjustmentRequest> for StoredAdjustmentRequest {
-    fn from(request: &AdjustmentRequest) -> Self {
-        Self {
-            kind: request.kind.into(),
-            amount: request.amount.clone(),
-        }
-    }
-}
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-#[norito(tag = "kind", content = "details")]
-#[norito(decode_from_slice)]
-enum StoredAdjustmentKind {
-    Credit,
-    Debit,
-}
-impl From<AdjustmentKind> for StoredAdjustmentKind {
-    fn from(kind: AdjustmentKind) -> Self {
-        match kind {
-            AdjustmentKind::Credit => Self::Credit,
-            AdjustmentKind::Debit => Self::Debit,
-        }
-    }
-}
-impl From<StoredAdjustmentKind> for AdjustmentKind {
-    fn from(kind: StoredAdjustmentKind) -> Self {
-        match kind {
-            StoredAdjustmentKind::Credit => AdjustmentKind::Credit,
-            StoredAdjustmentKind::Debit => AdjustmentKind::Debit,
-        }
-    }
-}
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-#[norito(tag = "kind", content = "details")]
-#[norito(decode_from_slice)]
-enum StoredResolutionKind {
-    NoChange,
-    Credit,
-    Debit,
-}
-impl From<ResolutionKind> for StoredResolutionKind {
-    fn from(kind: ResolutionKind) -> Self {
-        match kind {
-            ResolutionKind::NoChange => Self::NoChange,
-            ResolutionKind::Credit => Self::Credit,
-            ResolutionKind::Debit => Self::Debit,
-        }
-    }
-}
-#[derive(
-    Debug,
-    Clone,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::json::JsonSerialize,
-    norito::json::JsonDeserialize,
-)]
-#[norito(tag = "status", content = "details")]
-#[norito(decode_from_slice)]
-enum StoredDisputeStatus {
-    Open,
-    Rejected {
-        rejected_at_unix: u64,
-        notes: String,
-    },
-    Resolved {
-        resolved_at_unix: u64,
-        kind: StoredResolutionKind,
-        amount: Option<Quantity>,
-        notes: String,
-    },
-}
-impl From<&DisputeStatus> for StoredDisputeStatus {
-    fn from(status: &DisputeStatus) -> Self {
-        match status {
-            DisputeStatus::Open => Self::Open,
-            DisputeStatus::Rejected {
-                rejected_at_unix,
-                notes,
-            } => Self::Rejected {
-                rejected_at_unix: *rejected_at_unix,
-                notes: notes.clone(),
-            },
-            DisputeStatus::Resolved {
-                resolved_at_unix,
-                outcome,
-            } => Self::Resolved {
-                resolved_at_unix: *resolved_at_unix,
-                kind: outcome.kind.into(),
-                amount: outcome.amount.clone(),
-                notes: outcome.notes.clone(),
-            },
-        }
-    }
-}
-impl From<&RewardDispute> for StoredDisputeRecord {
-    fn from(dispute: &RewardDispute) -> Self {
-        let norito_record = dispute.norito_record();
-        Self {
-            id: dispute.id,
-            relay_id_hex: relay_id_to_hex(dispute.relay_id),
-            epoch: dispute.epoch,
-            submitted_by: norito_record.submitted_by.clone(),
-            requested_amount: norito_record.requested_amount.clone(),
-            filed_at_unix: dispute.filed_at_unix,
-            reason: dispute.reason.clone(),
-            requested_adjustment: dispute
-                .requested_adjustment
-                .as_ref()
-                .map(StoredAdjustmentRequest::from),
-            status: StoredDisputeStatus::from(&dispute.status),
-        }
-    }
-}
-impl StoredDisputeRecord {
-    fn apply_to_service(&self, service: &mut RelayPayoutService) -> Result<()> {
-        let relay_id = relay_id_from_hex(&self.relay_id_hex)
-            .wrap_err_with(|| format!("invalid relay id for dispute {}", self.id))?;
-        let requested_adjustment = self
-            .requested_adjustment
-            .as_ref()
-            .map(StoredAdjustmentRequest::to_adjustment_request);
-        let dispute = service
-            .file_dispute(
-                relay_id,
-                self.epoch,
-                self.submitted_by.clone(),
-                self.requested_amount.clone(),
-                self.reason.clone(),
-                self.filed_at_unix,
-                requested_adjustment,
-            )
-            .wrap_err_with(|| format!("failed to replay dispute {}", self.id))?;
-        if dispute.id != self.id {
-            return Err(eyre!(
-                "dispute id mismatch when replaying state: expected {}, got {}",
-                self.id,
-                dispute.id
-            ));
-        }
-        match &self.status {
-            StoredDisputeStatus::Open => Ok(()),
-            StoredDisputeStatus::Rejected {
-                rejected_at_unix,
-                notes,
-            } => service
-                .reject_dispute(self.id, *rejected_at_unix, notes.clone())
-                .map(|_| ())
-                .wrap_err_with(|| format!("failed to replay rejection for dispute {}", self.id)),
-            StoredDisputeStatus::Resolved {
-                resolved_at_unix,
-                kind,
-                amount,
-                notes,
-            } => {
-                let resolution = stored_resolution_to_resolution(*kind, amount.clone(), notes)
-                    .wrap_err_with(|| format!("invalid resolution for dispute {}", self.id))?;
-                service
-                    .resolve_dispute(self.id, resolution, *resolved_at_unix)
-                    .map(|_| ())
-                    .wrap_err_with(|| {
-                        format!("failed to replay resolution for dispute {}", self.id)
-                    })
-            }
-        }
-    }
-}
-fn stored_resolution_to_resolution(
-    kind: StoredResolutionKind,
-    amount: Option<Quantity>,
-    notes: &str,
-) -> Result<DisputeResolution> {
-    Ok(match kind {
-        StoredResolutionKind::NoChange => DisputeResolution::NoChange {
-            notes: notes.to_owned(),
-        },
-        StoredResolutionKind::Credit => DisputeResolution::Credit {
-            amount: amount.ok_or_else(|| eyre!("credit resolution requires an amount"))?,
-            notes: notes.to_owned(),
-        },
-        StoredResolutionKind::Debit => DisputeResolution::Debit {
-            amount: amount.ok_or_else(|| eyre!("debit resolution requires an amount"))?,
-            notes: notes.to_owned(),
-        },
-    })
-}
-fn parse_incentives_state_snapshot(bytes: &[u8]) -> Result<IncentivesState> {
-    norito::json::from_slice(bytes).wrap_err("failed to parse incentives state JSON")
-}
-fn load_incentives_state(path: &Path) -> Result<IncentivesState> {
-    let bytes = iroha_fs::read_regular(path, usize::MAX)
-        .wrap_err_with(|| format!("failed to read incentives state from `{}`", path.display()))?;
-    let state = parse_incentives_state_snapshot(&bytes)?;
-    state.ensure_current()?;
-    Ok(state)
-}
-fn save_incentives_state(path: &Path, state: &IncentivesState) -> Result<()> {
-    let bytes =
-        norito::json::to_vec_pretty(state).wrap_err("failed to render incentives state JSON")?;
-    reward_exports::save_state(path, &bytes)
-        .wrap_err_with(|| format!("failed to write incentives state to `{}`", path.display()))
-}
-fn build_clean_payout_service(
-    state: &IncentivesState,
-    approved_budget: [u8; 32],
-) -> Result<RelayPayoutService> {
-    let config = RewardConfig::try_from(state.reward_config.clone())
-        .map_err(|err| eyre!("invalid reward configuration in state: {err}"))?;
-    if config.treasury_account != state.treasury_account {
-        return Err(eyre!(
-            "stored treasury account differs from the approved budget"
-        ));
-    }
-    let engine = RelayRewardEngine::new(config, approved_budget)
-        .map_err(|err| eyre!("invalid reward configuration in state: {err}"))?;
-    Ok(RelayPayoutService::new(engine))
-}
-fn build_payout_service(
-    state: &IncentivesState,
-    approved_budget: [u8; 32],
-) -> Result<RelayPayoutService> {
-    state.ensure_current()?;
-    let mut service = build_clean_payout_service(state, approved_budget)?;
-    for instruction in &state.payouts {
-        service
-            .restore_recorded_reward(instruction.clone())
-            .wrap_err_with(|| {
-                format!(
-                    "failed to replay reward instruction for relay {} epoch {}",
-                    hex::encode(instruction.relay_id),
-                    instruction.epoch
-                )
-            })?;
-    }
-    let mut disputes = state.disputes.clone();
-    disputes.sort_by_key(|d| d.id);
-    for dispute in disputes {
-        dispute.apply_to_service(&mut service)?;
-    }
-    Ok(service)
-}
-fn store_payout_instruction(state: &mut IncentivesState, instruction: &RelayRewardInstructionV1) {
-    state.payouts.push(instruction.clone());
-}
-fn upsert_dispute_record(state: &mut IncentivesState, dispute: &RewardDispute) {
-    let record = StoredDisputeRecord::from(dispute);
-    if let Some(existing) = state
-        .disputes
-        .iter_mut()
-        .find(|entry| entry.id == record.id)
-    {
-        *existing = record;
-    } else {
-        state.disputes.push(record);
-        state.disputes.sort_by_key(|entry| entry.id);
-    }
-}
 fn relay_id_to_hex(relay_id: RelayId) -> String {
     hex::encode(relay_id)
-}
-fn saturating_u16(value: u64) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX)
-}
-#[allow(clippy::cast_precision_loss)]
-fn u64_to_f64(value: u64) -> f64 {
-    value as f64
-}
-#[allow(clippy::cast_precision_loss)]
-fn u128_to_f64(value: u128) -> f64 {
-    value as f64
-}
-#[allow(clippy::cast_precision_loss)]
-fn usize_to_f64(value: usize) -> f64 {
-    value as f64
-}
-fn transfer_kind_label(kind: TransferKind) -> &'static str {
-    match kind {
-        TransferKind::Payout => "payout",
-        TransferKind::Credit => "credit",
-        TransferKind::Debit => "debit",
-    }
-}
-fn mismatch_reason_label(reason: MismatchReason) -> &'static str {
-    match reason {
-        MismatchReason::Amount => "amount",
-        MismatchReason::SourceAsset => "source_asset",
-        MismatchReason::Destination => "destination",
-    }
-}
-fn ledger_amount_source_label(source: LedgerAmountSource) -> &'static str {
-    match source {
-        LedgerAmountSource::Expected => "expected",
-        LedgerAmountSource::Exported => "exported",
-    }
-}
-fn quantity_to_nanos_error_label(error: QuantityToNanosError) -> &'static str {
-    match error {
-        QuantityToNanosError::TooWideMantissa => "too_wide_mantissa",
-        QuantityToNanosError::ScaleOverflow => "scale_overflow",
-        QuantityToNanosError::InexactNanos => "inexact_nanos",
-        QuantityToNanosError::NanosOverflow => "nanos_overflow",
-        QuantityToNanosError::TotalOverflow => "total_overflow",
-    }
-}
-fn quantity_to_nanos_checked(amount: &Quantity) -> Result<u128, QuantityToNanosError> {
-    let scale = amount.scale();
-    let mantissa = amount
-        .as_numeric()
-        .try_mantissa_u128()
-        .ok_or(QuantityToNanosError::TooWideMantissa)?;
-    if scale >= 9 {
-        let divisor = 10u128
-            .checked_pow(scale.saturating_sub(9))
-            .ok_or(QuantityToNanosError::ScaleOverflow)?;
-        if mantissa % divisor != 0 {
-            return Err(QuantityToNanosError::InexactNanos);
-        }
-        Ok(mantissa / divisor)
-    } else {
-        let multiplier = 10u128
-            .checked_pow(9 - scale)
-            .ok_or(QuantityToNanosError::ScaleOverflow)?;
-        mantissa
-            .checked_mul(multiplier)
-            .ok_or(QuantityToNanosError::NanosOverflow)
-    }
 }
 fn metadata_get_u64(metadata: &Metadata, key: &str) -> Option<u64> {
     let name = Name::from_str(key).ok()?;
     metadata.get(&name)?.try_into_any::<u64>().ok()
 }
+fn metadata_get_string(metadata: &Metadata, key: &str) -> Option<String> {
+    let name = Name::from_str(key).ok()?;
+    metadata.get(&name)?.try_into_any::<String>().ok()
+}
 fn metadata_get_bool(metadata: &Metadata, key: &str) -> Option<bool> {
     let name = Name::from_str(key).ok()?;
     metadata.get(&name)?.try_into_any::<bool>().ok()
 }
-fn extract_payout_metrics(
-    instruction: &RelayRewardInstructionV1,
-    metrics: &RelayEpochMetricsV1,
-) -> PayoutMetricsSnapshot {
-    let availability_raw = metadata_get_u64(&instruction.metadata, "availability_per_mille")
-        .unwrap_or_else(|| u64::from(metrics.uptime_ratio_per_mille()));
-    let bandwidth_raw = metadata_get_u64(&instruction.metadata, "bandwidth_per_mille").unwrap_or(0);
-    let compliance_raw = metadata_get_u64(&instruction.metadata, "compliance_per_mille").unwrap_or(
-        match metrics.compliance {
-            RelayComplianceStatusV1::Clean => 1_000,
-            RelayComplianceStatusV1::Warning => 900,
-            RelayComplianceStatusV1::Suspended => 0,
-        },
-    );
-    let exit_bonus_applied =
-        metadata_get_bool(&instruction.metadata, "exit_bonus_applied").unwrap_or(false);
-    let score_per_mille = instruction.reward_score.try_into().unwrap_or(u16::MAX);
-    let compliance_status = match metrics.compliance {
+fn compliance_label(status: RelayComplianceStatusV1) -> &'static str {
+    match status {
         RelayComplianceStatusV1::Clean => "clean",
         RelayComplianceStatusV1::Warning => "warning",
         RelayComplianceStatusV1::Suspended => "suspended",
     }
-    .to_string();
-    PayoutMetricsSnapshot {
-        availability_per_mille: saturating_u16(availability_raw),
-        bandwidth_per_mille: saturating_u16(bandwidth_raw),
-        compliance_per_mille: saturating_u16(compliance_raw),
-        compliance_status,
-        score_per_mille,
-        exit_bonus_applied,
-    }
+}
+/// Component scores recorded by the reward engine. Their absence means the instruction was not
+/// produced by it, so nothing is guessed.
+fn extract_payout_metrics(
+    instruction: &RelayRewardInstructionV1,
+    metrics: &RelayEpochMetricsV1,
+) -> Result<PayoutMetricsSnapshot> {
+    let component = |key| {
+        metadata_get_u64(&instruction.metadata, key)
+            .and_then(|value| u16::try_from(value).ok())
+            .ok_or_else(|| eyre!("reward instruction does not record `{key}`"))
+    };
+    Ok(PayoutMetricsSnapshot {
+        availability_per_mille: component("availability_per_mille")?,
+        bandwidth_per_mille: component("bandwidth_per_mille")?,
+        compliance_multiplier_bps: component("compliance_multiplier_bps")?,
+        verified_share_per_mille: component("verified_share_per_mille")?,
+        compliance_status: compliance_label(metrics.compliance).to_owned(),
+        score_per_mille: u16::try_from(instruction.reward_score)?,
+        exit_bonus_applied: metadata_get_bool(&instruction.metadata, "exit_bonus_applied")
+            .unwrap_or(false),
+    })
 }
 fn relay_id_from_hex(value: &str) -> Result<RelayId> {
     if value.len() != 64 {
@@ -8033,22 +7171,6 @@ fn ensure_instruction_budget_approval(
             instruction.epoch
         )),
     }
-}
-fn load_state_service(
-    path: &Path,
-    approved_budget: &str,
-) -> Result<(IncentivesState, RelayPayoutService)> {
-    let state = load_incentives_state(path)?;
-    let pin = parse_approved_budget(approved_budget)?;
-    let service = build_payout_service(&state, pin)?;
-    Ok((state, service))
-}
-// Historical queries, filing a dispute and rejecting it do not issue or export any transfer.
-fn load_accounting_state(path: &Path) -> Result<(IncentivesState, RelayPayoutService)> {
-    let state = load_incentives_state(path)?;
-    let recorded = require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
-    let service = build_payout_service(&state, recorded)?;
-    Ok((state, service))
 }
 fn parse_adjustment_flags(
     credit: Option<&String>,
@@ -8113,8 +7235,8 @@ impl ServicePayoutSummary {
 struct ServiceLedgerSnapshot {
     total_paid: Quantity,
     total_rebated: Quantity,
-    total_withheld: Quantity,
-    net_paid: Numeric,
+    outstanding_recovery: Quantity,
+    net_paid: Quantity,
     epochs_recorded: usize,
     last_epoch: Option<u32>,
     last_reward_score: Option<u64>,
@@ -8125,7 +7247,7 @@ impl ServiceLedgerSnapshot {
         Self {
             total_paid: snapshot.total_paid.clone(),
             total_rebated: snapshot.total_rebated.clone(),
-            total_withheld: snapshot.total_withheld.clone(),
+            outstanding_recovery: snapshot.outstanding_recovery.clone(),
             net_paid: snapshot.net_paid.clone(),
             epochs_recorded: snapshot.epochs_recorded,
             last_epoch: snapshot.last_epoch,
@@ -8137,7 +7259,7 @@ impl ServiceLedgerSnapshot {
         Self {
             total_paid: row.total_paid.clone(),
             total_rebated: row.total_rebated.clone(),
-            total_withheld: row.total_withheld.clone(),
+            outstanding_recovery: row.outstanding_recovery.clone(),
             net_paid: row.net_paid.clone(),
             epochs_recorded: row.epochs_recorded,
             last_epoch: row.last_epoch,
@@ -8151,322 +7273,6 @@ struct ServiceDashboardSummary {
     total_relays: usize,
     total_open_disputes: usize,
     rows: Vec<ServiceDashboardRow>,
-}
-#[derive(Debug, norito::json::JsonSerialize)]
-struct ReconciliationTransferSummary {
-    relay_id: String,
-    epoch: u32,
-    kind: String,
-    dispute_id: Option<DisputeId>,
-    amount: String,
-    amount_nanos: Option<u128>,
-    amount_conversion_error: Option<String>,
-    source_asset: String,
-    destination: String,
-}
-impl ReconciliationTransferSummary {
-    fn from_record(record: &LedgerTransferRecord) -> Self {
-        let (amount_nanos, amount_conversion_error) =
-            match quantity_to_nanos_checked(&record.amount) {
-                Ok(nanos) => (Some(nanos), None),
-                Err(error) => (None, Some(quantity_to_nanos_error_label(error).to_string())),
-            };
-        Self {
-            relay_id: relay_id_to_hex(record.relay_id),
-            epoch: record.epoch,
-            kind: transfer_kind_label(record.kind).to_string(),
-            dispute_id: record.dispute_id,
-            amount: record.amount.to_string(),
-            amount_nanos,
-            amount_conversion_error,
-            source_asset: record.source_asset.to_string(),
-            destination: record.destination.to_string(),
-        }
-    }
-}
-#[derive(Debug, norito::json::JsonSerialize)]
-struct ReconciliationMismatchSummary {
-    expected: ReconciliationTransferSummary,
-    actual: ReconciliationTransferSummary,
-    reasons: Vec<String>,
-}
-impl ReconciliationMismatchSummary {
-    fn from_mismatch(mismatch: &LedgerTransferMismatch) -> Self {
-        let reasons = mismatch
-            .reasons
-            .iter()
-            .map(|reason| mismatch_reason_label(*reason))
-            .map(str::to_string)
-            .collect();
-        Self {
-            expected: ReconciliationTransferSummary::from_record(&mismatch.expected),
-            actual: ReconciliationTransferSummary::from_record(&mismatch.actual),
-            reasons,
-        }
-    }
-}
-#[derive(Debug, norito::json::JsonSerialize)]
-struct ReconciliationAmountArithmeticSummary {
-    source: String,
-    record: ReconciliationTransferSummary,
-}
-impl ReconciliationAmountArithmeticSummary {
-    fn from_error(error: &LedgerAmountArithmeticError) -> Self {
-        Self {
-            source: ledger_amount_source_label(error.source).to_string(),
-            record: ReconciliationTransferSummary::from_record(&error.record),
-        }
-    }
-}
-#[derive(Debug, norito::json::JsonSerialize)]
-struct ReconciliationReportSummary {
-    clean: bool,
-    matched_transfers: usize,
-    total_expected_transfers: usize,
-    expected_amount: String,
-    exported_amount: String,
-    missing_transfers: Vec<ReconciliationTransferSummary>,
-    unexpected_transfers: Vec<ReconciliationTransferSummary>,
-    mismatched_transfers: Vec<ReconciliationMismatchSummary>,
-    amount_arithmetic_errors: Vec<ReconciliationAmountArithmeticSummary>,
-}
-impl ReconciliationReportSummary {
-    fn from_report(report: &LedgerReconciliationReport) -> Self {
-        let missing_transfers = report
-            .missing_transfers
-            .iter()
-            .map(|entry| ReconciliationTransferSummary::from_record(&entry.record))
-            .collect();
-        let unexpected_transfers = report
-            .unexpected_transfers
-            .iter()
-            .map(ReconciliationTransferSummary::from_record)
-            .collect();
-        let mismatched_transfers = report
-            .mismatched_transfers
-            .iter()
-            .map(ReconciliationMismatchSummary::from_mismatch)
-            .collect();
-        let amount_arithmetic_errors = report
-            .amount_arithmetic_errors
-            .iter()
-            .map(ReconciliationAmountArithmeticSummary::from_error)
-            .collect();
-        Self {
-            clean: report.is_clean(),
-            matched_transfers: report.matched_transfers,
-            total_expected_transfers: report.total_expected_transfers,
-            expected_amount: report.expected_amount.to_string(),
-            exported_amount: report.exported_amount.to_string(),
-            missing_transfers,
-            unexpected_transfers,
-            mismatched_transfers,
-            amount_arithmetic_errors,
-        }
-    }
-}
-#[derive(Debug, norito::json::JsonSerialize)]
-struct ShadowRunRelaySummary {
-    relay_id_hex: String,
-    epochs: usize,
-    payout_nanos: u128,
-    amount_conversion_errors: usize,
-    average_payout_nanos: f64,
-    average_score_per_mille: f64,
-    average_availability_per_mille: f64,
-    average_bandwidth_per_mille: f64,
-    warning_epochs: usize,
-    suspended_epochs: usize,
-    zero_score_epochs: usize,
-}
-#[derive(Debug, norito::json::JsonSerialize)]
-struct ShadowRunAmountConversionError {
-    relay_id_hex: String,
-    epoch: u32,
-    amount: String,
-    reason: String,
-}
-#[derive(Debug, norito::json::JsonSerialize)]
-struct ShadowRunSummary {
-    processed_payouts: usize,
-    total_relays: usize,
-    total_payout_nanos: u128,
-    payout_amount_conversion_errors: Vec<ShadowRunAmountConversionError>,
-    gini_coefficient: f64,
-    top_relay_share: f64,
-    zero_score_epochs: usize,
-    warning_epochs: usize,
-    suspended_epochs: usize,
-    average_availability_per_mille: f64,
-    average_bandwidth_per_mille: f64,
-    skipped_missing_config: usize,
-    skipped_missing_bond: usize,
-    skipped_duplicate: usize,
-    missing_budget_approval: usize,
-    mismatched_budget_approval: usize,
-    expected_budget_approval: Option<String>,
-    errors: Vec<String>,
-    relays: Vec<ShadowRunRelaySummary>,
-}
-#[allow(clippy::too_many_lines)]
-fn build_shadow_run_summary(summary: &DaemonIterationSummary) -> ShadowRunSummary {
-    use std::collections::BTreeMap;
-    #[derive(Default)]
-    struct RelayAccumulator {
-        epochs: usize,
-        payout_nanos: u128,
-        total_score: u64,
-        total_availability: u64,
-        total_bandwidth: u64,
-        warning_epochs: usize,
-        suspended_epochs: usize,
-        zero_score_epochs: usize,
-        amount_conversion_errors: usize,
-    }
-    let mut accumulators: BTreeMap<&str, RelayAccumulator> = BTreeMap::new();
-    let mut payout_amount_conversion_errors = Vec::new();
-    let mut payout_totals: Vec<u128> = Vec::new();
-    let mut sum_availability = 0_u64;
-    let mut sum_bandwidth = 0_u64;
-    let mut total_epochs = 0_usize;
-    let mut warning_epochs_total = 0_usize;
-    let mut suspended_epochs_total = 0_usize;
-    let mut zero_score_epochs_total = 0_usize;
-    let mut max_relay_payout = 0_u128;
-    for payout in &summary.processed {
-        let relay_entry = accumulators.entry(&payout.relay_id_hex).or_default();
-        let payout_nanos = match quantity_to_nanos_checked(&payout.payout_amount) {
-            Ok(nanos) => nanos,
-            Err(error) => {
-                relay_entry.amount_conversion_errors =
-                    relay_entry.amount_conversion_errors.saturating_add(1);
-                payout_amount_conversion_errors.push(ShadowRunAmountConversionError {
-                    relay_id_hex: payout.relay_id_hex.clone(),
-                    epoch: payout.epoch,
-                    amount: payout.payout_amount.to_string(),
-                    reason: quantity_to_nanos_error_label(error).to_string(),
-                });
-                0
-            }
-        };
-        relay_entry.epochs = relay_entry.epochs.saturating_add(1);
-        relay_entry.payout_nanos = relay_entry.payout_nanos.saturating_add(payout_nanos);
-        relay_entry.total_score = relay_entry
-            .total_score
-            .saturating_add(u64::from(payout.metrics.score_per_mille));
-        relay_entry.total_availability = relay_entry
-            .total_availability
-            .saturating_add(u64::from(payout.metrics.availability_per_mille));
-        relay_entry.total_bandwidth = relay_entry
-            .total_bandwidth
-            .saturating_add(u64::from(payout.metrics.bandwidth_per_mille));
-        match payout.metrics.compliance_status.as_str() {
-            "warning" => {
-                relay_entry.warning_epochs = relay_entry.warning_epochs.saturating_add(1);
-                warning_epochs_total = warning_epochs_total.saturating_add(1);
-            }
-            "suspended" => {
-                relay_entry.suspended_epochs = relay_entry.suspended_epochs.saturating_add(1);
-                suspended_epochs_total = suspended_epochs_total.saturating_add(1);
-            }
-            _ => {}
-        }
-        if payout.metrics.score_per_mille == 0 {
-            relay_entry.zero_score_epochs = relay_entry.zero_score_epochs.saturating_add(1);
-            zero_score_epochs_total = zero_score_epochs_total.saturating_add(1);
-        }
-        sum_availability =
-            sum_availability.saturating_add(u64::from(payout.metrics.availability_per_mille));
-        sum_bandwidth = sum_bandwidth.saturating_add(u64::from(payout.metrics.bandwidth_per_mille));
-        total_epochs = total_epochs.saturating_add(1);
-        payout_totals.push(payout_nanos);
-    }
-    let total_payout_nanos: u128 = accumulators.values().map(|acc| acc.payout_nanos).sum();
-    for acc in accumulators.values() {
-        if acc.payout_nanos > max_relay_payout {
-            max_relay_payout = acc.payout_nanos;
-        }
-    }
-    let mut relay_summaries: Vec<ShadowRunRelaySummary> = accumulators
-        .into_iter()
-        .map(|(relay_id_hex, acc)| {
-            let epochs = acc.epochs.max(1); // avoid division by zero
-            let epochs_f64 = usize_to_f64(epochs);
-            ShadowRunRelaySummary {
-                relay_id_hex: relay_id_hex.to_string(),
-                epochs,
-                payout_nanos: acc.payout_nanos,
-                amount_conversion_errors: acc.amount_conversion_errors,
-                average_payout_nanos: u128_to_f64(acc.payout_nanos) / epochs_f64,
-                average_score_per_mille: u64_to_f64(acc.total_score) / epochs_f64,
-                average_availability_per_mille: u64_to_f64(acc.total_availability) / epochs_f64,
-                average_bandwidth_per_mille: u64_to_f64(acc.total_bandwidth) / epochs_f64,
-                warning_epochs: acc.warning_epochs,
-                suspended_epochs: acc.suspended_epochs,
-                zero_score_epochs: acc.zero_score_epochs,
-            }
-        })
-        .collect();
-    relay_summaries.sort_by(|left, right| {
-        right
-            .payout_nanos
-            .cmp(&left.payout_nanos)
-            .then_with(|| left.relay_id_hex.cmp(&right.relay_id_hex))
-    });
-    let gini_coefficient = compute_gini(&payout_totals);
-    let top_share = if total_payout_nanos == 0 {
-        0.0
-    } else {
-        u128_to_f64(max_relay_payout) / u128_to_f64(total_payout_nanos)
-    };
-    let average_availability = if total_epochs == 0 {
-        0.0
-    } else {
-        u64_to_f64(sum_availability) / usize_to_f64(total_epochs)
-    };
-    let average_bandwidth = if total_epochs == 0 {
-        0.0
-    } else {
-        u64_to_f64(sum_bandwidth) / usize_to_f64(total_epochs)
-    };
-    ShadowRunSummary {
-        processed_payouts: total_epochs,
-        total_relays: relay_summaries.len(),
-        total_payout_nanos,
-        payout_amount_conversion_errors,
-        gini_coefficient,
-        top_relay_share: top_share,
-        zero_score_epochs: zero_score_epochs_total,
-        warning_epochs: warning_epochs_total,
-        suspended_epochs: suspended_epochs_total,
-        average_availability_per_mille: average_availability,
-        average_bandwidth_per_mille: average_bandwidth,
-        skipped_missing_config: summary.skipped_missing_config,
-        skipped_missing_bond: summary.skipped_missing_bond,
-        skipped_duplicate: summary.skipped_duplicate,
-        missing_budget_approval: summary.missing_budget_approval,
-        mismatched_budget_approval: summary.mismatched_budget_approval,
-        expected_budget_approval: summary.expected_budget_approval.clone(),
-        errors: summary.errors.clone(),
-        relays: relay_summaries,
-    }
-}
-fn compute_gini(values: &[u128]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    let mut sorted: Vec<f64> = values.iter().map(|value| u128_to_f64(*value)).collect();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let sum: f64 = sorted.iter().sum();
-    if sum == 0.0 {
-        return 0.0;
-    }
-    let n = usize_to_f64(sorted.len());
-    let mut cumulative = 0.0;
-    for (index, value) in sorted.iter().enumerate() {
-        cumulative += (usize_to_f64(index) + 1.0) * value;
-    }
-    (2.0 * cumulative / (n * sum)) - (n + 1.0) / n
 }
 impl ServiceDashboardSummary {
     fn new(dashboard: &EarningsDashboard) -> Self {
@@ -8487,8 +7293,8 @@ struct ServiceDashboardRow {
     relay_id_hex: String,
     total_paid: Quantity,
     total_rebated: Quantity,
-    total_withheld: Quantity,
-    net_paid: Numeric,
+    outstanding_recovery: Quantity,
+    net_paid: Quantity,
     epochs_recorded: usize,
     last_epoch: Option<u32>,
     last_reward_score: Option<u64>,
@@ -8500,7 +7306,7 @@ impl ServiceDashboardRow {
             relay_id_hex: relay_id_to_hex(row.relay_id),
             total_paid: row.total_paid.clone(),
             total_rebated: row.total_rebated.clone(),
-            total_withheld: row.total_withheld.clone(),
+            outstanding_recovery: row.outstanding_recovery.clone(),
             net_paid: row.net_paid.clone(),
             epochs_recorded: row.epochs_recorded,
             last_epoch: row.last_epoch,
@@ -12537,6 +11343,7 @@ impl Run for PinRegisterArgs {
             .as_ref()
             .map(|hex| parse_hex_array::<32>(hex, "successor_of"))
             .transpose()?;
+        let fee_payment = context.transaction_fee_payment()?;
         let client = iroha::blocking::Client::new(context.config().clone())
             .wrap_err("failed to initialize blocking SoraFS client")?;
         let alias_ref = alias_inputs.as_ref().map(|alias| SorafsPinAlias {
@@ -12547,6 +11354,7 @@ impl Run for PinRegisterArgs {
         let response = client
             .post_sorafs_pin_register(SorafsPinRegisterArgs {
                 manifest_payload: &manifest_bytes,
+                fee_payment: &fee_payment,
                 alias: alias_ref,
                 successor_of: successor,
             })

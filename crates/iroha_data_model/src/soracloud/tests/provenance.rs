@@ -385,9 +385,10 @@ fn runtime_provenance_purpose_rejects_unknown_wire_ids() {
 #[test]
 fn inrou_host_withdraw_provenance_payload_is_purpose_bound() {
     let validator_account_id = sample_account_id(0xD1);
-    let encoded = encode_inrou_host_withdraw_provenance_payload(&validator_account_id)
+    let encoded = encode_inrou_host_withdraw_provenance_payload(&validator_account_id, 120_000)
         .expect("encode payload");
-    let canonical = norito::to_bytes(&validator_account_id).expect("encode account id");
+    let canonical =
+        norito::to_bytes(&(validator_account_id.clone(), 120_000_u64)).expect("encode payload");
     let expected = encode_soracloud_runtime_provenance_preimage_v1(
         SoracloudRuntimeProvenancePurposeV1::InrouHostWithdraw,
         &canonical,
@@ -399,6 +400,12 @@ fn inrou_host_withdraw_provenance_payload_is_purpose_bound() {
         &encoded,
     )
     .expect("Inrou withdrawal purpose must validate");
+    assert_ne!(
+        encoded,
+        encode_inrou_host_withdraw_provenance_payload(&validator_account_id, 120_001)
+            .expect("encode payload"),
+        "the signature must bind the exact advert"
+    );
     assert_eq!(
         validate_soracloud_runtime_provenance_preimage_v1(
             SoracloudRuntimeProvenancePurposeV1::InrouHostAdvert,
@@ -688,7 +695,7 @@ fn sample_service(state_bindings: Vec<SoraStateBindingV1>) -> SoraServiceManifes
         placement_targets: BTreeSet::new(),
         route: Some(SoraRouteTargetV1 {
             host: "portal.sora".to_string(),
-            path_prefix: "/app".to_string(),
+            path_prefix: "/api".to_string(),
             service_port: NonZeroU16::new(8081).expect("nonzero"),
             visibility: SoraRouteVisibilityV1::Public,
             tls_mode: SoraTlsModeV1::Required,

@@ -233,11 +233,12 @@ creates pulse demand, vetoes a pulse or a block, or gates node startup.
 8. If a phase deadline is missed, Core derives the eligible `NoResult` reason
    and evidence commitment from persisted state and the containing block
    height. The timed-OVN release slot creates no consensus demand, and the
-   ballot schedule is not aligned to native pulse heights. Until timed-OVN is
-   retired (ballot design section 12.2 step 4), a ballot therefore opens only
-   if a consensus-native pulse is committed at exactly its release height;
-   otherwise it ends `ReleasePulseUnavailable` through this governance-local
-   path once the release height is committed.
+   reducer accepts a registration at any height. Until timed-OVN is retired
+   (ballot design section 12.2 step 4), a ballot therefore opens only if a
+   consensus-native pulse is committed at exactly its release height; otherwise
+   it ends `ReleasePulseUnavailable` through this governance-local path once
+   the release height is committed. The driver plan lists the registration only
+   at the first height whose release height is a native pulse slot.
    `OpeningDeadlineExpired` is available after the immutable opening
    deadline whether the ballot is still awaiting release or is opening. Core
    rejects an unavailable classification for a slot that holds a finalized

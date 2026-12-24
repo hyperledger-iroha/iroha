@@ -9222,6 +9222,22 @@
         ],
         "type": "object"
       },
+      "ControlPlaneServiceError": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "service_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_name",
+          "error"
+        ],
+        "type": "object"
+      },
       "ControlPlaneServiceLeaseSnapshot": {
         "additionalProperties": false,
         "properties": {
@@ -9527,6 +9543,36 @@
           "current_version": {
             "type": "string"
           },
+          "inrou_placement": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SoraInrouServicePlacementRecordV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "inrou_readiness": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InrouReadiness"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "inrou_requirements": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InrouRequirements"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "last_rollout": {
             "anyOf": [
               {
@@ -9609,6 +9655,9 @@
           }
         },
         "required": [
+          "inrou_requirements",
+          "inrou_readiness",
+          "inrou_placement",
           "service_name",
           "current_version",
           "revision_count",
@@ -9629,6 +9678,12 @@
       "ControlPlaneSnapshot": {
         "additionalProperties": false,
         "properties": {
+          "active_inrou_hosts": {
+            "items": {
+              "$ref": "#/components/schemas/SoraInrouHostCapabilityRecordV1"
+            },
+            "type": "array"
+          },
           "audit_event_count": {
             "format": "uint32",
             "maximum": 4294967295,
@@ -9651,6 +9706,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "service_errors": {
+            "items": {
+              "$ref": "#/components/schemas/ControlPlaneServiceError"
+            },
+            "type": "array"
+          },
           "services": {
             "items": {
               "$ref": "#/components/schemas/ControlPlaneServiceSnapshot"
@@ -9663,7 +9724,9 @@
           "service_count",
           "audit_event_count",
           "services",
-          "recent_audit_events"
+          "recent_audit_events",
+          "active_inrou_hosts",
+          "service_errors"
         ],
         "type": "object"
       },
@@ -22831,6 +22894,328 @@
         ],
         "type": "object"
       },
+      "InrouReadiness": {
+        "additionalProperties": false,
+        "properties": {
+          "container_manifest_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "desired_replicas": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "healthy_replicas": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "process_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "service_manifest_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "service_version": {
+            "type": "string"
+          },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/InrouSlotReadiness"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "service_version",
+          "service_manifest_hash",
+          "container_manifest_hash",
+          "process_generation",
+          "desired_replicas",
+          "healthy_replicas",
+          "ready",
+          "slots"
+        ],
+        "type": "object"
+      },
+      "InrouRequirements": {
+        "additionalProperties": false,
+        "properties": {
+          "accounted_storage_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "block_height": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "guest_platform": {
+            "$ref": "#/components/schemas/SoraInrouManifestV1"
+          },
+          "placement_targets": {
+            "items": {
+              "$ref": "#/components/schemas/SoraInrouPlacementTargetV1"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "placement_targets",
+          "guest_platform",
+          "block_height",
+          "accounted_storage_bytes"
+        ],
+        "type": "object"
+      },
+      "InrouSlotReadiness": {
+        "additionalProperties": false,
+        "properties": {
+          "peer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "remaining_egress_bytes": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replica_slot": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/InrouSlotState"
+          },
+          "validator_account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "replica_slot",
+          "state",
+          "reason",
+          "validator_account_id",
+          "peer_id",
+          "remaining_egress_bytes"
+        ],
+        "type": "object"
+      },
+      "InrouSlotState": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Ready",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Unassigned",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "HostUnavailable",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "EgressExhausted",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Unreported",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Hydrating",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Degraded",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Unavailable",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "ConfigOutdated",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Unreachable",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "InstalledBeaconEpochBindingV1": {
         "additionalProperties": false,
         "properties": {
@@ -23828,6 +24213,13 @@
           "host_account_id": {
             "type": "string"
           },
+          "instance_hex": {
+            "description": "Run of a typed call, which deposits and usage vouchers name. Absent for a call in domain metadata.",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
           "max_participants": {
             "description": "Explicit participant limit excluding the host. Omission uses the protocol maximum of 4096.",
             "format": "uint32",
@@ -23868,6 +24260,7 @@
             "type": "string"
           },
           "roster_root_hex": {
+            "description": "Root that the next host proof binds: the roster's Merkle root or, for a typed call, its instance.",
             "maxLength": 64,
             "minLength": 64,
             "pattern": "^[0-9a-f]{64}$",
@@ -23892,6 +24285,33 @@
               "expired"
             ],
             "type": "string"
+          },
+          "tariff": {
+            "additionalProperties": false,
+            "description": "What a member of a typed call agrees to pay. Absent until the host sets it. It never changes afterwards.",
+            "properties": {
+              "asset": {
+                "description": "Asset definition in which members pay.",
+                "type": "string"
+              },
+              "claim_window_ms": {
+                "description": "Time the host has to claim after a member leaves or the call closes.",
+                "format": "uint64",
+                "maximum": 86400000,
+                "minimum": 600000,
+                "type": "integer"
+              },
+              "price_per_minute": {
+                "description": "Price of one minute of acknowledged service, as an exact decimal.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "asset",
+              "claim_window_ms",
+              "price_per_minute"
+            ],
+            "type": "object"
           },
           "title": {
             "type": "string"
@@ -41626,6 +42046,9 @@
       "RollbackPayload": {
         "additionalProperties": false,
         "properties": {
+          "precondition": {
+            "$ref": "#/components/schemas/SoraServiceMutationPreconditionV1"
+          },
           "service_name": {
             "type": "string"
           },
@@ -41635,13 +42058,19 @@
         },
         "required": [
           "service_name",
-          "target_version"
+          "target_version",
+          "precondition"
         ],
         "type": "object"
       },
       "RolloutAdvancePayload": {
         "additionalProperties": false,
         "properties": {
+          "expected_updated_sequence": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
           "governance_tx_hash": {
             "$ref": "#/components/schemas/Hash"
           },
@@ -41671,6 +42100,7 @@
         "required": [
           "service_name",
           "rollout_handle",
+          "expected_updated_sequence",
           "healthy",
           "promote_to_percent",
           "governance_tx_hash"
@@ -50370,7 +50800,8 @@
         "additionalProperties": false,
         "properties": {
           "deployment_deposit": {
-            "$ref": "#/components/schemas/Quantity"
+            "$ref": "#/components/schemas/Quantity",
+            "description": "Nominal admission threshold. Admission transfers and escrows no assets."
           },
           "egress_price_per_mib": {
             "$ref": "#/components/schemas/Quantity"
@@ -50381,7 +50812,8 @@
             "type": "integer"
           },
           "prepaid_runtime_balance": {
-            "$ref": "#/components/schemas/Quantity"
+            "$ref": "#/components/schemas/Quantity",
+            "description": "Lifetime runtime quota authorized for admission and routing. It is not a payment and creates no refundable claim."
           },
           "quota_class": {
             "type": "string"
@@ -50679,6 +51111,65 @@
           "validator_account_id",
           "peer_id",
           "selected_guest_isa"
+        ],
+        "type": "object"
+      },
+      "SoraInrouServicePlacementRecordV1": {
+        "additionalProperties": false,
+        "properties": {
+          "desired_replica_count": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "eligible_validator_count": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "placements": {
+            "items": {
+              "$ref": "#/components/schemas/SoraInrouReplicaPlacementV1"
+            },
+            "type": "array"
+          },
+          "reconciled_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_version": {
+            "const": 1,
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "service_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "service_name",
+          "service_version",
+          "desired_replica_count",
+          "eligible_validator_count",
+          "placements",
+          "reconciled_at_ms",
+          "last_error"
         ],
         "type": "object"
       },
@@ -51174,6 +51665,45 @@
           }
         ]
       },
+      "SoraServiceExactCurrentRevisionPreconditionV1": {
+        "additionalProperties": false,
+        "properties": {
+          "config_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "container_manifest_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "process_generation": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "secret_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "service_manifest_hash": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "service_version": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_version",
+          "service_manifest_hash",
+          "container_manifest_hash",
+          "process_generation",
+          "config_generation",
+          "secret_generation"
+        ],
+        "type": "object"
+      },
       "SoraServiceExecutionPlaneV1": {
         "oneOf": [
           {
@@ -51569,7 +52099,8 @@
             "type": "integer"
           },
           "deployment_deposit": {
-            "$ref": "#/components/schemas/Quantity"
+            "$ref": "#/components/schemas/Quantity",
+            "description": "Highest nominal threshold declared for this lease. No assets are held."
           },
           "economic_clock": {
             "$ref": "#/components/schemas/SoraServiceLeaseClockV1"
@@ -51605,7 +52136,8 @@
             "type": "integer"
           },
           "prepaid_runtime_balance": {
-            "$ref": "#/components/schemas/Quantity"
+            "$ref": "#/components/schemas/Quantity",
+            "description": "Cumulative runtime quota ceiling for this lease, before metered usage. No assets are held."
           },
           "quota_class": {
             "minLength": 1,
@@ -51703,23 +52235,6 @@
             "properties": {
               "status": {
                 "const": "Exhausted",
-                "type": "string"
-              },
-              "value": {
-                "type": "null"
-              }
-            },
-            "required": [
-              "status",
-              "value"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "status": {
-                "const": "Suspended",
                 "type": "string"
               },
               "value": {
@@ -51858,6 +52373,44 @@
           "artifacts"
         ],
         "type": "object"
+      },
+      "SoraServiceMutationPreconditionV1": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "const": "ServiceAbsent",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "condition",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "const": "ExactCurrentRevision",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/SoraServiceExactCurrentRevisionPreconditionV1"
+              }
+            },
+            "required": [
+              "condition",
+              "value"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "SoraServiceSecretEntryV1": {
         "additionalProperties": false,
@@ -52594,6 +53147,34 @@
           }
         ]
       },
+      "SoracloudApartmentStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "lease_expires_height": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "manifest_hash": {
+            "type": "string"
+          },
+          "process_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SoraAgentRuntimeStatusV1"
+          }
+        },
+        "required": [
+          "manifest_hash",
+          "status",
+          "process_generation",
+          "lease_expires_height"
+        ],
+        "type": "object"
+      },
       "SoracloudFheBootstrapKeyProofV1": {
         "additionalProperties": false,
         "properties": {
@@ -52733,6 +53314,113 @@
         ],
         "type": "object"
       },
+      "SoracloudGuestStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "initrd_image_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kernel_image_path": {
+            "type": "string"
+          },
+          "root_volume_name": {
+            "type": "string"
+          },
+          "rootfs_image_path": {
+            "type": "string"
+          },
+          "selected_guest_isa": {
+            "$ref": "#/components/schemas/SoraInrouGuestIsaV1"
+          }
+        },
+        "required": [
+          "selected_guest_isa",
+          "kernel_image_path",
+          "rootfs_image_path",
+          "initrd_image_path",
+          "root_volume_name"
+        ],
+        "type": "object"
+      },
+      "SoracloudHostingState": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Disabled",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Fenced",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Hosting",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "state": {
+                "const": "Stopping",
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "state",
+              "value"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "SoracloudLocalReadBinding": {
         "additionalProperties": false,
         "properties": {
@@ -52782,6 +53470,59 @@
           "state_key",
           "payload_commitment",
           "artifact_hash"
+        ],
+        "type": "object"
+      },
+      "SoracloudLocalReplicaStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "failed": {
+            "type": "boolean"
+          },
+          "health_status": {
+            "$ref": "#/components/schemas/SoraServiceHealthStatusV1"
+          },
+          "host_availability": {
+            "$ref": "#/components/schemas/SoraInrouReplicaHostAvailabilityV1"
+          },
+          "lease_started_height": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "listening": {
+            "type": "boolean"
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "placement_incarnation": {
+            "type": "string"
+          },
+          "replica_slot": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "validator_account_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "replica_slot",
+          "lease_started_height",
+          "placement_incarnation",
+          "host_availability",
+          "validator_account_id",
+          "peer_id",
+          "health_status",
+          "running",
+          "listening",
+          "failed"
         ],
         "type": "object"
       },
@@ -52911,383 +53652,11 @@
         ],
         "type": "object"
       },
-      "SoracloudRuntimeApartmentPlan": {
+      "SoracloudRevisionStatus": {
         "additionalProperties": false,
         "properties": {
-          "apartment_name": {
-            "type": "string"
-          },
-          "approved_artifact_count": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "autonomy_budget_remaining_units": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "autonomy_run_count": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "last_active_sequence": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "lease_expires_height": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "manifest_hash": {
-            "type": "string"
-          },
-          "materialization_dir": {
-            "type": "string"
-          },
-          "pending_mailbox_message_count": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "pending_wallet_request_count": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "process_generation": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "revoked_policy_capability_count": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "status": {
-            "$ref": "#/components/schemas/SoraAgentRuntimeStatusV1"
-          }
-        },
-        "required": [
-          "apartment_name",
-          "manifest_hash",
-          "status",
-          "process_generation",
-          "lease_expires_height",
-          "last_active_sequence",
-          "materialization_dir",
-          "pending_wallet_request_count",
-          "pending_mailbox_message_count",
-          "autonomy_budget_remaining_units",
-          "approved_artifact_count",
-          "autonomy_run_count",
-          "revoked_policy_capability_count"
-        ],
-        "type": "object"
-      },
-      "SoracloudRuntimeArtifactPlan": {
-        "additionalProperties": false,
-        "properties": {
-          "artifact_hash": {
-            "type": "string"
-          },
-          "artifact_path": {
-            "type": "string"
-          },
-          "available_locally": {
+          "active": {
             "type": "boolean"
-          },
-          "handler_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "kind": {
-            "$ref": "#/components/schemas/SoraArtifactKindV1"
-          },
-          "local_cache_path": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind",
-          "artifact_hash",
-          "artifact_path",
-          "handler_name",
-          "local_cache_path",
-          "available_locally"
-        ],
-        "type": "object"
-      },
-      "SoracloudRuntimeInrouPlan": {
-        "additionalProperties": false,
-        "properties": {
-          "initrd_image_path": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "kernel_image_path": {
-            "type": "string"
-          },
-          "root_volume_name": {
-            "type": "string"
-          },
-          "rootfs_image_path": {
-            "type": "string"
-          },
-          "selected_guest_isa": {
-            "$ref": "#/components/schemas/SoraInrouGuestIsaV1"
-          }
-        },
-        "required": [
-          "selected_guest_isa",
-          "kernel_image_path",
-          "rootfs_image_path",
-          "initrd_image_path",
-          "root_volume_name"
-        ],
-        "type": "object"
-      },
-      "SoracloudRuntimeLeaseVolumePlan": {
-        "additionalProperties": false,
-        "properties": {
-          "authoritative_generation": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "kind": {
-            "$ref": "#/components/schemas/SoraLeaseVolumeKindV1"
-          },
-          "lease_expires_height": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "lease_started_height": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "local_materialization_dir": {
-            "type": "string"
-          },
-          "max_total_bytes": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "mount_path": {
-            "type": "string"
-          },
-          "storage_class": {
-            "enum": [
-              "hot",
-              "warm",
-              "cold"
-            ],
-            "type": "string"
-          },
-          "volume_name": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "volume_name",
-          "kind",
-          "storage_class",
-          "mount_path",
-          "max_total_bytes",
-          "lease_started_height",
-          "lease_expires_height",
-          "authoritative_generation",
-          "local_materialization_dir"
-        ],
-        "type": "object"
-      },
-      "SoracloudRuntimeMailboxPlan": {
-        "additionalProperties": false,
-        "properties": {
-          "handler_name": {
-            "type": "string"
-          },
-          "max_message_bytes": {
-            "format": "uint64",
-            "minimum": 16,
-            "type": "integer"
-          },
-          "max_pending_messages": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "queue_name": {
-            "type": "string"
-          },
-          "retention_blocks": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 1,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "handler_name",
-          "queue_name",
-          "max_pending_messages",
-          "max_message_bytes",
-          "retention_blocks"
-        ],
-        "type": "object"
-      },
-      "SoracloudRuntimeReplicaPlan": {
-        "additionalProperties": false,
-        "properties": {
-          "health_status": {
-            "$ref": "#/components/schemas/SoraServiceHealthStatusV1"
-          },
-          "host_availability": {
-            "$ref": "#/components/schemas/SoraInrouReplicaHostAvailabilityV1"
-          },
-          "last_error": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "lease_started_height": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "listen_base_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "materialization_dir": {
-            "type": "string"
-          },
-          "peer_id": {
-            "type": "string"
-          },
-          "pid": {
-            "anyOf": [
-              {
-                "format": "uint32",
-                "maximum": 4294967295,
-                "minimum": 0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "placement_incarnation": {
-            "type": "string"
-          },
-          "replica_slot": {
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "validator_account_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "replica_slot",
-          "lease_started_height",
-          "placement_incarnation",
-          "host_availability",
-          "validator_account_id",
-          "peer_id",
-          "materialization_dir",
-          "health_status",
-          "listen_base_url",
-          "pid",
-          "last_error"
-        ],
-        "type": "object"
-      },
-      "SoracloudRuntimeRevisionRole": {
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "revision_role": {
-                "const": "Active",
-                "type": "string"
-              },
-              "value": {
-                "type": "null"
-              }
-            },
-            "required": [
-              "revision_role",
-              "value"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "revision_role": {
-                "const": "CanaryCandidate",
-                "type": "string"
-              },
-              "value": {
-                "type": "null"
-              }
-            },
-            "required": [
-              "revision_role",
-              "value"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "SoracloudRuntimeServicePlan": {
-        "additionalProperties": false,
-        "properties": {
-          "artifacts": {
-            "items": {
-              "$ref": "#/components/schemas/SoracloudRuntimeArtifactPlan"
-            },
-            "type": "array"
           },
           "authoritative_pending_mailbox_messages": {
             "format": "uint32",
@@ -53298,28 +53667,10 @@
           "bundle_available_locally": {
             "type": "boolean"
           },
-          "bundle_cache_path": {
-            "type": "string"
-          },
           "bundle_hash": {
             "type": "string"
           },
           "bundle_path": {
-            "type": "string"
-          },
-          "config_entry_count": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "config_exports": {
-            "items": {
-              "$ref": "#/components/schemas/SoraConfigExportV1"
-            },
-            "type": "array"
-          },
-          "config_exports_materialization_dir": {
             "type": "string"
           },
           "config_generation": {
@@ -53327,23 +53678,11 @@
             "minimum": 0,
             "type": "integer"
           },
-          "config_materialization_dir": {
-            "type": "string"
-          },
           "desired_replica_count": {
             "format": "uint16",
             "maximum": 65535,
             "minimum": 0,
             "type": "integer"
-          },
-          "effective_env": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "type": "object"
-          },
-          "effective_env_materialization_path": {
-            "type": "string"
           },
           "entrypoint": {
             "type": "string"
@@ -53357,30 +53696,12 @@
           "inrou": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/SoracloudRuntimeInrouPlan"
+                "$ref": "#/components/schemas/SoracloudGuestStatus"
               },
               {
                 "type": "null"
               }
             ]
-          },
-          "lease_expires_height": {
-            "anyOf": [
-              {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "lease_volumes": {
-            "items": {
-              "$ref": "#/components/schemas/SoracloudRuntimeLeaseVolumePlan"
-            },
-            "type": "array"
           },
           "load_factor_bps": {
             "format": "uint16",
@@ -53388,29 +53709,17 @@
             "minimum": 0,
             "type": "integer"
           },
-          "local_replica_slots": {
-            "items": {
-              "format": "uint16",
-              "maximum": 65535,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
-          },
           "local_replicas": {
             "items": {
-              "$ref": "#/components/schemas/SoracloudRuntimeReplicaPlan"
+              "$ref": "#/components/schemas/SoracloudLocalReplicaStatus"
             },
             "type": "array"
           },
-          "mailboxes": {
-            "items": {
-              "$ref": "#/components/schemas/SoracloudRuntimeMailboxPlan"
-            },
-            "type": "array"
-          },
-          "materialization_dir": {
-            "type": "string"
+          "missing_artifact_count": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
           },
           "process_generation": {
             "anyOf": [
@@ -53423,29 +53732,6 @@
                 "type": "null"
               }
             ]
-          },
-          "quota_class": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "remaining_runtime_balance": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Quantity"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "role": {
-            "$ref": "#/components/schemas/SoracloudRuntimeRevisionRole"
           },
           "rollout_handle": {
             "anyOf": [
@@ -53460,53 +53746,20 @@
           "runtime": {
             "$ref": "#/components/schemas/SoraContainerRuntimeV1"
           },
-          "secret_entry_count": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "secret_envelopes_materialization_dir": {
-            "type": "string"
-          },
           "secret_generation": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
-          "service_lease_status": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SoraServiceLeaseStatusV1"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "service_name": {
-            "type": "string"
-          },
-          "service_version": {
-            "type": "string"
-          },
-          "supports_host_read_config": {
-            "type": "boolean"
-          },
-          "supports_host_read_secret_envelope": {
-            "type": "boolean"
-          },
           "traffic_percent": {
             "format": "uint8",
-            "maximum": 255,
+            "maximum": 100,
             "minimum": 0,
             "type": "integer"
           }
         },
         "required": [
-          "service_name",
-          "service_version",
-          "role",
+          "active",
           "traffic_percent",
           "runtime",
           "execution_plane",
@@ -53514,47 +53767,46 @@
           "bundle_path",
           "entrypoint",
           "inrou",
-          "bundle_cache_path",
           "bundle_available_locally",
           "process_generation",
           "desired_replica_count",
-          "local_replica_slots",
-          "local_replicas",
           "health_status",
           "load_factor_bps",
           "authoritative_pending_mailbox_messages",
           "rollout_handle",
           "config_generation",
           "secret_generation",
-          "quota_class",
-          "service_lease_status",
-          "lease_expires_height",
-          "remaining_runtime_balance",
-          "config_entry_count",
-          "secret_entry_count",
-          "config_exports",
-          "supports_host_read_config",
-          "supports_host_read_secret_envelope",
-          "materialization_dir",
-          "config_materialization_dir",
-          "effective_env",
-          "effective_env_materialization_path",
-          "config_exports_materialization_dir",
-          "secret_envelopes_materialization_dir",
-          "lease_volumes",
-          "mailboxes",
-          "artifacts"
+          "missing_artifact_count",
+          "local_replicas"
         ],
         "type": "object"
       },
-      "SoracloudRuntimeSnapshot": {
+      "SoracloudRuntimeStatus": {
         "additionalProperties": false,
         "properties": {
           "apartments": {
             "additionalProperties": {
-              "$ref": "#/components/schemas/SoracloudRuntimeApartmentPlan"
+              "$ref": "#/components/schemas/SoracloudApartmentStatus"
             },
             "type": "object"
+          },
+          "failed_apartments": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "failed_services": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hosting": {
+            "$ref": "#/components/schemas/SoracloudHostingState"
+          },
+          "last_pass_clean": {
+            "type": "boolean"
           },
           "local_peer_id": {
             "anyOf": [
@@ -53588,7 +53840,7 @@
           "services": {
             "additionalProperties": {
               "additionalProperties": {
-                "$ref": "#/components/schemas/SoracloudRuntimeServicePlan"
+                "$ref": "#/components/schemas/SoracloudRevisionStatus"
               },
               "type": "object"
             },
@@ -53601,7 +53853,11 @@
           "observed_block_hash",
           "local_peer_id",
           "services",
-          "apartments"
+          "apartments",
+          "hosting",
+          "failed_services",
+          "failed_apartments",
+          "last_pass_clean"
         ],
         "type": "object"
       },
@@ -53628,15 +53884,11 @@
                 "type": "boolean"
               },
               "snapshot": {
-                "$ref": "#/components/schemas/SoracloudRuntimeSnapshot"
-              },
-              "state_dir": {
-                "type": "string"
+                "$ref": "#/components/schemas/SoracloudRuntimeStatus"
               }
             },
             "required": [
               "available",
-              "state_dir",
               "snapshot"
             ],
             "type": "object"
@@ -53699,14 +53951,10 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
-              },
-              "state_dir": {
-                "type": "string"
               }
             },
             "required": [
               "enabled",
-              "state_dir",
               "observed_height",
               "service_revisions",
               "apartments",
@@ -53806,9 +54054,6 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "state_dir": {
-                "type": "string"
-              },
               "status": {
                 "enum": [
                   "idle",
@@ -53830,7 +54075,6 @@
               "message",
               "observed_height",
               "observed_block_hash",
-              "state_dir",
               "service_revisions",
               "healthy_service_revisions",
               "hydrating_service_revisions",
@@ -53888,7 +54132,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
-              "hosted_replica_count": {
+              "assigned_replica_count": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "desired_replica_count": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "healthy_replica_count": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
@@ -53897,18 +54151,14 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
-              },
-              "unavailable_replica_count": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
               }
             },
             "required": [
               "active_capability_adverts",
               "placed_host_count",
-              "hosted_replica_count",
-              "unavailable_replica_count"
+              "desired_replica_count",
+              "assigned_replica_count",
+              "healthy_replica_count"
             ],
             "type": "object"
           },
@@ -61854,23 +62104,12 @@
               "payload": {
                 "additionalProperties": false,
                 "properties": {
-                  "payout_lifecycle_proposal_id": {
-                    "oneOf": [
-                      {
-                        "$ref": "#/components/schemas/GovernanceParliamentFixedBytes32V1"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
                   "policy": {
                     "$ref": "#/components/schemas/JsonValue"
                   }
                 },
                 "required": [
-                  "policy",
-                  "payout_lifecycle_proposal_id"
+                  "policy"
                 ],
                 "type": "object"
               }
@@ -63420,10 +63659,10 @@
             "type": "integer"
           },
           "helper_ticket_hex": {
-            "description": "Lowercase hexadecimal canonical 788-byte VpnHelperTicketV1 payload.",
-            "maxLength": 1576,
-            "minLength": 1576,
-            "pattern": "^[0-9a-f]{1576}$",
+            "description": "Lowercase hexadecimal canonical 789-byte VpnHelperTicketV1 payload.",
+            "maxLength": 1578,
+            "minLength": 1578,
+            "pattern": "^[0-9a-f]{1578}$",
             "type": "string"
           },
           "lease_fee": {
@@ -99444,6 +99683,51 @@
               }
             }
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The bounded request body did not complete before its read deadline (request_body_timeout).",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "A later certified cut has replaced the requested height (private_settlement_context_superseded). No repeat of this read can succeed; select and authenticate a later cut.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "413": {
             "content": {
               "application/json": {
@@ -117878,6 +118162,7 @@
     },
     "/v1/soracloud/service/config/status": {
       "get": {
+        "description": "Return the config values of one service. The caller needs CanManageSoracloud, or an active config or release grant for that service. Other accounts receive 403.",
         "parameters": [
           {
             "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
@@ -118559,7 +118844,7 @@
     },
     "/v1/soracloud/status": {
       "get": {
-        "description": "Fetch the exact V1 Soracloud service-health, routing, hosted-HTTP topology, resource-pressure, failed-admission, runtime-manager, and control-plane projections. Routing reports `configured_lane_count`, `declared_lane_count`, active lane ids/count, and autoscale-capacity lane ids/count separately.",
+        "description": "Fetch the exact V1 Soracloud service-health, routing, hosted-HTTP topology, resource-pressure, failed-admission, runtime-manager, and control-plane projections. Routing reports `configured_lane_count`, `declared_lane_count`, active lane ids/count, and autoscale-capacity lane ids/count separately. The runtime-manager projection leaves out host paths, process ids, listeners, error texts and effective environments. A service whose ledger state is inconsistent appears in `control_plane.service_errors`, and does not affect the other services. `inrou_readiness` describes what the queried node can reach.",
         "parameters": [
           {
             "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
@@ -133765,7 +134050,7 @@
     },
     "/v1/sorafs/provider/source": {
       "post": {
-        "description": "Read bounded canonical source metadata or one digest-verified chunk for the authenticated governed completion signer of the target provider under an exact live native replication assignment. Current and retained-floor same-State durable finality, both provider admissions, the approved retained manifest, exact order and assignment revision, current full completion authority with its independent registered provider owner, and provider-scoped CanCompleteSorafsReplicationOrder permission are checked before and after payload I/O. Only healthy admitted payload is served. A missing chunk_index requests the Metadata variant once; a present index requests only the Chunk variant with its exact ordinal and bytes, without repeating the complete metadata. Each response is bounded to 4 MiB plus 4 KiB of framing. The response is source material, not completion evidence or a capability to sign or submit completion.",
+        "description": "Read bounded canonical source metadata or a run of consecutive digest-verified chunks for the authenticated governed completion signer of the target provider under an exact live native replication assignment. Current and retained-floor same-State durable finality, both provider admissions, the approved retained manifest, exact order and assignment revision, current full completion authority with its independent registered provider owner, and provider-scoped CanCompleteSorafsReplicationOrder permission are checked before and after payload I/O. Only healthy admitted payload is served. A missing chunk_index requests the Metadata variant once; a present index requests only the Chunks variant: that chunk and as many consecutive chunks after it as fit, each with its exact ordinal and bytes, without repeating the complete metadata. Each response is bounded to 4 MiB plus 4 KiB of framing. The response is source material, not completion evidence or a capability to sign or submit completion.",
         "requestBody": {
           "content": {
             "application/x-norito": {

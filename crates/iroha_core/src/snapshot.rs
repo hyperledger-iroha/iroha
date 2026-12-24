@@ -118,6 +118,12 @@ pub(crate) enum SnapshotCaptureError {
     /// Checked checkpoint serialization refused its byte cap or allocation.
     #[error("bounded checkpoint serialization failed: {0}")]
     BoundedEncoding(norito::json::BoundedJsonError),
+    /// The next block's beacon election also reads the block before this one.
+    #[error("a snapshot at height {height} could not apply the beacon election in the next block")]
+    ElectionPredecessor {
+        /// Committed height that the writer skips.
+        height: usize,
+    },
     /// Canonical snapshot encoding or projection was rejected.
     #[error("invalid canonical State snapshot encoding: {0}")]
     #[cfg(test)]
@@ -143,6 +149,7 @@ impl From<SnapshotCaptureError> for crate::state::MergeLedgerCommitError {
                 Self::StateView(crate::state::StateViewError::Runtime(*error))
             }
             error @ (SnapshotCaptureError::Selection(_)
+            | SnapshotCaptureError::ElectionPredecessor { .. }
             | SnapshotCaptureError::BoundedEncoding(_)) => {
                 Self::ExecutionStatePublication(error.to_string())
             }
@@ -251,17 +258,38 @@ impl CapturedStateSnapshot {
     ) -> Result<Self, SnapshotCaptureError> {
         Self::capture_with_observer_and_releases(releases, || {})
     }
+    /// Capture a rolling snapshot, refusing a height that no restart could continue from.
+    fn capture_restorable(
+        releases: &mut crate::state::StateViewReleases<'_>,
+    ) -> Result<Self, SnapshotCaptureError> {
+        Self::capture_with_encoder(
+            releases,
+            || {},
+            |state, view| {
+                if crate::sumeragi::pq_beacon::next_block_applies_election(view) {
+                    return Err(SnapshotCaptureError::ElectionPredecessor {
+                        height: view.block_hashes.len(),
+                    });
+                }
+                Self::encode(state, view)
+            },
+        )
+    }
     fn capture_with_observer_and_releases(
         releases: &mut crate::state::StateViewReleases<'_>,
         after_serialization: impl FnOnce(),
     ) -> Result<Self, SnapshotCaptureError> {
-        Self::capture_with_encoder(releases, after_serialization, |state, view| {
-            // TODO: Bound the ordinary snapshot serializer's allocation while
-            // preserving the exact JSON encoding.
-            let mut json = String::new();
-            serialize_state_snapshot(state, view, &mut json)?;
-            Ok(json)
-        })
+        Self::capture_with_encoder(releases, after_serialization, Self::encode)
+    }
+    fn encode(
+        state: &State,
+        view: &crate::state::StateView<'_>,
+    ) -> Result<String, SnapshotCaptureError> {
+        // TODO: Bound the ordinary snapshot serializer's allocation while
+        // preserving the exact JSON encoding.
+        let mut json = String::new();
+        serialize_state_snapshot(state, view, &mut json)?;
+        Ok(json)
     }
     fn capture_with_encoder(
         releases: &mut crate::state::StateViewReleases<'_>,
@@ -1140,6 +1168,14 @@ impl SnapshotMaker {
                 }
                 Err(TryWriteError::Capture(error)) if error.is_observation_changed() => {
                     iroha_logger::debug!(%error, "Deferring snapshot until a stable State observation is available");
+                }
+                Err(TryWriteError::Capture(SnapshotCaptureError::ElectionPredecessor {
+                    height,
+                })) => {
+                    iroha_logger::debug!(
+                        height,
+                        "Keeping the previous snapshot until the next block applies its beacon election"
+                    );
                 }
                 Err(TryWriteError::CommitEvidenceResourceDeferred { height, reason }) => {
                     iroha_logger::debug!(height, %reason, "Deferring snapshot until original commit-evidence resources are available");
@@ -3632,6 +3668,16 @@ where
             reason: format!("snapshot state activates a light-client profile: {unavailable}"),
         });
     }
+    // A checkpoint is retained at whatever height the committed policy names, and that can be
+    // the block before a beacon election. Such a State cannot apply the election, so startup
+    // continues with an older generation instead of failing replay on every restart.
+    if matches!(purpose, SnapshotRestorePurpose::Startup)
+        && crate::sumeragi::pq_beacon::next_block_applies_election(&state.view())
+    {
+        return Err(TryReadError::ElectionPredecessorRequired {
+            snapshot_height: snapshot_height_u64,
+        });
+    }
     // Runtime configuration is a semantic check on the newly decoded, still-isolated state. Canonicality was enforced while each
     // borrowed field was typed-decoded, so no second full payload is built here.
     // All checks remain ahead of snapshot-driven Kura extension or pruning.
@@ -5324,7 +5370,7 @@ fn try_write_snapshot_with_limit_and_policy(
                 let _publication_guard = SNAPSHOT_PUBLICATION_LOCK.lock();
                 // TODO: Add a `Write`-backed Norito JSON sink so production can emit this
                 // canonical payload directly into the authenticated staging descriptor.
-                let captured = CapturedStateSnapshot::capture_with_releases(&mut read_releases)
+                let captured = CapturedStateSnapshot::capture_restorable(&mut read_releases)
                     .map_err(TryWriteError::Capture)?;
                 try_write_snapshot_payload_with_limit_locked(
                     state,
@@ -5528,6 +5574,34 @@ pub(crate) fn try_write_snapshot(
         merkle_chunk_size,
         iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES,
     )
+}
+/// Publish the current State at any height, as the committed checkpoint policy does.
+#[cfg(test)]
+pub(crate) fn write_snapshot_at_any_height(
+    state: &State,
+    store_dir: impl AsRef<Path>,
+    signing_key: &KeyPair,
+    merkle_chunk_size: NonZeroUsize,
+) -> Result<(), TryWriteError> {
+    let captured = CapturedStateSnapshot::capture(state).map_err(TryWriteError::Capture)?;
+    let _publication_guard = SNAPSHOT_PUBLICATION_LOCK.lock();
+    try_write_snapshot_payload_with_limit_locked(
+        state,
+        store_dir,
+        signing_key,
+        (
+            merkle_chunk_size,
+            iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES,
+            SnapshotResourcePolicy::default(),
+        ),
+        captured.json.as_bytes(),
+        captured.identity,
+        &AllocationBudget::new(
+            iroha_config::parameters::defaults::snapshot::MAX_READ_BUFFER_BYTES.get(),
+        ),
+        true,
+    )
+    .map(|_| ())
 }
 struct DurableSnapshotGeometryCheckpoint {
     chain_id: ChainId,

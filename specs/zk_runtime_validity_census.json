@@ -2433,6 +2433,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sns.rs", "node_policy_read", "endorsement.quorum", 1],
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "node_policy_read", "hf_shared_leases.drain_grace.*", 1],
     ["crates/iroha_core/src/smartcontracts/isi/staking.rs", "node_policy_read", "staking.max_validators", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/staking_preparation.rs", "node_policy_read", "staking.max_validators", 1],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "dataspace_fee_sponsor_program_ids", 1],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "endorsement.committee_keys", 1],
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "endorsement.quorum", 3],
@@ -2475,7 +2476,7 @@
    "attribution": "read",
    "open_reason": "Execution and quote readers borrow committed StateParameters fee policy. The three detector occurrences in executor.rs and executor/root_fees.rs pass nexus.fees to captured_execution_policy only as the alternate for test-only mutation HC396. Production requires original.root_fees() and refuses its absence; the alternate is never a fallback. Two Torii fee projection consumers remain recorded. Current-candidate native compilation, generated digests/fixtures, retained-parameter resource custody and combined network qualification remain pending; no complete F.4 or monetary qualification is claimed.",
    "sites": [
-    ["crates/iroha_core/src/executor.rs", "node_policy_read", "fees", 2],
+    ["crates/iroha_core/src/executor.rs", "node_policy_read", "fees", 1],
     ["crates/iroha_core/src/executor/root_fees.rs", "node_policy_read", "fees", 1],
     ["crates/iroha_torii/src/game.rs", "node_policy_read", "fees", 1],
     ["crates/iroha_torii/src/lib.rs", "node_policy_read", "fees", 2]
@@ -3005,7 +3006,7 @@
    "note": "QuantityLifecycleOrder, lifecycle layouts and `quantity_kind_matches_live_lifecycle` order and check the writes of one quantity through its creation, mutation and retirement inside a block (state/fastpq_quantity_capture.rs and the prover's quantity tape). Nothing is activated or made available.",
    "sites": [
     ["crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect/funded_preparation.rs", "activation", "lifecycle", 2],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "activation", "lifecycle", 20],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "activation", "lifecycle", 19],
     ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "activation", "lifecycle", 12],
     ["crates/iroha_data_model/src/fastpq/execution_effect.rs", "activation", "lifecycle", 1]
    ]
@@ -3913,9 +3914,10 @@
    "gates": "Kaigi: code that names an activation or a lifecycle state.",
    "decided_by": "Committed State already decides it.",
    "attribution": "path_rule",
-   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State.",
+   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State. runtime/catalog/kaigi_sessions.rs names the lifecycle module among the earlier modules that the typed-calls addition may follow; a governed selection in committed State activates it.",
    "sites": [
-    ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "activation", "lifecycle", 3]
+    ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "activation", "lifecycle", 3],
+    ["crates/iroha_core/src/runtime/catalog/kaigi_sessions.rs", "activation", "lifecycle", 1]
    ]
   },
   {
@@ -3928,11 +3930,17 @@
    "gates": "Kaigi: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`KaigiRelayHealthStatus::Unavailable` and its CLI argument (crates/iroha_data_model/src/kaigi.rs, crates/iroha_cli/src/commands/kaigi.rs): a reported relay health value stored as data. It gates no proof operation. CertifiedRosterError::Unavailable reports a missing certified membership view to the SDK reader.",
+   "note": "`KaigiRelayHealthStatus::Unavailable` and its CLI argument (crates/iroha_data_model/src/kaigi.rs, crates/iroha_cli/src/commands/kaigi.rs): a reported relay health value stored as data. It gates no proof operation. CertifiedRosterError::Unavailable reports a missing certified membership view to the SDK reader. KaigiLive passes it on. TicketError::Unavailable (kaigi/soranet.rs) and KaigiRouteCloseV1::Unavailable (soranet/kaigi_route.rs) tell a member that a relay, the hub or the call host cannot be reached now. KaigiClientErrorV1::VerificationUnavailable (iroha_core_zk) and its JavaScript code say that the native verifier refused work for lack of local resources. All of them are answers of client and transport code; no block depends on them.",
    "sites": [
     ["crates/iroha_cli/src/commands/kaigi.rs", "unavailable", "unavailable", 3],
     ["crates/iroha_data_model/src/kaigi.rs", "unavailable", "unavailable", 3],
-    ["crates/iroha/src/kaigi/certified.rs", "unavailable", "unavailable", 2]
+    ["crates/iroha/src/kaigi/certified.rs", "unavailable", "unavailable", 3],
+    ["crates/iroha/src/kaigi/live.rs", "unavailable", "unavailable", 1],
+    ["crates/iroha/src/kaigi/soranet.rs", "unavailable", "unavailable", 4],
+    ["crates/iroha_core_zk/src/kaigi_client_v1.rs", "unavailable", "unavailable", 5],
+    ["crates/iroha_core_zk/src/kaigi_client_v1/statement.rs", "unavailable", "unavailable", 1],
+    ["crates/iroha_data_model/src/soranet/kaigi_route.rs", "unavailable", "unavailable", 2],
+    ["crates/iroha_js_host/src/kaigi_proof_v1.rs", "unavailable", "unavailable", 1]
    ]
   },
   {
@@ -4466,11 +4474,12 @@
    "gates": "SCCP proofs: code that names an activation or a lifecycle state.",
    "decided_by": "Outside the ZK delivery plan; recorded for visibility only.",
    "attribution": "path_rule",
-   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority.",
+   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. The TON client reads the activated bucket count to check whether a consumption lookup is in range. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority.",
    "sites": [
-    ["crates/iroha_cli/src/sccp/mod.rs", "activation", "activation", 5],
+    ["crates/iroha_cli/src/sccp/mod.rs", "activation", "activation", 10],
     ["crates/iroha_cli/src/sccp/origin.rs", "activation", "activation", 9],
     ["crates/iroha_cli/src/sccp/record.rs", "activation", "activation", 2],
+    ["crates/iroha_cli/src/sccp/ton.rs", "activation", "activation", 2],
     ["crates/iroha_cli/src/sccp/transfers/burn_guard.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/controls.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/eligibility.rs", "activation", "activation", 2],
@@ -4482,7 +4491,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/restoration/facts/taira.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/generation_record.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/generations.rs", "activation", "activation", 7],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "activation", "activation", 39],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "activation", "activation", 40],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "suspended", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs", "activation", "activation", 8],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs", "activation", "activation", 3],
@@ -4496,7 +4505,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata.rs", "activation", "activation", 9],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "activation", "activation", 23],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "activation", "lifecycle", 6],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/registry.rs", "activation", "activation", 20],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/registry.rs", "activation", "activation", 21],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/self_claim.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs", "activation", "activation", 10],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/store.rs", "activation", "activation", 4],
@@ -4506,7 +4515,7 @@
     ["crates/iroha_core/src/state/authority_registry/complete/table_capture.rs", "unavailable", "suspended", 3],
     ["crates/iroha_core/src/state/authority_registry/world.rs", "unavailable", "suspended", 2],
     ["crates/iroha_core/src/state/deserialize_world.rs", "unavailable", "suspended", 1],
-    ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "activation", "activation", 25],
+    ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "activation", "activation", 26],
     ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "unavailable", "suspended", 7],
     ["crates/iroha_core/src/sumeragi/evidence/sccp_record.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/sumeragi/penalties/sccp.rs", "activation", "activation", 2],
@@ -4522,7 +4531,7 @@
     ["crates/irohad/src/sccp_keeper/l5.rs", "activation", "activation", 5],
     ["crates/iroha_cli/src/sccp/monitor.rs", "activation", "activation", 1],
     ["crates/iroha_cli/src/sccp/reconcile/prepare.rs", "activation", "activation", 3],
-    ["crates/iroha_core/src/runtime.rs", "activation", "activation", 1],
+    ["crates/iroha_core/src/runtime/catalog.rs", "activation", "activation", 1],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "activation", 6],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients/recovery.rs", "activation", "activation", 2],
@@ -4711,13 +4720,13 @@
    "note": "`SoraServiceLifecycleActionV1` (Deploy, Upgrade, Rollout, the FHE policy register, rotate and revoke actions and the others), `SoraLifecycleHooksV1`, `container_lifecycle`, `SORA_INROU_LIFECYCLE_GRACE_MAX_SECS_V1`, and the model-host names `Activate`, `ActivationFailed`, `activation_audit_sequence`, `deactivated_by_transaction_hash` and `HF_QUEUED_WINDOW_EXPIRED_BEFORE_ACTIVATION_REASON`: audit kinds and state of ordinary authorized SoraCloud deployment transactions and of shared model leases. In isi/soracloud.rs the field `lifecycle` is also the in-force state of an FHE policy version compared with `Active` (its type is entry soracloud.revocation_state). They are committed State transitions of the hosting product and gate no proof operation. The rollout field max_unavailable_replicas bounds replica replacement. Service permission activation uses a governed change set.",
    "sites": [
     ["crates/iroha_cli/src/soracloud.rs", "activation", "lifecycle", 42],
-    ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "activation", "activation", 10],
-    ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "activation", "lifecycle", 40],
+    ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "activation", "activation", 13],
+    ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "activation", "lifecycle", 37],
     ["crates/iroha_data_model/src/soracloud/deployment.rs", "activation", "lifecycle", 4],
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "activation", "activation", 3],
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "activation", "lifecycle", 8],
     ["crates/iroha_data_model/src/soracloud/schema.rs", "activation", "lifecycle", 10],
-    ["crates/iroha_torii/src/soracloud.rs", "activation", "lifecycle", 37],
+    ["crates/iroha_torii/src/soracloud.rs", "activation", "lifecycle", 42],
     ["crates/iroha_cli/src/soracloud.rs", "unavailable", "unavailable", 6],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "activation", "lifecycle", 1],
@@ -4784,18 +4793,24 @@
    "owner": null,
    "path": "crates/iroha_cli/src/soracloud.rs",
    "symbol": "qualification",
-   "gates": "SoraCloud FHE: command-line records of an Inrou preseed qualification run and of SoraFS pin readiness.",
-   "decided_by": "Committed State already decides it.",
+   "gates": "Inrou publication, SoraFS pin readiness and deployed service health.",
+   "decided_by": "The CLI checks ingestion receipts. Torii combines committed host assignments and reported health with reachability from the queried node.",
    "attribution": "read",
-   "note": "`InrouPreseedQualificationOutput`, `read_inrou_preseed_qualification_file`, `require_active_inrou_qualification_targets`, `SorafsPinManifestReadiness` and `TairaInrouCanaryPinReadinessV1` in crates/iroha_cli/src/soracloud.rs: files and probes of the operator's rehearsal workflow. AGENTS.md states that these qualification verdicts are engineering diagnostics, never signing or deployment prerequisites; no node reads them. InrouReadiness reports the observed deployed service state.",
+   "note": "Publishing an HttpService on Inrou requires the local durable preseed receipt or signed rolling receipts from the target hosts. The optional devnet rehearsal is separate. Operators can inspect pin approval, revision readiness and rollback progress. Inrou slot status reports host eligibility, lease egress, process and configuration generation, guest health and reachability. HostUnavailable means the host lost eligibility. Unavailable reports guest health. These observations can differ across nodes and do not determine FHE proof validity.",
    "sites": [
-    ["crates/iroha_cli/src/soracloud.rs", "qualification", "qualification", 50],
-    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 42],
+    ["crates/iroha_cli/src/soracloud.rs", "qualification", "qualification", 53],
+    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 49],
     ["crates/iroha_cli/src/soracloud/availability.rs", "qualification", "qualification", 1],
-    ["crates/iroha_cli/src/soracloud/readiness.rs", "qualification", "readiness", 7],
-    ["crates/iroha_cli/src/soracloud/rolling_preseed.rs", "qualification", "qualification", 15],
-    ["crates/iroha_cli/src/soracloud/wait.rs", "qualification", "readiness", 2],
-    ["crates/iroha_torii/src/soracloud.rs", "qualification", "readiness", 8]
+    ["crates/iroha_cli/src/soracloud/readiness.rs", "qualification", "readiness", 8],
+    ["crates/iroha_cli/src/soracloud/revision.rs", "qualification", "readiness", 2],
+    ["crates/iroha_cli/src/soracloud/rolling_preseed.rs", "qualification", "qualification", 17],
+    ["crates/iroha_cli/src/soracloud/wait.rs", "qualification", "readiness", 5],
+    ["crates/iroha_torii/src/soracloud.rs", "qualification", "readiness", 11],
+    ["crates/iroha_torii/src/soracloud.rs", "unavailable", "local_resource", 1],
+    ["crates/iroha_torii/src/soracloud.rs", "unavailable", "unavailable", 2],
+    ["crates/iroha_torii_shared/src/soracloud_status.rs", "qualification", "readiness", 1],
+    ["crates/iroha_torii_shared/src/soracloud_status.rs", "unavailable", "local_resource", 1],
+    ["crates/iroha_torii_shared/src/soracloud_status.rs", "unavailable", "unavailable", 1]
    ]
   },
   {
@@ -4805,12 +4820,11 @@
    "owner": "C.6",
    "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
    "symbol": "unsupported_backend",
-   "gates": "SoraCloud FHE: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
+   "gates": "SoraCloud FHE: typed unavailable or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "For the first group: an unfinished operation keeps an accurate typed error that no configuration, feature or environment changes, and stays mandatory work of the owner; a finished operation removes it. For the second group nothing changes: it is ordinary validation of carried bytes, identical on every validator.",
    "attribution": "read",
-   "note": "Production refuses the unqualified BFV profile. require_fhe_support in crates/iroha_data_model/src/soracloud.rs permits the FheUnavailable error only on Taira. Provenance, admissibility, key and proof checks still apply to test inputs. The eight-party share verifier remains unavailable. Suspended is a hosting state, max_unavailable_replicas is a rollout bound and SERVICE_UNAVAILABLE is a Torii HTTP status.",
+   "note": "Production refuses the unqualified BFV profile. require_fhe_support in crates/iroha_data_model/src/soracloud.rs permits the FheUnavailable error only on Taira. Provenance, admissibility, key and proof checks still apply to test inputs. The eight-party share verifier remains unavailable. The rollout bound is max_unavailable_replicas and SERVICE_UNAVAILABLE is a Torii HTTP status.",
    "sites": [
-    ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "unavailable", "suspended", 3],
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "unavailable", "unsupported", 7],
     ["crates/iroha_core/src/soracloud_runtime.rs", "unavailable", "unavailable", 3],
@@ -4820,7 +4834,6 @@
     ["crates/iroha_data_model/src/soracloud/deployment.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_data_model/src/soracloud/fhe.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "unavailable", "unavailable", 2],
-    ["crates/iroha_data_model/src/soracloud/schema.rs", "unavailable", "suspended", 3],
     ["crates/iroha_data_model/src/soracloud/schema.rs", "unavailable", "unavailable", 3],
     ["crates/iroha_torii/src/soracloud/bounded_public_response.rs", "unavailable", "unavailable", 1]
    ]
@@ -5043,8 +5056,8 @@
     ["crates/iroha_torii/src/soranet_privacy_ingress.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_torii/src/stream_token_custody_proof.rs", "unavailable", "unavailable", 5],
     ["crates/irohad/src/runtime_provider_broker/protocol/platform/operation_dispatch/privacy.rs", "unavailable", "unavailable", 6],
-    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unavailable", 38],
-    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unsupported", 8],
+    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unavailable", 40],
+    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "unsupported", 7],
     ["crates/irohad/src/soracloud_runtime_signer.rs", "unavailable", "unavailable", 7],
     ["crates/irohad/src/soracloud_runtime_signer.rs", "unavailable", "unsupported", 4]
    ]
@@ -6252,7 +6265,6 @@
    "note": "Native committee, rotation, finality, message and control HTTP reads now invoke the admitted original native reader. Missing or inconsistent original source/rotation custody remains unavailable, not authenticated absence; actual Pruned has its own response. UnsupportedScope requires the actual Global root. Request deadline/cancellation is 408 and local capacity or source refusal is 503, with no-store responses. Forgery synchronous execution rechecks the original parent and uses a sticky local storage refusal for missing/inconsistent source or resource failure before any deterministic result can publish; bad signed evidence remains a separate protocol rejection. Native evidence-record and funded-attribution decoders explicitly refuse SCCP data: they are not the independent SccpRestore archive reauthentication owner selected by sumeragi/evidence/restoration.rs. Missing required original anchors refuse that SCCP restoration; decoded snapshot claims are not authority. Light-client profile absence still arms VerifierArtifactsUnavailable during execution, and fee-sink absence remains a deterministic pending reason. RegisterRoute launch gaps remain sccp.qualification. The block hook now calls generation/anchor pruning, which preserves pending forgery penalties and retained generation boundaries. Generation/anchor allocation failure remains Deferred rather than deterministic Degraded. This inventory does not qualify complete SCCP delivery. The CLI TON evidence helper (iroha_cli sccp/ton.rs) turns BuildError::Unavailable of the account-state proof builder into no evidence (`Ok(None)`): a local client outcome, not authenticated absence. Current forgery/read proofs preserve UnsupportedGeometry and the original physical pairing/allocation refusal; neither is authenticated absence. ForgeryLocalRefusal now distinguishes Storage(original), armed on State, from Execution(original), retained in World as execution deferral. Count changes do not qualify SCCP delivery. The borrowed source_error signature preserves original refusal classification. Coalition collateral additionally refuses missing committed staking policy explicitly; this new unavailable occurrence is not a readiness gate. Fee exemption (sccp/fees.rs) reads keepalive::DueWorkUnavailable as no due Parliament work, so that keepalive is not fee-exempt; it is not a readiness gate either. A failed native read of Parliament or reconciliation authority yields Unavailable. The governance clock refuses an undecidable due prefix before block execution.",
    "sites": [
     ["crates/iroha_cli/src/sccp/mod.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_cli/src/sccp/recipient_claim.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_cli/src/sccp/ton.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/admission.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/certification.rs", "unavailable", "unavailable", 4],
@@ -6285,7 +6297,7 @@
     ["crates/iroha_data_model/src/sccp/inbound.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 6],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unsupported", 1],
-    ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 3],
+    ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs", "unavailable", "unavailable", 6],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs", "unavailable", "unavailable", 20]
@@ -7597,6 +7609,7 @@
   "iroha": {
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0},
+   "kaigi-soranet": {"class": "service_surface", "reason": "The client's media transport over a SoraNet relay and a Kaigi hub. It adds the QUIC client and no validity rule."},
    "mutation-testing": {"class": "development_or_test", "reason": "Test-only mutation feature: the crate unconditionally includes its *_mutation_guard.rs, whose compile_error rejects this feature outside cfg(test). No shipping dependency/library build can enable it."},
    "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 1},
    "test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
@@ -7828,7 +7841,7 @@
  },
  "summary": {
   "entries": 253,
-  "sites": 1665,
+  "sites": 1677,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 39, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

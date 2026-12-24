@@ -151,7 +151,7 @@ def afterClose (w : World State) (a : AccountId) : Guards :=
   fxChecks c a ++ soraFsChecks s.soraFs a ++ kagemushaChecks s a ++
   [(!(c.amx.any (fun r => r.custody == a || r.escrows.any (fun (src,dst,settled) =>
       settled.isNone && (src.account == a || dst == a))) || (c.gameCustody a).isSome ||
-      c.assetEscrows.contains a || c.vpnLeases.contains a),.policy),
+      c.assetEscrows.contains a || c.vpnLeases.contains a || c.kaigiDeposits == some a),.policy),
    ((c.activeVpn a).isNone,.policy), (w.ledger.account a,.notFound),
    (!hasKey s a nonceKey,.policy), (!hasKey s a controlKey,.policy)] ++
   LifecycleDomainAccounts.readCheck (Rekey.Retention.privacy s.privacy a) ++

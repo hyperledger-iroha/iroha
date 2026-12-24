@@ -56,23 +56,43 @@ sync path updates the bundle hash automatically.
 ## Publish + deploy
 
 ```bash
-SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080 ./release.sh
+export IROHA_CONFIG="$HOME/private/client.toml" IROHA_FEE_PAYER=authority
+export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
+./release.sh
+```
+
+The publishing scripts check `IROHA_CONFIG`, `IROHA_FEE_PAYER`, `TORII_URL` and
+`SORAFS_RETENTION_EPOCH` before they build anything. `IROHA_CONFIG` is the
+absolute path of the client configuration that signs the release. To charge a
+sponsor program, set `IROHA_FEE_PAYER=sponsor` with `IROHA_FEE_PROGRAM` and
+`IROHA_FEE_PROGRAM_REVISION`. The selected payer covers every SoraFS pin and the
+release transaction. If Torii requires an API token, set `API_TOKEN_FILE` to an
+owner-only file. The scripts never put the token on a command line.
+
+The script is equivalent to these commands. The dry run needs neither a client
+configuration nor a fee payer:
+
+```bash
 iroha soracloud app doctor --manifest ./app_manifest.json
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --sorafs-retention-epoch 2000000000 --dry-run
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --sorafs-retention-epoch 2000000000
+iroha soracloud app release --manifest ./app_manifest.json \
+  --torii-url "$TORII_URL" --sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH" --dry-run
+iroha --config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER" soracloud app release --manifest ./app_manifest.json \
+  --torii-url "$TORII_URL" --sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH"
 ```
 
 Choose a future Unix-second SoraFS retention boundary for the release and
 reuse that exact value on every retry. It is part of each manifest identity.
 
-`app release` is the only first-release app mutation command. It does not
-accept a build bypass, and it returns overall success only after authoritative
-status reconciliation and an exact live 2xx route/health probe.
+`app release` deploys a new app and `app upgrade` replaces every service of a
+deployed one. Give the app and its service a new version before an upgrade. Both
+commands take the same options. Neither accepts a build bypass, and each returns
+overall success only after authoritative status reconciliation and an exact live
+2xx route/health probe.
 
 ## Inspect deployed status
 
 ```bash
-iroha soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
+iroha --config "$IROHA_CONFIG" soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
 ```
 
 `app status` keeps one entry per child service manifest and reports the child

@@ -1,4 +1,4 @@
-//! Build, rotate, inspect, and verify SoraNet guard-directory artifacts.
+//! Publish and inspect SoraNet relay directories.
 use clap::{Parser, Subcommand};
 use iroha_crypto::soranet::directory::{
     GuardDirectorySnapshotV2, compute_snapshot_digest, read_guard_directory_snapshot_file,
@@ -7,8 +7,11 @@ use norito::json;
 use soranet_relay::{
     directory::{
         DirectoryBuildError, DirectoryBuildOptions, DirectoryMetadata, DirectoryRotateError,
-        RotationKeys, build_snapshot_from_config_with_options,
-        collect_guard_pinning_proofs_from_directory, inspect_snapshot,
+        IssuerKeys, build_snapshot_from_config_with_options,
+        collect_guard_pinning_proofs_from_directory,
+        head::{Previous, propose},
+        inspect_snapshot,
+        issue::{RelayIdentity, issue},
         read_guard_pinning_proof_file, rotate_snapshot_with_os_rng,
     },
     guard::verify_guard_pinning_proof,
@@ -23,7 +26,7 @@ use std::{
 #[command(
     name = "soranet-directory",
     version,
-    about = "Build, rotate, and inspect SoraNet guard directory snapshots"
+    about = "Issue, build, rotate, approve and inspect SoraNet relay directories"
 )]
 struct Args {
     #[command(subcommand)]
@@ -31,6 +34,36 @@ struct Args {
 }
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Generate the identity of one relay.
+    RelayIdentity {
+        /// New owner-private file for `handshake.descriptor_manifest_path` of the relay.
+        #[arg(long)]
+        manifest_out: PathBuf,
+        /// New public record for the directory issuer.
+        #[arg(long)]
+        public_out: PathBuf,
+    },
+    /// Generate the keys of a directory issuer.
+    IssuerKeys {
+        /// New owner-private directory for the keys.
+        #[arg(long)]
+        keys_out: PathBuf,
+    },
+    /// Issue the certificates of one publication and the matching `build` input.
+    Issue {
+        /// JSON list of relays with their roles, weights and endpoints.
+        #[arg(long)]
+        config: PathBuf,
+        /// Directory from `issuer-keys` or from an earlier rotation.
+        #[arg(long)]
+        issuer_keys: PathBuf,
+        /// Unix second of the publication; defaults to the current time.
+        #[arg(long, value_name = "UNIX_SECONDS")]
+        at_unix: Option<i64>,
+        /// New directory for the certificates and `build.json`.
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
     /// Build a guard directory snapshot from the supplied JSON configuration.
     Build {
         #[arg(long)]
@@ -49,9 +82,12 @@ enum Command {
         /// Independently trusted digest of the exact source snapshot (64 lowercase hex characters).
         #[arg(long, value_name = "LOWERCASE_HEX")]
         expected_snapshot_digest: String,
-        /// Unix second at which to authenticate the source; defaults to the current time.
+        /// Unix second of the new publication; defaults to the current time.
         #[arg(long, value_name = "UNIX_SECONDS")]
         at_unix: Option<i64>,
+        /// Lifetime of the new publication; defaults to that of the source.
+        #[arg(long, value_name = "SECONDS")]
+        valid_for_secs: Option<u32>,
         #[arg(long)]
         out: PathBuf,
         #[arg(long)]
@@ -59,6 +95,38 @@ enum Command {
         /// New owner-private directory in which all generated issuer keys are published.
         #[arg(long)]
         keys_out: PathBuf,
+    },
+    /// Prepare the head that approves a snapshot, and its parameter proposal.
+    Head {
+        /// JSON with the network, puzzle, bond rules and reviewed relay topology.
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        snapshot: PathBuf,
+        /// Digest of the exact snapshot under review (64 lowercase hex characters).
+        #[arg(long, value_name = "LOWERCASE_HEX")]
+        expected_snapshot_digest: String,
+        /// Value of `soranet_directory_v1` in the chain now (64 lowercase hex
+        /// characters), or `none` before the first publication.
+        #[arg(long, value_name = "LOWERCASE_HEX|none")]
+        committed: String,
+        /// Head of the committed publication, which this one follows or corrects.
+        #[arg(long, requires = "previous_snapshot")]
+        previous_head: Option<PathBuf>,
+        /// Snapshot which that head approves.
+        #[arg(long, requires = "previous_head")]
+        previous_snapshot: Option<PathBuf>,
+        /// Unix second at which clients must accept the head; defaults to the current time.
+        #[arg(long, value_name = "UNIX_SECONDS")]
+        at_unix: Option<i64>,
+        /// Canonical head for clients and relays.
+        #[arg(long)]
+        out: PathBuf,
+        /// Input of `iroha ledger parameter set`.
+        #[arg(long)]
+        proposal: PathBuf,
+        #[arg(long)]
+        overwrite: bool,
     },
     /// Inspect a snapshot and print its metadata.
     Inspect {
@@ -94,6 +162,17 @@ fn main() {
 fn run() -> Result<(), String> {
     let args = Args::parse();
     match args.command {
+        Command::RelayIdentity {
+            manifest_out,
+            public_out,
+        } => command_relay_identity(&manifest_out, &public_out),
+        Command::IssuerKeys { keys_out } => command_issuer_keys(&keys_out),
+        Command::Issue {
+            config,
+            issuer_keys,
+            at_unix,
+            out_dir,
+        } => command_issue(&config, &issuer_keys, at_unix, &out_dir),
         Command::Build {
             config,
             out,
@@ -104,17 +183,59 @@ fn run() -> Result<(), String> {
             snapshot,
             expected_snapshot_digest,
             at_unix,
+            valid_for_secs,
             out,
             overwrite,
             keys_out,
         } => command_rotate(
             &snapshot,
             &expected_snapshot_digest,
-            at_unix,
+            (at_unix, valid_for_secs),
             &out,
             overwrite,
             &keys_out,
         ),
+        Command::Head {
+            config,
+            snapshot,
+            expected_snapshot_digest,
+            committed,
+            previous_head,
+            previous_snapshot,
+            at_unix,
+            out,
+            proposal,
+            overwrite,
+        } => {
+            let previous = previous_head
+                .as_deref()
+                .zip(previous_snapshot.as_deref())
+                .map(|(head, snapshot)| Previous { head, snapshot });
+            let proposed = propose(
+                &config,
+                &snapshot,
+                parse_expected_snapshot_digest(&expected_snapshot_digest)?,
+                parse_committed(&committed)?,
+                previous,
+                ceremony_time(at_unix)?,
+            )
+            .map_err(|error| error.to_string())?;
+            let stage = |path: &Path, bytes: &[u8]| {
+                stage_output(path, bytes, overwrite)
+                    .map_err(|error| format!("failed to write `{}`: {error}", path.display()))
+            };
+            let staged_head = stage(&out, &proposed.head)?;
+            let staged_proposal = stage(&proposal, proposed.parameter.as_bytes())?;
+            staged_head
+                .publish()
+                .and_then(|()| staged_proposal.publish())
+                .map_err(|error| format!("failed to publish the head: {error}"))?;
+            println!("Head written to {}", out.display());
+            println!(" epoch: {}", proposed.epoch);
+            println!(" commitment: {}", hex::encode(proposed.commitment));
+            println!("Parameter proposal written to {}", proposal.display());
+            Ok(())
+        }
         Command::Inspect { snapshot } => command_inspect(&snapshot),
         Command::VerifyProof { proof, snapshot } => {
             command_verify_proof(&proof, snapshot.as_deref())
@@ -126,6 +247,96 @@ fn run() -> Result<(), String> {
             overwrite,
         } => command_collect_proofs(&snapshot, &proofs_dir, out.as_deref(), overwrite),
     }
+}
+fn command_relay_identity(manifest_out: &Path, public_out: &Path) -> Result<(), String> {
+    let identity = RelayIdentity::generate(&mut rand::rng()).map_err(|error| error.to_string())?;
+    let record = json::to_vec_pretty(&identity.record)
+        .map_err(|error| format!("failed to encode the public record: {error}"))?;
+    let failed = |path: &Path| {
+        let path = path.display().to_string();
+        move |error| format!("failed to write `{path}`: {error}")
+    };
+    let staged = stage_output(public_out, &record, false).map_err(failed(public_out))?;
+    write_private_file(manifest_out, identity.manifest.as_bytes()).map_err(failed(manifest_out))?;
+    if let Err(error) = staged.publish() {
+        // Nothing certifies this identity yet, so no secret is lost.
+        let _ = fs::remove_file(manifest_out);
+        return Err(failed(public_out)(error));
+    }
+    println!(
+        "Private descriptor manifest written to {}",
+        manifest_out.display()
+    );
+    println!("Public record written to {}", public_out.display());
+    println!(" relay_id: {}", identity.record.ed25519_hex);
+    println!(
+        " descriptor_commit: {}",
+        identity.record.descriptor_commit_hex
+    );
+    Ok(())
+}
+fn command_issuer_keys(keys_out: &Path) -> Result<(), String> {
+    let keys = IssuerKeys::generate(&mut rand::rng()).map_err(|error| error.to_string())?;
+    let stored = store_issuer_keys(keys_out, &keys)
+        .map_err(|error| format!("failed to write `{}`: {error}", keys_out.display()))?;
+    println!("Issuer key material written to {}", stored.display());
+    println!(" fingerprint: {}", hex::encode(keys.fingerprint));
+    Ok(())
+}
+fn command_issue(
+    config: &Path,
+    issuer_keys: &Path,
+    at_unix: Option<i64>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let at_unix = ceremony_time(at_unix)?;
+    let keys = IssuerKeys::load(issuer_keys).map_err(|error| error.to_string())?;
+    let mut issued = issue(config, &keys, at_unix).map_err(|error| error.to_string())?;
+    let build = json::to_vec_pretty(&issued.build)
+        .map_err(|error| format!("failed to encode the build input: {error}"))?;
+    issued.certificates.push(("build.json".to_owned(), build));
+    publish_directory(out_dir, &issued.certificates)
+        .map_err(|error| format!("failed to write `{}`: {error}", out_dir.display()))?;
+    println!(
+        "{} certificates and build.json written to {}",
+        issued.certificates.len() - 1,
+        out_dir.display()
+    );
+    Ok(())
+}
+/// Publish a new directory of public files in one step.
+fn publish_directory(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), IoError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "the output must name a directory"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent)?;
+    let destination = parent.join(name);
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Err(IoError::new(
+            ErrorKind::AlreadyExists,
+            "the output already exists",
+        ));
+    }
+    let staging = tempfile::Builder::new()
+        .prefix(".soranet-directory-issue-")
+        .tempdir_in(&parent)?;
+    for (name, bytes) in files {
+        write_output(&staging.path().join(name), bytes, false)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o755))?;
+    }
+    // A concurrent writer's non-empty directory makes this fail.
+    fs::rename(staging.path(), &destination)?;
+    #[cfg(unix)]
+    fs::File::open(&parent)?.sync_all()?;
+    Ok(())
 }
 fn command_build(
     config: &Path,
@@ -157,29 +368,22 @@ fn command_build(
 fn command_rotate(
     snapshot_path: &Path,
     expected_snapshot_digest_hex: &str,
-    at_unix: Option<i64>,
+    (at_unix, valid_for_secs): (Option<i64>, Option<u32>),
     out: &Path,
     overwrite: bool,
     keys_out: &Path,
 ) -> Result<(), String> {
     let expected_snapshot_digest = parse_expected_snapshot_digest(expected_snapshot_digest_hex)?;
-    let at_unix = match at_unix {
-        Some(value) if value >= 0 => value,
-        Some(value) => {
-            return Err(format!(
-                "--at-unix must be a non-negative Unix second (got {value})"
-            ));
-        }
-        None => current_unix_seconds()?,
-    };
+    let at_unix = ceremony_time(at_unix)?;
     let bytes = read_guard_directory_snapshot_file(snapshot_path).map_err(|err| {
         format!(
             "failed to read snapshot `{}`: {err}",
             snapshot_path.display()
         )
     })?;
-    let rotation = rotate_snapshot_with_os_rng(&bytes, expected_snapshot_digest, at_unix)
-        .map_err(|err| rotate_error(snapshot_path, err))?;
+    let rotation =
+        rotate_snapshot_with_os_rng(&bytes, expected_snapshot_digest, at_unix, valid_for_secs)
+            .map_err(|err| rotate_error(snapshot_path, err))?;
     let encoded = rotation
         .bundle
         .snapshot
@@ -193,7 +397,7 @@ fn command_rotate(
     })?;
     publish_rotation_artifacts(staged_snapshot, keys_out, &rotation.keys).map_err(|err| {
         format!(
-            "failed to publish rotation key bundle `{}` before snapshot `{}`: {err}",
+            "failed to publish issuer key bundle `{}` before snapshot `{}`: {err}",
             keys_out.display(),
             out.display()
         )
@@ -207,22 +411,39 @@ fn command_rotate(
     println!("Issuer key material written to {}", keys_out.display());
     Ok(())
 }
+fn ceremony_time(at_unix: Option<i64>) -> Result<i64, String> {
+    match at_unix {
+        Some(value) if value < 0 => Err(format!(
+            "--at-unix must be a non-negative Unix second (got {value})"
+        )),
+        Some(value) => Ok(value),
+        None => current_unix_seconds(),
+    }
+}
 fn parse_expected_snapshot_digest(value: &str) -> Result<[u8; 32], String> {
+    parse_digest("--expected-snapshot-digest", value)
+}
+fn parse_committed(value: &str) -> Result<Option<[u8; 32]>, String> {
+    match value {
+        "none" => Ok(None),
+        value => parse_digest("--committed", value).map(Some),
+    }
+}
+fn parse_digest(option: &str, value: &str) -> Result<[u8; 32], String> {
     if value.len() != 64
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(
-            "--expected-snapshot-digest must be exactly 64 lowercase hexadecimal characters"
-                .to_string(),
-        );
+        return Err(format!(
+            "{option} must be exactly 64 lowercase hexadecimal characters"
+        ));
     }
     let mut digest = [0_u8; 32];
     hex::decode_to_slice(value, &mut digest)
-        .map_err(|err| format!("failed to decode --expected-snapshot-digest as 32 bytes: {err}"))?;
+        .map_err(|err| format!("failed to decode {option} as 32 bytes: {err}"))?;
     if digest.iter().all(|byte| *byte == 0) {
-        return Err("--expected-snapshot-digest must not be all zero".to_string());
+        return Err(format!("{option} must not be all zero"));
     }
     Ok(digest)
 }
@@ -473,21 +694,21 @@ fn write_output(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), IoErro
 fn publish_rotation_artifacts(
     staged_snapshot: StagedOutput,
     keys_out: &Path,
-    keys: &RotationKeys,
+    keys: &IssuerKeys,
 ) -> Result<(), IoError> {
     // Publish the complete key directory first. A snapshot is unusable if its
     // newly generated issuer secrets were not durably persisted.
-    let published_keys = store_rotation_keys(keys_out, keys)?;
+    let published_keys = store_issuer_keys(keys_out, keys)?;
     let published_snapshot = match staged_snapshot.persist() {
         Ok(published) => published,
         Err(snapshot_error) => {
-            let rollback = remove_published_rotation_keys(&published_keys);
+            let rollback = remove_published_issuer_keys(&published_keys);
             return match rollback {
                 Ok(()) => Err(snapshot_error),
                 Err(rollback_error) => Err(IoError::new(
                     snapshot_error.kind(),
                     format!(
-                        "snapshot publication failed: {snapshot_error}; rotation-key rollback failed: {rollback_error}"
+                        "snapshot publication failed: {snapshot_error}; issuer-key rollback failed: {rollback_error}"
                     ),
                 )),
             };
@@ -498,12 +719,12 @@ fn publish_rotation_artifacts(
     // could leave a visible snapshot whose issuer secrets were destroyed.
     published_snapshot.sync()
 }
-fn remove_published_rotation_keys(dir: &Path) -> Result<(), IoError> {
-    validate_rotation_key_directory(dir)?;
+fn remove_published_issuer_keys(dir: &Path) -> Result<(), IoError> {
+    validate_issuer_key_directory(dir)?;
     let parent = dir.parent().ok_or_else(|| {
         IoError::new(
             ErrorKind::InvalidInput,
-            "rotation key output path has no parent",
+            "issuer key output path has no parent",
         )
     })?;
     fs::remove_dir_all(dir)?;
@@ -511,7 +732,7 @@ fn remove_published_rotation_keys(dir: &Path) -> Result<(), IoError> {
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
-fn store_rotation_keys(dir: &Path, keys: &RotationKeys) -> Result<PathBuf, IoError> {
+fn store_issuer_keys(dir: &Path, keys: &IssuerKeys) -> Result<PathBuf, IoError> {
     let absolute = if dir.is_absolute() {
         dir.to_path_buf()
     } else {
@@ -525,19 +746,19 @@ fn store_rotation_keys(dir: &Path, keys: &RotationKeys) -> Result<PathBuf, IoErr
     }) {
         return Err(IoError::new(
             ErrorKind::InvalidInput,
-            "rotation key output path must not contain dot components",
+            "issuer key output path must not contain dot components",
         ));
     }
     let file_name = absolute.file_name().ok_or_else(|| {
         IoError::new(
             ErrorKind::InvalidInput,
-            "rotation key output path must name a directory",
+            "issuer key output path must name a directory",
         )
     })?;
     let parent_path = fs::canonicalize(absolute.parent().ok_or_else(|| {
         IoError::new(
             ErrorKind::InvalidInput,
-            "rotation key output path must have an existing parent directory",
+            "issuer key output path must have an existing parent directory",
         )
     })?)?;
     let destination = parent_path.join(file_name);
@@ -546,7 +767,7 @@ fn store_rotation_keys(dir: &Path, keys: &RotationKeys) -> Result<PathBuf, IoErr
             return Err(IoError::new(
                 ErrorKind::AlreadyExists,
                 format!(
-                    "rotation key output `{}` already exists; refusing to replace key material",
+                    "issuer key output `{}` already exists; refusing to replace key material",
                     destination.display()
                 ),
             ));
@@ -555,7 +776,7 @@ fn store_rotation_keys(dir: &Path, keys: &RotationKeys) -> Result<PathBuf, IoErr
         Err(error) => return Err(error),
     }
     #[cfg(unix)]
-    validate_rotation_key_parent(&parent_path)?;
+    validate_issuer_key_parent(&parent_path)?;
 
     let staging = tempfile::Builder::new()
         .prefix(".soranet-directory-keys-")
@@ -565,7 +786,7 @@ fn store_rotation_keys(dir: &Path, keys: &RotationKeys) -> Result<PathBuf, IoErr
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
     }
-    validate_rotation_key_directory(staging.path())?;
+    validate_issuer_key_directory(staging.path())?;
 
     let ed25519_secret_hex = encode_secret_hex_line(&keys.ed25519_secret)?;
     let ed25519_public_hex = hex::encode(keys.ed25519_public);
@@ -605,14 +826,14 @@ fn store_rotation_keys(dir: &Path, keys: &RotationKeys) -> Result<PathBuf, IoErr
         Ok(_) => {
             return Err(IoError::new(
                 ErrorKind::AlreadyExists,
-                "rotation key output appeared while the bundle was staged",
+                "issuer key output appeared while the bundle was staged",
             ));
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     fs::rename(staging.path(), &destination)?;
-    validate_rotation_key_directory(&destination)?;
+    validate_issuer_key_directory(&destination)?;
     fs::File::open(&parent_path)?.sync_all()?;
     Ok(destination)
 }
@@ -679,18 +900,18 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), IoError> {
     let mut file = options.open(path)?;
     file.write_all(contents)?;
     file.sync_all()?;
-    validate_rotation_key_file(path, &file)?;
+    validate_issuer_key_file(path, &file)?;
     Ok(())
 }
 
-fn validate_rotation_key_directory(path: &Path) -> Result<(), IoError> {
+fn validate_issuer_key_directory(path: &Path) -> Result<(), IoError> {
     let named = fs::symlink_metadata(path)?;
     let opened = fs::File::open(path)?;
     let metadata = opened.metadata()?;
     if named.file_type().is_symlink() || !named.is_dir() || !metadata.is_dir() {
         return Err(IoError::new(
             ErrorKind::InvalidData,
-            "rotation key output must be a direct directory",
+            "issuer key output must be a direct directory",
         ));
     }
     #[cfg(unix)]
@@ -703,20 +924,20 @@ fn validate_rotation_key_directory(path: &Path) -> Result<(), IoError> {
         {
             return Err(IoError::new(
                 ErrorKind::PermissionDenied,
-                "rotation key output directory must be stable and owner-private",
+                "issuer key output directory must be stable and owner-private",
             ));
         }
     }
     Ok(())
 }
 
-fn validate_rotation_key_file(path: &Path, file: &fs::File) -> Result<(), IoError> {
+fn validate_issuer_key_file(path: &Path, file: &fs::File) -> Result<(), IoError> {
     let named = fs::symlink_metadata(path)?;
     let opened = file.metadata()?;
     if named.file_type().is_symlink() || !named.is_file() || !opened.is_file() {
         return Err(IoError::new(
             ErrorKind::InvalidData,
-            "rotation key artifact must be a direct regular file",
+            "issuer key artifact must be a direct regular file",
         ));
     }
     #[cfg(unix)]
@@ -729,7 +950,7 @@ fn validate_rotation_key_file(path: &Path, file: &fs::File) -> Result<(), IoErro
         {
             return Err(IoError::new(
                 ErrorKind::PermissionDenied,
-                "rotation key artifact must be stable, owner-private, and singly linked",
+                "issuer key artifact must be stable, owner-private, and singly linked",
             ));
         }
     }
@@ -737,7 +958,7 @@ fn validate_rotation_key_file(path: &Path, file: &fs::File) -> Result<(), IoErro
 }
 
 #[cfg(unix)]
-fn validate_rotation_key_parent(parent: &Path) -> Result<(), IoError> {
+fn validate_issuer_key_parent(parent: &Path) -> Result<(), IoError> {
     use std::os::unix::fs::MetadataExt as _;
     let owner_uid = tempfile::tempfile()?.metadata()?.uid();
     let mut ancestors = Vec::new();
@@ -762,7 +983,7 @@ fn validate_rotation_key_parent(parent: &Path) -> Result<(), IoError> {
             return Err(IoError::new(
                 ErrorKind::InvalidData,
                 format!(
-                    "rotation key output ancestor `{}` must be a direct directory",
+                    "issuer key output ancestor `{}` must be a direct directory",
                     path.display()
                 ),
             ));
@@ -771,7 +992,7 @@ fn validate_rotation_key_parent(parent: &Path) -> Result<(), IoError> {
             return Err(IoError::new(
                 ErrorKind::PermissionDenied,
                 format!(
-                    "rotation key output ancestor `{}` is not owner-or-root held",
+                    "issuer key output ancestor `{}` is not owner-or-root held",
                     path.display()
                 ),
             ));
@@ -788,7 +1009,7 @@ fn validate_rotation_key_parent(parent: &Path) -> Result<(), IoError> {
             return Err(IoError::new(
                 ErrorKind::PermissionDenied,
                 format!(
-                    "rotation key output ancestor `{}` is replaceable by another principal",
+                    "issuer key output ancestor `{}` is replaceable by another principal",
                     path.display()
                 ),
             ));
@@ -861,14 +1082,105 @@ fn print_metadata(metadata: &DirectoryMetadata) {
 mod tests {
     use super::*;
 
-    fn test_rotation_keys() -> RotationKeys {
-        RotationKeys {
+    fn test_issuer_keys() -> IssuerKeys {
+        IssuerKeys {
             ed25519_secret: [0x11; 32],
             ed25519_public: [0x22; 32],
             mldsa_public: vec![0x33; 64],
             mldsa_secret: vec![0x44; 96],
             fingerprint: [0x55; 32],
         }
+    }
+
+    #[test]
+    fn a_ceremony_time_is_explicit_or_current() {
+        assert_eq!(ceremony_time(Some(0)), Ok(0));
+        assert!(ceremony_time(Some(-1)).is_err());
+        assert!(ceremony_time(None).expect("current time") > 1_700_000_000);
+    }
+
+    #[test]
+    fn a_successor_head_names_both_previous_artifacts() {
+        let digest = "11".repeat(32);
+        let mut arguments = vec![
+            "soranet-directory",
+            "head",
+            "--config",
+            "head.json",
+            "--snapshot",
+            "snapshot.norito",
+            "--expected-snapshot-digest",
+            digest.as_str(),
+            "--out",
+            "head.norito",
+            "--proposal",
+            "proposal.json",
+        ];
+        let error = Args::try_parse_from(&arguments)
+            .expect_err("the operator must state what the chain holds");
+        assert!(error.to_string().contains("--committed"));
+        arguments.extend(["--committed", "none"]);
+        Args::try_parse_from(&arguments).expect("the first publication has no predecessor");
+        arguments.extend(["--previous-head", "old.norito"]);
+        let error = Args::try_parse_from(&arguments)
+            .expect_err("a previous head without its snapshot must be rejected");
+        assert!(error.to_string().contains("--previous-snapshot"));
+        arguments.extend(["--previous-snapshot", "old-snapshot.norito"]);
+        Args::try_parse_from(&arguments).expect("both previous artifacts");
+    }
+
+    #[test]
+    fn a_relay_identity_is_written_once() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let root = temporary.path().canonicalize().expect("canonical path");
+        let [manifest, public] = ["relay.json", "relay.public.json"].map(|name| root.join(name));
+        command_relay_identity(&manifest, &public).expect("write identity");
+        let first = fs::read(&manifest).expect("read manifest");
+        assert!(command_relay_identity(&manifest, &root.join("other.json")).is_err());
+        assert!(command_relay_identity(&root.join("other"), &public).is_err());
+        assert!(!root.join("other").exists() && !root.join("other.json").exists());
+        assert_eq!(fs::read(&manifest).expect("read manifest"), first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path| fs::metadata(path).expect("metadata").permissions().mode();
+            assert_eq!(mode(&manifest) & 0o077, 0);
+        }
+    }
+
+    #[test]
+    fn issuer_keys_load_as_they_were_stored() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let output = temporary
+            .path()
+            .canonicalize()
+            .expect("canonical path")
+            .join("issuer");
+        let keys = IssuerKeys::generate(&mut rand::rng()).expect("generate issuer");
+        let stored = store_issuer_keys(&output, &keys).expect("store issuer");
+        let loaded = IssuerKeys::load(&stored).expect("load issuer");
+        assert_eq!(loaded.fingerprint, keys.fingerprint);
+        assert_eq!(loaded.ed25519_secret, keys.ed25519_secret);
+        assert_eq!(loaded.mldsa_secret, keys.mldsa_secret);
+    }
+
+    #[test]
+    fn a_public_directory_appears_complete_and_only_once() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let output = temporary.path().join("issued");
+        let files = [
+            ("a".to_owned(), b"1".to_vec()),
+            ("b".to_owned(), b"2".to_vec()),
+        ];
+        publish_directory(&output, &files).expect("publish");
+        assert_eq!(fs::read(output.join("b")).expect("read"), b"2");
+        let error = publish_directory(&output, &files).expect_err("must not replace");
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_dir(temporary.path()).expect("list").count(),
+            1,
+            "no staging directory remains"
+        );
     }
 
     #[test]
@@ -917,6 +1229,15 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_value_is_a_digest_or_the_word_none() {
+        assert_eq!(parse_committed("none"), Ok(None));
+        assert_eq!(parse_committed(&"ab".repeat(32)), Ok(Some([0xab; 32])));
+        for value in ["", "None", "0", &"00".repeat(32), &"AB".repeat(32)] {
+            assert!(parse_committed(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
     fn secret_hex_temporary_is_wiped_explicitly() {
         let mut encoded = encode_secret_hex_line(&[0xab, 0xcd]).expect("encode secret");
         assert_eq!(encoded.expose(), b"abcd\n");
@@ -925,17 +1246,17 @@ mod tests {
     }
 
     #[test]
-    fn rotation_key_bundle_refuses_to_replace_existing_path() {
+    fn issuer_key_bundle_refuses_to_replace_existing_path() {
         let temporary = tempfile::tempdir().expect("temporary directory");
         let output = temporary.path().join("issuer-keys");
         fs::create_dir(&output).expect("create existing output");
-        let error = store_rotation_keys(&output, &test_rotation_keys())
+        let error = store_issuer_keys(&output, &test_issuer_keys())
             .expect_err("existing key output must not be replaced");
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
     }
 
     #[test]
-    fn rotation_key_failure_leaves_snapshot_unpublished() {
+    fn issuer_key_failure_leaves_snapshot_unpublished() {
         let temporary = tempfile::tempdir().expect("temporary directory");
         let snapshot = temporary.path().join("rotated.norito");
         let staged = stage_output(&snapshot, b"rotated snapshot", false)
@@ -943,7 +1264,7 @@ mod tests {
         let keys_out = temporary.path().join("issuer-keys");
         fs::create_dir(&keys_out).expect("create conflicting key destination");
 
-        let error = publish_rotation_artifacts(staged, &keys_out, &test_rotation_keys())
+        let error = publish_rotation_artifacts(staged, &keys_out, &test_issuer_keys())
             .expect_err("key publication failure must abort snapshot publication");
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
         assert!(!snapshot.exists());
@@ -959,7 +1280,7 @@ mod tests {
         fs::write(&snapshot, b"racing publisher").expect("race snapshot destination");
         let keys_out = temporary.path().join("issuer-keys");
 
-        let error = publish_rotation_artifacts(staged, &keys_out, &test_rotation_keys())
+        let error = publish_rotation_artifacts(staged, &keys_out, &test_issuer_keys())
             .expect_err("snapshot publication race must roll back generated keys");
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
         assert_eq!(
@@ -1010,13 +1331,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rotation_key_bundle_is_complete_and_owner_private() {
+    fn issuer_key_bundle_is_complete_and_owner_private() {
         use std::os::unix::fs::MetadataExt as _;
 
         let temporary = tempfile::tempdir().expect("temporary directory");
         let output = temporary.path().join("issuer-keys");
-        let keys = test_rotation_keys();
-        store_rotation_keys(&output, &keys).expect("store protected key bundle");
+        let keys = test_issuer_keys();
+        store_issuer_keys(&output, &keys).expect("store protected key bundle");
 
         let directory_metadata = fs::symlink_metadata(&output).expect("key directory metadata");
         assert!(directory_metadata.is_dir());

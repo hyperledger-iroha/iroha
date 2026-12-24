@@ -31,8 +31,9 @@ structure State where
   /-- Child administration is founded. -/
   founded : Bool
   /-- Parameters protected by the selected runtime and its founding history. Include
-  `runtime_private_swap_foundation_v1` or `runtime_sccp_foundation_v1` exactly when Rust's
-  `owns_founding_marker` holds for that name.
+  `runtime_private_swap_foundation_v1`, `runtime_sccp_foundation_v1` or
+  `runtime_sorafs_reliability_foundation_v1` exactly when Rust's `owns_global_foundation` holds
+  for that name.
   Both declaration filtering and default reconciliation use this same set. -/
   recognized : List String
   /-- `sorafs_authority_enabled`; none is a catalog error. -/

@@ -27,6 +27,9 @@ object ValidatorStakingNoritoV1 {
         override fun equals(other: Any?): Boolean = other is Bytes && value.contentEquals(other.value)
 
         override fun hashCode(): Int = value.contentHashCode()
+
+        /** Rust treats an all-zero identity as absent. */
+        internal val isAbsent: Boolean get() = value.all { it == 0.toByte() }
     }
 
     /** A decoded record re-encodes its exact typed fields with canonical compact lengths. */
@@ -151,11 +154,21 @@ object ValidatorStakingNoritoV1 {
                 decision == Decision.ACTIVATE && beacon is BeaconBinding.Installed)) {
                 "invalid voting upgrade"
             }
-            require(when (beacon) {
+            require(when (val policy = beacon) {
                 BeaconBinding.Bootstrap -> decision == Decision.GENESIS
-                is BeaconBinding.Installed -> decision != Decision.GENESIS
+                is BeaconBinding.Installed -> decision != Decision.GENESIS &&
+                    !policy.beacon.sessionId.isAbsent && !policy.beacon.transcriptHash.isAbsent
                 BeaconBinding.PqV1 -> true
             }) { "incompatible beacon decision" }
+            require(!authorityId.isAbsent) { "epoch authorization names no authority" }
+            require(if (decision == Decision.GENESIS) {
+                epoch == 0L && authorityGeneration == 0L && firstHeight == 1L &&
+                    previousAuthorizationId.isAbsent && transitionId.isAbsent
+            } else {
+                // Only plain retention names no frozen attempt.
+                epoch != 0L && firstHeight != 1L && !previousAuthorizationId.isAbsent &&
+                    transitionId.isAbsent == (decision == Decision.RETAIN)
+            }) { "epoch authorization contradicts its decision" }
         }
 
         enum class Decision(val tag: Long) {

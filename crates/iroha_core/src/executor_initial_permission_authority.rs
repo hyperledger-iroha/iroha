@@ -1920,6 +1920,12 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
         iroha_data_model::isi::kaigi::RegisterKaigiRelay,
         iroha_data_model::isi::kaigi::UnregisterKaigiRelay,
         iroha_data_model::isi::kaigi::ReportKaigiRelayHealth,
+        iroha_data_model::isi::kaigi_session::SetKaigiMediaKeyV1,
+        iroha_data_model::isi::kaigi_session::PruneKaigiV1,
+        iroha_data_model::isi::kaigi_session::SetKaigiTariffV1,
+        iroha_data_model::isi::kaigi_session::FundKaigiUsageV1,
+        iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1,
+        iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1,
     ) {
         return true;
     }

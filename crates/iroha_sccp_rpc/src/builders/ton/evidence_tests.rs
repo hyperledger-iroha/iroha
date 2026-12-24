@@ -106,32 +106,33 @@ impl TonSource for SyntheticSource {
 
 const SENDER: [u8; 32] = [0x0a; 32];
 
-/// The payload the minter builds for a burn of `amount` by [`SENDER`] under `nonce` (§5.3.4); the
-/// verifier checks that the event's own fields agree with it.
-fn burn_payload(nonce: u64, amount: u128) -> Vec<u8> {
+/// The payload `route`'s minter builds for a burn of `amount` by [`SENDER`] under `nonce`
+/// (§5.3.4); the verifier checks that the event's own fields agree with it.
+fn burn_payload(route: SccpNetworkV1, nonce: u64, amount: u128) -> Vec<u8> {
     let mut sender = vec![0_u8; 4];
     sender.extend_from_slice(&SENDER);
     let mut recipient = vec![0x02, 0x01, 0x20];
     recipient.extend_from_slice(&[0x5a; 32]);
-    SccpTransferPayloadV1::inbound(TON, nonce, 1, amount, sender, recipient)
+    SccpTransferPayloadV1::inbound(route, nonce, 1, amount, sender, recipient)
         .and_then(|payload| payload.encode())
         .expect("valid payload")
 }
 
-fn transfer() -> SyntheticTonEventV1 {
+fn transfer(route: SccpNetworkV1) -> SyntheticTonEventV1 {
     SyntheticTonEventV1::Transfer {
         message_id: [7; 32],
         nonce: 3,
         sender: SENDER,
         amount: 5_000_000_000,
-        payload: burn_payload(3, 5_000_000_000),
+        payload: burn_payload(route, 3, 5_000_000_000),
     }
 }
 
-/// The burn in shard block 10 under shard block 11, registered by masterchain block `master`
+/// The burn of `route` in shard block 10 under shard block 11, registered by masterchain block `master`
 /// (naming key block `prev_key`, signed by `epoch`).
 fn burn(
     chain: &SyntheticTonChainV1,
+    route: SccpNetworkV1,
     master: u32,
     prev_key: u32,
     epoch: u32,
@@ -142,7 +143,7 @@ fn burn(
         &genesis,
         &genesis,
         &MINTER,
-        Some(&(LT, transfer(), true)),
+        Some(&(LT, transfer(route), true)),
     );
     let top = chain.shard_block(11, &event_block.link.block_id, &genesis, &MINTER, None);
     let (signed, _) = chain.master_block(
@@ -191,7 +192,7 @@ fn hopped() -> (SyntheticSource, LightClientReplayV1) {
         replay.light_client().expect("installed").head.latest_set_id,
         200
     );
-    let (burn, registered) = burn(&chain, 150, 100, 0);
+    let (burn, registered) = burn(&chain, TON, 150, 100, 0);
     let (fresh, state_proof) = chain.master_block(
         201,
         200,
@@ -285,7 +286,7 @@ fn burns_in_an_unlearned_epoch_need_an_advance_first() {
         TON,
         &initial,
     );
-    let (burn, registered) = burn(&chain, 250, 200, 1);
+    let (burn, registered) = burn(&chain, TON, 250, 200, 1);
     let mut source = SyntheticSource {
         burn: Some(burn),
         ..SyntheticSource::default()
@@ -295,4 +296,60 @@ fn burns_in_an_unlearned_epoch_need_an_advance_first() {
         .expect_err("epoch 1 is not stored");
     assert!(error.to_string().contains("advance it first"), "{error}");
     assert_eq!(epoch_stale_from_ms(&profile(), &[], 100), None);
+}
+
+#[test]
+fn a_claim_reads_the_sets_of_the_chain_its_route_shares() {
+    let route = SccpNetworkV1::TonTestnetKusd;
+    let network = route.source_chain();
+    let profiles = iroha_sccp::light_client::profile::SccpChainProfilesV1::latest();
+    let chain = SyntheticTonChainV1::testnet([6; 32]);
+    let now = u64::from(T0 + 2_000) * 1_000;
+    let initial = lc::verify_bootstrap_with_profiles(
+        profiles,
+        network,
+        &SccpLightClientParamsV1::defaults_for(network).expect("a source chain"),
+        &chain.bootstrap(100, 0, T0, UNTIL0),
+        u64::from(T0 + 60) * 1_000,
+    )
+    .expect("the bootstrap verifies");
+    let replay = LightClientReplayV1::installed(profiles, route, &initial);
+    assert_eq!(replay.network(), network);
+    let (burn, registered) = burn(&chain, route, 150, 100, 0);
+    let mut source = SyntheticSource {
+        burn: Some(burn),
+        ..SyntheticSource::default()
+    };
+    let key100 = chain.key_block(100, 90, 0, 0, T0, UNTIL0, 0);
+    source.add(&key100.hop.block, 90);
+    source.add(&registered, 100);
+    let evidence = build_evidence(
+        &source,
+        profiles.ton_for(network).expect("a TON profile"),
+        (MINTER, LT, [0; 32], 0),
+        &replay,
+        now,
+    )
+    .expect("evidence");
+    let hop = SccpLcAdvanceV1::TonTestnet(TonLcAdvanceV1 {
+        hops: vec![
+            chain
+                .key_block(200, 100, 0, 1, T0 + 1_000, UNTIL1, 4)
+                .hop
+                .clone(),
+        ],
+    })
+    .to_bytes()
+    .expect("bounded");
+    let read = replay
+        .sets_read_by([&hop], &evidence, now)
+        .expect("the advance and the evidence verify");
+    assert_eq!(read.iter().map(|set| set.set_id).collect::<Vec<_>>(), [100]);
+    // The same chain's other route shares the sets, but the burn is not its own.
+    let other = LightClientReplayV1::installed(profiles, network, &initial);
+    assert_eq!(other.sets().expect("sets"), replay.sets().expect("sets"));
+    assert!(matches!(
+        other.sets_read_by([&hop], &evidence, now),
+        Err(SccpLcError::Ton(_))
+    ));
 }

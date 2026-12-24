@@ -110,6 +110,13 @@
       "covers": "complete-State authentication precedes certified successor replay; final roots, native tip, serialized State and row-proof custody match original execution"
     },
     {
+      "path": "crates/iroha_core/src/state/keyed_state/recovery.rs",
+      "test": "the_first_snapshot_of_a_governed_cutover_restores_only_under_its_successor",
+      "package": "iroha_core",
+      "target": "lib",
+      "covers": "a signed genesis schedules both keyed State steps and all four validators support them by certified transactions; the cutover snapshot restores only under its certified successor, and a snapshot below the cutover requires replay from genesis"
+    },
+    {
       "path": "crates/iroha_core/src/sumeragi/node.rs",
       "test": "idle_chain_never_advances_and_real_work_survives_restart",
       "package": "iroha_core",

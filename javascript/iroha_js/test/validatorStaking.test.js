@@ -19,8 +19,14 @@ const rows = new Map(readFileSync(new URL("../../../fixtures/validator_staking/n
   }));
 const names = {
   validator_generation: "ValidatorGeneration", epoch_authorization: "EpochAuthorization",
+  pq_validator_generation: "ValidatorGeneration", pq_epoch_authorization: "EpochAuthorization",
+  voting_upgrade_authorization: "EpochAuthorization",
   monetary_plan: "MonetaryPlan", monetary_bond_plan: "MonetaryPlan", monetary_unbond_plan: "MonetaryPlan", monetary_slash_plan: "MonetaryPlan",
   fee_reward_claim_plan: "RewardClaimPlan",
+};
+const row = (name) => {
+  assert.ok(rows.has(name), `missing Rust fixture ${name}; regenerate fixtures/validator_staking/norito_v1.tsv`);
+  return rows.get(name);
 };
 const plan = (name = "monetary_plan") => decode("MonetaryPlan", rows.get(name));
 const claim = () => decode("RewardClaimPlan", rows.get("fee_reward_claim_plan"));
@@ -58,17 +64,18 @@ test("staking balance scope wraps the Rust DataSpaceId record exactly once", () 
 });
 
 test("staking canonical Rust fixtures retain all monetary bindings and generation separation", () => {
-  assert.equal(Object.keys(names).length, 7);
+  assert.equal(Object.keys(names).length, 10);
   for (const [name, type] of Object.entries(names)) {
-    assert.ok(rows.has(name), `missing Rust fixture ${name}`);
-    assert.deepEqual(encode(type, decode(type, rows.get(name))), rows.get(name));
+    assert.deepEqual(encode(type, decode(type, row(name))), rows.get(name));
   }
   const generation = decode("ValidatorGeneration", rows.get("validator_generation"));
   const epoch = decode("EpochAuthorization", rows.get("epoch_authorization"));
   assert.equal(generation.generation, 0n); assert.equal(generation.validators.length, 4);
   assert.equal(epoch.authority_generation, generation.generation);
   assert.ok(epoch.network_id.equals(generation.network_id));
-  const later = { ...epoch, epoch: 42n, first_height: 4201n, last_height: 4300n, decision: { kind: "retain", value: null } };
+  const later = { ...epoch, epoch: 42n, first_height: 4201n, last_height: 4300n,
+    beacon: { kind: "installed", value: { session_id: Buffer.alloc(32, 1), transcript_hash: Buffer.alloc(32, 2) } },
+    previous_authorization_id: Buffer.alloc(32, 3), decision: { kind: "retain", value: null } };
   assert.equal(decode("EpochAuthorization", encode("EpochAuthorization", later)).authority_generation, 0n);
   for (const [row, kind] of [["monetary_plan", "registration"], ["monetary_bond_plan", "bond"], ["monetary_unbond_plan", "unbond"], ["monetary_slash_plan", "slash"]]) {
     const value = plan(row);
@@ -162,7 +169,7 @@ test("staking fee claims require one exact funded entitlement with replay coordi
 
 test("staking exact layout rejects truncation, trailing data and superseded optional layout", () => {
   for (const [name, type] of Object.entries(names)) {
-    const bytes = rows.get(name);
+    const bytes = row(name);
     assert.throws(() => decode(type, bytes.subarray(0, bytes.length - 1)), name);
     assert.throws(() => decode(type, Buffer.concat([bytes, Buffer.of(0)])), name);
   }
@@ -179,7 +186,7 @@ test("staking validator geometry and epoch units are exact without certifying ob
   assert.throws(() => encode("ValidatorGeneration", { ...generation, validators: [...generation.validators].reverse() }), /strictly ordered/);
   assert.throws(() => encode("ValidatorGeneration", { ...generation, validators: Array(4).fill(generation.validators[0]) }), /strictly ordered/);
   const nonBlsPeer = { public_key: `ed0120${RFC8032_ED25519_KEY_HEX.toUpperCase()}` };
-  assert.throws(() => encode("ValidatorGeneration", { ...generation, validators: [nonBlsPeer, ...generation.validators.slice(1)] }), /BLS-normal/);
+  assert.throws(() => encode("ValidatorGeneration", { ...generation, validators: [nonBlsPeer, ...generation.validators.slice(1)] }), /BLS-normal or ML-DSA-65/);
   assert.throws(() => encode("AuthorityGeneration", generation), /unknown staking value type/);
   assert.throws(() => decode("ValidatorGeneration", Buffer.concat([Buffer.of(2, 1, 0), rows.get("validator_generation")])), /network|NetworkId|trailing/i);
   const epoch = decode("EpochAuthorization", rows.get("epoch_authorization"));
@@ -189,6 +196,77 @@ test("staking validator geometry and epoch units are exact without certifying ob
   assert.throws(() => decode("toString", Buffer.alloc(0)), /unknown staking value type/);
 });
 
+
+test("ML-DSA validator generations are one suite in strict key order", () => {
+  const generation = decode("ValidatorGeneration", row("pq_validator_generation"));
+  const bls = decode("ValidatorGeneration", row("validator_generation"));
+  assert.equal(generation.validators.length, 4);
+  // Suite is checked before order, whichever suite comes first.
+  for (const validators of [
+    [...bls.validators.slice(0, 3), generation.validators[3]],
+    [bls.validators[0], ...generation.validators.slice(1)],
+    [...generation.validators.slice(0, 3), bls.validators[3]],
+  ]) {
+    assert.throws(() => encode("ValidatorGeneration", { ...generation, validators }), /one signing suite/);
+  }
+  assert.throws(() => encode("ValidatorGeneration", {
+    ...generation, validators: [...generation.validators].reverse(),
+  }), /strictly ordered/);
+  assert.throws(() => encode("ValidatorGeneration", {
+    ...generation, validators: Array(4).fill(generation.validators[0]),
+  }), /strictly ordered/);
+});
+
+test("epoch authorizations mirror every Core version, beacon and decision rule", () => {
+  const pq = decode("EpochAuthorization", row("pq_epoch_authorization"));
+  const upgrade = decode("EpochAuthorization", row("voting_upgrade_authorization"));
+  assert.deepEqual(pq.beacon, { kind: "pq_v1", value: null });
+  assert.equal(pq.version, 1); assert.equal(upgrade.version, 2);
+  assert.equal(upgrade.beacon.kind, "installed"); assert.equal(upgrade.decision.kind, "activate");
+
+  const unit = (kind) => ({ kind, value: null }), zero = Buffer.alloc(32), id = Buffer.alloc(32, 7);
+  const accepted = [
+    { ...pq, beacon: unit("bootstrap") },
+    { ...pq, last_height: 1n },
+    { ...upgrade, version: 1 },
+    { ...upgrade, version: 1, epoch: 1n },
+    { ...upgrade, version: 1, beacon: unit("pq_v1") },
+    { ...upgrade, version: 1, decision: unit("retain_and_cancel") },
+    { ...upgrade, version: 1, decision: unit("retain"), transition_id: zero },
+    { ...upgrade, last_height: (1n << 64n) - 1n },
+  ];
+  for (const value of accepted) {
+    assert.deepEqual(decode("EpochAuthorization", encode("EpochAuthorization", value)).beacon, value.beacon);
+  }
+  const rejected = [
+    // Versions: 2 only activates an epoch from 3 with a threshold beacon.
+    [{ ...pq, version: 0 }, "version"], [{ ...upgrade, version: 3 }, "version"],
+    [{ ...pq, version: 2 }, "version"], [{ ...upgrade, epoch: 2n }, "version"],
+    [{ ...upgrade, beacon: unit("pq_v1") }, "version"],
+    [{ ...upgrade, decision: unit("retain"), transition_id: zero }, "version"],
+    [{ ...upgrade, decision: unit("retain_and_cancel") }, "version"],
+    [{ ...pq, authority_id: zero }, "authority_id"],
+    [{ ...pq, first_height: 0n }, "height interval"], [{ ...upgrade, last_height: 300n }, "height interval"],
+    [{ ...upgrade, beacon: unit("bootstrap") }, "beacon"],
+    [{ ...pq, beacon: upgrade.beacon }, "beacon"],
+    [{ ...upgrade, beacon: { kind: "installed", value: { ...upgrade.beacon.value, session_id: zero } } }, "beacon"],
+    [{ ...upgrade, beacon: { kind: "installed", value: { ...upgrade.beacon.value, transcript_hash: zero } } }, "beacon"],
+    [{ ...pq, epoch: 1n }, "genesis"], [{ ...pq, authority_generation: 1n }, "genesis"],
+    [{ ...pq, first_height: 2n }, "genesis"],
+    [{ ...pq, previous_authorization_id: id }, "genesis"], [{ ...pq, transition_id: id }, "genesis"],
+    [{ ...upgrade, version: 1, epoch: 0n }, "predecessor"], [{ ...upgrade, first_height: 1n }, "predecessor"],
+    [{ ...upgrade, previous_authorization_id: zero }, "predecessor"],
+    [{ ...upgrade, transition_id: zero }, "transition_id"],
+    [{ ...upgrade, version: 1, decision: unit("retain") }, "transition_id"],
+    [{ ...upgrade, version: 1, decision: unit("retain_and_cancel"), transition_id: zero }, "transition_id"],
+  ];
+  for (const [value, field] of rejected) {
+    assert.throws(() => encode("EpochAuthorization", value),
+      { name: "TypeError", message: `invalid epoch authorization: ${field}` });
+  }
+  assert.throws(() => encode("EpochAuthorization", { ...pq, beacon: { kind: "pq_v1", value: 0 } }), /explicit null/);
+  assert.throws(() => encode("EpochAuthorization", { ...pq, beacon: unit("PqV1") }), /unknown variant/);
+});
 
 test("staking plans accept multisig accounts and reject matching data space balances", () => {
   const value = plan();

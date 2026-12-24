@@ -2,6 +2,7 @@ import { Buffer } from "buffer";
 import { NetworkId } from "./networkId.js";
 import { AccountAddress } from "./address.js";
 import { normalizeAccountId } from "./normalizers.js";
+import { parseStrictLosslessJson, stringifyStrictLosslessJson } from "./strictLosslessJson.js";
 
 // These are canonical bare values, not authorization proofs or signed instructions.
 const fields = (text) => text.split(" ").map((field) => field.split(":"));
@@ -32,10 +33,51 @@ const variants = Object.freeze({
   MonetaryScope: [["genesis", null], ["network", "network"]],
   AssetScope: [["global", null], ["dataspace", "DataSpaceId"]],
   MonetaryPrecondition: [["registration", "MonetaryRegistration"], ["bond", "MonetaryBond"], ["unbond", "MonetaryUnbond"], ["slash", "MonetarySlash"]],
-  BeaconBinding: [["bootstrap", null], ["installed", "InstalledBeacon"]],
+  BeaconBinding: [["bootstrap", null], ["installed", "InstalledBeacon"], ["pq_v1", null]],
   EpochDecision: [["genesis", null], ["activate", null], ["retain", null], ["retain_and_cancel", null]],
 });
 const vectors = Object.freeze({ PreparationBalances: ["PreparationBalance", 2], Validators: ["PeerId", 31] });
+// Every staking instruction, with the subtree that holds arbitrary signed metadata.
+const instructionMetadataPaths = Object.freeze({
+  RegisterPublicLaneCandidate: ["registration", "metadata"],
+  RegisterPublicLaneValidator: ["metadata"],
+  RebindPublicLaneValidatorPeer: null,
+  ActivatePublicLaneValidator: null,
+  ExitPublicLaneValidator: null,
+  BondPublicLaneStake: ["metadata"],
+  SchedulePublicLaneUnbond: null,
+  FinalizePublicLaneUnbond: null,
+  SlashPublicLaneValidator: ["metadata"],
+  ClaimPublicLaneRewards: null,
+});
+const floatingPointPaths = Object.entries(instructionMetadataPaths)
+  .filter(([, path]) => path !== null)
+  .map(([name, path]) => [name, ...path]);
+
+/** Whether an instruction object names a staking variant, before any field is checked. */
+export function isStakingInstruction(instruction) {
+  return Boolean(instruction) && typeof instruction === "object"
+    && Object.keys(instruction).some((key) => Object.hasOwn(instructionMetadataPaths, key));
+}
+
+/**
+ * Serialize a staking instruction object with exact u64 tokens, or return null for any
+ * other instruction. Heights, revisions and delegation limits above 2^53 - 1 must be
+ * bigint; native validates every field, range and signed term.
+ */
+export function exactStakingInstructionJson(instruction) {
+  if (!isStakingInstruction(instruction)) return null;
+  if (Reflect.ownKeys(instruction).length !== 1) throw new TypeError("a staking instruction must contain exactly one variant");
+  return stringifyStrictLosslessJson(instruction, "staking instruction", { floatingPointPaths });
+}
+
+/** Parse native staking instruction JSON without rounding, or return null for any other instruction. */
+export function parseStakingInstructionJson(json, context) {
+  const name = /^\{"([A-Za-z]+)":/u.exec(json)?.[1];
+  if (name === undefined || !Object.hasOwn(instructionMetadataPaths, name)) return null;
+  return parseStrictLosslessJson(json, context, { floatingPointPaths });
+}
+
 function exact(value, names, label) {
   if (!value || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new TypeError(`${label} requires exact native fields`);
   const keys = Reflect.ownKeys(value);
@@ -60,6 +102,7 @@ function compareParts(left, right) {
 }
 /** Compose staking values using the single existing Norito primitive owner. */
 export function createNoritoStakingCodecs(h) {
+  const nonzero = (value) => h.encodeFixedBytesValue(value, 32, "staking identity").some((byte) => byte !== 0);
   // Rust `AccountId` orders by its 50 ID bytes (specs/account_id_commitment.md
   // section 2.3).
   function accountOrder(account) {
@@ -103,7 +146,7 @@ export function createNoritoStakingCodecs(h) {
         }
       }
     }
-    if (name === "FeeRewardClaim" && (!Buffer.from(value.lifecycle_seal).some((byte) => byte !== 0)
+    if (name === "FeeRewardClaim" && (!nonzero(value.lifecycle_seal)
         || !positiveXorAmount(value.amount) || !sameGlobalAsset(value.source_asset, value.destination_asset))) {
       throw new TypeError("invalid fee reward custody or amount");
     }
@@ -115,12 +158,35 @@ export function createNoritoStakingCodecs(h) {
       let previous = null;
       for (const validator of value.validators) {
         const { curve, publicKey } = h.parsePublicKeyLiteral(validator.public_key, "validator generation key");
-        if (curve !== h.curveIdFromAlgorithm("bls_normal") || publicKey.length !== 48) throw new TypeError("validator generation requires BLS-normal public keys");
+        const width = curve === h.curveIdFromAlgorithm("bls_normal") ? 48 : curve === h.curveIdFromAlgorithm("ml-dsa") ? 1952 : 0;
+        if (publicKey.length !== width) throw new TypeError("validator generation requires BLS-normal or ML-DSA-65 public keys");
+        if (previous && previous.length !== width) throw new TypeError("validator generation requires one signing suite");
         if (previous && Buffer.compare(previous, publicKey) >= 0) throw new TypeError("validator generation requires strictly ordered unique keys");
         previous = publicKey;
       }
     }
-    if (name === "EpochAuthorization" && (Number(value.version) !== 1 || BigInt(value.first_height) === 0n || BigInt(value.last_height) < BigInt(value.first_height))) throw new TypeError("invalid epoch authorization");
+    if (name === "EpochAuthorization") validateEpochAuthorization(value);
+  }
+  // Mirrors `ValidatorEpochAuthorizationV1::validate`.
+  function validateEpochAuthorization(value) {
+    const fail = (field) => { throw new TypeError(`invalid epoch authorization: ${field}`); };
+    const version = Number(value.version), epoch = BigInt(value.epoch);
+    const first = BigInt(value.first_height), last = BigInt(value.last_height);
+    const beacon = value.beacon.kind, decision = value.decision.kind;
+    // Version 2 is the one BLS-normal to ML-DSA-65 voting handoff.
+    if (version !== 1 && !(version === 2 && decision === "activate" && beacon !== "pq_v1" && epoch >= 3n)) fail("version");
+    if (!nonzero(value.authority_id)) fail("authority_id");
+    if (first === 0n || last < first) fail("height interval");
+    if (beacon === "installed" && (!nonzero(value.beacon.value.session_id) || !nonzero(value.beacon.value.transcript_hash))) fail("beacon");
+    if (decision === "genesis") {
+      if (beacon === "installed") fail("beacon");
+      if (epoch !== 0n || BigInt(value.authority_generation) !== 0n || first !== 1n
+          || nonzero(value.previous_authorization_id) || nonzero(value.transition_id)) fail("genesis");
+      return;
+    }
+    if (beacon === "bootstrap") fail("beacon");
+    if (epoch === 0n || first === 1n || !nonzero(value.previous_authorization_id)) fail("predecessor");
+    if ((decision === "retain") === nonzero(value.transition_id)) fail("transition_id");
   }
   function encode(name, value, context = name) {
     if (schemas[name]) {

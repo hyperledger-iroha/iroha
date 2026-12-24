@@ -1828,7 +1828,10 @@ mod tests {
             .parent()
             .expect("manifest directory")
             .join("metadata.to");
-        let index = backend.root_dir().join("index.norito");
+        let index = backend
+            .root_dir()
+            .join("index")
+            .join(format!("{}.norito", &manifest_id[..2]));
         let before_metadata = fs::read(&metadata).expect("metadata before");
         let before_index = fs::read(&index).expect("index before");
         let artifact = PreseedContent {

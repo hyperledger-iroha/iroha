@@ -76,7 +76,7 @@ def State.placementRecordAt (s : State) (service version : Nat) (requireServing 
 def State.activeRecord (s : State) (service version : Nat) : Option (Option PlacementRecord) :=
   s.placementRecordAt service version true
 
-/-- Reserve every current in-term placement, even while service is suspended or exhausted. -/
+/-- Reserve every current in-term placement, even while the service is exhausted. -/
 def State.activeUsage (s : State) : Option UsageMap :=
   s.svc.deployments.foldlM (fun m d => do
     match ← s.placementRecordAt d.service d.version false with

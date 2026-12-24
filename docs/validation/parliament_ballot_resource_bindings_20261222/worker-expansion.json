@@ -1,6 +1,6 @@
 {
   "actual_dispatch_verified": false,
-  "boundary": "32-byte key, successful ARM64 paths after length dispatch and before allocation. Assumes the provider audit's entry labels, stub labels and valid ABI. Native calls include only their BL and byte count. No native body, allocation or unwind cost.",
+  "boundary": "Successful ARM64 constructors for 32-byte keys. instruction_visits covers expansion. constructor_overhead_instructions adds length dispatch through ordinary return outside expansion. The table identifies the selected implementation assuming ordinary relocation, trusted entry and stub labels and a valid ABI. Allocator and native bodies, dynamic reachability, later pointer use and unwind costs are excluded.",
   "complete_native_cost_certificate": false,
   "complete_workspace_certificate": false,
   "independent_review": false,
@@ -12,7 +12,7 @@
     "parliament_ballot_current_correspondence.py": "3c90c6805dbba9da5b9b1d9beb8fcf612557c815f6f5bbdb8b58602bfc413953",
     "parliament_ballot_exception_coverage.py": "3693abdecf793fc2d1aac32679cf394c9843c5c3dcbc0befb74510a61db94c4d",
     "parliament_ballot_verifier_schedule.py": "b05cc74f17ff2b0ec722b21a82fb741efaeb9548a4b614625c41ff6ab37cb262",
-    "parliament_ballot_worker_expansion.py": "3c4cced95bfd2a233852f6ee060defdf10dd32aac4aaf979d75a4400fb8de37d",
+    "parliament_ballot_worker_expansion.py": "067519ec734320f4f1e7bd2674ee97d17f24ad02f74c78bbdbc655b46c24b1df",
     "parliament_ballot_worker_provider.py": "e9028daacfe7f99cf84e228e563576a3bcd2ad948e9d311760bb3c2ae1255503",
     "parliament_ballot_worker_tls.py": "0b7a24e8146cb2d15b657095dcffa0f1fd2cb89c20cd0a0a96b2ad166e480f4e"
   },
@@ -22,6 +22,10 @@
       "binary_sha256": "75a643c9a7f10219a554b33659780c7acfc76b0a8c858fc68653367f514233b4",
       "ordinary_case_ceilings": {
         "candidate/vote": {
+          "box_memcpy_bytes": 18367680,
+          "box_requested_bytes": 18367680,
+          "box_requests": 19133,
+          "constructor_overhead_instructions": 746187,
           "instruction_visits": 15478597,
           "inverse_mix_columns": 248729,
           "keys": 19133,
@@ -29,6 +33,10 @@
         }
       },
       "per_key": {
+        "box_memcpy_bytes": 960,
+        "box_requested_bytes": 960,
+        "box_requests": 1,
+        "constructor_overhead_instructions": 39,
         "instruction_visits": 809,
         "inverse_mix_columns": 13,
         "sub_word_aese": 13
@@ -40,6 +48,10 @@
       "ordinary_case_ceilings": {
         "candidate/vote": {
           "bitslices": 38266,
+          "box_memcpy_bytes": 18367680,
+          "box_requested_bytes": 18367680,
+          "box_requests": 19133,
+          "constructor_overhead_instructions": 727054,
           "instruction_visits": 115601586,
           "keys": 19133,
           "memshift32": 248729,
@@ -51,6 +63,10 @@
       },
       "per_key": {
         "bitslices": 2,
+        "box_memcpy_bytes": 960,
+        "box_requested_bytes": 960,
+        "box_requests": 1,
+        "constructor_overhead_instructions": 38,
         "instruction_visits": 6042,
         "memshift32": 13,
         "native_bzero_bytes": 960,
@@ -64,24 +80,40 @@
       "binary_sha256": "89dc3665c7b9457227590aa797037af6339c50261500e3b4ea3b41fde2cceb32",
       "ordinary_case_ceilings": {
         "candidate/registration": {
+          "box_memcpy_bytes": 18367680,
+          "box_requested_bytes": 18367680,
+          "box_requests": 19133,
+          "constructor_overhead_instructions": 746187,
           "instruction_visits": 15478597,
           "inverse_mix_columns": 248729,
           "keys": 19133,
           "sub_word_aese": 248729
         },
         "candidate/vote": {
+          "box_memcpy_bytes": 18367680,
+          "box_requested_bytes": 18367680,
+          "box_requests": 19133,
+          "constructor_overhead_instructions": 746187,
           "instruction_visits": 15478597,
           "inverse_mix_columns": 248729,
           "keys": 19133,
           "sub_word_aese": 248729
         },
         "comparator/registration": {
+          "box_memcpy_bytes": 176904000,
+          "box_requested_bytes": 176904000,
+          "box_requests": 184275,
+          "constructor_overhead_instructions": 7186725,
           "instruction_visits": 149078475,
           "inverse_mix_columns": 2395575,
           "keys": 184275,
           "sub_word_aese": 2395575
         },
         "comparator/vote": {
+          "box_memcpy_bytes": 176904000,
+          "box_requested_bytes": 176904000,
+          "box_requests": 184275,
+          "constructor_overhead_instructions": 7186725,
           "instruction_visits": 149078475,
           "inverse_mix_columns": 2395575,
           "keys": 184275,
@@ -89,6 +121,10 @@
         }
       },
       "per_key": {
+        "box_memcpy_bytes": 960,
+        "box_requested_bytes": 960,
+        "box_requests": 1,
+        "constructor_overhead_instructions": 39,
         "instruction_visits": 809,
         "inverse_mix_columns": 13,
         "sub_word_aese": 13
@@ -100,6 +136,10 @@
       "ordinary_case_ceilings": {
         "candidate/registration": {
           "bitslices": 38266,
+          "box_memcpy_bytes": 18367680,
+          "box_requested_bytes": 18367680,
+          "box_requests": 19133,
+          "constructor_overhead_instructions": 727054,
           "instruction_visits": 115601586,
           "keys": 19133,
           "memshift32": 248729,
@@ -110,6 +150,10 @@
         },
         "candidate/vote": {
           "bitslices": 38266,
+          "box_memcpy_bytes": 18367680,
+          "box_requested_bytes": 18367680,
+          "box_requests": 19133,
+          "constructor_overhead_instructions": 727054,
           "instruction_visits": 115601586,
           "keys": 19133,
           "memshift32": 248729,
@@ -120,6 +164,10 @@
         },
         "comparator/registration": {
           "bitslices": 368550,
+          "box_memcpy_bytes": 176904000,
+          "box_requested_bytes": 176904000,
+          "box_requests": 184275,
+          "constructor_overhead_instructions": 7002450,
           "instruction_visits": 1113389550,
           "keys": 184275,
           "memshift32": 2395575,
@@ -130,6 +178,10 @@
         },
         "comparator/vote": {
           "bitslices": 368550,
+          "box_memcpy_bytes": 176904000,
+          "box_requested_bytes": 176904000,
+          "box_requests": 184275,
+          "constructor_overhead_instructions": 7002450,
           "instruction_visits": 1113389550,
           "keys": 184275,
           "memshift32": 2395575,
@@ -141,6 +193,10 @@
       },
       "per_key": {
         "bitslices": 2,
+        "box_memcpy_bytes": 960,
+        "box_requested_bytes": 960,
+        "box_requests": 1,
+        "constructor_overhead_instructions": 38,
         "instruction_visits": 6042,
         "memshift32": 13,
         "native_bzero_bytes": 960,

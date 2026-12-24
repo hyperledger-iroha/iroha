@@ -61,6 +61,8 @@ pub mod resource_names_state;
 pub mod route_catalog;
 /// Typed absence response for authoritative SNS registration lookups.
 pub mod sns;
+/// Public parts of the Soracloud status response.
+pub mod soracloud_status;
 /// Exact Parliament-owned SoraFS authority proposal and head reads.
 pub mod sorafs_authority_api;
 /// Canonical gateway-compliance control projections and exact request bindings.
@@ -90,6 +92,22 @@ pub const SORACLOUD_SERVED_PROCESS_GENERATION_HEADER: &str =
 /// Response header binding a hosted Soracloud response to the materialized bundle hash.
 pub const SORACLOUD_SERVED_MATERIALIZED_BUNDLE_HASH_HEADER: &str =
     "x-iroha-soracloud-served-materialized-bundle-hash";
+/// Request header by which a hosted Soracloud client declares its replica affinity.
+///
+/// Torii maps equal values for one service to the same replica slot. The value only
+/// chooses among replicas the request may already reach, so it grants nothing. Torii
+/// consumes it and never forwards it to the guest. Without it, Torii uses the
+/// effective client address.
+pub const SORACLOUD_AFFINITY_HEADER: &str = "x-iroha-soracloud-affinity";
+/// Maximum byte length of a [`SORACLOUD_AFFINITY_HEADER`] value.
+pub const SORACLOUD_AFFINITY_MAX_BYTES: usize = 128;
+/// Whether `value` is an admissible [`SORACLOUD_AFFINITY_HEADER`] value: 1 to
+/// [`SORACLOUD_AFFINITY_MAX_BYTES`] visible ASCII characters.
+#[must_use]
+pub fn is_valid_soracloud_affinity(value: &[u8]) -> bool {
+    (1..=SORACLOUD_AFFINITY_MAX_BYTES).contains(&value.len())
+        && value.iter().all(u8::is_ascii_graphic)
+}
 /// Required WebSocket subprotocol for canonical Norito event and block streams.
 pub const NORITO_V1_WEBSOCKET_SUBPROTOCOL: &str = "iroha-norito-v1";
 /// Canonical request body for account-signed `POST /v1/fees/quote`.
@@ -1334,6 +1352,26 @@ mod tests {
     use iroha_model_base::name::Name;
     use iroha_model_base::topology::DataSpaceId;
     use std::num::NonZeroU64;
+
+    #[test]
+    fn soracloud_affinity_is_bounded_visible_ascii() {
+        use super::{SORACLOUD_AFFINITY_MAX_BYTES, is_valid_soracloud_affinity};
+        for valid in ["a", "session-42", "!~"] {
+            assert!(is_valid_soracloud_affinity(valid.as_bytes()), "{valid}");
+        }
+        assert!(is_valid_soracloud_affinity(
+            &[b'x'; SORACLOUD_AFFINITY_MAX_BYTES]
+        ));
+        assert!(!is_valid_soracloud_affinity(
+            &[b'x'; SORACLOUD_AFFINITY_MAX_BYTES + 1]
+        ));
+        for invalid in ["", " ", "two words", "tab\t", "caf\u{e9}", "\u{7f}"] {
+            assert!(
+                !is_valid_soracloud_affinity(invalid.as_bytes()),
+                "{invalid:?}"
+            );
+        }
+    }
 
     fn checked_test_keypair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)

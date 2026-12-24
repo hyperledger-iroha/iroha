@@ -340,6 +340,7 @@ fn node_handle_gc_reclaims_all_expired_private_copies() {
             .as_ref()
             .unwrap()
             .chunk_refcount_snapshot()
+            .unwrap()
             .is_empty()
     );
 }

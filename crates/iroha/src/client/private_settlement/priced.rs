@@ -94,6 +94,15 @@ pub struct PrivateSwapQuorumV1<T> {
     pub asked_again: u32,
 }
 
+/// What one member answered when it did not count towards a quorum. This holds
+/// the status alone, never an address, a request or a response body.
+fn priced_member_answer(cause: &eyre::Report) -> String {
+    cause.downcast_ref::<PrivateSwapHttpError>().map_or_else(
+        || "no valid response".to_owned(),
+        |refusal| format!("HTTP {}", refusal.status),
+    )
+}
+
 // Torii negotiates errors using the same Accept header as a successful vote.
 // Only the status and the uniform public code cross this redaction boundary.
 // A caller must never mistake a malformed request or overload for a refusal.
@@ -273,14 +282,14 @@ impl Client {
         drop(results);
         let mut accepted = Vec::with_capacity(quorum);
         let mut failure = None;
-        let mut unavailable = 0;
+        let mut unavailable = Vec::with_capacity(endpoints.len());
         // A worker that panics drops its sender without a result. The loop then
         // ends once every other member has answered.
         while let Ok((index, reply)) = inbox.recv() {
             match reply {
                 Ok(response) if accept(index, &response) => accepted.push((index, response)),
                 Ok(_) => {
-                    unavailable += 1;
+                    unavailable.push(format!("member {index}: refused response"));
                     failure.get_or_insert_with(|| {
                         eyre!(
                             "priced operation {:?} member {index} returned a refused response",
@@ -289,7 +298,7 @@ impl Client {
                     });
                 }
                 Err(cause) => {
-                    unavailable += 1;
+                    unavailable.push(format!("member {index}: {}", priced_member_answer(&cause)));
                     failure.get_or_insert_with(|| {
                         cause.wrap_err(format!("priced operation {:?} member {index}", R::ROUTE))
                     });
@@ -302,11 +311,22 @@ impl Client {
                     asked_again: asked_again.load(Ordering::Relaxed),
                 });
             }
-            if unavailable > endpoints.len() - quorum {
+            if unavailable.len() > endpoints.len() - quorum {
                 break;
             }
         }
-        Err(failure.unwrap_or_else(|| eyre!("priced committee request worker stopped")))
+        // Overload, a late block and a lost quorum differ only in what every
+        // member answered and for how long, so the error keeps all of it.
+        Err(failure
+            .unwrap_or_else(|| eyre!("priced committee request worker stopped"))
+            .wrap_err(format!(
+                "priced operation {:?} accepted {} of {quorum} required members after {} ms and {} repeated requests ({})",
+                R::ROUTE,
+                accepted.len(),
+                dispatched.elapsed().as_millis(),
+                asked_again.load(Ordering::Relaxed),
+                unavailable.join(", ")
+            )))
     }
 
     fn encode_private_swap_v1<R: PrivateSwapRequestV1>(request: &R) -> Result<Vec<u8>> {
@@ -592,10 +612,14 @@ mod tests {
                     })
                     .unwrap_err();
                 let text = format!("{err:#}");
-                assert!(
-                    text.contains("member 1") || text.contains("member 3"),
-                    "{text}"
-                );
+                // The two members may answer in either order, and the error
+                // names both with their own cause.
+                assert!(text.contains("of 3 required members after "), "{text}");
+                assert!(text.contains(" and 0 repeated requests ("), "{text}");
+                assert!(text.contains("member 1: HTTP 429"), "{text}");
+                assert!(text.contains("member 3: refused response"), "{text}");
+                assert!(!text.contains("member 0"), "{text}");
+                assert!(!text.contains("http://"), "{text}");
             },
         );
     }
@@ -687,7 +711,16 @@ mod tests {
                 // members may not have been reached yet. Nobody is asked twice.
                 let failed_at_once =
                     |case: usize, status: &str, outcome: Result<PrivateSwapQuorumV1<u64>>| {
-                        assert!(format!("{:#}", outcome.unwrap_err()).contains(status));
+                        let error = outcome.unwrap_err();
+                        // Callers still find the typed refusal under the summary.
+                        assert!(error.downcast_ref::<PrivateSwapHttpError>().is_some());
+                        let text = format!("{error:#}");
+                        for member in [1, 2] {
+                            assert!(
+                                text.contains(&format!("member {member}: {status}")),
+                                "{text}"
+                            );
+                        }
                         let seen = seen(case);
                         assert_eq!((seen[1], seen[2]), (1, 1), "{seen:?}");
                         assert!(seen[0] <= 1 && seen[3] <= 1, "{seen:?}");

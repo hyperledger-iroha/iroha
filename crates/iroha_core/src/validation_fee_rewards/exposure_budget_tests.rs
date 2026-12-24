@@ -180,6 +180,7 @@ fn oversized_reference_is_refused_before_retention_or_conversion_mutations() {
             sbd_minor: 100,
             min_xor_minor: 100,
             sequence: 0,
+            reference_observations: vec![record],
         };
         assert!(reserve_conversion(stx, &binding, &offer, 100).is_err());
         assert_eq!(read_state(stx, &binding).unwrap(), state);

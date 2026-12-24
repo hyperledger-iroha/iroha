@@ -35,8 +35,12 @@ The starter server falls back to local `tmp/` lease directories when
 `SORACLOUD_LEASE_VOLUME_*` env vars are not set, so it can be run directly
 without a live control plane.
 
-The `iroha soracloud service dev`, `build`, `deploy-workspace`, and `upgrade-workspace` wrappers return the same route, handler-count, replica, and
-workspace-script projection that `iroha soracloud service plan` prints.
+`dev.sh` needs Node.js. It gives the server the version in
+`service_manifest.json`, as a host does for a deployed guest.
+
+`iroha soracloud service dev` and `build` return the same route, handler-count,
+replica and workspace-script projection that `iroha soracloud service plan`
+prints.
 
 ## Local build
 
@@ -47,25 +51,24 @@ cd http-service
 
 The build emits `build/http-service.tgz`, a deterministic canonical gzip/USTAR
 bundle containing only `app/server.mjs` with mode 0755. Guest images under
-`http-service/inrou/` are not copied into this bundle; `app release` publishes
-them as immutable SoraFS artifacts and records the artifact refs in the Inrou
-manifest submitted to the control plane.
+`http-service/inrou/` are not copied into this bundle. `service deploy` and
+`service upgrade` publish them as immutable SoraFS artifacts and record the
+artifact refs in the Inrou manifest submitted to the control plane.
 
-Inrou V1 exposes no SSH access field or login path. Before deploy, stage guest
-assets at:
-
-The networking policy must be `Isolated`; first-release Inrou workloads cannot
-request outbound egress.
+Before deploy, stage these guest assets:
 
 - `http-service/inrou/x86_64/vmlinux`
 - `http-service/inrou/x86_64/rootfs.ext4`
 - `http-service/inrou/aarch64/vmlinux`
 - `http-service/inrou/aarch64/rootfs.ext4`
 
-Optional initrd images live at:
+If a guest needs an initrd, stage `initrd.img` in the same directory and set
+`initrd_image_path` for that guest image in `container_manifest.json`, for
+example `/inrou/x86_64/initrd.img`. A staged initrd that the manifest does not
+name is an error, because the guest would boot without it.
 
-- `http-service/inrou/x86_64/initrd.img`
-- `http-service/inrou/aarch64/initrd.img`
+Inrou V1 exposes no SSH access field or login path. The networking policy must be
+`Isolated`; first-release Inrou workloads cannot request outbound egress.
 
 ## Build + sync manifests
 
@@ -114,37 +117,75 @@ shared application state.
 
 Before publication, prepare the exact release with `iroha soracloud service preseed`.
 Use the same retention epoch and publisher throughout. Collect a signed
-`service preseed-host` receipt from every planned validator. The example
-assumes three hosts and a new output file in an owner-only directory.
+`service preseed-host` receipt from every planned validator.
+
+The preseed output names the guest image artifact and prints the two
+`[soracloud_runtime.inrou]` keys that every planned host must set before its
+daemon starts. The artifact digest covers the publisher account and the retention
+epoch as well as the image files. To prepare an upgrade, pass `--torii-url` to the
+preseed command. The plan then keeps the deployed guest image, so hosts need no new
+settings, and it checks that the hosts can run every replica.
+
+The publishing scripts check `IROHA_CONFIG`, `IROHA_FEE_PAYER`, `TORII_URL` and
+`SORAFS_RETENTION_EPOCH` before they build anything. `IROHA_CONFIG` is the
+absolute path of the client configuration that signs the release. To charge a
+sponsor program, set `IROHA_FEE_PAYER=sponsor` with `IROHA_FEE_PROGRAM` and
+`IROHA_FEE_PROGRAM_REVISION`. The selected payer covers every SoraFS pin and the
+release transaction. If Torii requires an API token, set `API_TOKEN_FILE` to an
+owner-only file. The scripts never put the token on a command line.
+
+The example assumes three hosts and a new output file in an owner-only directory.
 
 ```bash
+export IROHA_CONFIG="$HOME/private/client.toml" IROHA_FEE_PAYER=authority
 export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
 ./release.sh \
   --inrou-host-receipt "$HOME/private/host-1.json" \
   --inrou-host-receipt "$HOME/private/host-2.json" \
   --inrou-host-receipt "$HOME/private/host-3.json" \
   --receipt-out "$HOME/private/release.json"
-iroha soracloud wait --receipt "$HOME/private/release.json" --torii-url "$TORII_URL"
+iroha --config "$IROHA_CONFIG" soracloud wait --receipt "$HOME/private/release.json" --torii-url "$TORII_URL"
 ```
 
 If readiness is pending, rerun only `soracloud wait` with the same account,
 network and receipt. This checks committed runtime health. Verify the public
 route separately if the initial release did not reach its live check.
 
-`release.sh` runs `doctor.sh` before submitting. The direct
-`iroha soracloud service deploy` and `upgrade` commands and their workspace
-wrappers accept the same receipt flags.
+`release.sh` runs `doctor.sh` before submitting. `deploy.sh` builds and deploys
+without the doctor step. It is equivalent to this command, which takes the same
+receipt flags:
+
+```bash
+iroha --config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER" soracloud service deploy-workspace \
+  --container ./container_manifest.json --service ./service_manifest.json \
+  --bundle-file ./http-service/build/http-service.tgz \
+  --sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH" --torii-url "$TORII_URL"
+```
 
 ## Upgrade
 
-Prepare fresh qualifications for the new revision. Run `./upgrade.sh` with
-the new host receipts and a new `--receipt-out` file. Keep that revision's
-retention epoch unchanged on retries. Atomic upgrades can stop every replica.
+Give the new revision a version that was never admitted before. Prepare fresh
+qualifications for it, then run `./upgrade.sh` with the new host receipts and a
+new `--receipt-out` file. Keep that revision's retention epoch unchanged on
+retries. If the guest image bytes did not change, the upgrade reuses the
+published guest artifact that the hosts already trust. Atomic upgrades can stop
+every replica.
+
+## Roll back
+
+```bash
+iroha --config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER" soracloud service rollback \
+  --container ./container_manifest.json --service ./service_manifest.json \
+  --target-version <VERSION> --receipt-out "$HOME/private/rollback.json" --torii-url "$TORII_URL"
+```
+
+A rollback starts a new process generation. Its receipt works with
+`soracloud wait` like a release receipt.
 
 ## Status
 
 ```bash
-iroha soracloud service status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
+iroha --config "$IROHA_CONFIG" soracloud service status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
 ```
 
 When `status` is driven from `--container` plus `--service`, the output also
@@ -154,22 +195,17 @@ prints alongside the live Torii payload.
 ## Service control-plane commands
 
 ```bash
-iroha soracloud service config-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-iroha soracloud service secret-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-iroha soracloud service rollback --container ./container_manifest.json --service ./service_manifest.json --target-version <VERSION> --torii-url http://127.0.0.1:8080
+iroha --config "$IROHA_CONFIG" soracloud service config-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
+iroha --config "$IROHA_CONFIG" soracloud service secret-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
 ```
 
 Inrou upgrades are atomic exact-revision replacements in the first release.
 Rollout handles and canary traffic transitions apply only to deterministic IVM
 services, not this hosted HTTP service.
 
-Other service-bound Soracloud commands, including `hf join`,
-`hf status`, `hf lease-renew`, `hf lease-leave`, `training-job-*`,
-`model artifact-*`, `model weight-*`,
-`model upload-register`, and `model upload-status`, also accept the same `--container` plus
-`--service` manifest pair instead of a manual `--service-name` where a
-service name applies. The manifest-pair forms of those commands, plus
-`config-*`, `secret-*`, and `rollback`, also attach the same
-`service_plan` projection that `plan` reports.
+Other service-bound Soracloud commands accept the same `--container` plus
+`--service` manifest pair instead of `--service-name` and attach the
+`service_plan` projection that `plan` reports. `iroha soracloud hf --help` and
+`iroha soracloud model --help` list them.
 
 The generated service name will resolve under `https://__SORACLOUD_PACKAGE_NAME__.sora/api/v1`.

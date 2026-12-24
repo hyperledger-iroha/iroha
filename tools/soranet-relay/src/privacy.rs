@@ -4,9 +4,8 @@
 //! operators can observe health without retaining client identifiers. Successful handshakes are
 //! observations. A single client can contribute repeatedly. These filters do not implement differential privacy.
 use crate::config::{
-    PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1, PRIVACY_MAX_COMPLETED_BUCKETS_V1,
-    PRIVACY_MAX_EXPECTED_SHARES_V1, PRIVACY_MAX_OPEN_BUCKETS_V1, PrivacyTelemetryConfig, RelayMode,
-    is_canonical_gar_category_v1,
+    PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1, PRIVACY_MAX_OPEN_BUCKETS_V1, PrivacyTelemetryConfig,
+    RelayMode, is_canonical_gar_category_v1,
 };
 use iroha_data_model::soranet::privacy_metrics::{
     SoranetPowFailureReasonV1, SoranetPrivacyEventActiveSampleV1,
@@ -22,6 +21,7 @@ use std::{
     sync::{Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tracing::warn;
 /// Percentiles captured in RTT exports.
 const RTT_PERCENTILES: &[f64] = &[0.5, 0.9, 0.99];
 /// Latency histogram bucket bounds (inclusive, milliseconds).
@@ -93,7 +93,7 @@ fn drain_event_ndjson(events: &mut VecDeque<SoranetPrivacyEventV1>) -> String {
         let line = match json::to_json_bounded(&event, PRIVACY_EVENT_JSON_MAX_BYTES_V1) {
             Ok(line) => line,
             Err(error) => {
-                eprintln!("failed to serialise bounded privacy event: {error}");
+                warn!(%error, "failed to serialise bounded privacy event");
                 continue;
             }
         };
@@ -121,14 +121,10 @@ pub struct PrivacyConfig {
     pub bucket_secs: u64,
     /// Minimum accepted handshakes required before flushing a bucket.
     pub min_handshakes: u64,
-    /// Maximum completed buckets retained in memory.
-    pub max_completed_buckets: usize,
     /// Buckets to delay before flushing partially complete buckets.
     pub flush_delay_buckets: u64,
     /// Forced flush interval even when handshakes are below threshold.
     pub force_flush_buckets: u64,
-    /// Expected number of shares contributed by relays.
-    pub expected_shares: u16,
     /// Capacity of the event buffer.
     pub event_buffer_capacity: usize,
 }
@@ -137,10 +133,8 @@ impl Default for PrivacyConfig {
         Self {
             bucket_secs: 60,
             min_handshakes: 12,
-            max_completed_buckets: 60,
             flush_delay_buckets: 1,
             force_flush_buckets: 6,
-            expected_shares: 2,
             event_buffer_capacity: 4_096,
         }
     }
@@ -192,11 +186,23 @@ struct LiveEvents {
 }
 impl LiveEvents {
     fn advance(&mut self, minute: u64) {
-        if minute > self.minute {
+        if minute > self.minute || clock_moved_back(self.minute, minute) {
             self.pending.clear();
             self.minute = minute;
         }
     }
+}
+/// Whether an observation in window `now` shows that the wall clock was set back.
+///
+/// Observations race for the lock, so one from the window before is only late.
+/// An older one means that `latest` came from a clock that ran ahead. Waiting
+/// for the clock to reach it again could silence the relay for years.
+///
+/// Collection then restarts at `now` and drops what is still open. Every
+/// observation still counts in at most one release, and every release still has
+/// to reach its own threshold, also when a window number appears again.
+fn clock_moved_back(latest: u64, now: u64) -> bool {
+    now.saturating_add(1) < latest
 }
 
 /// Local ordering only. Group identical redacted observations without retaining arrival order.
@@ -458,22 +464,15 @@ pub struct PrivacyAggregator {
     config: PrivacyConfig,
     state: Mutex<PrivacyState>,
 }
-/// Tracks open and completed buckets for the privacy aggregator.
+/// Tracks the open buckets and what the closed ones have released.
 #[derive(Debug, Default)]
 struct PrivacyState {
     open: BTreeMap<u64, BucketStats>,
-    completed: VecDeque<CompletedBucket>,
     prometheus: PrometheusState,
     finalized_through: Option<u64>,
 }
-/// Completed bucket ready for export.
-#[derive(Debug, Clone)]
-struct CompletedBucket {
-    start_bucket: u64,
-    stats: BucketSummary,
-}
-/// Summarised stats recorded for a completed bucket.
-#[derive(Debug, Default, Clone)]
+/// What a closed bucket releases. It is added to the exported state and not retained.
+#[derive(Debug, Default)]
 struct BucketSummary {
     handshake_success: u64,
     handshake_pow_rejects: u64,
@@ -614,8 +613,7 @@ impl ActiveAccumulator {
     }
 }
 impl PrometheusState {
-    fn record(&mut self, bucket: &CompletedBucket) {
-        let stats = &bucket.stats;
+    fn record(&mut self, bucket_idx: u64, stats: &BucketSummary) {
         if stats.suppressed {
             self.suppression_total = self.suppression_total.saturating_add(1);
         } else {
@@ -652,13 +650,10 @@ impl PrometheusState {
             self.bytes_verified = self.bytes_verified.saturating_add(stats.bytes_verified);
             self.gar_reports = self.gar_reports.saturating_add(stats.gar_reports);
         }
-        if self
-            .latest_bucket
-            .is_some_and(|latest| bucket.start_bucket < latest)
-        {
+        if self.latest_bucket.is_some_and(|latest| bucket_idx < latest) {
             return;
         }
-        self.latest_bucket = Some(bucket.start_bucket);
+        self.latest_bucket = Some(bucket_idx);
         self.latest_suppressed = stats.suppressed;
         self.latest_active_avg = (!stats.suppressed).then_some(stats.active_avg).flatten();
         self.latest_active_max = (!stats.suppressed).then_some(stats.active_max).flatten();
@@ -779,18 +774,9 @@ impl PrometheusState {
 impl PrivacyAggregator {
     /// Create a new privacy aggregator using the supplied configuration.
     pub fn new(config: PrivacyConfig) -> Self {
-        let mut config = normalize_config(config);
-        let mut state = PrivacyState::default();
-        if state
-            .completed
-            .try_reserve_exact(config.max_completed_buckets)
-            .is_err()
-        {
-            config.max_completed_buckets = 0;
-        }
         Self {
-            config,
-            state: Mutex::new(state),
+            config: normalize_config(config),
+            state: Mutex::new(PrivacyState::default()),
         }
     }
     /// Record an accepted circuit handshake.
@@ -854,6 +840,7 @@ impl PrivacyAggregator {
         let bucket_secs = self.config.bucket_secs;
         let mut state = recover_privacy_lock(&self.state);
         let current_idx = bucket_index(now, bucket_secs);
+        state.follow_clock(current_idx);
         state.flush_ready(current_idx, &self.config);
         let mut output = BoundedText::new(PRIVACY_PROMETHEUS_MAX_BYTES_V1);
         state
@@ -867,6 +854,7 @@ impl PrivacyAggregator {
     {
         let mut state = recover_privacy_lock(&self.state);
         let bucket_idx = bucket_index(when, self.config.bucket_secs);
+        state.follow_clock(bucket_idx);
         if state
             .finalized_through
             .is_some_and(|finalized| bucket_idx <= finalized)
@@ -885,6 +873,19 @@ impl PrivacyAggregator {
     }
 }
 impl PrivacyState {
+    /// Restart collection when the wall clock was set back behind a bucket that
+    /// is already final. Released counters stay as they are.
+    fn follow_clock(&mut self, current_idx: u64) {
+        if self
+            .finalized_through
+            .is_some_and(|finalized| clock_moved_back(finalized, current_idx))
+        {
+            warn!("wall clock moved back; restarting privacy collection windows");
+            self.open.clear();
+            self.finalized_through = None;
+            self.prometheus.latest_bucket = None;
+        }
+    }
     fn flush_ready(&mut self, current_idx: u64, config: &PrivacyConfig) {
         if config.bucket_secs == 0 {
             return;
@@ -910,34 +911,16 @@ impl PrivacyState {
         for (bucket_idx, suppressed) in ready {
             if let Some(stats) = self.open.remove(&bucket_idx) {
                 let summary = stats.into_summary(suppressed, config.min_handshakes);
-                let completed = CompletedBucket {
-                    start_bucket: bucket_idx,
-                    stats: summary,
-                };
-                self.push_completed(completed, config.max_completed_buckets);
+                self.release(bucket_idx, &summary);
             }
         }
     }
-    fn push_completed(&mut self, bucket: CompletedBucket, max_completed: usize) {
+    fn release(&mut self, bucket_idx: u64, summary: &BucketSummary) {
         self.finalized_through = Some(
             self.finalized_through
-                .map_or(bucket.start_bucket, |current| {
-                    current.max(bucket.start_bucket)
-                }),
+                .map_or(bucket_idx, |current| current.max(bucket_idx)),
         );
-        self.prometheus.record(&bucket);
-        if max_completed == 0 {
-            return;
-        }
-        while self.completed.len() >= max_completed {
-            self.completed.pop_front();
-        }
-        if self.completed.len() == self.completed.capacity()
-            && self.completed.try_reserve_exact(1).is_err()
-        {
-            return;
-        }
-        self.completed.push_back(bucket);
+        self.prometheus.record(bucket_idx, summary);
     }
 }
 impl BucketStats {
@@ -1003,7 +986,7 @@ impl BucketStats {
     }
 
     fn into_summary(self, suppressed: bool, minimum: u64) -> BucketSummary {
-        // Drop sensitive values before putting a summary into the completed-bucket ring.
+        // An underfilled bucket releases nothing but the fact that it was suppressed.
         if suppressed {
             return BucketSummary {
                 suppressed: true,
@@ -1074,16 +1057,6 @@ fn normalize_config(mut config: PrivacyConfig) -> PrivacyConfig {
     if config.bucket_secs == 0 {
         config.bucket_secs = PrivacyConfig::default().bucket_secs;
     }
-    if config.max_completed_buckets == 0 {
-        config.max_completed_buckets = PrivacyConfig::default().max_completed_buckets;
-    }
-    config.max_completed_buckets = config
-        .max_completed_buckets
-        .min(PRIVACY_MAX_COMPLETED_BUCKETS_V1);
-    if config.expected_shares == 0 {
-        config.expected_shares = PrivacyConfig::default().expected_shares;
-    }
-    config.expected_shares = config.expected_shares.min(PRIVACY_MAX_EXPECTED_SHARES_V1);
     if config.event_buffer_capacity == 0 {
         config.event_buffer_capacity = PrivacyConfig::default().event_buffer_capacity;
     }
@@ -1104,10 +1077,8 @@ impl From<&PrivacyTelemetryConfig> for PrivacyConfig {
         Self {
             bucket_secs: config.bucket_secs,
             min_handshakes: config.min_handshakes,
-            max_completed_buckets: config.max_completed_buckets,
             flush_delay_buckets: config.flush_delay_buckets,
             force_flush_buckets: config.force_flush_buckets,
-            expected_shares: config.expected_shares,
             event_buffer_capacity: config.event_buffer_capacity,
         }
     }
@@ -1262,6 +1233,39 @@ mod tests {
             aggregator.render_prometheus(RelayMode::Entry, second + Duration::from_secs(60)),
             output,
             "late events must not reopen and recount a finalized bucket"
+        );
+    }
+    #[test]
+    fn metrics_follow_a_clock_that_is_set_back() {
+        let aggregator = PrivacyAggregator::new(PrivacyConfig {
+            bucket_secs: 60,
+            min_handshakes: 1,
+            flush_delay_buckets: 1,
+            force_flush_buckets: 2,
+            ..PrivacyConfig::default()
+        });
+        let minute = Duration::from_secs(60);
+        let accepted = |output: &str, count: u64| {
+            output.contains(&format!(
+                "soranet_privacy_circuit_events_total{{mode=\"entry\",kind=\"accepted\"}} {count}\n"
+            ))
+        };
+        let ahead = UNIX_EPOCH + Duration::from_secs(30 * 24 * 60 * 60);
+        aggregator.record_circuit_accepted(ahead, None, None);
+        aggregator.record_circuit_accepted(ahead + minute, None, None);
+        let output = aggregator.render_prometheus(RelayMode::Entry, ahead + minute);
+        assert!(accepted(&output, 1), "{output}");
+
+        let now = UNIX_EPOCH + Duration::from_secs(120);
+        aggregator.record_circuit_accepted(now, None, None);
+        aggregator.record_circuit_accepted(now + minute, None, None);
+        let output = aggregator.render_prometheus(RelayMode::Entry, now + 2 * minute);
+        assert!(
+            accepted(&output, 3),
+            "both new buckets count, the one left open by the wrong clock does not: {output}"
+        );
+        assert!(
+            output.contains("soranet_privacy_latest_bucket_start_unixtime{mode=\"entry\"} 180")
         );
     }
     #[test]
@@ -1429,6 +1433,34 @@ mod tests {
     }
 
     #[test]
+    fn event_buffer_follows_a_clock_that_is_set_back() {
+        let mode = SoranetPrivacyModeV1::Entry;
+        let buffer = PrivacyEventBuffer::new(64);
+        let now = base_time();
+        let ahead = now + Duration::from_secs(30 * 24 * 60 * 60);
+        for _ in 0..EVENT_GROUP_SIZE {
+            buffer.record_handshake_success(mode, ahead, None, None);
+        }
+        for _ in 1..EVENT_GROUP_SIZE {
+            buffer.record_handshake_success(mode, now, None, None);
+        }
+        assert!(
+            buffer.drain_at(now).is_empty(),
+            "events from the wrong clock cannot complete a group"
+        );
+        buffer.record_handshake_success(mode, now, None, None);
+        let body = buffer.drain_at(now);
+        assert_eq!(body.lines().count(), EVENT_GROUP_SIZE);
+        for line in body.lines() {
+            let event: SoranetPrivacyEventV1 = json::from_str(line).expect("typed event");
+            assert_eq!(
+                event.timestamp_unix,
+                unix_seconds(now) / EVENT_WINDOW_SECS * EVENT_WINDOW_SECS
+            );
+        }
+    }
+
+    #[test]
     fn event_capacity_smaller_than_a_group_never_releases() {
         let buffer = PrivacyEventBuffer::new(EVENT_GROUP_SIZE - 1);
         for _ in 0..2 * EVENT_GROUP_SIZE {
@@ -1541,8 +1573,6 @@ mod tests {
             min_handshakes: 7,
             flush_delay_buckets: 2,
             force_flush_buckets: 5,
-            max_completed_buckets: 20,
-            expected_shares: 3,
             event_buffer_capacity: 2_048,
         };
         let config: PrivacyConfig = telemetry.into();
@@ -1550,8 +1580,6 @@ mod tests {
         assert_eq!(config.min_handshakes, 7);
         assert_eq!(config.flush_delay_buckets, 2);
         assert_eq!(config.force_flush_buckets, 5);
-        assert_eq!(config.max_completed_buckets, 20);
-        assert_eq!(config.expected_shares, 3);
         assert_eq!(config.event_buffer_capacity, 2_048);
     }
     #[test]
@@ -1559,15 +1587,9 @@ mod tests {
         let aggregator = PrivacyAggregator::new(PrivacyConfig {
             flush_delay_buckets: u64::MAX,
             force_flush_buckets: u64::MAX,
-            max_completed_buckets: usize::MAX,
-            expected_shares: u16::MAX,
             event_buffer_capacity: usize::MAX,
             ..PrivacyConfig::default()
         });
-        assert_eq!(
-            aggregator.config.max_completed_buckets,
-            PRIVACY_MAX_COMPLETED_BUCKETS_V1
-        );
         assert_eq!(
             aggregator.config.event_buffer_capacity,
             PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1
@@ -1579,10 +1601,6 @@ mod tests {
         assert_eq!(
             aggregator.config.force_flush_buckets,
             PRIVACY_MAX_OPEN_BUCKETS_V1
-        );
-        assert_eq!(
-            aggregator.config.expected_shares,
-            PRIVACY_MAX_EXPECTED_SHARES_V1
         );
         let buffer = PrivacyEventBuffer::new(usize::MAX);
         assert!(
@@ -1635,10 +1653,13 @@ mod tests {
             assert!(!output.contains(label), "{output}");
         }
         let state = aggregator.state.lock().expect("state");
-        let summary = &state.completed.back().expect("closed").stats;
-        assert_eq!(summary.handshake_success, 0);
-        assert_eq!(summary.bytes_verified, 0);
-        assert!(summary.active_avg.is_none() && summary.rtt_percentiles.is_empty());
+        assert!(state.open.is_empty(), "the closed bucket is not retained");
+        let released = &state.prometheus;
+        assert_eq!(released.suppression_total, 1);
+        assert_eq!(released.handshake_success, 0);
+        assert_eq!(released.bytes_verified, 0);
+        assert!(released.latest_active_avg.is_none() && released.latest_active_max.is_none());
+        assert_eq!(released.latest_rtt_millis, [0; 3]);
     }
 
     #[test]
@@ -1663,12 +1684,13 @@ mod tests {
         assert!(output.contains("verified_bytes_total{mode=\"entry\"} 3145728"));
         assert!(output.contains("cooldown_millis_sum{mode=\"entry\"} 1000"));
         let state = aggregator.state.lock().expect("state");
-        let summary = &state.completed.back().expect("closed").stats;
-        assert!(
-            summary.rtt_percentiles.is_empty(),
+        assert!(state.open.is_empty(), "the closed bucket is not retained");
+        let released = &state.prometheus;
+        assert_eq!(
+            released.latest_rtt_millis, [0; 3],
             "failure RTT is excluded"
         );
-        assert!(summary.active_avg.is_none() && summary.active_max.is_none());
+        assert!(released.latest_active_avg.is_none() && released.latest_active_max.is_none());
     }
 
     #[test]

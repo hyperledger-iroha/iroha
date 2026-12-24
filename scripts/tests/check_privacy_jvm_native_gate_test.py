@@ -59,6 +59,9 @@ def test_native_selection_preserves_old_suites_and_adds_canonical_consumers(nati
         "org.hyperledger.iroha.sdk.core.model.instructions.CanonicalMultisigWireParityTest",
         "org.hyperledger.iroha.sdk.core.model.instructions.KaigiWirePayloadV1Test",
         "org.hyperledger.iroha.sdk.core.model.instructions.KaigiInstructionValidationTest",
+        "org.hyperledger.iroha.sdk.kaigi.KaigiPrivateCallsV1Test",
+        "org.hyperledger.iroha.sdk.kaigi.KaigiPrivateCallsJavaConsumerTest",
+        "org.hyperledger.iroha.sdk.kaigi.KaigiSessionCallsV1Test",
         "org.hyperledger.iroha.sdk.privacy.PrivacyNativeBridgeJavaConsumerTest",
         "org.hyperledger.iroha.sdk.privacy.ConfidentialNoteJavaConsumerTest",
         "org.hyperledger.iroha.sdk.privacy.ZkAssetMerklePathJavaConsumerTest",
@@ -74,7 +77,7 @@ def test_native_selection_preserves_old_suites_and_adds_canonical_consumers(nati
     assert errors == []
 
 
-@pytest.mark.parametrize("index", range(33))
+@pytest.mark.parametrize("index", range(36))
 def test_native_selection_rejects_each_omitted_old_or_new_suite(native_selection_guard, index: int) -> None:
     name = native_selection_guard.JVM_NATIVE_TEST_SELECTIONS[index]
     gate = read("ci/check_privacy_jvm_sdk.sh")

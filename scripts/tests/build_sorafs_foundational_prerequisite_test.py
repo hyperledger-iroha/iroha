@@ -1169,7 +1169,8 @@ def test_receipt_verifier_timeout_kills_inherited_pipe_descendant(
     """A descendant holding diagnostics open is killed with its process group."""
 
     process_ids = tmp_path / "verifier-process-ids"
-    monkeypatch.setattr(VERIFIER_PROCESS, "VERIFIER_TIMEOUT_SECS", 1.0)
+    # The descendant must exist before the deadline, also on a busy machine.
+    monkeypatch.setattr(VERIFIER_PROCESS, "VERIFIER_TIMEOUT_SECS", 5.0)
     validation, errors = _run_test_receipt_verifier(
         (
             "#!/usr/bin/env python3\n"

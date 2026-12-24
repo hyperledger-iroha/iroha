@@ -26,6 +26,7 @@ pub(super) fn select(
     first: &ChunkFetchSpec,
     state: &ProviderState,
     available: usize,
+    now: Instant,
 ) -> Option<CarRangeRequest> {
     let start = first.chunk_index;
     let file =
@@ -40,7 +41,6 @@ pub(super) fn select(
     if end <= start + 1 {
         return None;
     }
-    let now = tokio::time::Instant::now();
     let mut aggregate = first.clone();
     let mut count = 1;
     for next in specs.get(start + 1..end)? {
@@ -148,9 +148,10 @@ mod tests {
             burst_bytes: None,
         });
         let state = ProviderState::new(FetchProvider::new("bounded").with_metadata(metadata));
-        assert!(select(&plan, &specs, &specs[0], &state, window - 1).is_none());
+        let now = Instant::now();
+        assert!(select(&plan, &specs, &specs[0], &state, window - 1, now).is_none());
         assert_eq!(
-            select(&plan, &specs, &specs[0], &state, usize::MAX)
+            select(&plan, &specs, &specs[0], &state, usize::MAX, now)
                 .unwrap()
                 .length(),
             window as u64

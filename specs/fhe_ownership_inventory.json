@@ -15781,6 +15781,12 @@
      "test_only": true
     },
     {
+     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_stale_write_tests.rs",
+     "patterns": ["fhe"],
+     "cfg": ["test"],
+     "test_only": true
+    },
+    {
      "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
      "patterns": ["bfv", "fhe", "ram_lfe"],
      "cfg": ["test"],

@@ -3497,6 +3497,10 @@ type NoritoRuntimeNamespaceExport =
   | "validateValidatorStakingPreparationV1"
   | "encodeValidatorStakingValueV1"
   | "decodeValidatorStakingValueV1"
+  | "buildRegisterPublicLaneValidatorInstruction"
+  | "buildBondPublicLaneStakeInstruction"
+  | "buildFinalizePublicLaneUnbondInstruction"
+  | "buildClaimPublicLaneRewardsInstruction"
   | "CONFIDENTIAL_MEMO_MAX_CIPHERTEXT_BYTES_V1"
   | "CONFIDENTIAL_MEMO_RECIPIENT_SLOTS_V1"
   | "CONFIDENTIAL_MEMO_WIRE_MAGIC_V1"
@@ -3546,6 +3550,8 @@ type CryptoRuntimeNamespaceExport =
   | "buildKaigiAuthorizationProofV1"
   | "buildKaigiUsageProofV1"
   | "generateKaigiBlindingV1"
+  | "kaigiStaleStateV1"
+  | "verifyKaigiProofV1"
   | "deriveConfidentialDiversifierV2"
   | "deriveConfidentialKeyset"
   | "deriveConfidentialKeysetFromHex"
@@ -6047,6 +6053,36 @@ export interface KaigiCallEventRef {
   call_name: string;
 }
 
+/** The tariff of a typed call as Torii reports it. */
+export interface KaigiTariffView {
+  /** Canonical asset definition ID. */
+  asset: string;
+  /** Positive price of one minute, a canonical decimal. */
+  price_per_minute: string;
+  /** Time after the end of the call in which the host can claim. */
+  claim_window_ms: number;
+}
+
+/** A member's open deposit in a typed call. */
+export interface KaigiDepositView {
+  /** Serial number that vouchers for this deposit name. */
+  serial: ToriiU64;
+  /** Public half of the key that signs those vouchers, in hex. */
+  voucher_key: string;
+  /** Everything the member paid in, a canonical decimal. */
+  funded: string;
+  /** Everything the host was paid out, a canonical decimal. */
+  paid: string;
+  /** Service that the host was paid for. */
+  claimed_ms: ToriiU64;
+  /** Time in the call before the current presence, counted from the deposit. */
+  metered_ms: ToriiU64;
+  /** Set while the member is in the call. */
+  present_since_ms: ToriiU64 | null;
+  /** Set once the member has left. */
+  departed_at_ms: ToriiU64 | null;
+}
+
 export interface KaigiCallView {
   call_id: string;
   domain: string;
@@ -6063,7 +6099,12 @@ export interface KaigiCallView {
   privacy_mode: "transparent" | "private";
   room_policy: "public" | "authenticated";
   relay_manifest?: Record<string, unknown> | null;
+  /** Root that the next host proof binds: the roster's root or, for a typed call, its instance. */
   roster_root_hex: string;
+  /** Typed calls only: the run of the call that deposits and vouchers name. */
+  instance_hex?: string;
+  /** Typed calls only: what a member agrees to pay, once the host has set it. */
+  tariff?: KaigiTariffView;
   participant_count?: number | null;
   commitment_count: number;
   nullifier_count: number;
@@ -6156,6 +6197,15 @@ export interface KaigiCallEventsOptions {
   canonicalAuth?: CanonicalRequestAuth;
 }
 
+/**
+ * The participation read answered for another account than the requested one. Pass
+ * `namedAccountId` as `originalAccountId` if it is a former ID of yours.
+ */
+export interface KaigiParticipationAccountErrorV1 extends TypeError {
+  readonly code: "INVALID_STATEMENT";
+  readonly namedAccountId: string;
+}
+
 /** The signed account's own standing in one call, from a single committed state. */
 export interface KaigiCallParticipation {
   call_id: string;
@@ -6176,7 +6226,12 @@ export interface KaigiCallParticipation {
   sequence?: ToriiU64;
   /** Private calls only: the stored host or live participant commitment. */
   active_commitment_hex?: string;
+  /** Root that the next host proof binds: the roster's root or, for a typed call, its instance. */
   roster_root_hex: string;
+  /** Typed calls only: the run of the call that deposits and vouchers name. */
+  instance_hex?: string;
+  /** Typed calls only: the account's own open deposit. */
+  deposit?: KaigiDepositView;
   segments_recorded: number;
 }
 
@@ -6262,9 +6317,17 @@ export type KaigiAuthorizationProofOptionsV1 = {
   /** Mutable canonical nonzero Pasta Fp bytes, consumed and cleared on every call. */
   blinding: Uint8Array;
 } & (
-  | { action: "hostCreate" | "hostEnd"; preRosterRoot: Uint8Array; activeCommitment?: never }
-  | { action: "join"; preRosterRoot?: never; activeCommitment?: never }
-  | { action: "leave"; activeCommitment: Uint8Array; preRosterRoot?: never }
+  | { action: "hostCreate"; preRosterRoot: Uint8Array; activeCommitment?: never; hostCommitment?: never }
+  | { action: "join"; preRosterRoot?: never; activeCommitment?: never; hostCommitment?: never }
+  | { action: "leave"; activeCommitment: Uint8Array; preRosterRoot?: never; hostCommitment?: never }
+  | {
+      action: "hostEnd";
+      /** The certified `roster_root_hex`. */
+      preRosterRoot: Uint8Array;
+      /** Stored host commitment established by hostCreate. */
+      hostCommitment: Uint8Array;
+      activeCommitment?: never;
+    }
 );
 
 /** Public outputs of the exact final V1 host usage relation. */
@@ -6292,6 +6355,56 @@ export interface KaigiUsageProofOptionsV1 {
   /** Original host opening; mutable canonical nonzero Fp bytes, consumed and cleared. */
   blinding: Uint8Array;
 }
+
+/** Public statement, outputs and envelope of one Kaigi proof, with the pinned key hash. */
+export type KaigiProofVerificationOptionsV1 = {
+  networkId: NetworkId;
+  callId: { domainId: string; callName: string };
+  /** Retained original host account identity. */
+  hostId: string;
+  /** Pre-state digest of the proof; for hostEnd and usage the certified `roster_root_hex`. */
+  preRosterRoot: Uint8Array;
+  /** Canonical proof envelope. */
+  proof: Uint8Array;
+  /** Verifying-key hash that the network's certified ZK policy pins for this relation. */
+  verifyingKeyHash: Uint8Array;
+} & (
+  | {
+      action: "hostCreate" | "join" | "leave" | "hostEnd";
+      /** Original participant identity, or the host for host actions. */
+      subjectId: string;
+      /** Zero for host actions. */
+      participationSequence: bigint;
+      /** For leave and hostEnd, the commitment stored by the ledger. */
+      commitment: Uint8Array;
+      nullifier: Uint8Array;
+    }
+  | {
+      action: "usage";
+      segmentIndex: number;
+      durationMs: bigint;
+      billedGas: bigint;
+      /** Stored host commitment established by hostCreate. */
+      hostCommitment: Uint8Array;
+      usageCommitment: Uint8Array;
+    }
+);
+
+/**
+ * Failure class that the native host reports as the `code` of a refused Kaigi call. A wrong
+ * secret for a stored commitment is `BLINDING_MISMATCH`; the other SDKs use the same names.
+ */
+export type KaigiProofErrorCodeV1 =
+  | "INVALID_INPUT"
+  | "INVALID_STATEMENT"
+  | "BLINDING_MISMATCH"
+  | "PROOF_REJECTED"
+  | "KEY_MISMATCH"
+  | "UNAVAILABLE"
+  | "INTERNAL";
+
+/** Call state that changed after a proof was made: read it again and prove again. */
+export type KaigiStaleStateV1 = "rosterRoot" | "usageContext";
 
 export interface RegisterDomainInput {
   networkId: NetworkId;
@@ -11605,9 +11718,18 @@ export declare class ToriiClient {
     callId: string,
     options?: { signal?: AbortSignal },
   ): Promise<KaigiCallView | null>;
+  /** Refuses an answer for another account with {@link KaigiParticipationAccountErrorV1}. */
   getKaigiCallParticipation(
     callId: string,
-    options?: { signal?: AbortSignal; canonicalAuth?: CanonicalRequestAuth },
+    options?: {
+      signal?: AbortSignal;
+      canonicalAuth?: CanonicalRequestAuth;
+      /**
+       * Identity that the ledger keeps across rekeys. Defaults to the signer; pass it when
+       * the signing account was rekeyed or signs under an alias.
+       */
+      originalAccountId?: string;
+    },
   ): Promise<KaigiCallParticipation | null>;
   listKaigiCallSignals(
     callId: string,
@@ -11995,6 +12117,19 @@ export function buildKaigiAuthorizationProofV1(
 export function buildKaigiUsageProofV1(
   options: KaigiUsageProofOptionsV1,
 ): KaigiUsageProofV1;
+
+/**
+ * Verify a Kaigi proof under a pinned key hash. Returns only if the envelope proves
+ * exactly this statement and these outputs; throws otherwise. Call state, sequence
+ * ownership and nullifier freshness remain the ledger's decision.
+ */
+export function verifyKaigiProofV1(options: KaigiProofVerificationOptionsV1): void;
+
+/**
+ * Name the call state that changed after a proof was made, or return `null`. An error
+ * is read together with the errors that caused it.
+ */
+export function kaigiStaleStateV1(rejection: unknown): KaigiStaleStateV1 | null;
 
 export function signEd25519(
   message: ArrayBufferView | ArrayBuffer | Buffer | string,
@@ -13736,6 +13871,122 @@ export function buildSetKaigiRelayManifestInstruction(
   manifest: SetKaigiRelayManifestInput,
 ): object;
 
+/** Call whose ledger state a typed-call instruction changes. */
+export interface KaigiSessionCallIdV1 {
+  domainId: string;
+  callName: string;
+}
+
+/** Price of service in a typed call. The host sets it once. */
+export interface KaigiTariffV1 {
+  /** Canonical asset definition ID. */
+  asset: string;
+  /** Positive price of one minute. */
+  pricePerMinute: QuantityInput;
+  /** Time after the end of the call in which the host can claim: 10 minutes to 24 hours. */
+  claimWindowMs: number;
+}
+
+/** What a member acknowledges to the host. */
+export interface KaigiUsageVoucherBodyV1 {
+  networkId: NetworkId;
+  /** The certified `instance_hex` of the typed call. */
+  instance: Uint8Array;
+  /** The member's original account. */
+  payerId: string;
+  /** Deposit that the voucher draws on. */
+  serial: bigint;
+  /** All service received since that deposit; at least one millisecond. */
+  cumulativeMs: bigint;
+}
+
+/** A voucher as read from its canonical frame. Reading does not check the signature. */
+export interface KaigiUsageVoucherV1 extends Readonly<KaigiUsageVoucherBodyV1> {
+  readonly signature: Uint8Array;
+}
+
+export interface FundKaigiUsageInput {
+  callId: KaigiSessionCallIdV1;
+  /** The certified `instance_hex` of the typed call. */
+  instance: Uint8Array;
+  /** Exactly the tariff that the call stores. */
+  tariff: KaigiTariffV1;
+  /** Public half of the key that signs this deposit's vouchers. */
+  voucherPublicKey: Uint8Array;
+  amount: QuantityInput;
+}
+
+/** Shortest and longest `claimWindowMs` that the ledger accepts. */
+export const KAIGI_CLAIM_WINDOW_MIN_MS_V1: 600000;
+export const KAIGI_CLAIM_WINDOW_MAX_MS_V1: 86400000;
+
+/**
+ * The run of a typed call that deposits and vouchers name. A call without one is refused with
+ * `code` `"INVALID_STATEMENT"`.
+ */
+export function kaigiCallInstanceV1(answer: KaigiCallView | KaigiCallParticipation): Buffer;
+
+/** Hash that names a media key in the roster, from the key's canonical multihash text. */
+export function kaigiMediaKeyIdV1(publicKey: string): Buffer;
+
+/**
+ * Create the Ed25519 key that signs one deposit's vouchers. Use a new key for each deposit, keep
+ * its bytes under owner-only custody until the deposit is closed, and overwrite them afterwards.
+ */
+export function generateKaigiVoucherKeyV1(): Uint8Array;
+
+/** The public half of a voucher key, which the deposit names. */
+export function kaigiVoucherPublicKeyV1(voucherKey: Uint8Array): Buffer;
+
+/** Digest that a voucher key signs for one body. */
+export function kaigiUsageVoucherDigestV1(body: KaigiUsageVoucherBodyV1): Buffer;
+
+/** Acknowledge service and return the canonical voucher frame for the host. */
+export function signKaigiUsageVoucherV1(body: KaigiUsageVoucherBodyV1, voucherKey: Uint8Array): Buffer;
+
+/** Read one canonical voucher frame. This does not check the signature. */
+export function decodeKaigiUsageVoucherV1(voucher: Uint8Array): KaigiUsageVoucherV1;
+
+/** Return only if the deposit's public voucher key signed exactly this voucher; throw otherwise. */
+export function verifyKaigiUsageVoucherV1(voucher: Uint8Array, voucherPublicKey: Uint8Array): void;
+
+/** Vouch for the signer's media key in one typed call. */
+export function buildSetKaigiMediaKeyInstruction(
+  options: { callId: KaigiSessionCallIdV1; mediaKeyId: Uint8Array },
+): object;
+
+/** Withdraw the signer's media key, which ends the signer's part in media. */
+export function buildWithdrawKaigiMediaKeyInstruction(options: { callId: KaigiSessionCallIdV1 }): object;
+
+/** Set the price of the call. Only the host can, and only once. */
+export function buildSetKaigiTariffInstruction(
+  options: { callId: KaigiSessionCallIdV1; tariff: KaigiTariffV1 },
+): object;
+
+/** Open a deposit that covers at least one minute at the tariff. */
+export function buildFundKaigiUsageInstruction(options: FundKaigiUsageInput): object;
+
+/** Add any positive amount to the open deposit that names the same voucher key. */
+export function buildTopUpKaigiUsageInstruction(options: FundKaigiUsageInput): object;
+
+/** Claim payment with a member's newest voucher, verified under the deposit's public voucher key. */
+export function buildClaimKaigiUsageInstruction(options: {
+  callId: KaigiSessionCallIdV1;
+  networkId: NetworkId;
+  /** The certified `instance_hex` of the typed call. */
+  instance: Uint8Array;
+  voucher: Uint8Array;
+  voucherPublicKey: Uint8Array;
+}): object;
+
+/** Return the rest of a deposit to the member's original account and close it. */
+export function buildRefundKaigiUsageInstruction(
+  options: { callId: KaigiSessionCallIdV1; payerId: string },
+): object;
+
+/** Remove a bounded part of a call that closed at least seven days ago. */
+export function buildPruneKaigiInstruction(options: { callId: KaigiSessionCallIdV1 }): object;
+
 export function buildRegisterKaigiRelayInstruction(
   relay: RegisterKaigiRelayInput,
 ): object;
@@ -15250,7 +15501,7 @@ export interface StakingEpochAuthorizationV1 {
   version: StakingUnsignedV1; network_id: NetworkId; epoch: StakingUnsignedV1;
   first_height: StakingUnsignedV1; last_height: StakingUnsignedV1; authority_generation: StakingUnsignedV1;
   authority_id: Uint8Array;
-  beacon: { kind: "bootstrap"; value: null } | { kind: "installed"; value: { session_id: Uint8Array; transcript_hash: Uint8Array } };
+  beacon: { kind: "bootstrap"; value: null } | { kind: "installed"; value: { session_id: Uint8Array; transcript_hash: Uint8Array } } | { kind: "pq_v1"; value: null };
   previous_authorization_id: Uint8Array; transition_id: Uint8Array;
   decision: { kind: "genesis" | "activate" | "retain" | "retain_and_cancel"; value: null };
 }
@@ -15281,6 +15532,70 @@ export interface StakingPreparationV1 {
 export function encodeValidatorStakingPreparationFrameV1<K extends "PreparationRequest" | "Preparation">(name: K, value: ValidatorStakingValueMapV1[K]): Buffer;
 export function decodeValidatorStakingPreparationFrameV1<K extends "PreparationRequest" | "Preparation">(name: K, payload: Uint8Array): ValidatorStakingValueMapV1[K];
 export function validateValidatorStakingPreparationV1(prepared: StakingPreparationV1, request: StakingPreparationRequestV1, networkId: NetworkId, xorDefinition: string): StakingPreparationV1;
+
+/** JSON whose integers are exact: above 2^53 - 1 they are bigint, never a rounded number. */
+export type StakingExactJsonV1 = null | boolean | number | bigint | string
+  | readonly StakingExactJsonV1[] | { readonly [key: string]: StakingExactJsonV1 };
+/** Pins and deployment prefix the signer selected independently of the endpoint. */
+export interface StakingInstructionPinsV1 {
+  networkId: NetworkId;
+  /** I105 deployment prefix; every stated account must use it. */
+  networkPrefix: number;
+  xorAssetDefinitionId: string;
+  laneId: number;
+}
+/** Nomination terms a validator registers and each nominator restates exactly. */
+export interface StakingDelegationTermsV1 {
+  /** Nominated principal ceiling in 10^-9 XOR, a nonzero u64. */
+  limitXorMinor: bigint | number;
+  /** Operator share of gross rewards in basis points, below 10000. */
+  commissionBps: bigint | number;
+}
+export interface StakingSignedTermsV1 {
+  delegation?: StakingDelegationTermsV1 | null;
+  /** Other signed metadata; the reserved delegation fields are refused here. */
+  metadata?: { readonly [key: string]: StakingExactJsonV1 };
+}
+export interface RegisterPublicLaneValidatorTermsV1 extends StakingInstructionPinsV1, StakingSignedTermsV1 {
+  validator: string; peerId: string; initialStake: string;
+}
+export interface BondPublicLaneStakeTermsV1 extends StakingInstructionPinsV1, StakingSignedTermsV1 {
+  validator: string; staker: string; amount: string;
+}
+export interface FinalizePublicLaneUnbondTermsV1 extends StakingInstructionPinsV1 {
+  validator: string; staker: string; requestId: string;
+}
+export interface ClaimPublicLaneRewardsTermsV1 extends StakingInstructionPinsV1 { recipient: string; }
+export interface RegisterPublicLaneValidatorInstruction {
+  RegisterPublicLaneValidator: {
+    lane_id: number; validator: string; peer_id: string; stake_account: string; initial_stake: string;
+    metadata: { [key: string]: StakingExactJsonV1 }; monetary_plan: { [key: string]: StakingExactJsonV1 };
+  };
+}
+export interface BondPublicLaneStakeInstruction {
+  BondPublicLaneStake: {
+    lane_id: number; validator: string; staker: string; amount: string;
+    metadata: { [key: string]: StakingExactJsonV1 }; monetary_plan: { [key: string]: StakingExactJsonV1 };
+  };
+}
+export interface FinalizePublicLaneUnbondInstruction {
+  FinalizePublicLaneUnbond: {
+    lane_id: number; validator: string; staker: string; request_id: string;
+    monetary_plan: { [key: string]: StakingExactJsonV1 };
+  };
+}
+export interface ClaimPublicLaneRewardsInstruction {
+  ClaimPublicLaneRewards: { lane_id: number; account: string; claim_plan: { [key: string]: StakingExactJsonV1 } };
+}
+/**
+ * Turn an authenticated preparation into the instruction its request asked for. Each term
+ * is compared with the prepared request, and a mismatch throws. Payout amounts come from the
+ * preparation: review them before signing.
+ */
+export function buildRegisterPublicLaneValidatorInstruction(prepared: StakingPreparationV1, terms: RegisterPublicLaneValidatorTermsV1): RegisterPublicLaneValidatorInstruction;
+export function buildBondPublicLaneStakeInstruction(prepared: StakingPreparationV1, terms: BondPublicLaneStakeTermsV1): BondPublicLaneStakeInstruction;
+export function buildFinalizePublicLaneUnbondInstruction(prepared: StakingPreparationV1, terms: FinalizePublicLaneUnbondTermsV1): FinalizePublicLaneUnbondInstruction;
+export function buildClaimPublicLaneRewardsInstruction(prepared: StakingPreparationV1, terms: ClaimPublicLaneRewardsTermsV1): ClaimPublicLaneRewardsInstruction;
 
 /** Request-bound native syntax/key inspection; this result does not authorize signing. */
 export function inspectAccountViaNativeTransport(

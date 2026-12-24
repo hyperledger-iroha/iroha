@@ -42,6 +42,10 @@ or independent collectors. The relay QUIC startup gate remains in place.
   at minute rollover. A full queue can lose observations and a capacity below
   12 cannot produce a group. Collector and scrape times affect sampling.
   Raising the local Prometheus threshold does not change this feed.
+- When the wall clock is set back by more than one window, both surfaces drop
+  what is still open and start again at the new time. A window start can then
+  appear twice. Each observation still counts in at most one release, and each
+  release still needs its own threshold.
 - **`/policy/proxy-toggle`** is a separate operational feed for immediate
   downgrade remediation. It preserves individual events with observation
   times rounded down to minute boundaries. This and other admin endpoints
