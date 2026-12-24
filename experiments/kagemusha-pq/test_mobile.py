@@ -228,7 +228,7 @@ class MobileTests(unittest.TestCase):
 
     def test_hiding_adds_only_verified_crate_to_an_isolated_tensor_stage(self):
         for option in ("opening_study", "path_study", "direct_study", "tensor_study",
-                       "joint_study", "fold_study"):
+                       "joint_study", "fold_study", "mask_study"):
             with self.assertRaisesRegex(ValueError, "only one"):
                 mobile.stage(self.out, hiding_study=True, **{option: True})
         tensor = self.exp / "mobile/tensor"
@@ -242,6 +242,11 @@ class MobileTests(unittest.TestCase):
         (overlay / "Cargo.toml.in").write_text("path = @NORITO@\n")
         with self.assertRaisesRegex(ValueError, "only one"):
             mobile.stage(self.out, joint_study=True, fold_study=True)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, mask_study=True, fold_study=True)
+        mask = self.exp / "mobile/mask"
+        mask.mkdir()
+        (mask / "coverage.rs").write_text("// Coverage\n")
         fold = self.exp / "mobile/fold"
         fold.mkdir()
         for name in ("paired", "gate_tests", "rotated", "circuit"):
@@ -257,6 +262,7 @@ class MobileTests(unittest.TestCase):
                            ("joint/backend", "roots"), ("joint/wallet", "payment"),
                            ("joint/adapter", "reduction"),
                            ("fold/backend", "folded"), ("fold/wallet", "decision"),
+                           ("mask/backend", "layout"), ("mask/wallet", "verify_only"),
                            ("root-pairs", "paths"),
                            ("hiding/goldilocks", "field")):
             (self.exp / f"mobile/{kind}.patch").write_text(
@@ -317,6 +323,22 @@ class MobileTests(unittest.TestCase):
         for name in ("paths", "folded", "plonk/paired", "plonk/tensor/rotated"):
             self.assertTrue((fold_backend / f"{name}.rs").is_file())
         self.assertEqual((fold_backend / "plonk/tensor/circuit/joint.rs").read_text(), "// circuit\n")
+        self.assertFalse((folded / "src/recursive/coverage.rs").exists())
+        self.assertFalse((fold_backend / "layout.rs").exists())
+        masked = self.base / "mask"
+        moved = mask.rename(self.base / "moved-mask")
+        mask.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular mask"):
+            mobile.stage(masked, mask_study=True)
+        self.assertFalse(masked.exists())
+        mask.unlink()
+        moved.rename(mask)
+        diagnostic = mobile.stage(masked, mask_study=True)
+        self.assertEqual((diagnostic / "src/recursive/coverage.rs").read_text(), "// Coverage\n")
+        self.assertTrue((diagnostic / "src/verify_only.rs").is_file())
+        self.assertTrue((diagnostic / "src/decision.rs").is_file())
+        self.assertTrue((masked / mobile.PACKAGE / "src/layout.rs").is_file())
+        self.assertFalse((masked / mobile.GOLDILOCKS).exists())
         self.assertEqual((self.out / mobile.GOLDILOCKS / "src/field.rs").read_text(), "// field\n")
         self.assertEqual((wallet / "hiding/src/lib.rs").read_text(), "// Adapter\n")
         self.assertIn(str(self.norito), (wallet / "hiding/Cargo.toml").read_text())

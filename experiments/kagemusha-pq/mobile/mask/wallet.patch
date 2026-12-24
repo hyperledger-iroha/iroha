@@ -1,0 +1,43 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -237,6 +237,10 @@
+ fn execute() -> Result<()> {
+     let args = env::args().skip(1).collect::<Vec<_>>();
+     let arguments = args.iter().map(String::as_str).collect::<Vec<_>>();
++    ensure!(
++        matches!(arguments.as_slice(), ["verify", _, _, _, _, _, _]),
++        "the masking study only audits complete public records with pinned columns"
++    );
+     let (engine, counts) = match arguments.as_slice() {
+         ["columns", pin, file, hash, output] => {
+             let verifier = approved(file, hash, pin)?;
+@@ -263,8 +267,9 @@
+                     .read_to_end(&mut bytes)?;
+                 verifier.install_public_columns(&bytes, parse_hex(checksum)?, parse_hex(hash)?)
+             })?;
+-            report(&verifier, &[]);
+-            return timed("verify_public", || audit(&verifier, Path::new(path)));
++            let checked = Engine::from_verifier(verifier)?;
++            report(&checked, &[]);
++            return timed("verify_public", || audit(&checked, Path::new(path)));
+         }
+         ["verify", pin, path, file, hash] => {
+             let verifier = approved(file, hash, pin)?;
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -25,6 +25,7 @@
+ use std::sync::{Arc, OnceLock};
+
+ mod compact;
++mod coverage;
+ pub(crate) use compact::Transfer;
+ mod fixed;
+ #[cfg(test)]
+@@ -264,6 +265,7 @@
+     pub(crate) fn read(&self, bytes: &[u8]) -> Result<(Proof, Statement)> {
+         let p = self.expand(bytes)?;
+         let statement = self.verify(&p)?;
++        self.check_linear_layer(&p)?;
+         Ok((p, statement))
+     }
+ }
