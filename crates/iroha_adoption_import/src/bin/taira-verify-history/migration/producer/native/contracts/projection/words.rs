@@ -11,7 +11,7 @@ fn word(raw: u32) -> Checked<u32> {
     let [op, a, b, c] = raw.to_be_bytes();
     let regs = |r: u8| usize::from(r) < isa::REGISTER_COUNT;
     let ab = regs(a) && regs(b);
-    let imm = i16::from(c as i8);
+    let imm = i16::from(c.cast_signed());
     let syscall = raw & 0x00ff_ffff;
     let new = match op {
         ADD | AND | SEQ | SNE | MUL if ab && regs(c) => pack::encode_rr(op, a, b, c),
@@ -22,7 +22,7 @@ fn word(raw: u32) -> Checked<u32> {
         LDLIT | LDI64 if regs(a) => pack::encode_literal(op, a, u16::from_be_bytes([b, c])),
         BEQ | BNE | BLT if ab => pack::encode_branch(op, a, b, imm),
         JAL if a <= 1 => pack::encode_jump(op, a, i32::from(i16::from_be_bytes([b, c]))),
-        JMP | JALS => pack::encode_offset24(op, (raw << 8) as i32 >> 8),
+        JMP | JALS => pack::encode_offset24(op, (raw << 8).cast_signed() >> 8),
         HALT => pack::encode_halt(),
         SCALL if syscall <= 255 => pack::encode_scall(syscall),
         EXTENDED_SYSCALL if (256..=isa::SYSCALL_NUMBER_MAX).contains(&syscall) => {
@@ -88,8 +88,11 @@ pub(super) fn project(input: &[u8], baseline: bool) -> Checked<Vec<u8>> {
             raw
         };
         if let Some(delta) = isa::direct_transfer_offset(new) {
-            let dest = (i as i64).checked_add(delta).ok_or(1504u32)?;
-            if !(0..(input.len() / 4) as i64).contains(&dest) {
+            let dest = i64::try_from(i)
+                .ok()
+                .and_then(|i| i.checked_add(delta))
+                .ok_or(1504u32)?;
+            if !usize::try_from(dest).is_ok_and(|dest| dest < input.len() / 4) {
                 return Err(1504);
             }
         }
