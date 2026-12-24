@@ -46,7 +46,14 @@ PROFILE_CONTRACTS = {
         / "stark.rs",
         "function": "private_note_profile_constraint_residues_inner_v1",
         "shared_function": "private_note_shared_constraint_residues_v1",
-        "capacity": "PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1",
+        "capacity": "PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1 + 2",
+        # The invocation reserves room for the two equations APX1 appends. It is the
+        # initial allocation only; the relation still emits its declared count.
+        "capacity_note": (
+            "// APX1 appends two equations to this row. Leave space before writing any\n"
+            "// private residues so extending the row never reallocates live witness data.\n"
+            "// The private-note relation still emits exactly its declared constraint count.\n"
+        ),
         "aliases": (
             ("BASE_WIDTH", "PRIVATE_NOTE_BASE_WIDTH_V1"),
             ("PROFILE_AUX_WIDTH", "PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1"),
@@ -189,7 +196,8 @@ def _validate_source(shared: str, profiles: dict[str, str]) -> None:
         aliases = contract["aliases"]
         assert isinstance(aliases, tuple)
         invocation = f"define_note_profile_constraint_residues_v1!(\n    {generated},\n    {contract['capacity']}\n);"
-        exact_boundary = _alias_block(aliases) + INCLUDE + "\n" + invocation
+        note = str(contract.get("capacity_note", ""))
+        exact_boundary = _alias_block(aliases) + INCLUDE + "\n" + note + invocation
         _require(
             source.count(exact_boundary) == 1,
             f"{profile} alias/include/invocation boundary changed",

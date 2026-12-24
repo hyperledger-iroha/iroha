@@ -226,10 +226,12 @@ impl ExpectedInrouRevision {
     }
 
     pub(super) fn deployment_status(&self, response: &json::Value) -> Result<&'static str> {
+        // Torii writes `null` for a service that has no Inrou report.
         let report = response
             .get("inrou_readiness")
-            .map(|value| json::from_value::<InrouReadiness>(value.clone()))
-            .transpose()?;
+            .map(|value| json::from_value::<Option<InrouReadiness>>(value.clone()))
+            .transpose()?
+            .flatten();
         let Some(report) = report.filter(|report| self.matches(report)) else {
             return Ok("revision_unconfirmed");
         };
