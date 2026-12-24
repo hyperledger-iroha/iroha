@@ -12504,6 +12504,9 @@ def test_lane_shutdown_mutations_keep_independent_original_owners(identifier, ow
         same_lane = re.search(r'if !cfg!\(all\(test, sumeragi_core_mutation = "HC394"\)\)\s*&&\s*running\s*\.\s*keys\(\)\s*\.\s*any\(\|\(lane, _\)\| \*lane == record\.lane\)\s*\{\s*continue;\s*\}', body)
         assert exact and same_lane and exact.start() < same_lane.start()
         assert re.search(r"continue;\s*\}\s*$", body[exact.end():same_lane.start()])
+        # Both checks read the one guard taken directly before the exact-incarnation check.
+        assert len(re.findall(r"let mut running = self\.running\.lock\(\);\s*if let Some\(lane\) = running\.get_mut\(&key\)\s*\{", code)) == 1
+        assert code.count("PendingLane::new(self, key)") == 1
         assert same_lane.end() < body.index("PendingLane::new(self, key)")
     controls = (ROOT / source).read_text()
     body = named_rust_function(controls, control.rsplit("::", 1)[-1])

@@ -404,7 +404,10 @@ fn an_ivm_upgrade_with_other_state_bindings_is_refused_before_the_first_pin() {
         error.contains("cannot upgrade service `echo_console`"),
         "{error}"
     );
-    assert!(error.contains("state-binding"), "{error}");
+    assert!(
+        error.contains("cannot change durable state-binding contracts"),
+        "{error}"
+    );
     assert_only_reads(&server);
 }
 

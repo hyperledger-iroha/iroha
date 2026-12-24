@@ -168,8 +168,8 @@ FAMILIES = {
                 )
             ),
         ),
-        definition_sha256="4fe7a3331c189dd34d7c0f9d71ae3fd173b9b7427444ffdc4dc5ad8a122459ea",
-        expanded_preimage_sha256="d24c938c165789a9a074c4b353a919eb27236a13fb6d403e03c0d7e5d7ac7ea2",
+        definition_sha256="91efa9712a978dd39f390c2e2a2beb09e8bb5682eb6e0e6beeca0d520308646b",
+        expanded_preimage_sha256="99c1e888d9679f3383324e394ea4973b6036f5bf13790c57116779a0801dad25",
     ),
     "iso_lifecycle_submission_handlers": WrapperFamily(
         parameters=("handler", "message_type", "access_context"),
@@ -229,8 +229,8 @@ ROUTE_MACRO_DEFINITION_SHA256 = {
 }
 ROUTE_POLICY_DECLARATIONS_SHA256 = "45e338dd13463fe9205339f9a4dca306c027781911adc469443fa2245276c3d2"
 ROUTE_POLICY_NAMES = ('canonical_account_delete', 'canonical_account_get', 'canonical_account_proof_get', 'canonical_account_post', 'canonical_account_proof_post', 'canonical_signature_delete', 'canonical_signature_get', 'optional_canonical_signature_get', 'canonical_signature_post', 'canonical_signed_post', 'layered_canonical_account_post', 'layered_canonical_signature_get', 'layered_canonical_signature_post', 'layered_canonical_signed_post', 'layered_public_get', 'limited_canonical_account_get', 'limited_canonical_account_post', 'limited_canonical_signature_post', 'limited_optional_canonical_signature_post', 'limited_canonical_signed_post', 'limited_hardened_canonical_signature_get', 'limited_operator_get', 'limited_operator_post', 'limited_protocol_handshake_get', 'limited_protocol_handshake_post', 'limited_public_get', 'limited_unauthenticated_get', 'limited_public_post', 'limited_unauthenticated_post', 'private_root_owner_get', 'onboarding_get', 'onboarding_post', 'operator_credential_post', 'operator_delete', 'operator_get', 'operator_post', 'protocol_handshake_post', 'public_get', 'public_post', 'unauthenticated_any', 'unauthenticated_get')
-ROUTE_ROW_COUNT = 640
-ROUTE_TUPLE_SHA256 = "26b16024b4304ef05b24d67206f95c2e7cbdfc66b29de4d5eecbf5b7ebfc3626"
+ROUTE_ROW_COUNT = 644
+ROUTE_TUPLE_SHA256 = "3868108d596b7419793bbd9c5bd0c78d6d74cf0b65bb05e1f90e398896c3158c"
 
 
 def _normalized_tokens(source: str) -> bytes:

@@ -3099,7 +3099,7 @@
     },
     "blake3": {
      "class": "role",
-     "note": "Canonical native32 authorization identities, injected as four full u64 public words per identity. Outside the proofs, the SoraNet route credentials use BLAKE3 in derive-key mode, with one context string for each kind of value and length-framed parts, for Ed25519 signing digests, route IDs and replay keys, and the ID of a media group stream binds the BLAKE3 hash of its content key.",
+     "note": "Canonical native32 authorization identities, injected as four full u64 public words per identity. Outside the proofs, the SoraNet route credentials use BLAKE3 in derive-key mode, with one context string for each kind of value and length-framed parts, for Ed25519 signing digests of route credentials and hub messages, route IDs and replay keys, and the ID of a media group stream binds the BLAKE3 hash of its content key.",
      "roles": ["kaigi.authorization-identity"]
     },
     "iroha-hash": {
@@ -7032,7 +7032,7 @@
      "domains": ["iroha:kaigi:instance:v1\\0"],
      "returns": "Hash",
      "role": "ledger.identity-hash",
-     "role_note": "Domain-tagged identity of one run of a call name, over the network, the call, the host and the creation time. Every write of the call and every restored State recompute it. The host's end and usage proofs take it as four public words of the pre-state digest; no circuit computes it."
+     "role_note": "Domain-tagged identity of one run of a call name, over the network, the call, the host and the creation time. Vouchers, deposits and media sessions bind it. Every write of the call and every restored State recompute it. The host's end and usage proofs take it as four public words of the pre-state digest; no circuit computes it."
     },
     "KaigiUsageVoucherBodyV1::signing_digest": {
      "primitives": ["iroha-hash"],
