@@ -484,10 +484,11 @@ theorem wait_ends {i : TickIn} {s : St} {req wake : UInt64} (waiting : s.build =
   rw [tick]
   exact ⟨not_waiting_requestBuild _ s, fun me eligible => by simp [requestBuild, eligible]⟩
 
-/-- **The wait after a deferred authoring is bounded by the retry interval.** If authoring at local
-time `now` arms a wake time of at most `now + interval`, as `now.saturating_add(interval)` does, then
-the wait it starts is over after the first tick at or after `now + interval`, whatever steps ran in
-between. Work that arrives earlier can only end it sooner. That the node delivers such a tick
+/-- **The wait after a deferred authoring is bounded.** If authoring at local time `now` arms a wake
+time of at most `now + interval`, as `now.saturating_add(interval)` does, then the wait it starts is
+over after the first tick at or after `now + interval`, whatever steps ran in between.
+`on_payload_authored` takes the smaller of the payload retry interval and the build timeout as
+`interval`. Work that arrives earlier can only end it sooner. That the node delivers such a tick
 (`DriverTick`) and what the new request returns are outside this theorem. -/
 theorem deferred_wait_bounded {i : AuthoredIn} {b : Option Me} {path : Nat → St} {n : Nat} {s : St}
     {req deadline : UInt64} {ready : Bool} {now interval : Nat} {tick : TickIn}
