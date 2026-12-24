@@ -427,7 +427,9 @@ async fn private_read_admission_limits_waiting_streams_and_returns_capacity_on_c
     assert!(offer(&entry, &ticket, &hello).await);
 }
 
-#[tokio::test]
+// The clock stands still while puzzles are solved. On a busy machine that work would otherwise
+// outlast the time that a guard gives to a silent client.
+#[tokio::test(start_paused = true)]
 async fn silent_clients_of_one_guard_occupy_nothing_at_the_middle_relay() {
     const SHARE: usize = 8;
     let (head, bytes, keys) = publication(now() - 60);
