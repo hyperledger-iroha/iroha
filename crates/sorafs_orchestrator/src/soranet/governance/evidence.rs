@@ -111,7 +111,7 @@ impl DirectoryEvidence {
             world: world
                 .authenticate(&tip)
                 .map_err(|_| DirectoryError::Commitment)?,
-            tip,
+            tip: Box::new(tip),
             schema,
             parameters: self.parameters.clone(),
             head: DirectoryHead::decode(&self.head)?,
@@ -122,7 +122,8 @@ impl DirectoryEvidence {
 
 /// Evidence whose block and World are authenticated.
 struct Opened {
-    tip: VerifiedSumeragiBlock,
+    /// On the heap: a verified block takes tens of kilobytes of every stack frame it crosses.
+    tip: Box<VerifiedSumeragiBlock>,
     world: VerifiedWorldStateSnapshotV1,
     schema: iroha_crypto::Hash,
     parameters: Parameters,
