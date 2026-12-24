@@ -273,7 +273,7 @@ async fn clones_share_slots_and_recover_after_cancellation_and_dns_failure() {
                 ready(Err(io::Error::other("lookup failed")))
             })
             .await;
-        assert_eq!(failure(failed), ErrorKind::PermissionDenied);
+        assert_eq!(failure(failed), ErrorKind::HostUnreachable);
     }
     assert_eq!(lookups.get(), 2);
 }

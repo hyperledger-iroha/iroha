@@ -2726,6 +2726,19 @@ fn archive_binding_storage_failures_are_permanent() {
     }
 }
 #[test]
+fn a_tick_is_fresh_for_the_readiness_window_only() {
+    let interval_ms = 1_000;
+    let window = Duration::from_millis(interval_ms) * READINESS_STALE_TICK_MULTIPLIER_V1;
+    let ago = |age: Duration| Instant::now().checked_sub(age);
+    assert!(!tick_is_fresh(None, interval_ms));
+    assert!(tick_is_fresh(ago(Duration::ZERO), interval_ms));
+    assert!(tick_is_fresh(ago(window / 2), interval_ms));
+    assert!(!tick_is_fresh(
+        Some(ago(window + Duration::from_secs(1)).expect("the machine has run longer")),
+        interval_ms
+    ));
+}
+#[test]
 fn admitted_musubi_verification_classifies_storage_failures() {
     assert_eq!(
         classify_completed_attestation_manifest_lookup_error(&NodeStorageError::Disabled),

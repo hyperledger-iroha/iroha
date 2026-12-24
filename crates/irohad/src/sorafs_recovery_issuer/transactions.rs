@@ -148,7 +148,7 @@ fn plan(
         planned_ms,
         wall_ms()? / 1_000,
     )
-    .map_err(|error| eyre!("{error}"))
+    .map_err(Into::into)
 }
 
 /// Whether the copy calls for no order: its pin ended, or another provider replaces it.
@@ -158,8 +158,7 @@ pub(super) fn settled(view: &StateView<'_>, scope: &Scope) -> Result<bool> {
         return Ok(true);
     };
     Ok(matches!(pin.status, PinStatus::Retired(_))
-        || lost_copy_is_covered(view.world(), pin, scope.provider)
-            .map_err(|error| eyre!("{error}"))?)
+        || lost_copy_is_covered(view.world(), pin, scope.provider)?)
 }
 
 fn verify_origin(view: &StateView<'_>, attempt: &Attempt) -> Result<()> {
@@ -202,7 +201,8 @@ impl Worker {
             }
             match plan(&view, scope, &ticket_id, self.policy.valid_from_unix_ms, ms) {
                 Ok(order) => (tip, ms, order),
-                Err(reason) => return Ok(Preparation::Refused(reason.to_string())),
+                // The error itself names only its category. The cause is in its source.
+                Err(reason) => return Ok(Preparation::Refused(format!("{reason:#}"))),
             }
         };
         let key = credential(&self.policy)?;

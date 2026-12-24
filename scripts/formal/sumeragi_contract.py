@@ -515,7 +515,10 @@ MODELS = {
             "fn merge_window_closed(", "fn in_merge_rotation(",
             "fn propose<", "fn block_capacity(", "impl MergeBudget {", "fn load(",
         ),
-        "crates/iroha_core/src/sumeragi/lanes/global.rs": ("fn proposal_tip(",),
+        "crates/iroha_core/src/sumeragi/lanes/global.rs": (
+            "fn merge_rotation_width(", "fn proposal_ceiling(", "fn proposal_tip(",
+        ),
+        "crates/iroha_core/src/sumeragi/lanes/runner.rs": ("fn reconcile(self: &Arc<Self>)",),
         "crates/iroha_core/src/sumeragi/lanes/executor.rs": ("fn build(",),
         "crates/iroha_core/src/sumeragi/lanes/routing.rs": ("fn global_candidate(",),
         "crates/iroha_core/src/sumeragi/lanes/proposal_reads.rs": ("fn reserve_direct_inputs(",),

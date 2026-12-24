@@ -12,7 +12,9 @@ use std::{
 
 use iroha_crypto::HashOf;
 use iroha_data_model::{
-    NetworkId, block::BlockHeader, sumeragi_lanes::SumeragiLaneRecord,
+    NetworkId,
+    block::BlockHeader,
+    sumeragi_lanes::{SumeragiLaneRecord, SumeragiLaneState},
     transaction::TransactionEntrypoint,
 };
 use iroha_model_base::topology::LaneId;
@@ -150,6 +152,26 @@ impl AnchorView for GlobalAnchors {
     }
 }
 
+/// Number of lanes sharing the next Global merge rotation, including final carriers.
+pub(super) fn merge_rotation_width(lanes: &SumeragiLaneState, applied: u64) -> usize {
+    let next = applied.saturating_add(1);
+    lanes
+        .lanes
+        .iter()
+        .filter(|lane| super::merge::in_merge_rotation(lane, next))
+        .count()
+}
+
+/// Highest fresh lane height the current merged frontier can service (§4.4).
+pub(super) fn proposal_ceiling(record: &SumeragiLaneRecord, rotation: usize) -> u64 {
+    // At one first slot per rotation, d frames need at most d * L Global
+    // heights. Always permit the next frame, even for a short freshness
+    // window. Never outrun the recovered dedup history.
+    let width = u64::try_from(rotation).unwrap_or(u64::MAX).max(1);
+    let lead = (record.anchor_freshness / width).clamp(1, super::LANE_DEDUP_WINDOW as u64);
+    record.merged.height.saturating_add(lead)
+}
+
 impl AnchorSource for GlobalAnchors {
     fn admits_applied_anchor(
         &self,
@@ -199,18 +221,8 @@ impl AnchorSource for GlobalAnchors {
         else {
             return Ok(None);
         };
-        // At one first slot per rotation, d frames need at most d * L
-        // Global heights (§4.4). Always permit the next frame, even for a
-        // short freshness window. Never outrun the recovered dedup history.
-        let rotation = lanes
-            .lanes
-            .iter()
-            .filter(|lane| super::merge::in_merge_rotation(lane, height.saturating_add(1)))
-            .count();
-        let width = u64::try_from(rotation).unwrap_or(u64::MAX).max(1);
-        let lead = (current.anchor_freshness / width).clamp(1, super::LANE_DEDUP_WINDOW as u64);
         if !cfg!(all(test, sumeragi_core_mutation = "HC1065"))
-            && lane_height > current.merged.height.saturating_add(lead)
+            && lane_height > proposal_ceiling(current, merge_rotation_width(lanes, height))
         {
             return Ok(None);
         }

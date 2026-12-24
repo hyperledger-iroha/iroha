@@ -1719,10 +1719,38 @@ fn pipeline_status_cached_entry_without_canonical(
     }
     Ok(cached)
 }
+// A pending Queue lookup already acquires a complete State view and rules
+// out committed membership of this exact entrypoint. Avoid a second World
+// read for this nonterminal hint. Re-read the hint after waiting on the
+// Queue so an intervening transition or cache invalidation still takes
+// the authenticated path.
+fn live_queued_pipeline_hint(
+    app: &SharedAppState,
+    hash: &HashOf<SignedTransaction>,
+) -> Option<PipelineStatusEntry> {
+    let queued = || {
+        app.pipeline_status_cache.lookup(hash).filter(|entry| {
+            entry.kind == PipelineStatusKind::Queued
+                && entry.block_height.is_none()
+                && entry.rejection.is_none()
+        })
+    };
+    queued()?;
+    if !app.queue.contains_pending_hash(
+        iroha_core::tx::external_entrypoint_hash_from_signed_hash(*hash),
+        &app.state,
+    ) {
+        return None;
+    }
+    queued()
+}
 pub(crate) fn pipeline_status_local_entry_checked(
     app: &SharedAppState,
     hash: &HashOf<SignedTransaction>,
 ) -> Result<Option<(PipelineStatusEntry, &'static str)>, Error> {
+    if let Some(entry) = live_queued_pipeline_hint(app, hash) {
+        return Ok(Some((entry, "cache")));
+    }
     if let Some(entry) = pipeline_status_terminal_or_state_entry(app, hash)? {
         return Ok(Some(entry));
     }

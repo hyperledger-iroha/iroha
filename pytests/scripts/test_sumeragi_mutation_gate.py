@@ -739,6 +739,8 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (1020, "sumeragi/lanes/step.rs"),
     (1011, "sumeragi/lanes/step.rs"),
     (1012, "sumeragi/lanes/global.rs"),
+    (1065, "sumeragi/lanes/global.rs"),
+    (1066, "sumeragi/lanes/runner.rs"),
     (890, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),

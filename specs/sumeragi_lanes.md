@@ -460,9 +460,11 @@ rotation, it may build up to `min(LANE_DEDUP_WINDOW, max(1, floor(A / L)))`
 heights ahead of that frontier. This keeps outstanding fresh frames within
 the recovered duplicate window. Under the service assumptions of §4.4, those
 rotations fit in the freshness interval when `A ≥ L`. A shorter interval still
-permits the next frame. A full window leaves the original admissions queued
-until the normal builder retry. A new view or restart uses the same committed
-frontier. The limit applies only to fresh selections. It never invalidates
+permits the next frame. A full window leaves the original admissions queued.
+When a merge or a shorter rotation raises the limit for the same live
+incarnation, the runner signals that driver to check for work again. The
+signal grants no authority. Each fresh selection, including after a new view
+or restart, checks the committed frontier. The limit never invalidates
 received frames, retained selections, certified re-proposals or replay.
 
 Each certified frame requires authentication even when stale. In view zero the
@@ -906,7 +908,9 @@ keeps its own scan and rescue policy (§5.1). These local cursors confer no cons
 After sizing, the lane builder and its asynchronous first-signature task share the
 same funded admission table. A refused allocation leaves the original builder and
 encoded bytes available for retry. Before reserving a fresh view, Core probes that
-same lease without blocking. A busy Queue sends Core back to the bounded build wait.
+same lease without blocking. After a busy Queue defers a nonempty build,
+Core waits up to the shorter of the local build timeout and the chain payload
+retry interval, even if the driver has already signaled readiness.
 The builder retains the original admission, encoded bytes and charge while they
 remain current. Before signing a fresh proposal the signer independently rechecks
 the original Queue rows, their expiry and the State publication that authorized that
@@ -1119,8 +1123,12 @@ the fixed committee. Before starting transport, the collector puts the offer
 index, transaction hash and monotonic offset on the bounded journal queue.
 The sole writer formats the Norito JSON row in order. A full or closed queue
 or a missed deadline on either side of enqueue prevents submission.
-Reanalysis follows the receipted collector journal from
-preflight through the last scheduled drain sample and finish. Each sample must
+Reanalysis checks the receipted collector journal against the planned account
+selection, effect limit, submission lag, preparation bounds, concurrency limits
+and polling interval. It follows the journal from preflight through the last
+scheduled drain sample and finish. The recorded ceiling must match the input
+slots observed on every validator at preflight and the recorded chain cadence.
+Each sample must
 meet the collector's timing bounds and retain the same four distinct process
 identities and pinned executable across both sides of the observation.
 The gate binds P2P and Torii to the probed loopback ports while retaining the
@@ -1129,6 +1137,10 @@ within the original startup deadline. The collector keeps its account and
 observer SDK contexts and requests HTTP/1 connection closure after each
 exchange. This avoids reusing an idle socket at Torii's next-header deadline
 without repeating an observation or a signed submission.
+For a cached `Queued` hint, Torii can use the Queue's full State check of the
+exact uncommitted input and recheck the hint after that read. Stale hints
+and committed outcomes still take the canonical path. A pending hint cannot
+establish settlement.
 The collector awaits the account-bound SDK's signed parameter and baseline
 queries before starting its clock. When a signed request is due and both
 submission and outstanding request capacity are available, the collector
