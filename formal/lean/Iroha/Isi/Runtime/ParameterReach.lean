@@ -196,13 +196,14 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn from_custom_parameter(",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::fn validate(&self)",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn validate_publication(",
-    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events("]
+    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events(",
+    "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn require_active_beneficial_with_owner("]
   model := setCustom
   characterization := [setCustom_ok]
   effects := [setCustom_within]
   authority := [setCustom_authority]
   invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once,
     setCustom_fees_preserve_identity, setCustom_pq_genesis, setCustom_voting_order, setCustom_service,
-    setCustom_policy, setCustom_policies_readable]
+    setCustom_policy, setCustom_policies_readable, setCustom_staking_custody]
 
 end Iroha.Isi.Runtime.Parameters

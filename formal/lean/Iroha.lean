@@ -158,6 +158,7 @@ import Iroha.Isi.Asset.RetailDayState
 import Iroha.Isi.Asset.RetailDayVariants
 import Iroha.Isi.Asset.Routing
 import Iroha.Isi.Asset.SpecCache
+import Iroha.Isi.Asset.StakingCustody
 import Iroha.Isi.Asset.UidActivity
 import Iroha.Isi.Asset.UidEnrollment
 import Iroha.Isi.Asset.UidPolicy

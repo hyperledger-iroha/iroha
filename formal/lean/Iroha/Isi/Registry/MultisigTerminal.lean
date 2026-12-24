@@ -4,7 +4,8 @@ import Iroha.Isi.Registry.MetadataCommon
 The native multisig terminal tables. Keys and bytes denote canonical encodings. The proposal
 namespace is finite and traversed in storage order. Malformed keys and undecodable rows are
 representable. Equality of preexisting evidence uses encoded bytes, including when those bytes
-cannot be decoded. Terminal records are never overwritten by different bytes.
+cannot be decoded. Terminal records are never overwritten by different bytes. An occurrence that
+the Taira checkpoint reserved can be neither read nor stored.
 -/
 
 namespace Iroha.Isi.Registry.Multisig
@@ -60,8 +61,13 @@ structure State where
   terminals : TerminalKey → Option Bytes
   executions : ExecutionKey → Option Bytes
   consents : (AccountId × Nat) → Option Bytes
+  /-- Occupied `multisig/reservation/{id}` rows, by occurrence spelling. No instruction writes them. -/
+  reserved : String → Bool
   services : Option (List (String × Nat))
   consentClosure : Nat
+
+/-- `reservations::ensure_unused`. The row is not decoded: even a malformed one refuses. -/
+def unreserved (c : Codec) (s : State) (i : Nat) : Bool := !s.reserved (c.idText i)
 
 def consentEnabled (s : State) : Bool :=
   (s.services.bind (fun entries => entries.lookup "deferred_consent")) == some s.consentClosure
@@ -83,8 +89,8 @@ def terminalKey (c : Codec) (t : Terminal) : TerminalKey := liveKey c t.p.accoun
 def executionKey (c : Codec) (h : Nat) (a : AccountId) (t : Terminal) : ExecutionKey :=
   (h, c.accountHash a, c.idText t.p.id)
 
-/-- Check the execution receipt first, then the terminal evidence. Absent call hashes skip
-only the receipt. The ID and hash carried by the terminal constructor are taken from the row. -/
+/-- Refuse a reserved occurrence, then check the execution receipt and the terminal evidence. Absent
+call hashes skip only the receipt. The ID and hash carried by the terminal constructor are taken from the row. -/
 def storeGuards (c : Codec) (a : AccountId) (t : Terminal) (s : State) : Metadata.Guards :=
   let p := t.p
   let evidence := c.terminal t
@@ -94,7 +100,7 @@ def storeGuards (c : Codec) (a : AccountId) (t : Terminal) (s : State) : Metadat
       let receipt := c.execution t a s.height h
       [(receipt.isSome, Err.malformed),
        ((s.executions (executionKey c h a t)).all (fun old => receipt == some old), .policy)]
-  receiptGuards ++
+  [(unreserved c s p.id, .verification)] ++ receiptGuards ++
     [((c.bodyHash p.body).isSome, .malformed),
      (p.id == c.deriveId p.network p.account p.nonce, .verification),
      (c.bodyHash p.body == some p.bodyHash, .verification), (deadlineOK p, .policy),
@@ -196,6 +202,24 @@ theorem invalidate_immutable {c signer account w w'} (h : (invalidate c signer a
   obtain ⟨_, _, _, _, rfl⟩ := (invalidate_ok ..).1 h
   exact immutableBatch _ _ _ _ _ _ old
 
+/-- Every retired occurrence was free of a checkpoint reservation. -/
+theorem invalidate_unreserved {c signer account w w'}
+    (h : (invalidate c signer account).run w = .ok ((), w')) :
+    ∀ p ∈ proposals c account w.fam, unreserved c w.fam p.id = true := by
+  obtain ⟨_, _, _, hb, _⟩ := (invalidate_ok ..).1 h
+  generalize proposals c account w.fam = ps at hb
+  have key : ∀ (ps : List Proposal) (s : State), BatchOK c account ps s →
+      ∀ p ∈ ps, unreserved c s p.id = true := by
+    intro ps
+    induction ps with
+    | nil => intro s _ p hp; cases hp
+    | cons q qs ih =>
+      intro s ⟨hg, rest⟩ p hp
+      rcases List.mem_cons.1 hp with rfl | hp
+      · exact hg (unreserved c s p.id, .verification) (by simp [storeGuards, terminalFor])
+      · exact ih _ rest p hp
+  exact key ps w.fam hb
+
 inductive Step : World State → World State → Prop where
   | invalidate {c a target w w'} : (invalidate c a target).run w = .ok ((), w') → Step w w'
 
@@ -219,6 +243,7 @@ isi "iroha.custom" / "InvalidateOutstanding" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn proposal_state_value(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_proposal_state_prefix(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_proposal_state_key(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_terminal_execution_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub fn multisig_proposal_terminal_execution_state_key(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_terminal_state(",
@@ -232,6 +257,6 @@ isi "iroha.custom" / "InvalidateOutstanding" where
   characterization := [invalidate_ok]
   effects := [invalidate_within]
   authority := [invalidate_authority]
-  invariant := [invalidate_immutable]
+  invariant := [invalidate_immutable, invalidate_unreserved]
 
 end Iroha.Isi.Registry.Multisig

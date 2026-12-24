@@ -75,7 +75,9 @@ theorem children_within (run : Executor x) {fx} (good : ∀ a b, (run a b).Withi
 def executedBytes (dec : Inputs) (s : State x) (p : Proposal) (h : Nat) :=
   dec.outcomeBytes p.account p.id p.bodyHash true s.approval.proposals.base.height h
 
+/-- The inner instructions ran in between, so the outcome checks the reservation again. -/
 def exitGuards (c : Codec) (dec : Inputs) (p : Proposal) (s : State x) : Guards :=
+  (Multisig.unreserved c.proposal s.approval.proposals.base p.id,.verification) ::
   match s.approval.proposals.base.callHash with
   | none => []
   | some h =>

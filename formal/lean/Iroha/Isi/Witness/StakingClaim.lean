@@ -123,6 +123,13 @@ def otherRequest : ClaimRequest :=
   ⟨otherEarner, 1, some 1, 1005,
     ⟨74, otherEarner, 0, pool, ⟨otherEarner, FeeRegistry.xor, .global⟩, 400 * Q, 0⟩⟩
 
+/-- Account 6 recovered the rewards of account 5, so account 5 can no longer add stake. The current
+owner, an owner without a successor and an account without any record pass. -/
+theorem recovered_identity_refused :
+    let ok := fun (a : AccountId) => (rewardIdentity claimState claimLedger a).isOk
+    ok earner = false ∧ ok beneficiary = true ∧ ok otherEarner = true ∧ ok ⟨77⟩ = true := by
+  decide +kernel
+
 /-- The same second signature is valid both at the opening state and after the first payment. -/
 theorem independent_claims :
     (claim otherEarner otherRequest).succeeds claimWorld = true ∧

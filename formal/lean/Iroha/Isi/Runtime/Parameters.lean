@@ -105,6 +105,9 @@ structure State where
   /-- One-use direct genesis source of the candidate-testing policy: payload and authority. -/
   candidate : Option (Nat × AccountId)
   callback : Bool
+  /-- `asset_uid_enrollment::require_active_beneficial` on the Global bucket of an asset and account:
+  enrollment does not govern the asset, or the account has an enabled enrollment. -/
+  beneficial : AssetDefId → AccountId → Bool
 
 /-- Projection of the authenticated validator epoch for the executing block. -/
 structure VotingEpoch where
@@ -145,6 +148,8 @@ structure Env where
   fee : Nat → Option FeePolicy
   /-- Decode the canonical I105 account from the SCCP operator custom parameter. -/
   operatorAccount : Nat → Option AccountId
+  /-- Decode the staking asset, escrow and slash sink of a `PublicLaneStakingPolicy` payload. -/
+  stakingCustody : Nat → Option (AssetDefId × AccountId × AccountId)
   feeScopeOk : Nat → Nat → Bool
   /-- Typed canonical decoding and validation of a runtime policy payload. -/
   policyOk : String → Nat → Bool
@@ -153,7 +158,8 @@ structure Env where
   `runtime_sorafs_reliability_foundation_v1`, this includes, for that name, the original
   `genesis_runtime_foundation` transaction, Global scope, network, selection and payload checks.
   The Rust caller supplies that authenticated context. A later governed activation leaves the
-  same name subject to ordinary custom parameter admission. -/
+  same name subject to ordinary custom parameter admission. The accounts that a staking policy
+  names are checked by `stakingGuards`. -/
   typedOk : String → State → Option Nat → Nat → Bool
   /-- The private-settlement update with its schedule height set to the executing height. -/
   schedule : Nat → Nat → Nat

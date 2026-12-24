@@ -32,6 +32,7 @@ def base {R : Type} (r : R) : State R where
   votingAsset := ⟨1⟩
   assets := fun _ => some ⟨true, some 2⟩
   xorAsset := fun d => decide (d = ⟨2⟩)
+  stakingLane := fun l => l == 4
   fees := some (some ⟨some 777, none⟩)
   runtime := r
 
@@ -80,7 +81,13 @@ witness "iroha.instruction.v1::governance::ProposeValidationFeePolicy" := feePol
 
 theorem feePayout_succeeds :
     (ProposeValidationFeePayoutLifecycle.exec codec alice
-      ⟨true, true, ⟨3⟩, ⟨2⟩, bob, bob, alice, 9, 123, 777, 32⟩).succeeds w = true := by
+      ⟨true, true, ⟨3⟩, ⟨2⟩, 4, bob, bob, alice, 9, 123, 777, 32⟩).succeeds w = true := by
+  decide +kernel
+
+/-- The same proposal over a lane that no stake-elected committee owns is refused. -/
+theorem feePayout_unowned_lane_refused :
+    (ProposeValidationFeePayoutLifecycle.exec codec alice
+      ⟨true, true, ⟨3⟩, ⟨2⟩, 5, bob, bob, alice, 9, 123, 777, 32⟩).succeeds w = false := by
   decide +kernel
 witness "iroha.instruction.v1::governance::ProposeValidationFeePayoutLifecycle" := feePayout_succeeds
 

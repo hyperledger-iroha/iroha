@@ -68,15 +68,25 @@ structure Rewards where
   /-- Post-block preimages used by ensure_validator_capacity. -/
   originalChangedValidators : List VKey
 
+def Rewards.binding (r : Rewards) (cv : Oracle.Fee.Conversion) : Except Err Binding := do
+  let b := cv.binding
+  let c := b.custody
+  let coordinates ← get (r.namespaceHash c) .malformed
+  return ⟨coordinates,cv.auth.enacted.toNat,c.lane.toNat,c.reward,c.xor,⟨c.treasury,c.asset,.global⟩,
+    b.minClaim.toNat,(r.feeCodec.lifecycleSeal b).map Fin.val⟩
+
 def Rewards.active (r : Rewards) (h : Nat) : Except Err (Option Binding) := do
   let some (_,raw) := r.feeState.parameters "iroha:validation_fee_policy_registry_v1" | return none
   let registry ← get (r.feeCodec.decodeRegistry raw) .malformed
   let some cv := registry.payouts.reverse.find? (fun p => p.auth.enacted.toNat < h) | return none
-  let b := cv.binding
-  let c := b.custody
-  let coordinates ← get (r.namespaceHash c) .malformed
-  return some ⟨coordinates,cv.auth.enacted.toNat,c.lane.toNat,c.reward,c.xor,⟨c.treasury,c.asset,.global⟩,
-    b.minClaim.toNat,(r.feeCodec.lifecycleSeal b).map Fin.val⟩
+  return some (← r.binding cv)
+
+/-- `retained_payout_custody_binding`: the latest enacted conversion, including one of this block. -/
+def Rewards.retained (r : Rewards) : Except Err (Option Binding) := do
+  let some (_,raw) := r.feeState.parameters "iroha:validation_fee_policy_registry_v1" | return none
+  let registry ← get (r.feeCodec.decodeRegistry raw) .malformed
+  let some cv := registry.payouts.getLast? | return none
+  return some (← r.binding cv)
 
 def Rewards.root (r : Rewards) (b : Binding) (a : AccountId) : Except Err AccountId := do
   let some (id,original) ← r.aliases (b.coordinates,a) | return a

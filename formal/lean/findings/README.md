@@ -12,7 +12,7 @@ activates that addition. The [validation report](../../../artifacts/isi-findings
 ## [account](account.md)
 
 - Controller replacement moves a permanent reserve out of its custody protection
-- Controller replacement strands accounts named by committed policy or configuration
+- Controller replacement strands accounts named by committed policy or configuration — **Partly corrected** (fee and staking policy accounts)
 - Controller replacement leaves escrow parties with the predecessor
 - Controller replacement leaves RWA ownership with the predecessor
 

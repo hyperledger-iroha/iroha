@@ -33,6 +33,7 @@ def voting : VotingInputs where
 def env : Env :=
   ⟨fun _ => true, fun _ => true, fun _ _ => true, fun _ _ => true, fun _ => none, fun _ => none,
     fun _ => none, fun _ => none, fun _ => none, fun p => if p = 5 then some ⟨8⟩ else none,
+    fun p => if p = 5 then some (⟨2⟩, ⟨8⟩, ⟨9⟩) else none,
     fun _ _ => true, fun _ _ => true, fun _ _ _ _ => true,
     fun _ p => p, voting, fun _ => none⟩
 
@@ -41,7 +42,8 @@ def state : State :=
     block := ⟨1, 1, ⟨0, 1, 1⟩, 0⟩, transaction := fun _ => 1, contract := fun _ => 1, executor := fun _ => 1,
     custom := fun _ => none, sccp := false, layoutMax := 8388608, pipelineTriggers := 0, timeTriggers := 0,
     locksFit := fun _ => true, uploads := [], feeScope := none, childFounded := false, genesisChild := none,
-    lifecycleInstalled := false, recognized := [], candidate := none, callback := false }
+    lifecycleInstalled := false, recognized := [], candidate := none, callback := false,
+    beneficial := fun _ _ => true }
 
 def world : World State := ⟨ledger, authz, state⟩
 
@@ -93,6 +95,17 @@ witness "iroha.set_parameter" / "Executor" := executor_succeeds
 
 theorem custom_succeeds : (setCustom env ⟨1⟩ "demo_parameter" 5).succeeds world = true := by decide +kernel
 witness "iroha.set_parameter" / "Custom" := custom_succeeds
+
+/-- A staking policy is stored when both accounts can take part in a slash. An unregistered or
+unenrolled slash sink, or an undecodable payload, refuses it after genesis and not during genesis. -/
+theorem staking_custody_admission :
+    let set := fun (p : Nat) (w : World State) => (setCustom env ⟨1⟩ stakingId p).succeeds w
+    let genesis := fun (w : World State) => { w with fam := { w.fam with height := 1, noHistory := true } }
+    let absent := { world with ledger := { ledger with account := fun a => a != ⟨9⟩ } }
+    let disabled := { world with fam := { state with beneficial := fun _ a => a != ⟨9⟩ } }
+    set 5 world = true ∧ set 6 world = false ∧ set 5 absent = false ∧ set 5 disabled = false ∧
+      set 5 (genesis absent) = true ∧ set 5 (genesis disabled) = true := by
+  decide +kernel
 
 def operatorGenesis : World State :=
   { world with fam := { state with height := 1, noHistory := true, authenticatedGlobalInput := true } }

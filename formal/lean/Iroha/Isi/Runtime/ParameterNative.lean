@@ -91,14 +91,15 @@ theorem setSumeragi_layout_counterexample : ∃ (e : Env) (dflt : Clock) (w w' :
       w.fam.sumeragi.maxBlockBytes ≤ w.fam.layoutMax ∧ w'.fam.layoutMax < w'.fam.sumeragi.maxBlockBytes ∧
       w.fam.height = 10 := by
   let e : Env := ⟨fun _ => true, fun _ => true, fun _ _ => true, fun _ _ => true, fun _ => none, fun _ => none,
-    fun _ => none, fun _ => none, fun _ => none, fun _ => none, fun _ _ => true, fun _ _ => true, fun _ _ _ _ => true,
+    fun _ => none, fun _ => none, fun _ => none, fun _ => none, fun _ => none, fun _ _ => true, fun _ _ => true, fun _ _ _ _ => true,
     fun _ p => p, ⟨0, fun _ => none, fun _ => none, 0⟩, fun _ => none⟩
   let s : State := {
     height := 10, noHistory := false, authenticatedGlobalInput := false, sumeragi := ⟨0, 4000, 1000, 1, 1, 1048576, 100, 10, 1000⟩,
     block := ⟨1, 1, ⟨0, 1, 1⟩, 0⟩, transaction := fun _ => 1, contract := fun _ => 1, executor := fun _ => 1,
     custom := fun _ => none, sccp := false, layoutMax := 8388608, pipelineTriggers := 0, timeTriggers := 0,
     locksFit := fun _ => true, uploads := [], feeScope := none, childFounded := false, genesisChild := none,
-    lifecycleInstalled := false, recognized := [], candidate := none, callback := false }
+    lifecycleInstalled := false, recognized := [], candidate := none, callback := false,
+    beneficial := fun _ _ => true }
   let w : World State := ⟨⟨fun _ => none, fun _ => none, fun _ => 0, fun _ => true⟩,
     ⟨fun _ => [canSet], fun _ => [], fun _ => none⟩, s⟩
   refine ⟨e, ⟨43, 4000⟩, w, _, (setSumeragi_ok ..).2 ⟨Or.inr (by decide), by decide, rfl⟩, by decide, by decide, rfl⟩

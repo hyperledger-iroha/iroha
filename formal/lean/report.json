@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 467,
-  "covered": 467
+  "registered": 472,
+  "covered": 472
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3819,
+  "proved": 3921,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -34,6 +34,7 @@
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_kaigi_relay_home_change_allowed(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_indexed_kaigi_dependency(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn resolve_active_kaigi_account_with_graph(",
     "crates/iroha_core/src/sns.rs::pub fn resolve_active_account_id_rekey_lineage("
    ],
@@ -211,7 +212,9 @@
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for ReplaceAccountController {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn replace_account_controller(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_rekeyed_id_was_not_given_up(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(super) fn ensure_rekey_preserves_liability(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_account_rekey_preserves_monetary_policy(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn reconcile_multisig_transition(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_state_from_policy(",
@@ -240,7 +243,7 @@
      "id": "Iroha.Isi.Account.Rekey.Whole.replace_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Account.Rekey.Whole.Codec) (who old : Iroha.AccountId)\n  (target : Iroha.Isi.Account.Rekey.Admission.Controller) (w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State),\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) ↔\n    Iroha.Isi.Account.Rekey.Whole.Authority w who old ∧\n      w.ledger.account old = true ∧\n        ∃ m,\n          Iroha.Isi.Account.Rekey.Whole.Replaced c who old target w m ∧\n            v =\n              { ledger := m.ledger, authz := m.authz,\n                fam :=\n                  have __src := m.fam;\n                  { admission := __src.admission, proposals := __src.proposals, sorafs := __src.sorafs,\n                    day := __src.day, custody := __src.custody, bonds := __src.bonds, historyKeys := __src.historyKeys,\n                    parliament := __src.parliament, receipts := __src.receipts, privacy := __src.privacy,\n                    leases := __src.leases, assetKeys := __src.assetKeys,\n                    dir := Iroha.Isi.Account.Rekey.Directory.axt m.fam.dir, data := __src.data,\n                    sequence := __src.sequence, native := __src.native, indexes := __src.indexes,\n                    owners := __src.owners, refs := __src.refs, retail := __src.retail, rewards := __src.rewards,\n                    fastpq := __src.fastpq, triggers := __src.triggers, roles := __src.roles,\n                    memberships := __src.memberships, signers := __src.signers, homeOwners := __src.homeOwners,\n                    fees := __src.fees, retained := __src.retained, sellers := __src.sellers, buyers := __src.buyers,\n                    reserves := __src.reserves } }",
+     "title": "∀ (c : Iroha.Isi.Account.Rekey.Whole.Codec) (who old : Iroha.AccountId)\n  (target : Iroha.Isi.Account.Rekey.Admission.Controller) (w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State),\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) ↔\n    Iroha.Isi.Account.Rekey.Whole.Authority w who old ∧\n      w.ledger.account old = true ∧\n        ∃ m,\n          Iroha.Isi.Account.Rekey.Whole.Replaced c who old target w m ∧\n            v =\n              { ledger := m.ledger, authz := m.authz,\n                fam :=\n                  have __src := m.fam;\n                  { admission := __src.admission, proposals := __src.proposals, sorafs := __src.sorafs,\n                    day := __src.day, custody := __src.custody, bonds := __src.bonds, historyKeys := __src.historyKeys,\n                    typedCalls := __src.typedCalls, parliament := __src.parliament, receipts := __src.receipts,\n                    privacy := __src.privacy, leases := __src.leases, assetKeys := __src.assetKeys,\n                    dir := Iroha.Isi.Account.Rekey.Directory.axt m.fam.dir, data := __src.data,\n                    sequence := __src.sequence, native := __src.native, indexes := __src.indexes,\n                    owners := __src.owners, refs := __src.refs, retail := __src.retail, rewards := __src.rewards,\n                    fastpq := __src.fastpq, triggers := __src.triggers, roles := __src.roles,\n                    memberships := __src.memberships, signers := __src.signers, homeOwners := __src.homeOwners,\n                    fees := __src.fees, retained := __src.retained, sellers := __src.sellers, buyers := __src.buyers,\n                    reserves := __src.reserves } }",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -310,7 +313,21 @@
      "id": "Iroha.Isi.Account.Rekey.Whole.replace_guards",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId}\n  {target : Iroha.Isi.Account.Rekey.Admission.Controller} {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State},\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) →\n    Iroha.Isi.Registry.Multisig.candidates c.multisig old w.fam.proposals = [] ∧\n      c.members.account target ≠ old ∧\n        w.ledger.account (c.members.account target) = false ∧\n          Iroha.Isi.Account.Rekey.Retention.custody w.fam.custody old = Except.ok () ∧\n            Iroha.Isi.Account.Rekey.Retention.receiptsClear w.fam.receipts old = true",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId}\n  {target : Iroha.Isi.Account.Rekey.Admission.Controller} {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State},\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) →\n    Iroha.Isi.Registry.Multisig.candidates c.multisig old w.fam.proposals = [] ∧\n      c.members.account target ≠ old ∧\n        w.ledger.account (c.members.account target) = false ∧\n          Iroha.Isi.Account.Rekey.Retention.custody w.fam.custody old = Except.ok () ∧\n            Iroha.Isi.Account.Rekey.Retention.receiptsClear w.fam.receipts old = true ∧\n              w.fam.retained.monetary.rekeyClear old = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Rekey.Whole.replace_keeps_payees",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId}\n  {target : Iroha.Isi.Account.Rekey.Admission.Controller} {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State},\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) →\n    ∀ (cut : Iroha.Isi.Registry.AccountRemoval.Cut),\n      cut = w.fam.retained.monetary.predecessor ∨ cut = w.fam.retained.monetary.pending →\n        (∀ (f : Iroha.Isi.Registry.AccountRemoval.FeeAccounts),\n            cut.fees = some f → f.sink ≠ old ∧ f.sponsorVault ≠ old) ∧\n          ∀ (s : Iroha.Isi.Registry.AccountRemoval.StakeAccounts),\n            cut.stake = some s → s.escrow ≠ old ∧ s.slashSink ≠ old",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -377,10 +394,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Account.Rekey.Whole.fee_sink_counterexample",
+     "id": "Iroha.Isi.Account.Rekey.Whole.exempt_authority_counterexample",
      "kind": "property",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who : Iroha.AccountId} {k : Nat}\n  {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State} {f : Iroha.Isi.Registry.AccountRemoval.FeeAccounts},\n  w.fam.retained.monetary.pending.fees = some f →\n    (Iroha.Isi.Account.Rekey.Whole.replace c who f.sink (Iroha.Isi.Account.Rekey.Admission.Controller.single k)).run w =\n        Except.ok ((), v) →\n      w.fam.assetKeys.Nodup → v.fam.retained.monetary.pending.fees = some f ∧ v.ledger.account f.sink = false",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId} {k : Nat}\n  {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State} {f : Iroha.Isi.Registry.AccountRemoval.FeeAccounts},\n  w.fam.retained.monetary.pending.fees = some f →\n    old ∈ f.exempt →\n      (Iroha.Isi.Account.Rekey.Whole.replace c who old (Iroha.Isi.Account.Rekey.Admission.Controller.single k)).run w =\n          Except.ok ((), v) →\n        w.fam.assetKeys.Nodup →\n          v.fam.retained.monetary.pending.fees = some f ∧ old ∈ f.exempt ∧ v.ledger.account old = false",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -2232,6 +2249,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::CommitContractDeployment",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn decode_protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn protected_contract_namespaces_cover(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn fetch_contract_lifecycle_binding<",
@@ -4200,7 +4219,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::impl Execute for SetAssetFiLinkAttestationV1",
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::fn next_revision(",
-    "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
+    "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn attestation(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn encode<"
    ],
@@ -4275,10 +4294,11 @@
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::fn next_revision(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn validate_link_shape(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn link(",
-    "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
+    "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn attestation(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn member_policy(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn binding_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::fn validate_binding(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn policy(",
     "crates/iroha_data_model/src/asset/uid.rs::fn validate_uid_shape(",
@@ -4462,9 +4482,13 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::impl Execute for SetAssetFiV1",
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::fn next_revision(",
-    "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
+    "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn binding_with_owner(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::fn system_with_owner(",
+    "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::pub(crate) fn ensure_staking_custody_stays_enabled(",
+    "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::fn staking_custody<",
+    "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn enrollment_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn encode<"
    ],
    "obligations": [
@@ -4509,6 +4533,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {a : Iroha.AccountId} {v : Iroha.Isi.Asset.Fi.Eligibility} {w w' : Iroha.World Iroha.Isi.Asset.Fi.State},\n  (Iroha.Isi.Asset.Fi.setFi a v).run w = Except.ok ((), w') →\n    v.rev = (Option.map Iroha.Isi.Asset.Fi.Eligibility.rev (Iroha.Isi.Asset.Fi.value (w.fam.fi v.key))).getD 0 + 1 ∧\n      Iroha.Isi.Asset.Fi.value (w'.fam.fi v.key) = some v",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Asset.Fi.setFi_staking",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {v : Iroha.Isi.Asset.Fi.Eligibility} {w w' : Iroha.World Iroha.Isi.Asset.Fi.State},\n  (Iroha.Isi.Asset.Fi.setFi a v).run w = Except.ok ((), w') →\n    v.enabled = false → Option.isSome (w.fam.enrollment v.asset) = true → ¬v.fi ∈ w.fam.staking.accounts v.asset",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -5540,6 +5577,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::impl Execute for ActivateAssetUidEnrollmentV1",
     "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::fn owner(",
+    "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::fn staking_custody<",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn validate_reconciliation(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn beneficial_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn member_policy(",
@@ -5555,7 +5593,7 @@
      "id": "Iroha.Isi.Asset.Uid.Activate.exec_ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (d : Iroha.AssetDefId) (w w' : Iroha.World Iroha.Isi.Asset.Uid.State),\n  (Iroha.Isi.Asset.Uid.Activate.exec a d).run w = Except.ok ((), w') ↔\n    (w.ledger.spec d).isSome = true ∧\n      w.fam.owner d = a ∧\n        w.fam.global d = true ∧\n          Iroha.Isi.Asset.Uid.enrollment w.fam d = Except.ok none ∧\n            Iroha.Isi.Asset.Uid.Activate.reconcile w d = Except.ok () ∧\n              w.fam.encEnrollment { definition := d, height := w.fam.height } = true ∧\n                w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Asset.Uid.Activate.after w.fam d }",
+     "title": "∀ (a : Iroha.AccountId) (d : Iroha.AssetDefId) (w w' : Iroha.World Iroha.Isi.Asset.Uid.State),\n  (Iroha.Isi.Asset.Uid.Activate.exec a d).run w = Except.ok ((), w') ↔\n    (w.ledger.spec d).isSome = true ∧\n      w.fam.owner d = a ∧\n        w.fam.global d = true ∧\n          Iroha.Isi.Asset.Uid.enrollment w.fam d = Except.ok none ∧\n            Iroha.Isi.Asset.Uid.Activate.reconcile w d = Except.ok () ∧\n              Iroha.Isi.Asset.Uid.Activate.custodyEnrolled w.fam d = Except.ok () ∧\n                w.fam.encEnrollment { definition := d, height := w.fam.height } = true ∧\n                  w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Asset.Uid.Activate.after w.fam d }",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -5596,6 +5634,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {a : Iroha.AccountId} {d : Iroha.AssetDefId} {w w' : Iroha.World Iroha.Isi.Asset.Uid.State},\n  (Iroha.Isi.Asset.Uid.Activate.exec a d).run w = Except.ok ((), w') →\n    ∀ (b : Iroha.AccountId) (v : Iroha.World Iroha.Isi.Asset.Uid.State),\n      (Iroha.Isi.Asset.Uid.Activate.exec b d).run w' ≠ Except.ok ((), v)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Asset.Uid.Activate.custody_enrolled",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {d : Iroha.AssetDefId} {w w' : Iroha.World Iroha.Isi.Asset.Uid.State},\n  (Iroha.Isi.Asset.Uid.Activate.exec a d).run w = Except.ok ((), w') →\n    ∀ (x : Iroha.AccountId),\n      x ∈ w.fam.staking.accounts d → Iroha.Isi.Asset.Uid.beneficial w.fam d x = Except.ok (some true)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -5775,16 +5827,20 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::impl Execute for SetAssetUidSystemAccountV1",
     "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::fn owner(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn binding_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::fn validate_binding(",
     "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
-    "crates/iroha_core/src/state/asset_uid_enrollment.rs::fn system_with_owner("
+    "crates/iroha_core/src/state/asset_uid_enrollment.rs::fn system_with_owner(",
+    "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::pub(crate) fn ensure_staking_custody_stays_enabled(",
+    "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::fn staking_custody<",
+    "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn enrollment_with_owner("
    ],
    "obligations": [
     {
      "id": "Iroha.Isi.Asset.Uid.SetSystem.exec_ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (v : Iroha.Isi.Asset.Uid.Institution) (w w' : Iroha.World Iroha.Isi.Asset.Uid.State),\n  (Iroha.Isi.Asset.Uid.SetSystem.exec a v).run w = Except.ok ((), w') ↔\n    (w.ledger.spec v.definition).isSome = true ∧\n      w.fam.owner v.definition = a ∧\n        w.fam.global v.definition = true ∧\n          w.ledger.account v.account = true ∧\n            Iroha.Isi.Asset.Uid.binding w.fam v.definition v.account = Except.ok none ∧\n              Iroha.Isi.Asset.Uid.institution w.fam.institutions v.definition v.account = Except.ok none ∧\n                (w.fam.escrows.any fun e ↦ e.custody == v.account) = false ∧\n                  ∃ old,\n                    Iroha.Isi.Asset.Uid.institution w.fam.systems v.definition v.account = Except.ok old ∧\n                      Iroha.Isi.Asset.Uid.nextRevision (Option.map Iroha.Isi.Asset.Uid.Institution.revision old)\n                            v.revision =\n                          true ∧\n                        w.fam.encSystem v = true ∧\n                          w' =\n                            { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Asset.Uid.SetSystem.after w.fam v }",
+     "title": "∀ (a : Iroha.AccountId) (v : Iroha.Isi.Asset.Uid.Institution) (w w' : Iroha.World Iroha.Isi.Asset.Uid.State),\n  (Iroha.Isi.Asset.Uid.SetSystem.exec a v).run w = Except.ok ((), w') ↔\n    (w.ledger.spec v.definition).isSome = true ∧\n      w.fam.owner v.definition = a ∧\n        w.fam.global v.definition = true ∧\n          w.ledger.account v.account = true ∧\n            Iroha.Isi.Asset.Uid.binding w.fam v.definition v.account = Except.ok none ∧\n              Iroha.Isi.Asset.Uid.institution w.fam.institutions v.definition v.account = Except.ok none ∧\n                (w.fam.escrows.any fun e ↦ e.custody == v.account) = false ∧\n                  ∃ old,\n                    Iroha.Isi.Asset.Uid.institution w.fam.systems v.definition v.account = Except.ok old ∧\n                      Iroha.Isi.Asset.Uid.nextRevision (Option.map Iroha.Isi.Asset.Uid.Institution.revision old)\n                            v.revision =\n                          true ∧\n                        Iroha.Isi.Asset.Uid.SetSystem.staysEnabled w.fam v = Except.ok () ∧\n                          w.fam.encSystem v = true ∧\n                            w' =\n                              { ledger := w.ledger, authz := w.authz,\n                                fam := Iroha.Isi.Asset.Uid.SetSystem.after w.fam v }",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -5823,6 +5879,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {a : Iroha.AccountId} {v : Iroha.Isi.Asset.Uid.Institution} {w w' : Iroha.World Iroha.Isi.Asset.Uid.State},\n  (Iroha.Isi.Asset.Uid.SetSystem.exec a v).run w = Except.ok ((), w') →\n    Iroha.Isi.Asset.Uid.binding w.fam v.definition v.account = Except.ok none ∧\n      Iroha.Isi.Asset.Uid.institution w.fam.institutions v.definition v.account = Except.ok none",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Asset.Uid.SetSystem.custody_stays",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {v : Iroha.Isi.Asset.Uid.Institution} {w w' : Iroha.World Iroha.Isi.Asset.Uid.State},\n  (Iroha.Isi.Asset.Uid.SetSystem.exec a v).run w = Except.ok ((), w') →\n    v.enabled = false →\n      Iroha.Isi.Asset.Uid.enrollment w.fam v.definition ≠ Except.ok none →\n        ¬v.account ∈ w.fam.staking.accounts v.definition",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -6403,6 +6473,7 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_user_numeric_asset_source_authority(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_transfer_asset(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(super) fn ensure_receiving_account(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_receiving_id_was_not_given_up(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn resolve_numeric_asset_transfer_scope(",
     "crates/iroha_core/src/retail_fee.rs::pub(crate) fn record_payment(",
     "crates/iroha_core/src/retail_fee.rs::fn settle_balance_until(",
@@ -14126,6 +14197,9 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for BondPublicLaneStake",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn stake_context(",
+    "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub fn ensure_current_owner(",
+    "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub(super) fn owner_in_world(",
+    "crates/iroha_core/src/validation_fee.rs::pub(crate) fn retained_payout_custody_binding(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn ensure_accepts_bonds(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_new_share_capacity(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_floor(",
@@ -14199,6 +14273,20 @@
      "kind": "conservation",
      "status": "proved",
      "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.BondRequest)\n  {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.bond a x).run w = Except.ok ((), w') → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Finance.Staking.bond_identity",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.BondRequest)\n  {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.bond a x).run w = Except.ok ((), w') →\n    ∃ s,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        Iroha.Isi.Finance.Staking.rewardIdentity s w.ledger a = Except.ok () ∧\n          ∀ (b : Iroha.Isi.Finance.Staking.Binding) (original : Iroha.AccountId) (n : Nat),\n            s.rewards.retained = Except.ok (some b) →\n              s.rewards.root b a = Except.ok original →\n                s.rewards.revisions (b.coordinates, original) = Except.ok (some n) →\n                  ∃ v, s.rewards.authenticatedOwner b original = Except.ok v ∧ v.account = a",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -14451,6 +14539,8 @@
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn stake_context(",
+    "crates/iroha_core/src/validation_fee_rewards/beneficiary.rs::pub fn ensure_current_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_registration_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admission_policy(",
     "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
@@ -14508,6 +14598,20 @@
      "kind": "conservation",
      "status": "proved",
      "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.Registration)\n  {w v : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.registerValidator a x).run w = Except.ok ((), v) → v.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Finance.Staking.registerValidator_identity",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.Registration)\n  {w v : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.registerValidator a x).run w = Except.ok ((), v) →\n    ∃ s,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        Iroha.Isi.Finance.Staking.rewardIdentity s w.ledger x.key.snd = Except.ok ()",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -22500,7 +22604,7 @@
      "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {R : Type} (e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env) (a : Iroha.AccountId)\n  (i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)),\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.selected w.fam.sccp a = true ∧\n      ∃ next ops l,\n        Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.prepare e a i w = Except.ok (next, ops) ∧\n          Iroha.replay (List.map Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.ValueEffect.event ops)\n                w.ledger =\n              Except.ok l ∧\n            w' =\n              { ledger := l, authz := w.authz,\n                fam :=\n                  have __src := w.fam;\n                  { height := __src.height, bondAmount := __src.bondAmount, citizens := __src.citizens,\n                    proposals := __src.proposals, feeIndex := __src.feeIndex, standalone := __src.standalone,\n                    contracts := __src.contracts, instances := __src.instances, abiKnown := __src.abiKnown,\n                    network := __src.network, votingAsset := __src.votingAsset, assets := __src.assets,\n                    xorAsset := __src.xorAsset, fees := __src.fees, runtime := __src.runtime, sccp := next } }",
+     "title": "∀ {R : Type} (e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env) (a : Iroha.AccountId)\n  (i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)),\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.selected w.fam.sccp a = true ∧\n      ∃ next ops l,\n        Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.prepare e a i w = Except.ok (next, ops) ∧\n          Iroha.replay (List.map Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.ValueEffect.event ops)\n                w.ledger =\n              Except.ok l ∧\n            w' =\n              { ledger := l, authz := w.authz,\n                fam :=\n                  have __src := w.fam;\n                  { height := __src.height, bondAmount := __src.bondAmount, citizens := __src.citizens,\n                    proposals := __src.proposals, feeIndex := __src.feeIndex, standalone := __src.standalone,\n                    contracts := __src.contracts, instances := __src.instances, abiKnown := __src.abiKnown,\n                    network := __src.network, votingAsset := __src.votingAsset, assets := __src.assets,\n                    xorAsset := __src.xorAsset, stakingLane := __src.stakingLane, fees := __src.fees,\n                    runtime := __src.runtime, sccp := next } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -22607,6 +22711,7 @@
    "model": "Iroha.Isi.Governance.Proposal.ProposeValidationFeePayoutLifecycle.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeValidationFeePayoutLifecycle",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_payout_lane_has_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validation_fee_policy_registry(",
     "crates/iroha_core/src/state.rs::pub(crate) fn put_governance_proposal("
    ],
@@ -22676,10 +22781,23 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Governance.Proposal.ProposeValidationFeePayoutLifecycle.lane_owned",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {R : Type} {c : Iroha.Isi.Governance.Proposal.Codec} {a : Iroha.AccountId}\n  {i : Iroha.Isi.Governance.Proposal.ProposeValidationFeePayoutLifecycle.Input}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)},\n  (Iroha.Isi.Governance.Proposal.ProposeValidationFeePayoutLifecycle.exec c a i).run w = Except.ok ((), w') →\n    w.fam.stakingLane i.lane = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.GovernanceProposals.feePayout_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Proposal.ProposeValidationFeePayoutLifecycle.exec Iroha.Isi.Witness.GovernanceProposals.codec\n        Iroha.Isi.Witness.GovernanceProposals.alice\n        { shapeOk := true, sealOk := true, asset := { id := 3 }, xor := { id := 2 },\n          treasury := Iroha.Isi.Witness.GovernanceProposals.bob, vault := Iroha.Isi.Witness.GovernanceProposals.bob,\n          pool := Iroha.Isi.Witness.GovernanceProposals.alice, poolContract := 9, poolCode := 123, custody := 777,\n          content := 32 }).succeeds\n    Iroha.Isi.Witness.GovernanceProposals.w =\n  true",
+     "title": "(Iroha.Isi.Governance.Proposal.ProposeValidationFeePayoutLifecycle.exec Iroha.Isi.Witness.GovernanceProposals.codec\n        Iroha.Isi.Witness.GovernanceProposals.alice\n        { shapeOk := true, sealOk := true, asset := { id := 3 }, xor := { id := 2 }, lane := 4,\n          treasury := Iroha.Isi.Witness.GovernanceProposals.bob, vault := Iroha.Isi.Witness.GovernanceProposals.bob,\n          pool := Iroha.Isi.Witness.GovernanceProposals.alice, poolContract := 9, poolCode := 123, custody := 777,\n          content := 32 }).succeeds\n    Iroha.Isi.Witness.GovernanceProposals.w =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -26197,6 +26315,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl ExecuteKaigiAuthorized for CreateKaigi",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_route_relays_registered",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_record_with_previous_dependencies",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub fn validate_kaigi_record_v1",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::const PREFIX",
@@ -26623,7 +26742,7 @@
      "id": "Iroha.Isi.Witness.Kaigi.register_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Kaigi.registerRelay Iroha.Isi.Witness.Kaigi.ctx Iroha.Isi.Witness.Kaigi.relay1\n        { relay := Iroha.Isi.Witness.Kaigi.relay1, key := 7, bandwidth := 5 }).succeeds\n    (have __src := Iroha.Isi.Witness.Kaigi.base;\n    { ledger := __src.ledger, authz := __src.authz,\n      fam :=\n        have __src := Iroha.Isi.Witness.Kaigi.kstate;\n        { domains := __src.domains, calls := __src.calls, relays := fun x x_1 ↦ none, feedback := __src.feedback,\n          registry := [], allow := __src.allow, deps := __src.deps, lineage := __src.lineage,\n          authVerifier := __src.authVerifier, usageVerifier := __src.usageVerifier, proofs := __src.proofs,\n          metadataLimit := __src.metadataLimit } }) =\n  true",
+     "title": "(Iroha.Isi.Kaigi.registerRelay Iroha.Isi.Witness.Kaigi.ctx Iroha.Isi.Witness.Kaigi.relay1\n        { relay := Iroha.Isi.Witness.Kaigi.relay1, key := 7, bandwidth := 5 }).succeeds\n    (have __src := Iroha.Isi.Witness.Kaigi.base;\n    { ledger := __src.ledger, authz := __src.authz,\n      fam :=\n        have __src := Iroha.Isi.Witness.Kaigi.kstate;\n        { domains := __src.domains, calls := __src.calls, relays := fun x x_1 ↦ none, feedback := __src.feedback,\n          registry := [], allow := __src.allow, deps := __src.deps, typed := __src.typed, lineage := __src.lineage,\n          authVerifier := __src.authVerifier, usageVerifier := __src.usageVerifier, proofs := __src.proofs,\n          metadataLimit := __src.metadataLimit } }) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -26639,6 +26758,8 @@
    "model": "Iroha.Isi.Kaigi.reportHealth",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for ReportKaigiRelayHealth",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn check_relay_health_notes",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_relay_health",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_relay_feedback",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn load_relay_feedback"
    ],
@@ -26702,6 +26823,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for SetKaigiRelayManifest",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_route_relays_registered",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_relay_manifest"
    ],
    "obligations": [
@@ -26809,6 +26931,1432 @@
      "kind": "witness",
      "status": "proved",
      "title": "(Iroha.Isi.Kaigi.unregisterRelay Iroha.Isi.Witness.Kaigi.ctx Iroha.Isi.Witness.Kaigi.relay1\n        Iroha.Isi.Witness.Kaigi.relay1).succeeds\n    Iroha.Isi.Witness.Kaigi.registeredWorld =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::kaigi::CreateKaigi/typed",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.create",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_kaigi_sessions(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(in crate::smartcontracts::isi) fn dispatch",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn create(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn admit_route(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn sync_host_and_route(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_route_relays_registered",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl From<&KaigiRelayManifest> for KaigiRelayRouteV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn authorize",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_authorization",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn sync_dependency",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn depends_on",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub fn kaigi_instance_v1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_CALL_PROFILE_MAX_BYTES_V1"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.create_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.CreateArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.create ctx who a).run w = Except.ok (u, w') ↔\n    ∃ c,\n      w.fam.selected = true ∧\n        Iroha.Isi.KaigiSession.Creates ctx w who a c ∧\n          Iroha.Isi.KaigiSession.storable ctx c = true ∧\n            w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.KaigiSession.createdState w.fam a c }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.create_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (a : Iroha.Isi.Kaigi.CreateArgs),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.create ctx who a)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.create_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.CreateArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.create ctx who a).run w = Except.ok (u, w') →\n    who = a.host ∧\n      w.ledger.account who = true ∧\n        (Iroha.Isi.KaigiSession.currentLineage w.fam.base.lineage w.ledger who).isSome = true ∧\n          ∀ (b : Iroha.AccountId), a.billing = some b → b = who",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.create_fresh",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.CreateArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.create ctx who a).run w = Except.ok (u, w') →\n    w.fam.selected = true ∧\n      w.fam.calls a.id = none ∧\n        w.fam.base.calls a.id = none ∧ ∃ m, w'.fam.calls a.id = some (Iroha.Isi.KaigiSession.newCall ctx a m)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.create_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.CreateArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.create ctx who a).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.create_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.create Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.host\n        { id := Iroha.Isi.Witness.Kaigi.newId, host := Iroha.Isi.Witness.Kaigi.host, billing := none, limit := some 8,\n          isPrivate := false, manifest := none, rest := 0, authenticated := false, rate := 0,\n          artifacts := Iroha.Isi.Witness.Kaigi.noArtifacts }).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.empty) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::kaigi::EndKaigi/typed",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.endCall",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_kaigi_sessions(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(in crate::smartcontracts::isi) fn dispatch",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn end(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_host",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn authorize",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_authorization",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn sync_dependency",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn depends_on"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.endCall_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.EndArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.endCall ctx who a).run w = Except.ok (u, w') ↔\n    ∃ c e, Iroha.Isi.KaigiSession.Edited ctx a.id (Iroha.Isi.KaigiSession.endBody ctx who a) w w' c e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.endCall_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (a : Iroha.Isi.Kaigi.EndArgs),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.endCall ctx who a)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.endCall_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.EndArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.endCall ctx who a).run w = Except.ok (u, w') →\n    ∃ c,\n      Iroha.Isi.KaigiSession.Loaded w a.id c ∧\n        c.ended = false ∧\n          (c.expires ≤ ctx.now ∧ w.ledger.account who = true ∨ Iroha.Isi.KaigiSession.isHost w who c.host = true)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.end_available",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.EndArgs}\n  {w : Iroha.World (Iroha.Isi.KaigiSession.State A)} {c : Iroha.Isi.KaigiSession.Call},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    ctx.now ≤ Iroha.Isi.Game.u64Max →\n      Iroha.Isi.KaigiSession.Loaded w a.id c →\n        Iroha.Isi.KaigiSession.Instanced ctx c →\n          c.ended = false →\n            c.expires ≤ ctx.now →\n              w.ledger.account who = true →\n                a.endedAt = none →\n                  a.artifacts.empty = true →\n                    c.epoch < Iroha.Isi.Game.u64Max →\n                      ∃ w', (Iroha.Isi.KaigiSession.endCall ctx who a).run w = Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.host_end_available",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.EndArgs}\n  {w : Iroha.World (Iroha.Isi.KaigiSession.State A)} {c : Iroha.Isi.KaigiSession.Call},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Loaded w a.id c →\n      Iroha.Isi.KaigiSession.Instanced ctx c →\n        Iroha.Isi.KaigiSession.openAt ctx.now c = true →\n          Iroha.Isi.KaigiSession.isHost w who c.host = true →\n            (∀ (t : Nat), a.endedAt = some t → t = ctx.now) →\n              Iroha.Isi.KaigiSession.proven ctx w.fam.base c a.artifacts c.host 0 Iroha.Isi.Kaigi.Action.finish c.inst\n                    c.hostCommitment =\n                  true →\n                c.epoch < Iroha.Isi.Game.u64Max →\n                  ∃ w', (Iroha.Isi.KaigiSession.endCall ctx who a).run w = Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.endCall_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.EndArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.endCall ctx who a).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.end_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.endCall Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.host\n        { id := Iroha.Isi.Witness.Kaigi.callId, endedAt := none,\n          artifacts := Iroha.Isi.Witness.Kaigi.noArtifacts }).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.paid) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::kaigi::JoinKaigi/typed",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.join",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_kaigi_sessions(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(in crate::smartcontracts::isi) fn dispatch",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn join(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn invite(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::const fn policy_admits",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn ensure_no_member_artifacts",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn open_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_host",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn seats_in_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn owner_of_new_seat",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl Default for KaigiSeatV1",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiSeatV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn keep_or_drop_seat",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn retain_seat",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn cancel_invitations(",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_RETAINED_SEATS_MAX_V1",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiRosterPageV1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_ROSTER_PAGE_SEATS_V1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_ROSTER_MAX_PAGES_V1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn authorize",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_authorization",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn sync_dependency",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn depends_on"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.join_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.RosterArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.join ctx who a).run w = Except.ok (u, w') ↔\n    ∃ c e, Iroha.Isi.KaigiSession.Edited ctx a.id (Iroha.Isi.KaigiSession.joinBody ctx who a) w w' c e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.join_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (a : Iroha.Isi.Kaigi.RosterArgs),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.join ctx who a)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.join_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.RosterArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.join ctx who a).run w = Except.ok (u, w') →\n    ∃ c e,\n      Iroha.Isi.KaigiSession.Loaded w a.id c ∧\n        Iroha.Isi.KaigiSession.openAt ctx.now c = true ∧ Iroha.Isi.KaigiSession.Joins ctx w (w.fam.room c) who a e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.join_barred",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.RosterArgs}\n  {w : Iroha.World (Iroha.Isi.KaigiSession.State A)} {c : Iroha.Isi.KaigiSession.Call} {lin : List Iroha.AccountId},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    w.fam.calls a.id = some c →\n      who = a.participant →\n        Iroha.Isi.KaigiSession.currentLineage w.fam.base.lineage w.ledger who = some lin →\n          Iroha.Isi.KaigiSession.Barred (w.fam.room c) lin →\n            ¬∃ w', (Iroha.Isi.KaigiSession.join ctx who a).run w = Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.join_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.RosterArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.join ctx who a).run w = Except.ok (u, w') → Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.join_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.join Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.guest\n        { id := Iroha.Isi.Witness.Kaigi.callId, participant := Iroha.Isi.Witness.Kaigi.guest,\n          artifacts := Iroha.Isi.Witness.Kaigi.noArtifacts }).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.empty) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::kaigi::LeaveKaigi/typed",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.leave",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_kaigi_sessions(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(in crate::smartcontracts::isi) fn dispatch",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn leave(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn revoke(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn ban_absent(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn vacate(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn live_row",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn live_seat",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_account",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn open_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn seats_in_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn owner_of_new_seat",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl Default for KaigiSeatV1",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiSeatV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn keep_or_drop_seat",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn retain_seat",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn cancel_invitations(",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_RETAINED_SEATS_MAX_V1",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiRosterPageV1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_ROSTER_PAGE_SEATS_V1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_ROSTER_MAX_PAGES_V1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn authorize",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_authorization",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn sync_dependency",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn depends_on"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.leave_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.RosterArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.leave ctx who a).run w = Except.ok (u, w') ↔\n    ∃ c e, Iroha.Isi.KaigiSession.Edited ctx a.id (Iroha.Isi.KaigiSession.leaveBody ctx who a) w w' c e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.leave_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (a : Iroha.Isi.Kaigi.RosterArgs),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.leave ctx who a)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.leave_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.RosterArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.leave ctx who a).run w = Except.ok (u, w') →\n    ∃ c e,\n      Iroha.Isi.KaigiSession.Loaded w a.id c ∧\n        Iroha.Isi.KaigiSession.openAt ctx.now c = true ∧ Iroha.Isi.KaigiSession.Leaves ctx w (w.fam.room c) who a e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.leave_available",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.RosterArgs}\n  {w : Iroha.World (Iroha.Isi.KaigiSession.State A)} {c : Iroha.Isi.KaigiSession.Call},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Loaded w a.id c →\n      Iroha.Isi.KaigiSession.Instanced ctx c →\n        Iroha.Isi.KaigiSession.openAt ctx.now c = true →\n          ∀ {lin : List Iroha.AccountId} {xs : Iroha.Isi.KaigiSession.Rows Iroha.Isi.KaigiSession.Seat}\n            {o : Iroha.AccountId} {s : Iroha.Isi.KaigiSession.Seat},\n            Iroha.Isi.KaigiSession.currentLineage w.fam.base.lineage w.ledger who = some lin →\n              lin.contains a.participant = true →\n                lin.contains c.host = false →\n                  Iroha.Isi.KaigiSession.seatsInLineage (w.fam.seats c.id) lin = some xs →\n                    Iroha.Isi.KaigiSession.liveRow xs = some (o, s) →\n                      (∀ (e : Option Nat),\n                          Iroha.Isi.KaigiSession.proven ctx w.fam.base c a.artifacts o s.sequence\n                              Iroha.Isi.Kaigi.Action.leave (Iroha.Isi.KaigiSession.standing ctx c o s.sequence e) e =\n                            true) →\n                        c.epoch < Iroha.Isi.Game.u64Max →\n                          s.sequence < Iroha.Isi.Game.u64Max →\n                            ∃ w', (Iroha.Isi.KaigiSession.leave ctx who a).run w = Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.evict_available",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.RosterArgs}\n  {w : Iroha.World (Iroha.Isi.KaigiSession.State A)} {c : Iroha.Isi.KaigiSession.Call},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Loaded w a.id c →\n      Iroha.Isi.KaigiSession.Instanced ctx c →\n        Iroha.Isi.KaigiSession.openAt ctx.now c = true →\n          who ≠ a.participant →\n            Iroha.Isi.KaigiSession.isHost w who c.host = true →\n              a.artifacts.empty = true →\n                ∀ {xs : Iroha.Isi.KaigiSession.Rows Iroha.Isi.KaigiSession.Seat} {o : Iroha.AccountId}\n                  {s : Iroha.Isi.KaigiSession.Seat},\n                  (Iroha.Isi.KaigiSession.evictionLineage w.fam.base.lineage a.participant).contains c.host = false →\n                    Iroha.Isi.KaigiSession.seatsInLineage (w.fam.seats c.id)\n                          (Iroha.Isi.KaigiSession.evictionLineage w.fam.base.lineage a.participant) =\n                        some xs →\n                      Iroha.Isi.KaigiSession.liveRow xs = some (o, s) →\n                        c.epoch < Iroha.Isi.Game.u64Max →\n                          s.sequence < Iroha.Isi.Game.u64Max →\n                            ∃ w', (Iroha.Isi.KaigiSession.leave ctx who a).run w = Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.leave_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.RosterArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.leave ctx who a).run w = Except.ok (u, w') → Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.leave_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.leave Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.guest\n        { id := Iroha.Isi.Witness.Kaigi.callId, participant := Iroha.Isi.Witness.Kaigi.guest,\n          artifacts := Iroha.Isi.Witness.Kaigi.noArtifacts }).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.seated) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::kaigi::RecordKaigiUsage/typed",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.recordUsage",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_kaigi_sessions(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(in crate::smartcontracts::isi) fn dispatch",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn record_usage(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_usage_commitment",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn open_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_host",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.recordUsage_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.UsageArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.recordUsage ctx who a).run w = Except.ok (u, w') ↔\n    ∃ c e, Iroha.Isi.KaigiSession.Edited ctx a.id (Iroha.Isi.KaigiSession.usageBody ctx who a) w w' c e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.recordUsage_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (a : Iroha.Isi.Kaigi.UsageArgs),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.recordUsage ctx who a)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.recordUsage_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.UsageArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.recordUsage ctx who a).run w = Except.ok (u, w') →\n    ∃ c,\n      Iroha.Isi.KaigiSession.Loaded w a.id c ∧\n        Iroha.Isi.KaigiSession.openAt ctx.now c = true ∧\n          Iroha.Isi.KaigiSession.isHost w who c.host = true ∧ c.duration + a.duration ≤ ctx.now - c.createdAt",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.recordUsage_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.UsageArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.recordUsage ctx who a).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.usage_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.recordUsage Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.host\n        { id := Iroha.Isi.Witness.Kaigi.callId, duration := 5, gas := 3, commitment := none, proof := none }).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.seated) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::kaigi::ReportKaigiRelayHealth/typed",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.reportHealth",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_kaigi_sessions(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(in crate::smartcontracts::isi) fn dispatch",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn report_relay(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn check_relay_health_notes",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_relay_health",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_route_relays_registered",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn open_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_host",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.reportHealth_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.HealthArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.reportHealth ctx who a).run w = Except.ok (u, w') ↔\n    ∃ c e, Iroha.Isi.KaigiSession.Edited ctx a.id (Iroha.Isi.KaigiSession.healthBody ctx who a) w w' c e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.reportHealth_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (a : Iroha.Isi.Kaigi.HealthArgs),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.reportHealth ctx who a)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.reportHealth_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.HealthArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.reportHealth ctx who a).run w = Except.ok (u, w') →\n    ∃ c m,\n      Iroha.Isi.KaigiSession.Loaded w a.id c ∧\n        Iroha.Isi.KaigiSession.openAt ctx.now c = true ∧\n          Iroha.Isi.KaigiSession.isHost w who c.host = true ∧\n            c.route = some m ∧\n              (∃ x, x ∈ m.hops ∧ x.relay = a.relay) ∧ Iroha.Isi.KaigiSession.routeLive ctx w.fam.base w.ledger m = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.reportHealth_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.HealthArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.reportHealth ctx who a).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.health_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.reportHealth Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.host\n        { id := Iroha.Isi.Witness.Kaigi.callId, relay := Iroha.Isi.Witness.Kaigi.relay1, status := 1, at_ := 90,\n          notes := 0, notesLength := 0 }).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world\n      (have __src := Iroha.Isi.Witness.KaigiSession.seated;\n      {\n        call :=\n          have __src := Iroha.Isi.Witness.KaigiSession.seated.call;\n          { id := __src.id, inst := __src.inst, host := __src.host, hostMediaKey := __src.hostMediaKey,\n            hostCommitment := __src.hostCommitment, rest := __src.rest, profile := __src.profile, limit := __src.limit,\n            rate := __src.rate, isPrivate := __src.isPrivate, authenticated := __src.authenticated,\n            route := some Iroha.Isi.Witness.Kaigi.route, ended := __src.ended, createdAt := __src.createdAt,\n            endedAt := __src.endedAt, epoch := __src.epoch, pages := __src.pages, retained := __src.retained,\n            duration := __src.duration, gas := __src.gas, segments := __src.segments, tariff := __src.tariff,\n            nextDeposit := __src.nextDeposit, openDeposits := __src.openDeposits },\n        pages := __src.pages, seats := __src.seats, deposits := __src.deposits })) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::kaigi::SetKaigiRelayManifest/typed",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.setRoute",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_kaigi_sessions(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(in crate::smartcontracts::isi) fn dispatch",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn set_route(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn open_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_host",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn admit_route(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn sync_host_and_route(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_route_relays_registered",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl From<&KaigiRelayManifest> for KaigiRelayRouteV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn sync_dependency",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn depends_on"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.setRoute_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {m : Option Iroha.Isi.Kaigi.Manifest} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.setRoute ctx who id m).run w = Except.ok (u, w') ↔\n    ∃ c e, Iroha.Isi.KaigiSession.Edited ctx id (Iroha.Isi.KaigiSession.routeBody ctx who m) w w' c e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setRoute_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (id : Iroha.Isi.Kaigi.CallId)\n  (m : Option Iroha.Isi.Kaigi.Manifest),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.setRoute ctx who id m)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setRoute_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {m : Option Iroha.Isi.Kaigi.Manifest} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.setRoute ctx who id m).run w = Except.ok (u, w') →\n    ∃ c n,\n      Iroha.Isi.KaigiSession.Loaded w id c ∧\n        Iroha.Isi.KaigiSession.openAt ctx.now c = true ∧\n          Iroha.Isi.KaigiSession.isHost w who c.host = true ∧ Iroha.Isi.KaigiSession.admitRoute ctx w c m = some n",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setRoute_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {m : Option Iroha.Isi.Kaigi.Manifest} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.setRoute ctx who id m).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.route_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.setRoute Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.host\n        Iroha.Isi.Witness.Kaigi.callId (some Iroha.Isi.Witness.Kaigi.route)).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.seated) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.kaigi.media_key.set.v1",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.setMediaKey",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::impl Execute for SetKaigiMediaKeyV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn live_row",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn live_seat",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_selected",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn open_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiRosterPageV1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_ROSTER_PAGE_SEATS_V1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_ROSTER_MAX_PAGES_V1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.setMediaKey_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {key : Option Nat} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.setMediaKey ctx who id key).run w = Except.ok (u, w') ↔\n    ∃ c e, Iroha.Isi.KaigiSession.Edited ctx id (Iroha.Isi.KaigiSession.mediaKeyBody ctx who key) w w' c e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setMediaKey_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (id : Iroha.Isi.Kaigi.CallId)\n  (key : Option Nat), Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.setMediaKey ctx who id key)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setMediaKey_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {key : Option Nat} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    (Iroha.Isi.KaigiSession.setMediaKey ctx who id key).run w = Except.ok (u, w') →\n      ∃ c e lin,\n        Iroha.Isi.KaigiSession.Loaded w id c ∧\n          Iroha.Isi.KaigiSession.openAt ctx.now c = true ∧\n            Iroha.Isi.KaigiSession.currentLineage w.fam.base.lineage w.ledger who = some lin ∧\n              Iroha.Isi.KaigiSession.Keyed (w.fam.room c) lin key e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setMediaKey_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {key : Option Nat} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.setMediaKey ctx who id key).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.mediaKey_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.setMediaKey Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.guest\n          Iroha.Isi.Witness.Kaigi.callId (some 9)).succeeds\n      (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.seated) =\n    true ∧\n  (Iroha.Isi.KaigiSession.setMediaKey Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.host\n          Iroha.Isi.Witness.Kaigi.callId (some 9)).succeeds\n      (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.seated) =\n    true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.kaigi.prune.v1",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.prune",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::impl Execute for PruneKaigiV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn prune_seats(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn is_past_retention",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_PRUNE_SEATS_V1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_CLOSED_RETENTION_MS_V1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_selected",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.prune_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.prune ctx who id).run w = Except.ok (u, w') ↔\n    ∃ c n, Iroha.Isi.KaigiSession.Prunes ctx who id w w' c n",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.prune_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (id : Iroha.Isi.Kaigi.CallId),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.prune ctx who id)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.prune_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.prune ctx who id).run w = Except.ok (u, w') →\n    ∃ c,\n      Iroha.Isi.KaigiSession.Loaded w id c ∧\n        w.ledger.account who = true ∧ c.ended = true ∧ Iroha.Isi.KaigiSession.pastRetention ctx.now c = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.prune_last",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit} {c : Iroha.Isi.KaigiSession.Call},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        w.fam.calls id = some c →\n          (Iroha.Isi.KaigiSession.prune ctx who id).run w = Except.ok (u, w') →\n            w'.fam.calls id = none →\n              w.fam.deposits id = [] ∧\n                List.length (w.fam.seats id) ≤ Iroha.Isi.KaigiSession.pruneSeats ∧\n                  w'.fam.seats id = [] ∧ w'.fam.deposits id = [] ∧ ∀ (p : Nat), w'.fam.roster id p = []",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.prune_blocked",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {w : Iroha.World (Iroha.Isi.KaigiSession.State A)} {c : Iroha.Isi.KaigiSession.Call},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    w.fam.calls id = some c →\n      w.fam.seats id = [] →\n        w.fam.deposits id ≠ [] → ¬∃ w', (Iroha.Isi.KaigiSession.prune ctx who id).run w = Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.prune_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.prune ctx who id).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.prune_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.prune (Iroha.Isi.Witness.KaigiSession.ctxAt (90 + Iroha.Isi.KaigiSession.retention))\n        Iroha.Isi.Witness.Kaigi.guest Iroha.Isi.Witness.Kaigi.callId).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world\n      (have __src := Iroha.Isi.Witness.KaigiSession.over;\n      {\n        call :=\n          have __src := Iroha.Isi.Witness.KaigiSession.over.call;\n          { id := __src.id, inst := __src.inst, host := __src.host, hostMediaKey := __src.hostMediaKey,\n            hostCommitment := __src.hostCommitment, rest := __src.rest, profile := __src.profile, limit := __src.limit,\n            rate := __src.rate, isPrivate := __src.isPrivate, authenticated := __src.authenticated,\n            route := __src.route, ended := __src.ended, createdAt := __src.createdAt, endedAt := __src.endedAt,\n            epoch := __src.epoch, pages := __src.pages, retained := __src.retained, duration := __src.duration,\n            gas := __src.gas, segments := __src.segments, tariff := __src.tariff, nextDeposit := __src.nextDeposit,\n            openDeposits := 0 },\n        pages := __src.pages, seats := __src.seats, deposits := [] })) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.kaigi.tariff.set.v1",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.setTariff",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::impl Execute for SetKaigiTariffV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::fn charge_scale",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiTariffV1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_CLAIM_WINDOW_MIN_MS_V1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_CLAIM_WINDOW_MAX_MS_V1",
+    "crates/iroha_data_model/src/kaigi/session.rs::const MS_PER_MINUTE",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_selected",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn open_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_host",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.setTariff_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {t : Iroha.Isi.KaigiSession.Tariff} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.setTariff ctx who id t).run w = Except.ok (u, w') ↔\n    ∃ c e, Iroha.Isi.KaigiSession.Edited ctx id (Iroha.Isi.KaigiSession.tariffBody ctx who t) w w' c e",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setTariff_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (id : Iroha.Isi.Kaigi.CallId)\n  (t : Iroha.Isi.KaigiSession.Tariff),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.KaigiSession.setTariff ctx who id t)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setTariff_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {t : Iroha.Isi.KaigiSession.Tariff} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.setTariff ctx who id t).run w = Except.ok (u, w') →\n    ∃ c,\n      Iroha.Isi.KaigiSession.Loaded w id c ∧\n        Iroha.Isi.KaigiSession.openAt ctx.now c = true ∧ Iroha.Isi.KaigiSession.isHost w who c.host = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setTariff_once",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {t : Iroha.Isi.KaigiSession.Tariff} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.setTariff ctx who id t).run w = Except.ok (u, w') →\n    ∃ c,\n      Iroha.Isi.KaigiSession.Loaded w id c ∧\n        (c.tariff = some t ∧ w' = w ∨ c.tariff = none ∧ Iroha.Isi.KaigiSession.tariffOk w t = true)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.setTariff_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {t : Iroha.Isi.KaigiSession.Tariff} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.setTariff ctx who id t).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.tariff_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.setTariff Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.host\n        Iroha.Isi.Witness.Kaigi.callId Iroha.Isi.Witness.KaigiSession.tariff).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.seated) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.kaigi.usage.claim.v1",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.claim",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::impl Execute for ClaimKaigiUsageV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::impl VerifiedKaigiUsageTransfer",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_verified_kaigi_usage_transfer",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::fn charge_scale",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiTariffV1",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiUsageVoucherBodyV1",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiUsageVoucherV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_selected",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_account",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiDepositV1"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.claim_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {v : Iroha.Isi.KaigiSession.Voucher} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.claim ctx who id v).run w = Except.ok (u, w') ↔\n    ∃ c t d credited owed m, Iroha.Isi.KaigiSession.Claims ctx who id v w w' c t d credited owed m",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.claim_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (id : Iroha.Isi.Kaigi.CallId)\n  (v : Iroha.Isi.KaigiSession.Voucher),\n  Iroha.Prog.Within Iroha.Isi.Game.custodyEffects (Iroha.Isi.KaigiSession.claim ctx who id v)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.claim_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {v : Iroha.Isi.KaigiSession.Voucher} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.claim ctx who id v).run w = Except.ok (u, w') →\n    ∃ c t d credited owed,\n      Iroha.Isi.KaigiSession.Loaded w id c ∧\n        w.ledger.account who = true ∧\n          Iroha.Isi.KaigiSession.Credit ctx w c v t d credited owed ∧\n            (owed - d.paid ≠ 0 → (Iroha.Isi.KaigiSession.currentAccount w.fam w.ledger c.host).isSome = true)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.claim_conserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {v : Iroha.Isi.KaigiSession.Voucher} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      Iroha.Isi.KaigiSession.Kernel.Clean ctx →\n        Iroha.Isi.KaigiSession.Keyless ctx w.fam →\n          who ≠ ctx.custody →\n            (Iroha.Isi.KaigiSession.claim ctx who id v).run w = Except.ok (u, w') →\n              ∃ i, Iroha.Isi.KaigiSession.Shift ctx w w' i fun x ↦ 0",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.claim_terms",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {v : Iroha.Isi.KaigiSession.Voucher} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    (Iroha.Isi.KaigiSession.claim ctx who id v).run w = Except.ok (u, w') →\n      ∃ c t d e,\n        Iroha.Isi.KaigiSession.Loaded w id c ∧\n          c.tariff = some t ∧\n            (w.fam.deposits c.id).get v.payer = some d ∧\n              (w'.fam.deposits c.id).get v.payer = some e ∧\n                d.paid ≤ e.paid ∧\n                  e.funded = d.funded ∧\n                    e.paid ≤ e.funded ∧\n                      e.paid * Iroha.Isi.KaigiSession.minute ≤ t.price * d.meteredUntil c.closes ctx.now ∧\n                        (e.paid ≠ d.paid → e.paid * Iroha.Isi.KaigiSession.minute ≤ t.price * v.cumulative)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.claim_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {v : Iroha.Isi.KaigiSession.Voucher} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.claim ctx who id v).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.claim_readable",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {v : Iroha.Isi.KaigiSession.Voucher} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Surroundings ctx ctx.custody ctx.instanceOf who w →\n      Iroha.Isi.KaigiSession.Backed ctx w →\n        Iroha.Isi.KaigiSession.Readable w.fam →\n          (Iroha.Isi.KaigiSession.claim ctx who id v).run w = Except.ok (u, w') → Iroha.Isi.KaigiSession.Readable w'.fam",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.claim_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.claim (Iroha.Isi.Witness.KaigiSession.ctxAt 60050) Iroha.Isi.Witness.Kaigi.guest\n        Iroha.Isi.Witness.Kaigi.callId Iroha.Isi.Witness.KaigiSession.voucher).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.paid) =\n  true",
+     "location": null,
+     "axioms": [],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.kaigi.usage.fund.v1",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.fund",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::impl Execute for FundKaigiUsageV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::impl Owed",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::pub(crate) fn validate_restored_kaigi_custody",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/restore.rs::fn index_calls",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/restore.rs::fn check_deposit(",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiRosterPageV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::impl VerifiedKaigiUsageTransfer",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_verified_kaigi_usage_transfer",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_selected",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn open_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn live_member",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::fn live_row",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiDepositV1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub fn kaigi_voucher_key_v1",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_OPEN_DEPOSITS_MAX_V1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn sync_dependency",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn depends_on"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.fund_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.KaigiSession.FundArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.fund ctx who a).run w = Except.ok (u, w') ↔\n    ∃ c owner d m, Iroha.Isi.KaigiSession.Funds ctx who a w w' c owner d m",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.fund_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (a : Iroha.Isi.KaigiSession.FundArgs),\n  Iroha.Prog.Within Iroha.Isi.Game.custodyEffects (Iroha.Isi.KaigiSession.fund ctx who a)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.fund_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.KaigiSession.FundArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.fund ctx who a).run w = Except.ok (u, w') →\n    ∃ c owner d,\n      Iroha.Isi.KaigiSession.Loaded w a.id c ∧ Iroha.Isi.KaigiSession.Fundable ctx w who a (w.fam.room c) owner d",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.fund_conserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.KaigiSession.FundArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      Iroha.Isi.KaigiSession.Kernel.Clean ctx →\n        Iroha.Isi.KaigiSession.Keyless ctx w.fam →\n          who ≠ ctx.custody →\n            (Iroha.Isi.KaigiSession.fund ctx who a).run w = Except.ok (u, w') →\n              ∃ id, Iroha.Isi.KaigiSession.Shift ctx w w' id fun x ↦ 0",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.fund_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.KaigiSession.FundArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.fund ctx who a).run w = Except.ok (u, w') → Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.fund_restores",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {a : Iroha.Isi.KaigiSession.FundArgs}\n  {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    ctx.now < Iroha.Isi.Game.u64Max →\n      Iroha.Isi.KaigiSession.Ordinary ctx.custody w.fam →\n        Iroha.Isi.KaigiSession.Surroundings ctx ctx.custody ctx.instanceOf who w →\n          Iroha.Isi.KaigiSession.Backed ctx w →\n            Iroha.Isi.KaigiSession.Readable w.fam →\n              Iroha.Isi.KaigiSession.Sealed ctx.instanceOf w.fam →\n                Iroha.representable a.amount = true →\n                  (Iroha.Isi.KaigiSession.fund ctx who a).run w = Except.ok ((), w') →\n                    (∀ (d : Iroha.AssetDefId),\n                        Iroha.representable (Iroha.Isi.KaigiSession.pot ctx w'.ledger d) = true) →\n                      Iroha.Isi.KaigiSession.Readable w'.fam ∧ Iroha.Isi.KaigiSession.Restores ctx w' ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.fund_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.fund Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.guest\n          { id := Iroha.Isi.Witness.Kaigi.callId, inst := 5, tariff := Iroha.Isi.Witness.KaigiSession.tariff,\n            voucherKey := 7, amount := Iroha.Isi.Witness.KaigiSession.unit }).succeeds\n      (Iroha.Isi.Witness.KaigiSession.world\n        (have __src := Iroha.Isi.Witness.KaigiSession.seated;\n        {\n          call :=\n            have __src := Iroha.Isi.Witness.KaigiSession.seated.call;\n            { id := __src.id, inst := __src.inst, host := __src.host, hostMediaKey := __src.hostMediaKey,\n              hostCommitment := __src.hostCommitment, rest := __src.rest, profile := __src.profile,\n              limit := __src.limit, rate := __src.rate, isPrivate := __src.isPrivate,\n              authenticated := __src.authenticated, route := __src.route, ended := __src.ended,\n              createdAt := __src.createdAt, endedAt := __src.endedAt, epoch := __src.epoch, pages := __src.pages,\n              retained := __src.retained, duration := __src.duration, gas := __src.gas, segments := __src.segments,\n              tariff := some Iroha.Isi.Witness.KaigiSession.tariff, nextDeposit := __src.nextDeposit,\n              openDeposits := __src.openDeposits },\n          pages := __src.pages, seats := __src.seats, deposits := __src.deposits })) =\n    true ∧\n  (Iroha.Isi.KaigiSession.fund Iroha.Isi.Witness.KaigiSession.ctx Iroha.Isi.Witness.Kaigi.guest\n          { id := Iroha.Isi.Witness.Kaigi.callId, inst := 5, tariff := Iroha.Isi.Witness.KaigiSession.tariff,\n            voucherKey := 7, amount := Iroha.Isi.Witness.KaigiSession.unit }).succeeds\n      (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.paid) =\n    true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.kaigi.usage.refund.v1",
+   "kind": "KaigiSession",
+   "model": "Iroha.Isi.KaigiSession.refund",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::impl Execute for RefundKaigiUsageV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::fn refund_account",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn is_past_retention",
+    "crates/iroha_data_model/src/kaigi/session.rs::pub const KAIGI_CLOSED_RETENTION_MS_V1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement.rs::impl VerifiedKaigiUsageTransfer",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_verified_kaigi_usage_transfer",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_selected",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn load_call",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn require_host",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_account",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn current_lineage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn registered_kaigi_successor",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_graph(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn kaigi_rekey_history",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::enum KaigiRekeyHistory",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn persisted_kaigi_rekey_component",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiDepositV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session.rs::pub(super) fn store_call",
+    "crates/iroha_data_model/src/kaigi/session.rs::impl KaigiCallV1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn sync_dependency",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn depends_on"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.KaigiSession.refund_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {payer : Iroha.AccountId} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.refund ctx who id payer).run w = Except.ok (u, w') ↔\n    ∃ c t d rest m, Iroha.Isi.KaigiSession.Refunds ctx who id payer w w' c t d rest m",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.refund_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {A : Type} (ctx : Iroha.Isi.KaigiSession.Ctx A) (who : Iroha.AccountId) (id : Iroha.Isi.Kaigi.CallId)\n  (payer : Iroha.AccountId),\n  Iroha.Prog.Within Iroha.Isi.Game.custodyEffects (Iroha.Isi.KaigiSession.refund ctx who id payer)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.refund_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {payer : Iroha.AccountId} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  (Iroha.Isi.KaigiSession.refund ctx who id payer).run w = Except.ok (u, w') →\n    ∃ c t d rest,\n      Iroha.Isi.KaigiSession.Loaded w id c ∧\n        w.ledger.account who = true ∧ Iroha.Isi.KaigiSession.Due ctx w who payer c t d rest",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.refund_conserves",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {payer : Iroha.AccountId} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      Iroha.Isi.KaigiSession.Kernel.Clean ctx →\n        Iroha.Isi.KaigiSession.Keyless ctx w.fam →\n          who ≠ ctx.custody →\n            (Iroha.Isi.KaigiSession.refund ctx who id payer).run w = Except.ok (u, w') →\n              ∃ i left,\n                Iroha.Isi.KaigiSession.Shift ctx w w' i left ∧\n                  ((∃ d, left d ≠ 0) → ∃ c, w.fam.calls i = some c ∧ Iroha.Isi.KaigiSession.Abandoned ctx.now w c payer)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.refund_closes",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {payer : Iroha.AccountId} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    (Iroha.Isi.KaigiSession.refund ctx who id payer).run w = Except.ok (u, w') →\n      ∃ c t d rest,\n        Iroha.Isi.KaigiSession.Loaded w id c ∧\n          Iroha.Isi.KaigiSession.Due ctx w who payer c t d rest ∧\n            d.paid + rest = d.funded ∧ (w'.fam.deposits c.id).get payer = none",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.KaigiSession.refund_sound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {A : Type} {ctx : Iroha.Isi.KaigiSession.Ctx A} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {payer : Iroha.AccountId} {w w' : Iroha.World (Iroha.Isi.KaigiSession.State A)} {u : Unit},\n  Iroha.Isi.KaigiSession.Sound w.fam ctx.now →\n    Iroha.Isi.KaigiSession.Forest w.fam.base.lineage →\n      ctx.now ≤ Iroha.Isi.Game.u64Max →\n        (Iroha.Isi.KaigiSession.refund ctx who id payer).run w = Except.ok (u, w') →\n          Iroha.Isi.KaigiSession.Sound w'.fam ctx.now",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.KaigiSession.refund_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.KaigiSession.refund (Iroha.Isi.Witness.KaigiSession.ctxAt (90 + Iroha.Isi.KaigiSession.minWindow))\n        Iroha.Isi.Witness.Kaigi.guest Iroha.Isi.Witness.Kaigi.callId Iroha.Isi.Witness.Kaigi.guest).succeeds\n    (Iroha.Isi.Witness.KaigiSession.world Iroha.Isi.Witness.KaigiSession.over) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -31097,20 +32645,6 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Privacy.Wallet.Native.Fees.indexed_principal",
-     "kind": "conservation",
-     "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Native.Environment} {selected : Bool} {a : Iroha.AccountId} {s : Nat} {b : List UInt8}\n  {d : List UInt8 → Option Iroha.Isi.Privacy.Wallet.Native.Fees.Claim}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Native.State},\n  (Iroha.Isi.Privacy.Wallet.Native.Fees.exec c selected a s b d).run w = Except.ok ((), v) →\n    ∃ u,\n      Iroha.Isi.Privacy.Wallet.Native.Fees.admitted c s b d w = some u ∧\n        ∃ p,\n          Iroha.Isi.Privacy.Spartan.plan (Iroha.Isi.Privacy.Wallet.Native.payoutCodec c true)\n                (Iroha.Isi.Privacy.Wallet.Native.projected w true) u.registration u.claim =\n              Except.ok p ∧\n            Iroha.Isi.Privacy.Wallet.Native.Settled c true a (Iroha.Isi.Privacy.Wallet.Native.charged w u.package) v p ∧\n              Iroha.Isi.Privacy.Wallet.Redemption.Conserves false (Option.map (fun row ↦ row.payout.amount) p)",
-     "location": null,
-     "axioms": [
-      "Classical.choice",
-      "Quot.sound",
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
      "id": "Iroha.Isi.Privacy.Wallet.Native.Fees.conservation",
      "kind": "conservation",
      "status": "proved",
@@ -31429,20 +32963,6 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Load.Material} {a : Iroha.AccountId} {i : Iroha.Isi.Privacy.Wallet.Load.Wire}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Load.State},\n  (Iroha.Isi.Privacy.Wallet.Load.exec c a i).run w = Except.ok ((), v) →\n    ∃ b, w.fam.bound = some b ∧ a = b.authority ∧ Iroha.Isi.Privacy.Wallet.Load.direct w.fam a i = true",
-     "location": null,
-     "axioms": [
-      "Classical.choice",
-      "Quot.sound",
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
-     "id": "Iroha.Isi.Privacy.Wallet.Load.indexed_principal",
-     "kind": "conservation",
-     "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Load.Material} {a : Iroha.AccountId} {i : Iroha.Isi.Privacy.Wallet.Load.Wire}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Load.State},\n  (Iroha.Isi.Privacy.Wallet.Load.exec c a i).run w = Except.ok ((), v) →\n    ∃ cmd,\n      Iroha.Isi.Privacy.Wallet.Load.decoded c.decodeQuote i = some cmd ∧\n        ∃ p,\n          Iroha.Isi.Privacy.Wallet.Load.plan c w a cmd = Except.ok p ∧\n            Iroha.Isi.Privacy.Wallet.Load.stageAllowed c w.fam p = true ∧\n              Iroha.Isi.Privacy.Wallet.Load.Applied c a w v p ∧\n                Iroha.Isi.Privacy.Wallet.Redemption.Conserves true (Option.map (fun row ↦ row.issuance.body.amount) p)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -32020,20 +33540,6 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Native.Environment} {selected : Bool} {a : Iroha.AccountId} {s : Nat} {b : List UInt8}\n  {d : List UInt8 → Option Iroha.Isi.Privacy.Wallet.Native.Unloading.Claim}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Native.State},\n  (Iroha.Isi.Privacy.Wallet.Native.Unloading.exec c selected a s b d).run w = Except.ok ((), v) →\n    ∃ x, d b = some x ∧ c.accountDigest x.account = some x.credential.account",
-     "location": null,
-     "axioms": [
-      "Classical.choice",
-      "Quot.sound",
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
-     "id": "Iroha.Isi.Privacy.Wallet.Native.Unloading.indexed_principal",
-     "kind": "conservation",
-     "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Native.Environment} {selected : Bool} {a : Iroha.AccountId} {s : Nat} {b : List UInt8}\n  {d : List UInt8 → Option Iroha.Isi.Privacy.Wallet.Native.Unloading.Claim}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Native.State},\n  (Iroha.Isi.Privacy.Wallet.Native.Unloading.exec c selected a s b d).run w = Except.ok ((), v) →\n    ∃ u,\n      Iroha.Isi.Privacy.Wallet.Native.Unloading.admitted c s b d w = some u ∧\n        ∃ p,\n          Iroha.Isi.Privacy.Spartan.plan (Iroha.Isi.Privacy.Wallet.Native.payoutCodec c false)\n                (Iroha.Isi.Privacy.Wallet.Native.projected w false) u.registration u.claim =\n              Except.ok p ∧\n            Iroha.Isi.Privacy.Wallet.Native.Settled c false a (Iroha.Isi.Privacy.Wallet.Native.charged w u.package) v\n                p ∧\n              Iroha.Isi.Privacy.Wallet.Redemption.Conserves false (Option.map (fun row ↦ row.payout.amount) p)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -37120,6 +38626,8 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_approval_outcome(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn maybe_store_terminal_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn read_sized_proposal_state",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn approved_weight_by_subject(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn upsert_subject_approval(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn check_multisig("
@@ -37224,6 +38732,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Registry.MultisigApprove.not_reserved",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {x : Type} {run : Iroha.Isi.Registry.MultisigExecute.Executor x} {c : Iroha.Isi.Registry.MultisigPropose.Codec}\n  {dec : Iroha.Isi.Registry.MultisigApproval.Inputs} {fee : Iroha.Isi.Registry.DeferredFee.Codec}\n  {who owner : Iroha.AccountId} {i hash : Nat} {w v : Iroha.World (Iroha.Isi.Registry.MultisigExecute.State x)},\n  (Iroha.Isi.Registry.MultisigApprove.exec run c dec fee who owner i hash).run w = Except.ok ((), v) →\n    Iroha.Isi.Registry.Multisig.unreserved c.proposal w.fam.approval.proposals.base i = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Registry.multisig_approve_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -37256,6 +38778,7 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn proposal_state_value(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_proposal_state_prefix(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_proposal_state_key(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_terminal_execution_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub fn multisig_proposal_terminal_execution_state_key(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_terminal_state(",
@@ -37269,6 +38792,7 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn prune_expired_with_guard(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn proposal_state_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn read_proposal_state",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn read_sized_proposal_state",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn proposal_instruction_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn maybe_store_terminal_proposal_state("
    ],
@@ -37339,6 +38863,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Registry.Multisig.Cancel.not_reserved",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Registry.Multisig.Codec} {d : Iroha.Isi.Registry.Multisig.Cancel.Classify} {a target : Iroha.AccountId}\n  {i hash : Nat} {w w' : Iroha.World Iroha.Isi.Registry.Multisig.State},\n  (Iroha.Isi.Registry.Multisig.Cancel.exec c d a target i hash).run w = Except.ok ((), w') →\n    Iroha.Isi.Registry.Multisig.unreserved c w.fam i = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Registry.Multisig.Cancel.expired_cannot_cancel",
      "kind": "property",
      "status": "proved",
@@ -37383,6 +38920,7 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn proposal_state_value(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_proposal_state_prefix(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_proposal_state_key(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_terminal_execution_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub fn multisig_proposal_terminal_execution_state_key(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_terminal_state(",
@@ -37447,6 +38985,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Registry.Multisig.invalidate_unreserved",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Registry.Multisig.Codec} {signer account : Iroha.AccountId}\n  {w w' : Iroha.World Iroha.Isi.Registry.Multisig.State},\n  (Iroha.Isi.Registry.Multisig.invalidate c signer account).run w = Except.ok ((), w') →\n    ∀ (p : Iroha.Isi.Registry.Multisig.Proposal),\n      p ∈ Iroha.Isi.Registry.Multisig.proposals c account w.fam →\n        Iroha.Isi.Registry.Multisig.unreserved c w.fam p.id = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Registry.multisig_invalidate_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -37475,6 +39026,7 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn account_role_suffix(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::pub fn fee_proposal_key_is_unused",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::fn validate_registered_account_state",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::pub fn read_registered_account_state",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_multisig(",
@@ -37535,6 +39087,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Registry.MultisigPropose.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigPropose.Args}\n  {w w' : Iroha.World Iroha.Isi.Registry.MultisigPropose.State},\n  (Iroha.Isi.Registry.MultisigPropose.exec c who i).run w = Except.ok ((), w') →\n    ∀ (other : Iroha.AccountId) (j : Iroha.Isi.Registry.MultisigPropose.Args),\n      j.owner = i.owner →\n        j.nonce = i.nonce →\n          ∀ (w'' : Iroha.World Iroha.Isi.Registry.MultisigPropose.State),\n            (Iroha.Isi.Registry.MultisigPropose.exec c other j).run w' ≠ Except.ok ((), w'')",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.MultisigPropose.not_reserved",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Registry.MultisigPropose.Codec} {who : Iroha.AccountId} {i : Iroha.Isi.Registry.MultisigPropose.Args}\n  {w w' : Iroha.World Iroha.Isi.Registry.MultisigPropose.State},\n  (Iroha.Isi.Registry.MultisigPropose.exec c who i).run w = Except.ok ((), w') →\n    Iroha.Isi.Registry.Multisig.unreserved c.proposal w.fam.base\n        (c.proposal.deriveId w.fam.base.network i.owner i.nonce) =\n      true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -40364,6 +41930,7 @@
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::impl Execute for RemoveKeyValue<Nft>",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_modify_nft_metadata_initial(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn has_modify_nft_metadata_permission(",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
     "crates/iroha_core/src/executor.rs::fn authority_has_permission(",
     "crates/iroha_core/src/executor.rs::fn authority_has_direct_permission(",
@@ -41151,7 +42718,7 @@
      "id": "Iroha.Isi.Registry.Metadata.Retail.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ (a d : Iroha.AccountId) (k v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State},\n  (Iroha.Isi.Registry.Metadata.Retail.exec a d k v).run w = Except.ok ((), w') →\n    (w.fam.base.ctx.genesis = true ∨\n        a = d ∨\n          w.ledger.account a = true ∧ w.authz.holds a { name := \"CanModifyAccountMetadata\", scope := [d.id] } = true) ∧\n      (k = Iroha.Isi.Registry.Metadata.Account.enrollment →\n        a ≠ d ∧\n          ∃ domain,\n            Iroha.Isi.Registry.Metadata.Retail.issuerDomain w.fam.retail d = some domain ∧\n              Iroha.Isi.Registry.Metadata.Retail.isIssuer w.fam.retail w.authz a domain = true)",
+     "title": "∀ (a d : Iroha.AccountId) (k v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State},\n  (Iroha.Isi.Registry.Metadata.Retail.exec a d k v).run w = Except.ok ((), w') →\n    (k ≠ Iroha.Isi.Registry.Metadata.Account.enrollment →\n        w.fam.base.ctx.genesis = true ∨\n          a = d ∨\n            w.ledger.account a = true ∧\n              w.authz.holds a { name := \"CanModifyAccountMetadata\", scope := [d.id] } = true) ∧\n      (k = Iroha.Isi.Registry.Metadata.Account.enrollment →\n        a ≠ d ∧\n          ∃ domain,\n            Iroha.Isi.Registry.Metadata.Retail.issuerDomain w.fam.retail d = some domain ∧\n              Iroha.Isi.Registry.Metadata.Retail.isIssuer w.fam.retail w.authz a domain = true)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -41204,10 +42771,24 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Registry.Metadata.Retail.issuer_only_counterexample",
+     "id": "Iroha.Isi.Registry.Metadata.Retail.wrong_issuer_refused",
      "kind": "property",
      "status": "proved",
-     "title": "∀ (w : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State) (a d : Iroha.AccountId) (domain : Nat) (v : String),\n  w.fam.base.ctx.genesis = false →\n    a ≠ d →\n      w.ledger.account a = true →\n        w.authz.direct a = [{ name := \"CanRegisterAccount\", scope := [domain] }] →\n          w.authz.roles a = [] →\n            (Iroha.Isi.Registry.Metadata.Retail.exec a d Iroha.Isi.Registry.Metadata.Account.enrollment v).run w =\n              Except.error Iroha.Err.unauthorized",
+     "title": "∀ (w : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State) (a d : Iroha.AccountId) (v : String),\n  Option.any (Iroha.Isi.Registry.Metadata.Retail.isIssuer w.fam.retail w.authz a)\n        (Iroha.Isi.Registry.Metadata.Retail.issuerDomain w.fam.retail d) =\n      false →\n    (Iroha.Isi.Registry.Metadata.Retail.exec a d Iroha.Isi.Registry.Metadata.Account.enrollment v).run w =\n      Except.error Iroha.Err.policy",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.Metadata.Retail.issuer_token_enrolls",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (w : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State) (a d : Iroha.AccountId) (domain : Nat) (v : String),\n  a ≠ d →\n    w.ledger.account a = true →\n      w.ledger.account d = true →\n        Iroha.Isi.Registry.Metadata.Retail.issuerDomain w.fam.retail d = some domain →\n          w.authz.direct a = [{ name := \"CanRegisterAccount\", scope := [domain] }] →\n            (w.fam.retail.codec.boolValue v == some true) = true →\n              w.fam.retail.retired (w.fam.retail.codec.accountDigest d) = false →\n                (Iroha.Isi.Registry.Metadata.Retail.saved w.fam.retail d).decodable = true →\n                  (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Registry.Metadata.Retail.enrollChecks w d → g.fst = true) →\n                    (Iroha.Isi.Registry.Metadata.Retail.exec a d Iroha.Isi.Registry.Metadata.Account.enrollment v).run\n                        w =\n                      Except.ok\n                        ((),\n                          { ledger := w.ledger, authz := w.authz,\n                            fam := Iroha.Isi.Registry.Metadata.Retail.afterEnroll w d })",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -41420,6 +43001,7 @@
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::impl Execute for SetKeyValue<Nft>",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_modify_nft_metadata_initial(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn has_modify_nft_metadata_permission(",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
     "crates/iroha_core/src/executor.rs::fn authority_has_permission(",
     "crates/iroha_core/src/executor.rs::fn authority_has_direct_permission(",
@@ -41913,6 +43495,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Unregister<Domain> {",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_kaigi_domain_can_unregister(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/session/rows.rs::fn first_call_in_domain",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(crate) fn ensure_nft_domain_unreserved(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn remove_domain_associated_permissions(",
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::pub(crate) fn remove_nft_associated_permissions(",
@@ -42174,8 +43757,6 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Unregister<Peer>",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn consensus_key_ids_for_public_key(",
     "crates/iroha_core/src/state.rs::pub(crate) fn public_lane_validator_record_matches_key(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn derive_validator_key_id(",
-    "crates/iroha_core/src/state.rs::fn derive_peer_consensus_key_id(",
     "crates/iroha_core/src/executor.rs::pub(crate) fn is_initial_genesis_context(",
     "crates/iroha_core/src/executor.rs::fn authority_has_permission(",
     "crates/iroha_core/src/executor.rs::fn authority_has_direct_permission(",
@@ -42187,7 +43768,7 @@
      "id": "Iroha.Isi.Registry.Peer.unregister_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Registry.Peer.Crypto) (a : Iroha.AccountId) (p : Iroha.Isi.Registry.Peer.PeerId)\n  (w w' : Iroha.World Iroha.Isi.Registry.Peer.State),\n  (Iroha.Isi.Registry.Peer.unregister c a p).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Registry.Peer.Admitted a w ∧\n      ¬p ∈ w.fam.roster ∧\n        p ∈ w.fam.peers ∧\n          w.fam.validators.any (Iroha.Isi.Registry.Peer.bound p w.fam.height) = false ∧\n            w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Registry.Peer.removeAfter c p w.fam }",
+     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Registry.Peer.PeerId) (w w' : Iroha.World Iroha.Isi.Registry.Peer.State),\n  (Iroha.Isi.Registry.Peer.unregister a p).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Registry.Peer.Admitted a w ∧\n      ¬p ∈ w.fam.roster ∧\n        p ∈ w.fam.peers ∧\n          w.fam.validators.any (Iroha.Isi.Registry.Peer.bound p w.fam.height) = false ∧\n            Iroha.Isi.Registry.Peer.ids w.fam p ≠ [] ∧\n              w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Registry.Peer.removeAfter p w.fam }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -42200,7 +43781,7 @@
      "id": "Iroha.Isi.Registry.Peer.unregister_within",
      "kind": "effects",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Registry.Peer.Crypto) (a : Iroha.AccountId) (p : Iroha.Isi.Registry.Peer.PeerId),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Registry.Peer.unregister c a p)",
+     "title": "∀ (a : Iroha.AccountId) (p : Iroha.Isi.Registry.Peer.PeerId),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Registry.Peer.unregister a p)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -42213,7 +43794,7 @@
      "id": "Iroha.Isi.Registry.Peer.unregister_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Registry.Peer.Crypto} {a : Iroha.AccountId} {p : Iroha.Isi.Registry.Peer.PeerId}\n  {w w' : Iroha.World Iroha.Isi.Registry.Peer.State},\n  (Iroha.Isi.Registry.Peer.unregister c a p).run w = Except.ok ((), w') → Iroha.Isi.Registry.Peer.Admitted a w",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Registry.Peer.PeerId} {w w' : Iroha.World Iroha.Isi.Registry.Peer.State},\n  (Iroha.Isi.Registry.Peer.unregister a p).run w = Except.ok ((), w') → Iroha.Isi.Registry.Peer.Admitted a w",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -42226,7 +43807,7 @@
      "id": "Iroha.Isi.Registry.Peer.unregister_roster",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {c : Iroha.Isi.Registry.Peer.Crypto} {a : Iroha.AccountId} {removed : Iroha.Isi.Registry.Peer.PeerId}\n  {w w' : Iroha.World Iroha.Isi.Registry.Peer.State},\n  (Iroha.Isi.Registry.Peer.unregister c a removed).run w = Except.ok ((), w') →\n    ∀ (p : Iroha.Isi.Registry.Peer.PeerId), p ∈ w.fam.roster → p ∈ w.fam.peers → p ∈ w'.fam.peers",
+     "title": "∀ {a : Iroha.AccountId} {removed : Iroha.Isi.Registry.Peer.PeerId} {w w' : Iroha.World Iroha.Isi.Registry.Peer.State},\n  (Iroha.Isi.Registry.Peer.unregister a removed).run w = Except.ok ((), w') →\n    ∀ (p : Iroha.Isi.Registry.Peer.PeerId), p ∈ w.fam.roster → p ∈ w.fam.peers → p ∈ w'.fam.peers",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -42237,10 +43818,23 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Registry.Peer.unregister_indexed",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Registry.Peer.PeerId} {w w' : Iroha.World Iroha.Isi.Registry.Peer.State},\n  (Iroha.Isi.Registry.Peer.unregister a p).run w = Except.ok ((), w') →\n    Iroha.Isi.Registry.Peer.Indexed w.fam → Iroha.Isi.Registry.Peer.Indexed w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Registry.unregister_peer_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Registry.Peer.unregister Iroha.Isi.Witness.Registry.peerCrypto Iroha.Isi.Witness.Registry.alice 100).succeeds\n    Iroha.Isi.Witness.Registry.peerWorld2 =\n  true",
+     "title": "(Iroha.Isi.Registry.Peer.unregister Iroha.Isi.Witness.Registry.alice 100).succeeds\n    Iroha.Isi.Witness.Registry.peerWorld2 =\n  true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -43960,6 +45554,7 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn execute_propose_with_consent(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::pub fn fee_proposal_key_is_unused",
+    "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs::pub(super) fn ensure_unused(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_multisig("
    ],
    "obligations": [
@@ -44017,6 +45612,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {e : Iroha.Isi.Runtime.MultisigCurrent.Env} {a : Iroha.AccountId} {x : Iroha.Isi.Runtime.MultisigCurrent.Args}\n  {w w' : Iroha.World Iroha.Isi.Runtime.MultisigCurrent.State},\n  (Iroha.Isi.Runtime.MultisigCurrent.propose e a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Runtime.MultisigCurrent.Used (Iroha.Isi.Runtime.MultisigCurrent.key e x w.fam) w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.MultisigCurrent.propose_unreserved",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.MultisigCurrent.Env} {a : Iroha.AccountId} {x : Iroha.Isi.Runtime.MultisigCurrent.Args}\n  {w w' : Iroha.World Iroha.Isi.Runtime.MultisigCurrent.State},\n  (Iroha.Isi.Runtime.MultisigCurrent.propose e a x).run w = Except.ok ((), w') →\n    w.fam.reserved (e.derive w.fam.network x.owner x.nonce) = false",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -45672,6 +47280,9 @@
     "crates/iroha_data_model/src/parameter/sccp_operator.rs::pub fn account_id(",
     "crates/iroha_data_model/src/account/address.rs::pub(crate) fn parse_precharged_i105(",
     "crates/iroha_core/src/smartcontracts/isi/world/parameter_validation.rs::pub(super) fn prepare_private_settlement_parameter(",
+    "crates/iroha_core/src/smartcontracts/isi/world/parameter_validation.rs::pub(super) fn validate_protected_contract_namespaces_parameter(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn decode_protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn admit_parameter(",
     "crates/iroha_core/src/runtime/committed_policy.rs::pub(crate) fn admit_parameter(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_pending_contract_uploads_against_cap(",
@@ -45684,14 +47295,15 @@
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn from_custom_parameter(",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::fn validate(&self)",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn validate_publication(",
-    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events("
+    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events(",
+    "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn require_active_beneficial_with_owner("
    ],
    "obligations": [
     {
      "id": "Iroha.Isi.Runtime.Parameters.setCustom_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (e : Iroha.Isi.Runtime.Parameters.Env) (a : Iroha.AccountId) (id : String) (p : Nat)\n  (w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State),\n  (Iroha.Isi.Runtime.Parameters.setCustom e a id p).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Runtime.Parameters.Admitted (Iroha.Isi.Runtime.Parameters.permFor id) a w ∧\n      (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Runtime.Parameters.classGuards e a id p w.fam → g.fst = true) ∧\n        e.admits (Iroha.Isi.Runtime.Parameters.withCustom e id p w.fam) = true ∧\n          w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Runtime.Parameters.withCustom e id p w.fam }",
+     "title": "∀ (e : Iroha.Isi.Runtime.Parameters.Env) (a : Iroha.AccountId) (id : String) (p : Nat)\n  (w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State),\n  (Iroha.Isi.Runtime.Parameters.setCustom e a id p).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Runtime.Parameters.Admitted (Iroha.Isi.Runtime.Parameters.permFor id) a w ∧\n      (∀ (g : Bool × Iroha.Err),\n          g ∈\n              Iroha.Isi.Runtime.Parameters.classGuards e a id p w.fam ++\n                Iroha.Isi.Runtime.Parameters.stakingGuards e id p w →\n            g.fst = true) ∧\n        e.admits (Iroha.Isi.Runtime.Parameters.withCustom e id p w.fam) = true ∧\n          w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Runtime.Parameters.withCustom e id p w.fam }",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -45846,6 +47458,48 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {id : String} {p : Nat}\n  {q : Iroha.Isi.Runtime.Parameters.SccpService} {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  Iroha.Isi.Runtime.Parameters.protectedService e w.fam = some q →\n    id ∈ Iroha.Isi.Runtime.Parameters.servicePolicies →\n      (Iroha.Isi.Runtime.Parameters.setCustom e a id p).run w = Except.ok ((), w') →\n        q.bound ≠ 0 ∧\n          q.bound < Iroha.Isi.Runtime.u64Max ∧ q.bound ≤ q.hold ∧ p = (w.fam.custom id).getD (q.defaultPolicy id)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Parameters.setCustom_policy",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {id : String} {p : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  id ∈ Iroha.Isi.Runtime.Parameters.policyIds →\n    (Iroha.Isi.Runtime.Parameters.setCustom e a id p).run w = Except.ok ((), w') →\n      e.policyOk id p = true ∧ w'.fam.custom id = some p",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Parameters.setCustom_policies_readable",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {id : String} {p : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  Iroha.Isi.Runtime.Parameters.PoliciesReadable e w.fam →\n    (Iroha.Isi.Runtime.Parameters.setCustom e a id p).run w = Except.ok ((), w') →\n      Iroha.Isi.Runtime.Parameters.PoliciesReadable e w'.fam",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Parameters.setCustom_staking_custody",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {p : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  Iroha.Isi.Runtime.Parameters.initialGenesis w.fam = false →\n    (Iroha.Isi.Runtime.Parameters.setCustom e a Iroha.Isi.Runtime.Parameters.stakingId p).run w = Except.ok ((), w') →\n      ∃ d escrow sink,\n        e.stakingCustody p = some (d, escrow, sink) ∧\n          ∀ (x : Iroha.AccountId), x ∈ [escrow, sink] → w.ledger.account x = true ∧ w.fam.beneficial d x = true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -47072,6 +48726,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::DeleteSoracloudServiceConfig {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_config_mutation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_canary_baseline_materials(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_config_delete_provenance(",
     "crates/iroha_data_model/src/soracloud/fhe.rs::pub fn validate_required_service_materials("
    ],
@@ -47118,7 +48773,7 @@
      "id": "Iroha.Isi.Soracloud.Materials.DeleteConfig.removes",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.DeleteConfig.exec a x).run w = Except.ok ((), w') →\n    ∃ d d' b,\n      w.fam.deployment x.service = some d ∧\n        (Iroha.Isi.Soracloud.mapGet d.configs x.name).isSome = true ∧\n          w'.fam.deployment d.service = some d' ∧\n            Iroha.Isi.Soracloud.mapGet d'.configs x.name = none ∧\n              w.fam.activeBundle d = some b ∧\n                ¬x.name ∈ b.requiredConfigs ∧ d'.configGen = d.configGen + 1 ∧ w'.fam.seq = w.fam.seq + 1",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.DeleteConfig.exec a x).run w = Except.ok ((), w') →\n    ∃ d d' b,\n      w.fam.deployment x.service = some d ∧\n        (Iroha.Isi.Soracloud.mapGet d.configs x.name).isSome = true ∧\n          w'.fam.deployment d.service = some d' ∧\n            Iroha.Isi.Soracloud.mapGet d'.configs x.name = none ∧\n              w.fam.activeBundle d = some b ∧\n                ¬x.name ∈ b.requiredConfigs ∧\n                  (∀ (r : Iroha.Isi.Soracloud.Rollout) (base : Iroha.Isi.Soracloud.Bundle),\n                      d.active = some r →\n                        w.fam.svc.revisions d.service r.baseline = some base → ¬x.name ∈ base.requiredConfigs) ∧\n                    d'.configGen = d.configGen + 1 ∧ w'.fam.seq = w.fam.seq + 1",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -47150,6 +48805,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::DeleteSoracloudServiceSecret {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_secret_mutation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_canary_baseline_materials(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_secret_delete_provenance("
    ],
    "obligations": [
@@ -47195,7 +48851,7 @@
      "id": "Iroha.Isi.Soracloud.Materials.DeleteSecret.removes",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.DeleteSecret.exec a x).run w = Except.ok ((), w') →\n    ∃ d d' b,\n      w.fam.deployment x.service = some d ∧\n        (Iroha.Isi.Soracloud.mapGet d.secrets x.name).isSome = true ∧\n          w'.fam.deployment d.service = some d' ∧\n            Iroha.Isi.Soracloud.mapGet d'.secrets x.name = none ∧\n              w.fam.activeBundle d = some b ∧\n                ¬x.name ∈ b.requiredSecrets ∧ d'.secretGen = d.secretGen + 1 ∧ w'.fam.seq = w.fam.seq + 1",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.DeleteSecret.exec a x).run w = Except.ok ((), w') →\n    ∃ d d' b,\n      w.fam.deployment x.service = some d ∧\n        (Iroha.Isi.Soracloud.mapGet d.secrets x.name).isSome = true ∧\n          w'.fam.deployment d.service = some d' ∧\n            Iroha.Isi.Soracloud.mapGet d'.secrets x.name = none ∧\n              w.fam.activeBundle d = some b ∧\n                ¬x.name ∈ b.requiredSecrets ∧\n                  (∀ (r : Iroha.Isi.Soracloud.Rollout) (base : Iroha.Isi.Soracloud.Bundle),\n                      d.active = some r →\n                        w.fam.svc.revisions d.service r.baseline = some base → ¬x.name ∈ base.requiredSecrets) ∧\n                    d'.secretGen = d.secretGen + 1 ∧ w'.fam.seq = w.fam.seq + 1",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -47317,6 +48973,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudServiceConfig {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_config_mutation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_canary_baseline_materials(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_material_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_config_set_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn load_active_bundle(",
@@ -47402,6 +49059,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudServiceSecret {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_secret_mutation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_canary_baseline_materials(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_secret_set_provenance("
    ],
    "obligations": [
@@ -47639,6 +49297,8 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_rollout_provenance(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn activate_retained_revision(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_inrou_revision_capacity(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
@@ -47689,7 +49349,7 @@
      "id": "Iroha.Isi.Soracloud.Advance.monotone",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Advance.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Advance.exec a x).run w = Except.ok ((), w') →\n    ∃ d r d' r',\n      w.fam.deployment x.service = some d ∧\n        d.active = some r ∧\n          r.created = x.handle ∧\n            w'.fam.deployment x.service = some d' ∧\n              d'.last = some r' ∧\n                r'.created = r.created ∧\n                  w'.fam.seq = w.fam.seq + 1 ∧\n                    d.process ≤ d'.process ∧\n                      (d'.version = d.version ∧ r.traffic ≤ r'.traffic ∧ (d'.active = none ∨ d'.active = some r') ∨\n                        d'.version = r.baseline ∧\n                          r'.stage = Iroha.Isi.Soracloud.Stage.rolledBack ∧\n                            d'.active = none ∧ r.maxFailures ≤ r'.failures)",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Advance.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Advance.exec a x).run w = Except.ok ((), w') →\n    ∃ d r d' r',\n      w.fam.deployment x.service = some d ∧\n        d.active = some r ∧\n          r.created = x.handle ∧\n            r.updated = x.expected ∧\n              r'.updated = w.fam.seq + 1 ∧\n                w'.fam.deployment x.service = some d' ∧\n                  d'.last = some r' ∧\n                    r'.created = r.created ∧\n                      w'.fam.seq = w.fam.seq + 1 ∧\n                        d.process ≤ d'.process ∧\n                          (d'.version = d.version ∧ r.traffic ≤ r'.traffic ∧ (d'.active = none ∨ d'.active = some r') ∨\n                            d'.version = r.baseline ∧\n                              r'.stage = Iroha.Isi.Soracloud.Stage.rolledBack ∧\n                                d'.active = none ∧ r.maxFailures ≤ r'.failures)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -47713,10 +49373,52 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Soracloud.Advance.no_replay",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a a' : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Advance.Args} {w w' w'' : Iroha.Isi.Soracloud.W},\n  (∀ (e : Iroha.Isi.Soracloud.ServiceEvent), e ∈ w.fam.svc.events → e.seq ≤ w.fam.seq) →\n    (Iroha.Isi.Soracloud.Advance.exec a x).run w = Except.ok ((), w') →\n      (Iroha.Isi.Soracloud.Advance.exec a' x).run w' ≠ Except.ok ((), w'')",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Advance.automatic_rollback_checked",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Advance.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Advance.exec a x).run w = Except.ok ((), w') →\n    ∀ {d d' : Iroha.Isi.Soracloud.Deployment},\n      w.fam.deployment x.service = some d →\n        w'.fam.deployment x.service = some d' →\n          d'.version ≠ d.version →\n            ∃ b l,\n              w.fam.svc.revisions d.service d'.version = some b ∧\n                b.supported w.fam.svc.taira = true ∧\n                  b.materialsOk d'.configs d'.secrets = true ∧\n                    Iroha.Isi.Soracloud.buildLease b (some d) w.fam.env.height false = some l ∧\n                      Iroha.Isi.Soracloud.Upgrade.capacity w.fam d b l = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Advance.isolated_failure",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Advance.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Advance.exec a x).run w = Except.ok ((), w') →\n    ∀ {d d' : Iroha.Isi.Soracloud.Deployment},\n      w.fam.deployment x.service = some d →\n        w'.fam.deployment x.service = some d' →\n          ∀ {r : Iroha.Isi.Soracloud.Rollout},\n            d.active = some r →\n              ∀ {prev : Nat},\n                Iroha.Isi.Soracloud.Advance.stepTime w.fam x.service r = some prev →\n                  r.window * 1000 < w.fam.env.nowMs - prev → 1 < r.maxFailures → d'.version = d.version",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Soracloud.advance_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Soracloud.Advance.exec Iroha.Isi.Soracloud.Witness.alice\n        { service := 7, handle := 5, healthy := true, promote := some 100, signed := fun x ↦ true,\n          fmtOk := true }).succeeds\n    Iroha.Isi.Witness.Soracloud.canarying =\n  true",
+     "title": "(Iroha.Isi.Soracloud.Advance.exec Iroha.Isi.Soracloud.Witness.alice\n        { service := 7, handle := 5, expected := 5, healthy := true, promote := some 100, signed := fun x ↦ true,\n          fmtOk := true }).succeeds\n    Iroha.Isi.Witness.Soracloud.canarying =\n  true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47737,6 +49439,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn is_active_public_lane_validator(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn soracloud_validator_has_active_peer_binding(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_host_capability(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_newer_live_inrou_host_advert(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn inrou_host_heartbeat_only(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {"
@@ -47782,12 +49485,52 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Soracloud.InrouHost.Advertise.fenced",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Advertise.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Advertise.exec a x).run w = Except.ok ((), w') →\n    x.host.activeAt w.fam.env.nowMs = true ∧\n      x.host.heartbeatExpires ≤ w.fam.env.nowMs + Iroha.Isi.Soracloud.maxAdvertMs ∧\n        ∀ (y : Iroha.Isi.Soracloud.Host),\n          List.find? (fun x ↦ x.validator == a) w.fam.inrou.hosts = some y → y.advertisedAt < x.host.advertisedAt",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.InrouHost.Advertise.stored",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Advertise.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Advertise.exec a x).run w = Except.ok ((), w') →\n    List.find? (fun x ↦ x.validator == a) w'.fam.inrou.hosts = some x.host",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.InrouHost.Advertise.delayed_refused",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Advertise.Args} {w w' : Iroha.Isi.Soracloud.W}\n  {y : Iroha.Isi.Soracloud.Host},\n  List.find? (fun x ↦ x.validator == a) w.fam.inrou.hosts = some y →\n    x.host.advertisedAt ≤ y.advertisedAt → (Iroha.Isi.Soracloud.InrouHost.Advertise.exec a x).run w ≠ Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Soracloud.InrouHost.Advertise.reconciled",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Advertise.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Advertise.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.InrouHost.Advertise.refreshOnly w.fam x.host = false →\n      Iroha.Isi.Soracloud.PlacementsCurrent w'.fam ∧\n        w'.fam.svc = w.fam.svc ∧\n          w'.fam.seq = w.fam.seq ∧\n            ∀ (y : Iroha.Isi.Soracloud.Host),\n              y ∈ w'.fam.inrou.hosts → w.fam.env.peerBound y.validator y.peer = true ∧ y.canHost w.fam.env.nowMs = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Advertise.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Advertise.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.InrouHost.Advertise.refreshOnly w.fam x.host = false →\n      Iroha.Isi.Soracloud.PlacementsCurrent w'.fam ∧\n        w'.fam.svc = w.fam.svc ∧\n          w'.fam.seq = w.fam.seq ∧\n            ∀ (y : Iroha.Isi.Soracloud.Host),\n              y ∈ w'.fam.inrou.hosts → y.canHost w.fam.env.nowMs = true → w.fam.env.peerBound y.validator y.peer = true",
      "location": null,
      "axioms": [
+      "Classical.choice",
       "Quot.sound",
       "propext"
      ],
@@ -48162,7 +49905,7 @@
      "id": "Iroha.Isi.Soracloud.Replica.ClearRuntime.owner_only",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Replica.ClearRuntime.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Replica.ClearRuntime.exec a x).run w = Except.ok ((), w') →\n    ∀ {r : Iroha.Isi.Soracloud.ReplicaRuntime},\n      w.fam.inrou.runtime x.key = some r →\n        r.validator = a ∧ r.incarnation = x.incarnation ∧ w'.fam.inrou.runtime x.key = none",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Replica.ClearRuntime.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Replica.ClearRuntime.exec a x).run w = Except.ok ((), w') →\n    ∀ {r : Iroha.Isi.Soracloud.ReplicaRuntime},\n      w.fam.inrou.runtime x.key = some r →\n        r.validator = a ∧\n          r.incarnation = x.incarnation ∧\n            r.process = x.process ∧ r.updatedAt = x.updatedAt ∧ w'.fam.inrou.runtime x.key = none",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -48175,7 +49918,7 @@
      "id": "Iroha.Isi.Witness.SoracloudInrou.clearRuntime_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Soracloud.Replica.ClearRuntime.exec Iroha.Isi.Witness.SoracloudInrou.validator\n        { service := 9, version := 1, slot := 1, incarnation := 77, nonblank := true }).succeeds\n    Iroha.Isi.Witness.SoracloudInrou.running =\n  true",
+     "title": "(Iroha.Isi.Soracloud.Replica.ClearRuntime.exec Iroha.Isi.Witness.SoracloudInrou.validator\n        { service := 9, version := 1, slot := 1, incarnation := 77, process := 1, updatedAt := 1,\n          nonblank := true }).succeeds\n    Iroha.Isi.Witness.SoracloudInrou.running =\n  true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -48280,6 +50023,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::DeploySoracloudService {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn admit_bundle(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_mutation_precondition(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_unclaimed_public_route(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_bundle_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn insert_admitted_bundle(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
@@ -48287,6 +50031,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_data_model/src/soracloud/schema.rs::fn minimum_hosted_runtime_prepaid(",
     "crates/iroha_data_model/src/soracloud/schema.rs::fn validate_execution_plane_requirements(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::fn validate_inrou_material_delivery(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_volume_states(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",
@@ -48369,6 +50114,19 @@
      "location": null,
      "axioms": [
       "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Deploy.route_unclaimed",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Deploy.exec a x).run w = Except.ok ((), w') →\n    ∀ {t : Nat},\n      x.bundle.publicRoute = some t →\n        ∀ (d : Iroha.Isi.Soracloud.Deployment),\n          d ∈ w.fam.svc.deployments →\n            (∀ (l : Iroha.Isi.Soracloud.Lease), d.lease = some l → w.fam.env.height < l.expires) →\n              ∃ cur, w.fam.activeBundle d = some cur ∧ cur.publicRoute ≠ some t",
+     "location": null,
+     "axioms": [
       "Quot.sound",
       "propext"
      ],
@@ -48573,6 +50331,7 @@
    "model": "Iroha.Isi.Soracloud.Hf.Join.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::JoinSoracloudHfSharedLease {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn hf_shared_lease_fee_scale(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn prorated_window_fee(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn divide_quantity_by_member_count(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn distribute_hf_join_refunds(",
@@ -48644,7 +50403,7 @@
      "id": "Iroha.Isi.Soracloud.Hf.Join.pays",
      "kind": "conservation",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Hf.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Hf.Join.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.Hf.Good w.fam.hf →\n      ∃ s,\n        (∃ p m, Iroha.Isi.Soracloud.Hf.Rebound a x p m { ledger := w.ledger, authz := w.authz, fam := s } w') ∨\n          (∃ p old fee l,\n              Iroha.Isi.Soracloud.Hf.joinPlan s x p = some (fee, l) ∧\n                (List.map (fun x ↦ x.snd) l).sum = fee ∧\n                  Iroha.Isi.Soracloud.Hf.BoughtIn a x p old { ledger := w.ledger, authz := w.authz, fam := s } w') ∨\n            ∃ old, Iroha.Isi.Soracloud.Hf.Opened a x old { ledger := w.ledger, authz := w.authz, fam := s } w'",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Hf.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Hf.Join.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.Hf.Good w.fam.hf →\n      ∃ s,\n        (∃ p m, Iroha.Isi.Soracloud.Hf.Rebound a x p m { ledger := w.ledger, authz := w.authz, fam := s } w') ∨\n          (∃ p old sp fee l,\n              w.ledger.spec x.asset = some sp ∧\n                Iroha.Isi.Soracloud.Hf.joinPlan s x p sp = some (fee, l) ∧\n                  (List.map (fun x ↦ x.snd) l).sum = fee ∧\n                    (∀ (y : Iroha.Isi.Soracloud.Member × Nat), y ∈ l → sp.admits y.snd = true) ∧\n                      Iroha.Isi.Soracloud.Hf.BoughtIn a x p old { ledger := w.ledger, authz := w.authz, fam := s } w') ∨\n            ∃ old, Iroha.Isi.Soracloud.Hf.Opened a x old { ledger := w.ledger, authz := w.authz, fam := s } w'",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -49252,6 +51011,7 @@
    "model": "Iroha.Isi.Soracloud.Receipts.RecordMailbox.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RecordSoracloudMailboxMessage {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_service_runtime_authority(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_mailbox_message(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_consensus_verified_ordered_mailbox_execution("
    ],
@@ -50628,6 +52388,9 @@
    "model": "Iroha.Isi.Soracloud.Rollback.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RollbackSoracloudService {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_mutation_precondition(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn activate_retained_revision(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_volume_states(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_inrou_revision_capacity(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn exact_inrou_placement_host_is_eligible(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn checked_inrou_host_reservation_usage(",
@@ -50706,6 +52469,33 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Soracloud.Rollback.names_current",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') →\n    ∃ d, w.fam.deployment x.service = some d ∧ Iroha.Isi.Soracloud.Admit.exactMatches x.precondition d = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Rollback.no_replay",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a a' : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' w'' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') →\n    (Iroha.Isi.Soracloud.Rollback.exec a' x).run w' ≠ Except.ok ((), w'')",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Soracloud.Rollback.lease_kept",
      "kind": "invariant",
      "status": "proved",
@@ -50762,7 +52552,7 @@
      "id": "Iroha.Isi.Witness.Soracloud.rollback_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Soracloud.Rollback.exec Iroha.Isi.Soracloud.Witness.alice\n        { service := 7, target := 1, signed := fun x ↦ true, fmtOk := true }).succeeds\n    Iroha.Isi.Witness.Soracloud.upgraded =\n  true",
+     "title": "(Iroha.Isi.Soracloud.Rollback.exec Iroha.Isi.Soracloud.Witness.alice Iroha.Isi.Witness.Soracloud.rollbackArgs).succeeds\n    Iroha.Isi.Witness.Soracloud.upgraded =\n  true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -51096,6 +52886,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Soracloud.Replica.SetRuntime.monotone",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Replica.SetRuntime.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Replica.SetRuntime.exec a x).run w = Except.ok ((), w') →\n    (∃ d, w.fam.deployment x.state.service = some d ∧ x.state.process = d.process ∧ x.state.configGen ≤ d.configGen) ∧\n      x.state.updatedAt ≤ w.fam.env.nowMs ∧\n        ∀ (r : Iroha.Isi.Soracloud.ReplicaRuntime),\n          w.fam.inrou.runtime (x.state.service, x.state.version, x.state.slot) = some r →\n            r.updatedAt < x.state.updatedAt ∧ r.configGen ≤ x.state.configGen",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.SoracloudInrou.setRuntime_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -51103,83 +52906,6 @@
      "location": null,
      "axioms": [
       "Quot.sound",
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    }
-   ]
-  },
-  {
-   "name": "soracloud::SetSoracloudRuntimeState",
-   "kind": "Soracloud",
-   "model": "Iroha.Isi.Soracloud.Receipts.SetRuntime.exec",
-   "rust": [
-    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudRuntimeState {",
-    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_runtime_state(",
-    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_service_runtime_authority(",
-    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments(",
-    "crates/iroha_core/src/soracloud_runtime.rs::fn resolve_inrou_assignments_with_reservations("
-   ],
-   "obligations": [
-    {
-     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.ok",
-     "kind": "characterization",
-     "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Soracloud.Receipts.Authorized a x.state.service x.state.version w ∧\n      x.fmtOk = true ∧\n        x.state.loadBps ≤ 10000 ∧\n          ∃ d,\n            w.fam.deployment x.state.service = some d ∧\n              d.version = x.state.version ∧\n                ∃ b,\n                  w.fam.svc.revisions x.state.service x.state.version = some b ∧\n                    x.state.bundleHash = b.bundleHash ∧\n                      w' =\n                        { ledger := w.ledger, authz := w.authz,\n                          fam := Iroha.Isi.Soracloud.Receipts.SetRuntime.after w.fam x.state }",
-     "location": null,
-     "axioms": [
-      "Quot.sound",
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
-     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.within",
-     "kind": "effects",
-     "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x)",
-     "location": null,
-     "axioms": [
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
-     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.authority",
-     "kind": "authority",
-     "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.Receipts.Authorized a x.state.service x.state.version w",
-     "location": null,
-     "axioms": [
-      "Quot.sound",
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
-     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.current",
-     "kind": "invariant",
-     "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.Receipts.SetRuntime.RuntimeCurrent w.fam →\n      Iroha.Isi.Soracloud.Receipts.SetRuntime.RuntimeCurrent w'.fam ∧ w'.fam.seq = w.fam.seq",
-     "location": null,
-     "axioms": [
-      "Quot.sound",
-      "propext"
-     ],
-     "counterexample": null,
-     "detail": null
-    },
-    {
-     "id": "Iroha.Isi.Witness.Soracloud.setRuntime_succeeds",
-     "kind": "witness",
-     "status": "proved",
-     "title": "(Iroha.Isi.Soracloud.Receipts.SetRuntime.exec Iroha.Isi.Soracloud.Witness.alice\n        { state := { service := 7, version := 1, health := 0, loadBps := 100, bundleHash := 1 },\n          fmtOk := true }).succeeds\n    Iroha.Isi.Witness.Soracloud.richWorld =\n  true",
-     "location": null,
-     "axioms": [
       "propext"
      ],
      "counterexample": null,
@@ -51296,6 +53022,7 @@
     "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn active(",
     "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_mutation_precondition(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_canary_baseline_materials(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_upgrade_identity(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_soracloud_service_revision_identity(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
@@ -51415,6 +53142,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Soracloud.Upgrade.baseline_kept",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Upgrade.exec a x).run w = Except.ok ((), w') →\n    ∃ d', w'.fam.deployment x.bundle.service = some d' ∧ w.fam.baselineReady d' = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Soracloud.upgradeService_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -51436,6 +53177,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::WithdrawSoracloudInrouHost {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_inrou_host_withdraw_provenance(",
+    "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements("
    ],
    "obligations": [
@@ -51479,12 +53221,26 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Soracloud.InrouHost.Withdraw.removed",
+     "id": "Iroha.Isi.Soracloud.InrouHost.Withdraw.names_last",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Withdraw.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Withdraw.exec a x).run w = Except.ok ((), w') →\n    (∀ (y : Iroha.Isi.Soracloud.Host), y ∈ w'.fam.inrou.hosts → y.validator ≠ a) ∧\n      Iroha.Isi.Soracloud.PlacementsCurrent w'.fam ∧ w'.fam.seq = w.fam.seq",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Withdraw.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Withdraw.exec a x).run w = Except.ok ((), w') →\n    ∃ y,\n      List.find? (fun x ↦ x.validator == a) w.fam.inrou.hosts = some y ∧\n        y.advertisedAt = x.advertisedAt ∧ y.withdrawn = false",
      "location": null,
      "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.InrouHost.Withdraw.ended",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Withdraw.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Withdraw.exec a x).run w = Except.ok ((), w') →\n    (∀ (y : Iroha.Isi.Soracloud.Host), y ∈ w'.fam.inrou.hosts → y.validator = a → y.canHost w.fam.env.nowMs = false) ∧\n      Iroha.Isi.Soracloud.PlacementsCurrent w'.fam ∧\n        w'.fam.seq = w.fam.seq ∧\n          (w.fam.env.nowMs < x.advertisedAt + Iroha.Isi.Soracloud.maxAdvertMs →\n            ∃ y, y ∈ w'.fam.inrou.hosts ∧ y.validator = a ∧ y.advertisedAt = x.advertisedAt)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
       "Quot.sound",
       "propext"
      ],
@@ -51495,7 +53251,7 @@
      "id": "Iroha.Isi.Witness.SoracloudInrou.withdraw_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Soracloud.InrouHost.Withdraw.exec Iroha.Isi.Witness.SoracloudInrou.validator\n        { validator := Iroha.Isi.Witness.SoracloudInrou.validator, signed := fun x ↦ true }).succeeds\n    Iroha.Isi.Witness.SoracloudInrou.placed =\n  true",
+     "title": "(Iroha.Isi.Soracloud.InrouHost.Withdraw.exec Iroha.Isi.Witness.SoracloudInrou.validator\n        { validator := Iroha.Isi.Witness.SoracloudInrou.validator, advertisedAt := 1, signed := fun x ↦ true }).succeeds\n    Iroha.Isi.Witness.SoracloudInrou.placed =\n  true",
      "location": null,
      "axioms": [
       "Quot.sound",

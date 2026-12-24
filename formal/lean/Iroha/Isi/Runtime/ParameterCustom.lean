@@ -1,7 +1,8 @@
 import Iroha.Isi.Runtime.ParameterNative
 
 /-! SetParameter for stored custom parameters. Identities with a native rule of their own are written
-out; every other typed identity is checked by `typedOk` against its committed predecessor. Identities
+out; every other typed identity is checked by `typedOk` against its committed predecessor. A staking
+policy is also checked against the accounts and enrollments that a due slash needs. Identities
 that are commands (committee operation, catalog transition, data-space retirement) never reach the
 store and are modelled separately. -/
 
@@ -100,6 +101,15 @@ def classGuards (e : Env) (a : AccountId) (id : String) (p : Nat) (s : State) : 
   (if id = nposId then nposGuards e p s else []) ++ (if id = clockId then clockGuards e p s else []) ++
   (if id = handshakeId then handshakeGuards e p s else []) ++ (if id = feesId then feeGuards e p s else [])
 
+def stakingId : String := "public_lane_staking_v1"
+
+/-- Signed genesis may set the staking policy before it registers these accounts. Later, a sink that
+cannot receive a due slash would stop every proposer, so the escrow and the slash sink must be
+registered and hold an active enrollment of the staking asset. -/
+def stakingGuards (e : Env) (id : String) (p : Nat) (w : World State) : Guards :=
+  [(id != stakingId || initialGenesis w.fam || (e.stakingCustody p).any (fun (d, escrow, sink) =>
+      [escrow, sink].all fun a => w.ledger.account a && w.fam.beneficial d a), .policy)]
+
 def settlementId : String := "private_settlement_policy_v1"
 
 /-- The payload that is stored: a private-settlement update carries the executing height. -/
@@ -115,11 +125,12 @@ def withCustom (e : Env) (id : String) (p : Nat) (s : State) : State :=
 def permFor (id : String) : Perm := if isHijiri id then canSetHijiri else canSet
 
 def setCustom (e : Env) (a : AccountId) (id : String) (p : Nat) : Prog State Unit :=
-  update (fun w => admission (permFor id) a w ++ classGuards e a id p w.fam ++ [(e.admits (withCustom e id p w.fam), .policy)])
+  update (fun w => admission (permFor id) a w ++ (classGuards e a id p w.fam ++ stakingGuards e id p w) ++
+      [(e.admits (withCustom e id p w.fam), .policy)])
     (fun w => withCustom e id p w.fam)
 
 theorem setCustom_ok (e a id p) (w w' : World State) : (setCustom e a id p).run w = .ok ((), w') ↔
-    Admitted (permFor id) a w ∧ (∀ g ∈ classGuards e a id p w.fam, g.1 = true) ∧
+    Admitted (permFor id) a w ∧ (∀ g ∈ classGuards e a id p w.fam ++ stakingGuards e id p w, g.1 = true) ∧
       e.admits (withCustom e id p w.fam) = true ∧ w' = { w with fam := withCustom e id p w.fam } := by
   rw [setCustom, update_ok]
   simp only [List.forall_mem_append, admission_ok, List.forall_mem_cons, List.not_mem_nil, false_implies,
@@ -135,8 +146,8 @@ theorem setCustom_reserved {e a id p} {w w' : World State} (r : id ∈ reservedI
   have g := ((setCustom_ok ..).1 h).2.1
   simp only [classGuards, List.forall_mem_append, List.forall_mem_cons] at g
   rcases r with r | r
-  · have := g.1.1.1.1.1; simp [r] at this
-  · have := g.1.1.1.1.2.1; simp [r] at this
+  · have := g.1.1.1.1.1.1; simp [r] at this
+  · have := g.1.1.1.1.1.2.1; simp [r] at this
 
 /-- Every strict policy can be decoded in the committed parameter table. -/
 def PoliciesReadable (e : Env) (s : State) : Prop :=
@@ -177,6 +188,19 @@ theorem setCustom_operator_once {e a p} {w w' : World State}
   obtain ⟨auth, empty⟩ := Bool.and_eq_true_iff.mp slot
   obtain ⟨gen, source⟩ := Bool.and_eq_true_iff.mp auth
   exact ⟨gen, source, by simpa using empty, Option.isSome_iff_exists.mp payload⟩
+
+/-- After initial genesis a stored staking policy names a registered escrow and slash sink, each with
+an active enrollment of the staking asset. -/
+theorem setCustom_staking_custody {e a p} {w w' : World State} (later : initialGenesis w.fam = false)
+    (h : (setCustom e a stakingId p).run w = .ok ((), w')) :
+    ∃ d escrow sink, e.stakingCustody p = some (d, escrow, sink) ∧
+      ∀ x ∈ [escrow, sink], w.ledger.account x = true ∧ w.fam.beneficial d x = true := by
+  have g := ((setCustom_ok ..).1 h).2.1
+  have named := g _ (List.mem_append_right _ (List.mem_singleton.2 rfl))
+  simp only [bne_self_eq_false, later, Bool.false_or, Option.any_eq_true] at named
+  obtain ⟨⟨d, escrow, sink⟩, he, all⟩ := named
+  refine ⟨d, escrow, sink, he, fun x hx => ?_⟩
+  simpa using List.all_eq_true.1 all x hx
 
 /-- Against a qualified service, the ballot, lifecycle and clock policies retain their
 effective values and the fast-pause hold covers the entire qualified service time. -/
