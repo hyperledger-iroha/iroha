@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import hashlib
 import importlib.util
 import json
@@ -850,6 +851,15 @@ def _reviewed_norito_public_corpus(
     if (current != initial
             or hashlib.sha256(contents).hexdigest() != _NORITO_PUBLIC_CORPUS_MANIFEST_SHA256):
         raise RuntimeError("source-seal public corpus declaration differs from its reviewed original")
+    return _parse_norito_public_corpus(contents), initial
+
+
+@functools.cache
+def _parse_norito_public_corpus(contents: bytes) -> dict[str, dict[str, object]]:
+    """Validate the declaration once: the caller hashed these exact bytes on this very read.
+
+    Every seed file asks for the declaration, so parsing it per call is quadratic.
+    """
 
     def unique_object(pairs):
         value = {}
@@ -884,7 +894,7 @@ def _reviewed_norito_public_corpus(
         entries[relative] = item
     if list(entries) != sorted(entries):
         raise RuntimeError("source-seal public corpus declaration is not ordered")
-    return entries, initial
+    return entries
 
 
 class AuthenticatedTool:
