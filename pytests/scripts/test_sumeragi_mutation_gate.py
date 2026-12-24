@@ -1611,6 +1611,21 @@ def test_replay_configuration_has_a_distinct_original_source_kill_control():
     assert not gate.has_switch("HC94")
 
 
+def test_native_amx_owner_mutation_requires_successful_unauthorized_execution():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC879"]
+    name, = rule.tests
+    expected, = rule.causes
+    message = "a permissive executor cannot stand in for the debit owner"
+    panic = {
+        "thread": name,
+        "source": "crates/iroha_core/src/executor/root_scope/tests/amx_approvals.rs",
+        "message": message + ": Ok(())",
+    }
+    assert gate.expected_test_failure(name, expected, [panic])
+    for detail in ("", ": Err(NotPermitted)"):
+        assert not gate.expected_test_failure(name, expected, [dict(panic, message=message + detail)])
+
+
 def test_native_amx_binding_has_a_distinct_original_paid_restart_kill_control():
     rules = gate.index_mutations(gate.CORE_MUTATIONS)
     rule = rules["HC95"]

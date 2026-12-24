@@ -92,11 +92,11 @@ use iroha_data_model::{
         SoraNetworkAllowlistEntryV1, SoraNetworkPolicyV1, SoraPublishedInrouGuestImageArtifactV1,
         SoraResourceLimitsV1, SoraRolloutPolicyV1, SoraRolloutStageV1, SoraRouteTargetV1,
         SoraRouteVisibilityV1, SoraRuntimeDeterministicValidatorHostV1, SoraRuntimeReceiptV1,
-        SoraServiceHandlerClassV1, SoraServiceHandlerV1, SoraServiceMailboxMessageV1,
-        SoraServiceManifestV1, SoraServiceRolloutStateV1, SoraServiceRuntimeStateV1,
-        SoraStateBindingV1, SoraStateEncryptionV1, SoraStateMutabilityV1,
-        SoraStateMutationOperationV1, SoraStateScopeV1, SoraTlsModeV1,
-        encode_inrou_host_advertise_provenance_payload,
+        SoraServiceExactCurrentRevisionPreconditionV1, SoraServiceHandlerClassV1,
+        SoraServiceHandlerV1, SoraServiceMailboxMessageV1, SoraServiceManifestV1,
+        SoraServiceRolloutStateV1, SoraServiceRuntimeStateV1, SoraStateBindingV1,
+        SoraStateEncryptionV1, SoraStateMutabilityV1, SoraStateMutationOperationV1,
+        SoraStateScopeV1, SoraTlsModeV1, encode_inrou_host_advertise_provenance_payload,
     },
     sorafs::pin_registry::ManifestDigest,
 };
@@ -21403,6 +21403,11 @@ fn rollout_step_requires_branch_specific_explicit_promotion_target() -> Result<(
         .and_then(|event| event.rollout_state.map(|rollout| rollout.rollout_handle))
         .expect("rollout handle");
     let governance_tx_hash = Hash::new(b"gov-hash");
+    let next_step = next_rollout_step(&stx, &service_name, true, None, governance_tx_hash);
+    assert_eq!(
+        next_step.rollout_handle, rollout_handle,
+        "the audit event names the active rollout"
+    );
 
     for (healthy, promote_to_percent, expected) in [
         (
@@ -21460,6 +21465,11 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
         .and_then(|event| event.rollout_state.map(|rollout| rollout.rollout_handle))
         .expect("rollout handle");
     let governance_tx_hash = Hash::new(b"gov-hash");
+    let next_step = next_rollout_step(&stx, &service_name, true, None, governance_tx_hash);
+    assert_eq!(
+        next_step.rollout_handle, rollout_handle,
+        "the audit event names the active rollout"
+    );
     next_rollout_step(&stx, &service_name, false, None, governance_tx_hash)
         .execute(&ALICE_ID, &mut stx)?;
     assert!(

@@ -99,9 +99,10 @@ where
         }
     }
 
-    /// Forward until the route ends, then close both sides. The flag tells whether the member
-    /// has the reason.
-    pub(super) async fn run(mut self) -> (End, bool) {
+    /// Forward until the route ends, then close both sides. The result tells whether the member
+    /// has the reason. `ended` has it before the closing starts, so a relay that stops meanwhile
+    /// still accounts for the route correctly.
+    pub(super) async fn run(mut self, ended: &mut Option<End>) -> bool {
         let end = match self.check_revoked() {
             Ok(()) => loop {
                 if let Err(end) = self.step().await {
@@ -110,8 +111,8 @@ where
             },
             Err(end) => end,
         };
-        let told = self.close(end.code).await;
-        (end, told)
+        *ended = Some(end);
+        self.close(end.code).await
     }
 
     fn routes(&self) -> &Arc<KaigiRoutes> {

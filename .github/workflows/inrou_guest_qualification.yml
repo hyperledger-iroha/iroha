@@ -53,7 +53,20 @@ jobs:
           --evidence "$RUNNER_TEMP/inrou-guest-qualification.json"
       - name: Stop what a cancelled run left
         if: cancelled()
-        run: python3 scripts/taira_devnet.py down
+        # GitHub kills the harness soon after the cancellation, so its own teardown may be cut short.
+        # A killed validator leaves its owner slot occupied, and the next run would refuse this host.
+        # Every command runs, and the step fails if any of them failed.
+        run: |
+          status=0
+          if ! python3 scripts/taira_devnet.py down; then status=1; fi
+          for iroha in /var/lib/iroha-taira-devnet/cargo-target/*/local-release/iroha; do
+            # A run without this program was cancelled before it could start a validator.
+            if [ ! -x "$iroha" ]; then continue; fi
+            for slot in 0 1 2 3; do
+              if ! "$iroha" taira stopped-owner-maintenance --dead-owner-slot "$slot"; then status=1; fi
+            done
+          done
+          exit "$status"
       - name: Keep the evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

@@ -187,7 +187,7 @@ impl From<CircuitAdmissionError> for Refusal {
 
 /// Why a client that completed the handshake has no circuit.
 enum NotAdmitted {
-    Limit(Refusal),
+    Limit(Box<Refusal>),
     /// The relay cannot serve the circuit.
     Failure {
         reason: &'static str,
@@ -196,7 +196,7 @@ enum NotAdmitted {
 }
 impl From<CircuitAdmissionError> for NotAdmitted {
     fn from(error: CircuitAdmissionError) -> Self {
-        Self::Limit(error.into())
+        Self::Limit(Box::new(error.into()))
     }
 }
 

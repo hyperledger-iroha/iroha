@@ -7,6 +7,8 @@ use crate::runtime::{
     },
 };
 use iroha_crypto::soranet::certificate::{CapabilityToggle::Disabled, RelayCapabilityFlagsV1};
+#[cfg(unix)]
+use rustix::process::{Signal, getpid, kill_process};
 use std::num::NonZeroU32;
 use tokio::sync::oneshot;
 
@@ -25,10 +27,9 @@ async fn sigterm_stops_the_relay() {
     // The first poll installs the handler, without which the signal would end this process.
     let early = timeout(Duration::from_millis(20), &mut stopped).await;
     assert!(early.is_err(), "nobody has stopped the relay");
-    let sent = std::process::Command::new("kill")
-        .args(["-TERM", &std::process::id().to_string()])
-        .status();
-    assert!(sent.expect("run kill").success());
+    // Not with the `kill` program: a child process shares every open file and socket while it
+    // starts. The tests that run beside this one would find their ports and locks still taken.
+    kill_process(getpid(), Signal::TERM).expect("send the signal");
     let stopped = timeout(HANG, stopped).await.expect("stops");
     stopped.expect("a working signal handler");
 }
@@ -50,7 +51,9 @@ fn relay_with_admin(address: SocketAddr) -> RelayRuntime {
 /// Send one request and return the status line.
 async fn ask_admin(address: SocketAddr) -> io::Result<String> {
     let mut stream = TcpStream::connect(address).await?;
-    stream.write_all(b"GET /healthz HTTP/1.1\r\n\r\n").await?;
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: relay\r\n\r\n")
+        .await?;
     let mut answer = String::new();
     stream.read_to_string(&mut answer).await?;
     Ok(answer.lines().next().unwrap_or_default().to_owned())
@@ -256,9 +259,17 @@ async fn a_relay_that_stops_does_not_wait_for_a_silent_client() {
     let silent = timeout(HANG, connecting).await.expect("an answer");
     let silent = silent.expect("a connection without a circuit");
     timeout(HANG, relay.stop()).await.expect("the relay ends");
-    // The relay gives no text to a client whose last TLS message it has not seen yet.
-    let close = close_of_the_relay(&silent).await;
-    assert!(close.is_empty() || close == admission::STOPPING);
+    match timeout(HANG, silent.closed()).await.expect("closed") {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(&close.reason[..], admission::STOPPING);
+        }
+        // QUIC withholds the text while the last TLS message of the client is not confirmed.
+        quinn::ConnectionError::ConnectionClosed(close) => {
+            let code = quinn::TransportErrorCode::APPLICATION_ERROR;
+            assert_eq!(close.error_code, code);
+        }
+        other => panic!("the relay did not close the connection: {other}"),
+    }
     let late = metrics.lifecycle().snapshot().late_circuits;
     assert_eq!(late, 0, "the attempt leaves at once");
 }

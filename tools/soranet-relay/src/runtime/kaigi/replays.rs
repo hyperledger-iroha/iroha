@@ -184,10 +184,15 @@ mod tests {
         let refused = replays.spend(&greedy, &ticket(&greedy, 1, NOW + WINDOW), NOW);
         assert_eq!(reason(refused), REPLAYED);
 
-        // Another channel, and another issuer that reuses the channel identifier, have their own.
-        for other in [grant(2, 9), grant(3, 1)] {
+        // A session identifier opens one route for all channels of its issuer.
+        let other = grant(2, 9);
+        let refused = replays.spend(&other, &ticket(&other, 1, NOW + WINDOW), NOW);
+        assert_eq!(reason(refused), REPLAYED);
+        // Another channel has a share of its own. So has another issuer, which can also reuse the
+        // channel and session identifiers of the first one.
+        for (other, session) in [(other, 21), (grant(3, 1), 1)] {
             replays
-                .spend(&other, &ticket(&other, 1, NOW + WINDOW), NOW)
+                .spend(&other, &ticket(&other, session, NOW + WINDOW), NOW)
                 .expect("a share of its own");
         }
     }
@@ -231,12 +236,12 @@ mod tests {
         let directory = secure_test_tempdir();
         let [first, second, third] = [grant(2, 1), grant(2, 2), grant(2, 3)];
         let mut replays = open(directory.path(), 2);
-        for grant in [&first, &second] {
+        for (grant, session) in [(&first, 1), (&second, 2)] {
             replays
-                .spend(grant, &ticket(grant, 1, NOW + WINDOW), NOW)
+                .spend(grant, &ticket(grant, session, NOW + WINDOW), NOW)
                 .expect("room in the ledger");
         }
-        let late = ticket(&third, 1, NOW + WINDOW);
+        let late = ticket(&third, 3, NOW + WINDOW);
         assert_eq!(reason(replays.spend(&third, &late, NOW)), FULL_LEDGER);
         drop(replays);
 

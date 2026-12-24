@@ -2612,6 +2612,8 @@ fn token_config_merges_inline_and_file_revocations() {
     assert_eq!(listed, [[0x11; 32], [0x22; 32]]);
     let expected_fp = compute_issuer_fingerprint(keypair.public_key());
     assert_eq!(policy.verifier.issuer_fingerprint(), &expected_fp);
+    // One verifier at a time owns the replay store.
+    drop(policy.verifier);
 
     cfg.revocation_list_path = Some(directory.path().join("absent.json"));
     let error = cfg

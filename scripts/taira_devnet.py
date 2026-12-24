@@ -102,6 +102,10 @@ DEFAULT_OPERATION_TIMEOUT_SECONDS = 300
 # The generated stop script gives one hosting validator 90 s to stop its guest
 # and 5 s to die after SIGKILL. It stops the peers one after another.
 STOP_PEER_TIMEOUT_SECONDS = 100
+# The generated start script returns once every daemon has its record.
+START_TIMEOUT_SECONDS = 60
+# A program that a daemon starts shows the daemon's command line for less than this.
+FORK_SETTLE_SECONDS = 0.05
 TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A five-second signed block cadence gives four optimized daemons and the guest
 # workload qualification headroom over Kagami's one-second localnet default.
@@ -138,7 +142,8 @@ TAIRA_PROCESS_RECORD_RUNTIME_KEYS_V1 = TAIRA_PROCESS_RECORD_KEYS_V1 - {
 }
 # The generated start script adds this option on a peer's first start only.
 TAIRA_FIRST_START_ARGUMENT = "--sumeragi-assert-fresh-key"
-LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+LINUX_PROC_PATH = Path("/proc")
+LINUX_BOOT_ID_PATH = LINUX_PROC_PATH / "sys/kernel/random/boot_id"
 LOWER_BOOT_ID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
@@ -1349,9 +1354,9 @@ class LinuxPidfdProcessOps:
         if not hasattr(select, "poll"):
             fail("Taira process control requires pollable pidfds")
         required = (
-            Path("/proc"),
-            Path("/proc/self/stat"),
-            Path("/proc/self/status"),
+            LINUX_PROC_PATH,
+            LINUX_PROC_PATH / "self/stat",
+            LINUX_PROC_PATH / "self/status",
             LINUX_BOOT_ID_PATH,
         )
         if any(not path.exists() for path in required):
@@ -1412,7 +1417,9 @@ class LinuxPidfdProcessOps:
         return bool(poller.poll(timeout_ms))
 
     @staticmethod
-    def _read_proc(path: Path, limit: int) -> bytes:
+    def _proc_head(path: Path, limit: int) -> bytes:
+        """Read at most one byte more than `limit`, so that the caller can tell a longer file."""
+
         flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
         descriptor = os.open(path, flags)
         try:
@@ -1424,20 +1431,24 @@ class LinuxPidfdProcessOps:
                 payload.extend(chunk)
         finally:
             os.close(descriptor)
+        return bytes(payload)
+
+    def _read_proc(self, path: Path, limit: int) -> bytes:
+        payload = self._proc_head(path, limit)
         if len(payload) > limit:
             fail(f"Linux procfs record exceeds its Taira safety bound: {path}")
-        return bytes(payload)
+        return payload
 
     @staticmethod
     def _parse_stat(payload: bytes, pid: int) -> tuple[str, int, int, int]:
+        # The process chooses its own name, and it may contain any byte, also ") ".
         try:
-            suffix = payload.decode("ascii").rstrip("\n").rsplit(") ", 1)[1]
-            fields = suffix.split()
-            state = fields[0]
+            fields = payload.rsplit(b") ", 1)[1].split()
+            state = fields[0].decode("ascii")
             process_group_id = int(fields[2])
             session_id = int(fields[3])
             start_time_ticks = int(fields[19])
-        except (IndexError, UnicodeDecodeError, ValueError):
+        except (IndexError, ValueError):
             fail(f"Linux procfs stat is malformed for Taira process {pid}")
         if len(state) != 1 or start_time_ticks <= 0:
             fail(f"Linux procfs stat is malformed for Taira process {pid}")
@@ -1445,14 +1456,10 @@ class LinuxPidfdProcessOps:
 
     @staticmethod
     def _parse_status(payload: bytes, pid: int) -> tuple[int, int]:
-        try:
-            text = payload.decode("ascii")
-        except UnicodeDecodeError:
-            fail(f"Linux procfs status is malformed for Taira process {pid}")
         values: dict[str, tuple[int, ...]] = {}
         for label in ("Uid", "Gid"):
-            prefix = f"{label}:"
-            rows = [line for line in text.splitlines() if line.startswith(prefix)]
+            prefix = f"{label}:".encode("ascii")
+            rows = [line for line in payload.split(b"\n") if line.startswith(prefix)]
             if len(rows) != 1:
                 fail(f"Linux procfs status is malformed for Taira process {pid}")
             try:
@@ -1464,9 +1471,27 @@ class LinuxPidfdProcessOps:
             values[label] = parsed
         return values["Uid"][1], values["Gid"][1]
 
-    def observe(self, pid: int) -> dict[str, object] | None:
+    def argv(self, pid: int) -> list[str] | None:
+        """Read the command line of any process, or return None if it has none or has exited."""
+
         self.require_supported()
-        proc_root = Path("/proc") / str(pid)
+        try:
+            cmdline = self._proc_head(LINUX_PROC_PATH / str(pid) / "cmdline", 64 * 1024)
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        return [os.fsdecode(argument) for argument in cmdline.split(b"\0")[:-1]] or None
+
+    @staticmethod
+    def _executable_path(proc_root: Path) -> str:
+        # Linux marks an unlinked binary. The next build unlinks the one of a running daemon, and
+        # the device and the inode still prove it.
+        return os.readlink(proc_root / "exe").removesuffix(" (deleted)")
+
+    def observe(self, pid: int) -> dict[str, object] | None:
+        """Read the exact identity of one process, or return None if it has exited."""
+
+        self.require_supported()
+        proc_root = LINUX_PROC_PATH / str(pid)
         try:
             stat_before = self._read_proc(proc_root / "stat", 16 * 1024)
             state, process_group_id, session_id, start_time_ticks = self._parse_stat(
@@ -1482,7 +1507,7 @@ class LinuxPidfdProcessOps:
             if not raw_argv or any(not argument for argument in raw_argv):
                 return None
             argv = [os.fsdecode(argument) for argument in raw_argv]
-            executable_path = os.readlink(proc_root / "exe")
+            executable_path = self._executable_path(proc_root)
             executable = os.stat(proc_root / "exe")
             uid, gid = self._parse_status(
                 self._read_proc(proc_root / "status", 128 * 1024),
@@ -1490,15 +1515,17 @@ class LinuxPidfdProcessOps:
             )
             stat_after = self._read_proc(proc_root / "stat", 16 * 1024)
             cmdline_after = self._read_proc(proc_root / "cmdline", 64 * 1024)
-            executable_path_after = os.readlink(proc_root / "exe")
+            executable_path_after = self._executable_path(proc_root)
             executable_after = os.stat(proc_root / "exe")
             uid_after, gid_after = self._parse_status(
                 self._read_proc(proc_root / "status", 128 * 1024),
                 pid,
             )
+            state_after, *identity_after = self._parse_stat(stat_after, pid)
+            if state_after == "Z" or not cmdline_after:
+                return None
             if (
-                self._parse_stat(stat_after, pid)
-                != (state, process_group_id, session_id, start_time_ticks)
+                identity_after != [process_group_id, session_id, start_time_ticks]
                 or cmdline_after != cmdline
                 or executable_path_after != executable_path
                 or (executable_after.st_dev, executable_after.st_ino)
@@ -1507,7 +1534,7 @@ class LinuxPidfdProcessOps:
             ):
                 fail(f"Taira process {pid} changed while observing procfs")
             boot_id = self._read_proc(LINUX_BOOT_ID_PATH, 128).decode("ascii").strip()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return None
         except UnicodeDecodeError:
             fail(f"Linux boot identity is malformed while observing Taira process {pid}")
@@ -1531,7 +1558,7 @@ class LinuxPidfdProcessOps:
             return tuple(
                 sorted(
                     int(entry.name)
-                    for entry in Path("/proc").iterdir()
+                    for entry in LINUX_PROC_PATH.iterdir()
                     if entry.name.isdigit() and int(entry.name) > 1
                 )
             )
@@ -1696,15 +1723,38 @@ def _bind_taira_process_identity(
             ops.close_pidfd(descriptor)
 
 
+def _daemon_peer_index(argv: object, target: Path) -> int | None:
+    """Return the peer whose generated daemon command line this is."""
+
+    if (
+        not isinstance(argv, list)
+        or len(argv) < 4
+        or argv[4:] not in ([], [TAIRA_FIRST_START_ARGUMENT])
+        or Path(str(argv[0])).name != "iroha3d_taira"
+        or argv[1:3] != ["--sora", "--config"]
+    ):
+        return None
+    configs = [str(target / f"peer{index}.toml") for index in range(PEER_COUNT)]
+    return configs.index(argv[3]) if argv[3] in configs else None
+
+
 def _matching_taira_processes(target: Path, *, ops: Any = None) -> dict[int, list[int]]:
-    """Discover matching daemon argvs through pidfd-stabilized procfs reads."""
+    """Find every process that runs with the command line of one of these peers.
+
+    All processes of the host are looked at, and they start, rename themselves and exit at any
+    time. Only one with the command line of a peer has to have a readable exact identity, and only
+    if it still has that command line after a pause: a child that a daemon has just forked shows
+    the daemon's until it runs its own program.
+    """
 
     ops = _PROCESS_OPS if ops is None else ops
-    matches = {index: [] for index in range(PEER_COUNT)}
-    expected_configs = {
-        str(target / f"peer{index}.toml"): index for index in range(PEER_COUNT)
-    }
-    for pid in ops.process_ids():
+    matches: dict[int, list[int]] = {index: [] for index in range(PEER_COUNT)}
+    candidates = [
+        pid for pid in ops.process_ids() if _daemon_peer_index(ops.argv(pid), target) is not None
+    ]
+    if candidates:
+        time.sleep(FORK_SETTLE_SECONDS)
+    for pid in candidates:
         descriptor = ops.open_pidfd(pid)
         if descriptor is None:
             continue
@@ -1714,16 +1764,7 @@ def _matching_taira_processes(target: Path, *, ops: Any = None) -> dict[int, lis
             observed = ops.observe(pid)
             if not ops.send_signal(descriptor, 0) or observed is None:
                 continue
-            argv = observed.get("argv")
-            if (
-                not isinstance(argv, list)
-                or argv[4:] not in ([], [TAIRA_FIRST_START_ARGUMENT])
-                or len(argv) < 4
-                or Path(str(argv[0])).name != "iroha3d_taira"
-                or argv[1:3] != ["--sora", "--config"]
-            ):
-                continue
-            peer_index = expected_configs.get(argv[3])
+            peer_index = _daemon_peer_index(observed.get("argv"), target)
             if peer_index is not None:
                 matches[peer_index].append(pid)
         finally:
@@ -1793,41 +1834,6 @@ def require_running_cohort(
             _PROCESS_OPS.close_pidfd(descriptor)
 
 
-def require_stoppable_cohort(
-    target: Path,
-    run: Runner,
-) -> tuple[dict[str, object], ...]:
-    """Preflight a complete record cohort, allowing an already-exited incarnation."""
-
-    del run
-    _PROCESS_OPS.require_supported()
-    _reject_legacy_taira_pidfiles(target)
-    identities: list[dict[str, object]] = []
-    descriptors: list[int | None] = []
-    try:
-        for index in range(PEER_COUNT):
-            identity = read_taira_process_identity(target, index)
-            identities.append(identity)
-            descriptors.append(_bind_taira_process_identity(identity))
-        if len({identity["pid"] for identity in identities}) != PEER_COUNT:
-            fail("generated peer process records do not identify four distinct processes")
-        matches = _matching_taira_processes(target)
-        for index, (identity, descriptor) in enumerate(
-            zip(identities, descriptors, strict=True)
-        ):
-            expected = [identity["pid"]] if descriptor is not None else []
-            if matches[index] != expected:
-                fail(
-                    f"peer{index} process record does not exclusively bind the process "
-                    "using its generated config"
-                )
-        return tuple(identities)
-    finally:
-        for descriptor in descriptors:
-            if descriptor is not None:
-                _PROCESS_OPS.close_pidfd(descriptor)
-
-
 def require_partial_restart_cohort(
     target: Path,
     restarted_peer_index: int,
@@ -1883,11 +1889,29 @@ def require_partial_restart_cohort(
 
 
 @contextlib.contextmanager
-def signals_held() -> Iterator[None]:
-    """Let a generated start script finish before a termination signal unwinds this process.
+def signals_ignored() -> Iterator[None]:
+    """Finish a teardown that ends the command, whatever signal arrives meanwhile.
 
-    The script records each peer that it starts. Killed in between, it leaves a child that starts
-    one more peer after the teardown has looked for them.
+    The stop scripts inherit this, because Ctrl-C reaches the whole foreground process group. Do
+    not start a validator in here: it would inherit it as well.
+    """
+
+    handlers = {
+        number: signal.signal(number, signal.SIG_IGN) for number in TERMINATION_SIGNALS
+    }
+    try:
+        yield
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+
+
+@contextlib.contextmanager
+def signals_held() -> Iterator[None]:
+    """Finish one step of a longer command before a termination signal unwinds this process.
+
+    A generated start script records each peer that it starts. Killed in between, it leaves a
+    child that starts one more peer after the teardown has looked for them.
     """
 
     received: list[int] = []
@@ -1941,7 +1965,7 @@ def start_peer_after_restart(
             ["/bin/bash", str(start), "--peer-index", str(peer_index)],
             cwd=target,
             env=env,
-            timeout=60,
+            timeout=START_TIMEOUT_SECONDS,
             capture_output=False,
         )
     current = require_running_cohort(target, run)
@@ -1975,25 +1999,34 @@ def require_stopped_cohort(target: Path, run: Runner) -> None:
         fail(f"Taira teardown left managed peer processes running: {residual}")
 
 
-def _stop_recorded_peers(target: Path, stop: Path, run: Runner) -> None:
-    """Stop each peer that an unfinished start has recorded, if its record binds the process."""
+def _stop_recorded_peers(target: Path, stop: Path, run: Runner) -> list[str]:
+    """Stop every peer whose own record binds its running process, and return what went wrong.
 
-    matches = _matching_taira_processes(target)
+    A record names one peer's config, process and start time, so it proves its own peer whatever
+    the other records say. An interrupted start or stop leaves any subset of them. A process that
+    no record binds is never signalled, and a problem of one peer does not keep another running.
+    """
+
+    problems = []
     for index in range(PEER_COUNT):
         record = _taira_process_record_path(target, index)
         if not record.exists() and not record.is_symlink():
             continue
-        identity = read_taira_process_identity(target, index)
-        descriptor = _bind_taira_process_identity(identity)
-        if descriptor is not None:
-            _PROCESS_OPS.close_pidfd(descriptor)
-        # Anything else is left alone, and the final census of the caller reports it.
-        if matches[index] == ([] if descriptor is None else [identity["pid"]]):
+        try:
+            descriptor = _bind_taira_process_identity(read_taira_process_identity(target, index))
+            if descriptor is not None:
+                _PROCESS_OPS.close_pidfd(descriptor)
+            elif strangers := _matching_taira_processes(target)[index]:
+                # The record is evidence of how that process came to run, so it stays.
+                fail(f"its record does not bind the processes {strangers} that run its config")
             run(
                 ["/bin/bash", str(stop), "--peer-index", str(index)],
                 cwd=target,
                 timeout=STOP_PEER_TIMEOUT_SECONDS,
             )
+        except (DevnetError, subprocess.TimeoutExpired) as error:
+            problems.append(f"peer{index}: {error}")
+    return problems
 
 
 def stop_network(
@@ -2001,14 +2034,12 @@ def stop_network(
     run: Runner,
     *,
     tolerate_failure: bool = False,
-    interrupted_start: bool = False,
-    expected_partial_peer_index: int | None = None,
-    expected_partial_processes: Sequence[dict[str, object]] | None = None,
+    require_graceful: bool = False,
 ) -> bool:
-    """Stop only peers owned by the generated Kagami bundle.
+    """Stop every recorded peer of the generated network and prove that none runs.
 
-    `interrupted_start` says that the caller's own start script did not finish, so any part of the
-    cohort may run.
+    A peer that had to be killed is stopped too. That is only reported, unless the caller
+    qualifies the graceful stop with `require_graceful`.
     """
 
     try:
@@ -2021,59 +2052,20 @@ def stop_network(
         if not target.is_dir():
             fail(f"network path is not a directory: {target}")
         _reject_legacy_taira_pidfiles(target)
-        record_paths = [
-            _taira_process_record_path(target, index) for index in range(PEER_COUNT)
-        ]
-        present_record_paths = [
-            path for path in record_paths if path.exists() or path.is_symlink()
-        ]
-        if not present_record_paths:
+        problems: list[str] = []
+        if any(target.glob("peer*.process.json")):
+            stop = target / "stop.sh"
+            if stop.is_symlink() or not stop.is_file():
+                fail(f"generated Taira network is incomplete: missing safe {stop.name}")
+            problems = _stop_recorded_peers(target, stop, run)
+        try:
             require_stopped_cohort(target, run)
-            return True
-        stop = target / "stop.sh"
-        if stop.is_symlink() or not stop.is_file():
-            fail(f"generated Taira network is incomplete: missing safe {stop.name}")
-        if interrupted_start:
-            _stop_recorded_peers(target, stop, run)
-            require_stopped_cohort(target, run)
-            return True
-        if len(present_record_paths) == PEER_COUNT:
-            # The generated stop script has process-control authority. Do not run
-            # it until all four exact process records prove that the live cohort
-            # is ours through held pidfds.
-            require_stoppable_cohort(target, run)
-        else:
-            if (
-                expected_partial_peer_index is None
-                or expected_partial_processes is None
-            ):
-                fail(
-                    "Taira teardown found a partial process-record cohort: "
-                    + ", ".join(path.name for path in present_record_paths)
-                )
-            expected_present = {
-                _taira_process_record_path(target, index)
-                for index in range(PEER_COUNT)
-                if index != expected_partial_peer_index
-            }
-            if set(present_record_paths) != expected_present:
-                fail(
-                    "selected restart cleanup found an unexpected partial process-record "
-                    "cohort: "
-                    + ", ".join(path.name for path in present_record_paths)
-                )
-            require_partial_restart_cohort(
-                target,
-                expected_partial_peer_index,
-                expected_partial_processes,
-                run,
-            )
-        run(
-            ["/bin/bash", str(stop)],
-            cwd=stop.parent,
-            timeout=STOP_PEER_TIMEOUT_SECONDS * PEER_COUNT,
-        )
-        require_stopped_cohort(target, run)
+        except DevnetError as error:
+            fail("; ".join([*problems, str(error)]))
+        if problems and require_graceful:
+            fail("; ".join(problems))
+        for problem in problems:
+            print(f"warning: the Taira cohort is stopped, but {problem}", file=sys.stderr)
         return True
     except (DevnetError, subprocess.TimeoutExpired) as error:
         if not tolerate_failure:
@@ -2177,6 +2169,30 @@ def require_safe_cleanup_target(
     return target_metadata.st_dev, target_metadata.st_ino, target_metadata.st_uid
 
 
+def _remove_quarantined_network(root: Path, quarantine: Path) -> None:
+    """Remove a quarantined tree if it is the one that its name binds.
+
+    The name holds the device and inode that were proven before the rename. So a later command can
+    finish a removal that was killed, and never removes a tree that replaced the proven one.
+    """
+
+    device, inode, _owner = _direct_root_owned_directory_identity(
+        quarantine,
+        label="network cleanup quarantine",
+        expected_owner=os.geteuid(),
+    )
+    if quarantine.name != f"{NETWORK_CLEANUP_QUARANTINE}-{device}-{inode}":
+        fail(
+            "network cleanup target changed while it was quarantined; preserved at "
+            f"{quarantine}. Inspect it, remove it and run this again"
+        )
+    _require_no_cleanup_mount_crossing(quarantine, device)
+    shutil.rmtree(quarantine)
+    fsync_directory(root, label="managed devnet root")
+    if quarantine.exists() or quarantine.is_symlink():
+        fail(f"network cleanup quarantine survived destruction: {quarantine}")
+
+
 def destroy_network(
     root: Path,
     target: Path,
@@ -2184,34 +2200,21 @@ def destroy_network(
 ) -> bool:
     """Quarantine and destroy one previously pinned, stopped network tree."""
 
-    quarantine = root / NETWORK_CLEANUP_QUARANTINE
-    if quarantine.exists() or quarantine.is_symlink():
-        fail(f"a prior network cleanup quarantine requires recovery: {quarantine}")
+    for leftover in sorted(root.glob(f"{NETWORK_CLEANUP_QUARANTINE}*")):
+        _remove_quarantined_network(root, leftover)
     current_identity = require_safe_cleanup_target(root, target)
     if current_identity != expected_identity:
         fail(f"network cleanup target changed before destruction: {target}")
     if current_identity is None:
         return False
+    device, inode, _owner = current_identity
+    quarantine = root / f"{NETWORK_CLEANUP_QUARANTINE}-{device}-{inode}"
     try:
         os.rename(target, quarantine)
     except OSError as error:
         fail(f"cannot quarantine the proven network cleanup target {target}: {error}")
     fsync_directory(root, label="managed devnet root")
-    quarantined_identity = _direct_root_owned_directory_identity(
-        quarantine,
-        label="network cleanup quarantine",
-        expected_owner=current_identity[2],
-    )
-    if quarantined_identity != current_identity:
-        fail(
-            "network cleanup target changed while it was quarantined; preserved at "
-            f"{quarantine}"
-        )
-    _require_no_cleanup_mount_crossing(quarantine, current_identity[0])
-    shutil.rmtree(quarantine)
-    fsync_directory(root, label="managed devnet root")
-    if quarantine.exists() or quarantine.is_symlink():
-        fail(f"network cleanup quarantine survived destruction: {quarantine}")
+    _remove_quarantined_network(root, quarantine)
     if target.exists() or target.is_symlink():
         fail(f"a new network cleanup target appeared during destruction: {target}")
     return True
@@ -2235,8 +2238,10 @@ def reset_network(
         fail(f"managed devnet root changed before network replacement: {root}")
     target = network_dir(root)
     target_identity = require_safe_cleanup_target(root, target)
-    stop_network(root, run, tolerate_failure=False)
-    destroy_network(root, target, target_identity)
+    # A signal still ends the command that goes on after this.
+    with signals_held():
+        stop_network(root, run)
+        destroy_network(root, target, target_identity)
     return target
 
 
@@ -8501,9 +8506,6 @@ def up(
     roots = torii_roots(args.base_api_port)
     inrou_stage: Path
     inrou_canary_outcome: dict[str, Any]
-    restart_cleanup_peer_index: int | None = None
-    restart_cleanup_processes: tuple[dict[str, object], ...] | None = None
-    starting = False
     try:
         print("Generating a fresh four-validator Taira network...", flush=True)
         generate_network(
@@ -8548,17 +8550,15 @@ def up(
                 # state, so that retry loop only delays the authoritative smoke.
             }
         )
-        starting = True
         with signals_held():
             run(
                 ["/bin/bash", str(target / "start.sh")],
                 cwd=target,
                 env=env,
-                timeout=60,
+                timeout=START_TIMEOUT_SECONDS,
                 capture_output=False,
             )
         initial_processes = require_running_cohort(target, run)
-        starting = False
         # Health/readiness can become available before genesis is committed.
         # Do not quote or submit a signed transaction against the empty height-0
         # state, where the freshly generated authority is not registered yet.
@@ -8656,10 +8656,8 @@ def up(
             target,
             inrou_canary_outcome["local_placement"],
         )
-        restart_cleanup_processes = require_running_cohort(target, run)
-        if restart_cleanup_processes != initial_processes:
+        if require_running_cohort(target, run) != initial_processes:
             fail("Taira peer process identities changed before selected Inrou host restart")
-        restart_cleanup_peer_index = restart_peer_index
         inrou_restart, final = qualify_inrou_host_restart(
             target,
             iroha,
@@ -8667,7 +8665,7 @@ def up(
             inrou_stage,
             inrou_canary_outcome,
             restart_peer_index,
-            restart_cleanup_processes,
+            initial_processes,
             max(final),
             initial_start_script_sha256,
             initial_stop_script_sha256,
@@ -8678,8 +8676,6 @@ def up(
             run,
             request,
         )
-        restart_cleanup_peer_index = None
-        restart_cleanup_processes = None
         if args.full_doctor:
             run_full_doctor(target, iroha, roots[0], run)
         if current_source_observation(run) != source_observation:
@@ -8698,35 +8694,29 @@ def up(
             toolchain_evidence,
         )
     except (DevnetError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
-        cleanup_identity: tuple[int, int, int] | None = None
-        cleanup_target_was_validated = False
-        try:
-            cleanup_identity = require_safe_cleanup_target(root, target)
-            cleanup_target_was_validated = True
-        except DevnetError as cleanup_error:
-            print(
-                f"warning: cannot safely identify failed Taira network: {cleanup_error}",
-                file=sys.stderr,
-            )
-        stopped = stop_network(
-            root,
-            run,
-            tolerate_failure=True,
-            interrupted_start=starting,
-            expected_partial_peer_index=restart_cleanup_peer_index,
-            expected_partial_processes=restart_cleanup_processes,
-        )
-        dump_logs(target)
-        if args.keep_failed_network:
-            print(f"The files of the failed network are kept in {target}", file=sys.stderr)
-        elif stopped and cleanup_target_was_validated:
+        with signals_ignored():
+            cleanup_identity: tuple[int, int, int] | None = None
+            cleanup_target_was_validated = False
             try:
-                destroy_network(root, target, cleanup_identity)
+                cleanup_identity = require_safe_cleanup_target(root, target)
+                cleanup_target_was_validated = True
             except DevnetError as cleanup_error:
                 print(
-                    f"warning: could not destroy stopped Taira network: {cleanup_error}",
+                    f"warning: cannot safely identify failed Taira network: {cleanup_error}",
                     file=sys.stderr,
                 )
+            stopped = stop_network(root, run, tolerate_failure=True)
+            dump_logs(target)
+            if args.keep_failed_network:
+                print(f"The files of the failed network are kept in {target}", file=sys.stderr)
+            elif stopped and cleanup_target_was_validated:
+                try:
+                    destroy_network(root, target, cleanup_identity)
+                except DevnetError as cleanup_error:
+                    print(
+                        f"warning: could not destroy stopped Taira network: {cleanup_error}",
+                        file=sys.stderr,
+                    )
         if isinstance(error, subprocess.TimeoutExpired):
             fail(f"command timed out: {error.cmd}")
         if isinstance(error, KeyboardInterrupt):
@@ -8898,8 +8888,9 @@ def down(args: argparse.Namespace, *, run: Runner = run_command) -> dict[str, An
     root = managed_root(args.dir, create=False)
     target = network_dir(root)
     target_identity = require_safe_cleanup_target(root, target)
-    stop_network(root, run)
-    destroy_network(root, target, target_identity)
+    with signals_ignored():
+        stop_network(root, run)
+        destroy_network(root, target, target_identity)
     return {
         "directory": str(target),
         "network_destroyed": True,
@@ -9057,7 +9048,8 @@ def parser() -> argparse.ArgumentParser:
     check_parser.set_defaults(handler=check)
 
     down_parser = commands.add_parser(
-        "down", help="stop the disposable peers and destroy the generated network"
+        "down",
+        help="stop the disposable peers and destroy the generated network; Ctrl-C does not stop it",
     )
     down_parser.set_defaults(handler=down)
 

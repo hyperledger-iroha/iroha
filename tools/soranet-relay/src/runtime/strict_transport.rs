@@ -394,7 +394,7 @@ pub(super) struct StrictDatagramReceiver {
     lifecycle: MuxLifecycle,
     pacing: ConstantRateReceivePacer,
     inbound: mpsc::Sender<Delivery>,
-    first_cell_at: Option<TokioInstant>,
+    started: TokioInstant,
     expires: TokioInstant,
     deadline: Duration,
 }
@@ -416,7 +416,7 @@ impl StrictDatagramReceiver {
             lifecycle: MuxLifecycle::new(maximum_lanes),
             pacing: ConstantRateReceivePacer::new(tick).expect("strict profile tick is non-zero"),
             inbound,
-            first_cell_at: None,
+            started: now,
             expires: now + deadline,
             deadline,
         };
@@ -437,11 +437,8 @@ impl StrictDatagramReceiver {
                 deadline: self.deadline,
             });
         }
-        let first_cell_at = *self.first_cell_at.get_or_insert(arrived_at);
-        if !self
-            .pacing
-            .admit(arrived_at.saturating_duration_since(first_cell_at))
-        {
+        let elapsed = arrived_at.saturating_duration_since(self.started);
+        if !self.pacing.admit(elapsed) {
             return Err(StrictConstantRateRuntimeError::ReceiveRateExceeded);
         }
         let ready = match self.opener.open(datagram) {

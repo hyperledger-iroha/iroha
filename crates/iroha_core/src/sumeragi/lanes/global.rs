@@ -184,13 +184,37 @@ impl AnchorSource for GlobalAnchors {
         self.watch.wait_for(height, timeout)
     }
 
-    fn tip(&self) -> (u64, HashOf<BlockHeader>) {
-        let view = self.state.view();
+    fn proposal_tip(
+        &self,
+        record: &SumeragiLaneRecord,
+        lane_height: u64,
+    ) -> Result<Option<(u64, HashOf<BlockHeader>)>, crate::sumeragi::driver::traits::PublicationError>
+    {
+        let view = self.state.try_view_once()?;
         let height = u64::try_from(view.height()).unwrap_or(0);
-        let hash = view.latest_block_hash().unwrap_or_else(|| {
-            HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0; 32]))
-        });
-        (height, hash)
+        let lanes = view.world().sumeragi_lanes();
+        let Some(current) = lanes
+            .lane(record.lane)
+            .filter(|lane| lane.incarnation == record.incarnation && lane.admits_anchor(height))
+        else {
+            return Ok(None);
+        };
+        // At one first slot per rotation, d frames need at most d * L
+        // Global heights (§4.4). Always permit the next frame, even for a
+        // short freshness window. Never outrun the recovered dedup history.
+        let rotation = lanes
+            .lanes
+            .iter()
+            .filter(|lane| super::merge::in_merge_rotation(lane, height.saturating_add(1)))
+            .count();
+        let width = u64::try_from(rotation).unwrap_or(u64::MAX).max(1);
+        let lead = (current.anchor_freshness / width).clamp(1, super::LANE_DEDUP_WINDOW as u64);
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1065"))
+            && lane_height > current.merged.height.saturating_add(lead)
+        {
+            return Ok(None);
+        }
+        Ok(view.latest_block_hash().map(|hash| (height, hash)))
     }
 }
 

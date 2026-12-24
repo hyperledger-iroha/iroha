@@ -354,19 +354,20 @@ orchestrator. A machine-readable summary is emitted to stdout (and, when
   file and atomic rename; symlink, hard-link, and permissive-file targets fail
   closed. Guard-cache persistence is unavailable on platforms that cannot
   enforce those owner/mode/link checks.
-- The `guard-directory` subcommand helps you keep snapshots current:
+- `iroha app sorafs guard-directory` (part of the `iroha` program) helps you keep
+  snapshots current:
 
   ```bash
-  sorafs_cli guard-directory fetch \
+  iroha app sorafs guard-directory fetch \
     --url https://directory.soranet.dev/mainnet_snapshot.norito \
     --output ./state/guard_directory.norito \
     --expected-snapshot-digest <snapshot-digest-hex>
 
-  sorafs_cli guard-directory verify \
+  iroha app sorafs guard-directory verify \
     --path ./state/guard_directory.norito \
     --expected-snapshot-digest <snapshot-digest-hex>
 
-  sorafs_cli guard-directory inspect \
+  iroha app sorafs guard-directory inspect \
     --path ./state/guard_directory.norito
   ```
 

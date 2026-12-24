@@ -80,7 +80,8 @@ ready-to-copy Markdown form stored under
 Operators must sign off on the following before entering each phase:
 
 - ✅ Relay advert signed with current admission envelope.
-- ✅ Guard rotation smoke test (`tools/soranet-relay --check-rotation`) passes.
+- ✅ Guard rotation smoke test passes: `soranet-directory rotate` on a test snapshot, then
+  `iroha app sorafs guard-directory verify` on the result with its new digest.
 - ✅ `guard_directory` points at the latest `GuardDirectorySnapshotV2` artefact
   and `expected_snapshot_digest_hex` matches the exact domain-separated digest
   distributed through the independent governance channel (relay startup also

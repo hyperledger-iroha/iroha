@@ -90,7 +90,7 @@ fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 fn split_file_path(path: &Path) -> Result<(&Path, &str)> {
     let name = path
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .ok_or_else(|| eyre!("output `{}` needs a UTF-8 file name", path.display()))?;
     Ok((parent_dir(path), name))
 }

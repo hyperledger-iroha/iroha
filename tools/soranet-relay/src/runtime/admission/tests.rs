@@ -15,6 +15,8 @@ use std::any::Any;
 
 /// Longer than any test should take, so only a hang reaches it.
 const HANG: Duration = Duration::from_secs(120);
+/// The shortest pause between two handshakes of one client. Zero would select the default.
+const COOLDOWN: Duration = Duration::from_millis(1);
 
 /// One client of a relay that has room for a single circuit.
 struct Scene {
@@ -37,7 +39,7 @@ impl Scene {
         let congestion = CongestionController::new(CongestionConfig {
             max_circuits_per_client: 1,
             max_active_circuits: 1,
-            handshake_cooldown_millis: 0,
+            handshake_cooldown_millis: 1,
         });
         context.compliance = Some(compliance);
         context.congestion = Some(congestion.clone());
@@ -69,10 +71,16 @@ impl Scene {
         .await
     }
 
+    /// Ask for a congestion slot when the pause after the last handshake is over.
+    fn congestion_slot(&self) -> Result<Reservation, CongestionError> {
+        self.congestion
+            .reserve(self.remote, Instant::now() + COOLDOWN)
+    }
+
     /// The relay has kept nothing of the attempt.
     fn assert_released(&self) {
         assert_eq!(self.context.registry.active_len(), 0);
-        let slot = self.congestion.reserve(self.remote, Instant::now());
+        let slot = self.congestion_slot();
         slot.expect("the congestion slot is free again");
         let slot = self.pending.acquire(self.remote);
         assert!(slot.is_some(), "the pending slot is free again");
@@ -127,14 +135,20 @@ async fn an_admitted_circuit_has_its_record_and_counts_once() {
     let scene = Scene::new().await;
     let circuit = scene.admit().await.ok().expect("a circuit");
     assert_eq!(scene.context.registry.active_len(), 1);
-    assert_eq!(scene.context.metrics.snapshot().success, 1);
-    assert_eq!(scene.records("handshake_accepted").await.len(), 1);
+    let counted = scene.context.metrics.snapshot();
+    assert_eq!(counted.success, 1);
     assert!(
-        scene
-            .congestion
-            .reserve(scene.remote, Instant::now())
-            .is_err(),
-        "the circuit holds the only congestion slot"
+        counted.downgrade_counts.is_empty(),
+        "a circuit with NK3, the stronger suite, is no downgrade"
+    );
+    assert_eq!(scene.records("handshake_accepted").await.len(), 1);
+    let refused = scene.congestion_slot().err();
+    assert!(
+        matches!(
+            refused,
+            Some(CongestionError::GlobalCircuitCapacity { limit: 1 })
+        ),
+        "the circuit holds the only congestion slot: {refused:?}"
     );
     assert!(
         scene.pending.acquire(scene.remote).is_some(),
@@ -277,6 +291,25 @@ fn a_client_learns_only_that_its_handshake_failed() {
         assert_eq!(failure.pow.is_some(), kind == RejectReason::Pow, "{error}");
         assert!(!failure.reason.is_empty(), "the operator learns more");
     }
+}
+
+/// The critical alert on this counter is how an operator learns that nobody can connect.
+#[tokio::test]
+async fn only_a_fault_of_the_relay_raises_the_alert_counter() {
+    let scene = Scene::new().await;
+    let context = &scene.context;
+    let attempt =
+        RelayRuntime::begin_validated_handshake(context, scene.remote).expect("within the quota");
+    for (error, faults) in [
+        (HandshakeError::Pow(pow::Error::Replay), 0),
+        (HandshakeError::ReplayStore("unreadable".to_owned()), 1),
+        (HandshakeError::Token(TokenPolicyError::Unavailable), 2),
+    ] {
+        context.handshake_failed(scene.remote, &attempt, &Failure::from(&error));
+        let counted = context.metrics.lifecycle().snapshot().admission_faults;
+        assert_eq!(counted, faults, "{error}");
+    }
+    assert_eq!(context.metrics.snapshot().failure, 3);
 }
 
 #[test]

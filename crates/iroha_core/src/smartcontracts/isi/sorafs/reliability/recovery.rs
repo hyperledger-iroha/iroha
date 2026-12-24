@@ -107,10 +107,7 @@ pub(super) fn stage_loss(
     Ok(())
 }
 
-fn retained_order<'a>(
-    world: &'a impl WorldReadOnly,
-    id: [u8; 32],
-) -> ResultOf<&'a ReplicationOrderRecord> {
+fn retained_order(world: &impl WorldReadOnly, id: [u8; 32]) -> ResultOf<&ReplicationOrderRecord> {
     world
         .replication_orders()
         .get(&ReplicationOrderId::new(id))

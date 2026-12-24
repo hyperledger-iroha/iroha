@@ -35,7 +35,7 @@
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn validate(&self)": "14bac02db951825b16867a55b4c5da6176ac5c54bbddf6e9b04e3804f18f68e7"
   },
   "Amx.Examples": {
-    "crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit(": "0e6f360e33644fd4a393db4f8bcfd1b4180e8fb953fd0aea5c98c545f3525706",
+    "crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit(": "9aaa62a17290d423b0f9ff42827dd2a8b6ee32cb7d70f5087378a1fe7b3c0f7e",
     "crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_full_receiver_votes_no_and_certified_abort_reserves_refund_capacity(": "87f35b167b8549c4b5123c6ef8d24077734b4c6c596d6fd5581a266800b49915",
     "crates/iroha_core/src/sumeragi/amx/native/tests.rs::fn native_amx_pruning_retires_only_closed_records_and_preserves_late_delivery(": "457c7196d2ef447417231bc3b4d5cccc360a9ca3dfb8280283a73caae1ddaeac",
     "crates/iroha_data_model/src/sumeragi_amx/tests.rs::fn sumeragi_amx_commit_needs_every_yes_by_the_deadline(": "5d65ebcfb7b1f94671ab0ab8a503313f503413b20f60395b42bf5a2d1c140acd",

@@ -301,7 +301,8 @@ impl Inbox {
 
     /// Drop the staged frames of a finished round. The archive keeps the two
     /// certified originals. If either is missing there, a staged copy may be
-    /// the only one left, so nothing is removed.
+    /// the only one left, so nothing is removed. The scan reads names only:
+    /// an unsafe file blocks its own round, never the removal of the others.
     pub(super) fn retire(&self, boundary: u64) -> io::Result<()> {
         if self.read_only {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -320,19 +321,13 @@ impl Inbox {
         }
         let originals = heights.map(beacon_name);
         let checked = heights.map(checked_prefix);
-        let mut staged = Vec::new();
-        self.input
-            .visit_private_files(MAX_INPUT_ENTRIES, |name, _| {
-                if let Some(name) = name.to_str()
-                    && (originals.iter().any(|original| original == name)
-                        || checked.iter().any(|prefix| name.starts_with(prefix)))
-                {
-                    staged.push(name.to_owned());
-                }
-                Ok(())
-            })?;
-        for name in staged {
-            remove_present(&self.input, &name)?;
+        for name in self.input.entries(MAX_INPUT_ENTRIES)? {
+            if let Some(name) = name.to_str()
+                && (originals.iter().any(|original| original == name)
+                    || checked.iter().any(|prefix| name.starts_with(prefix)))
+            {
+                remove_present(&self.input, name)?;
+            }
         }
         self.input.sync()
     }

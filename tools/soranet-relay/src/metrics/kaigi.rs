@@ -203,9 +203,9 @@ mod tests {
 
     #[test]
     fn every_close_code_has_its_own_label() {
-        for index in 0..CODES.len() {
+        for (index, label) in CODES.iter().enumerate() {
             let code = KaigiRouteCloseV1::from_u8(index as u8).expect("close code");
-            assert_eq!(CODES[index], format!("{code:?}").to_lowercase());
+            assert_eq!(*label, format!("{code:?}").to_lowercase());
         }
         assert!(KaigiRouteCloseV1::from_u8(CODES.len() as u8).is_none());
     }

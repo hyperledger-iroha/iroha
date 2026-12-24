@@ -11,6 +11,7 @@ use crate::{
     metrics::Metrics,
     runtime::{
         RecordReader, RecordWriter, RelayRuntime, loopback::LoopbackRelay, record_stream_context,
+        tests::COMPLIANCE_KEY,
     },
 };
 use ed25519_dalek::SigningKey;
@@ -228,7 +229,7 @@ impl Identity {
             "compliance": {
                 "enable": true,
                 "log_path": (path("compliance.jsonl")),
-                "hash_salt_path": (file("compliance.key", hex::encode([0x55; 32]).as_bytes())),
+                "hash_salt_path": (file("compliance.key", hex::encode(COMPLIANCE_KEY).as_bytes())),
             },
         });
         let config = norito::json::to_json(&config).expect("relay configuration");

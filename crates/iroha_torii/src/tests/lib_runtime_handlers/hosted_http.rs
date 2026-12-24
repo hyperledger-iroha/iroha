@@ -582,6 +582,31 @@ async fn an_inactive_service_keeps_its_route_and_answers_503() {
         "hosted_http_not_dispatched",
     );
     assert_eq!(send("other.sora").await.status(), StatusCode::NOT_FOUND);
+    // Torii approves no preflight for it. The browser would keep the approval after an upgrade
+    // has restored the application, which may refuse what Torii allowed.
+    let gateway = hosted.router_with(|config| {
+        config.torii.cors.enabled = true;
+        config.torii.cors.allowed_origins = vec!["https://operator.example".to_owned()];
+        config.torii.cors.allowed_methods = vec!["GET".to_owned()];
+    });
+    let preflight = gateway
+        .send(
+            hosted_client_request("OPTIONS", "/api/v1/health")
+                .header("origin", "https://operator.example")
+                .header("access-control-request-method", "GET")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+    assert_hosted_http_failure(
+        &preflight,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hosted_http_not_dispatched",
+    );
+    assert_eq!(
+        torii_response_header(&preflight, "access-control-allow-methods"),
+        None
+    );
     assert!(hosted.guest.requests().is_empty());
 }
 

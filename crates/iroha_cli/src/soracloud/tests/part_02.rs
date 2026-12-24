@@ -2940,9 +2940,12 @@ impl MockHttpServer {
                         if mutation_route.is_none() {
                             initial_routes.remove(&path);
                         }
+                        // A route with an error status stands for a failing node.
                         let pin_registration_response = configured_response
                             .as_ref()
-                            .filter(|_| is_pin_registration)
+                            .filter(|response| {
+                                is_pin_registration && response.status.starts_with('2')
+                            })
                             .and(pin_registration.as_ref())
                             .map(mock_sorafs_pin_registration_response);
                         let pin_registry_response = if configured_response.is_none()

@@ -3,9 +3,12 @@
 
 use super::*;
 use crate::runtime::tests::{strict_test_quic_pair, strict_test_quic_pair_with_client};
-use iroha_crypto::soranet::handshake::{
-    DEFAULT_CLIENT_CAPABILITIES, RelayAuthenticationVerifierV1, build_client_hello,
-    client_handle_relay_hello,
+use iroha_crypto::{
+    PublicKey,
+    soranet::handshake::{
+        DEFAULT_CLIENT_CAPABILITIES, RelayAuthenticationVerifierV1, build_client_hello,
+        client_handle_relay_hello,
+    },
 };
 
 mod loss;
@@ -231,6 +234,8 @@ async fn a_late_sender_skips_slots_and_gives_up_at_the_silence_deadline() {
         let epoch = session.epoch;
         let relay = &mut session.relay;
         relay.send(0, epoch);
+        // Quinn sends the first cell while this task waits. Until then the next slot is blocked.
+        session.client.read(0).await;
         // Slots 1 to 149 passed. One cell leaves, never a burst.
         relay.send(1, epoch + TICK * 150);
         assert_eq!(relay.metrics.snapshot().constant_rate_late_slots, 149);
@@ -241,7 +246,6 @@ async fn a_late_sender_skips_slots_and_gives_up_at_the_silence_deadline() {
             .send_slot(&relay.connection, &relay.metrics, late)
             .unwrap_err();
         assert_eq!(error.reason(), "send_stalled");
-        session.client.read(0).await;
         session.client.read(1).await;
         relay.check_wire(2, 0);
         session.finish().await;

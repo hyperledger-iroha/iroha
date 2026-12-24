@@ -101,8 +101,8 @@ pub(crate) fn wire(name: &str) -> Vec<u8> {
 pub(crate) fn addresses() -> VpnClientAddressesV1 {
     let ticket = ticket(OPENED_MS);
     VpnClientAddressesV1 {
-        ipv4: ticket.client_ipv4_address,
-        ipv6: ticket.client_ipv6_address,
+        ipv4: ticket.client_ipv4_address.into(),
+        ipv6: ticket.client_ipv6_address.into(),
     }
 }
 

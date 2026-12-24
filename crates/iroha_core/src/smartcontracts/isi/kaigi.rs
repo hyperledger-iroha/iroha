@@ -1798,10 +1798,7 @@ pub(crate) fn is_reserved_kaigi_metadata_key(key: &Name) -> bool {
         || literal.starts_with("kaigi_relay_feedback__")
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The dependency retains its original budgeted decoded record without an additional uncharged allocation"
-)]
+/// The record behind an indexed dependency, held as it was decoded within the budget and never boxed.
 enum IndexedKaigiDependency {
     ActiveCall(KaigiRecord),
     TypedCall(iroha_data_model::kaigi::session::KaigiCallV1),
@@ -3363,6 +3360,10 @@ fn rebuild_kaigi_dependency_layers(
         drop(reverted_domains);
         rebuilt
     };
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "The index is a key-value table without values, and its rebuild takes the same shape"
+    )]
     let rows = |dependencies: KaigiAccountDependencies| {
         dependencies
             .into_iter()

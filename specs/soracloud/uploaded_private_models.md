@@ -175,7 +175,8 @@ Focused V1 coverage should include:
 - capability publication remains absent until the exact production preflight
   passes; runtime tests cover namespace, cgroup, KVM, identity, filesystem,
   QMP, connector, and firewall checks;
-- unavailable PortableVm capability rejects startup, and capability loss withdraws
-  the host advert and reconciles affected placements;
+- unavailable PortableVm capability fences hosting while the validator runs on,
+  and capability loss withdraws the host advert and reconciles affected
+  placements;
 - JavaScript, Kotlin, and Java SDK inventories contain no uploaded-model
   execution or receipt helper.

@@ -1152,6 +1152,8 @@ pub enum PublicRouteMatch {
     OrderedMailbox(OrderedMailboxRouteMatch),
     /// The named hosted service owns the path but has no active lease or usable volumes.
     Inactive(String),
+    /// The named deterministic service owns the path, but no handler there serves the method.
+    Unserved(String),
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -5746,8 +5748,19 @@ pub fn resolve_public_route(
         if !bundle.container.runtime.is_deterministic() {
             continue;
         }
+        // A path belongs to the service for every method. Otherwise a preflight or a write meant
+        // for it would reach a hosted service with a shorter route.
+        let mut unserved_len = None;
+        let mut is_served = false;
         for handler in &bundle.service.handlers {
             if !public_method_supports_handler(request_method, handler.class) {
+                let full_route = join_public_route_paths(
+                    route.path_prefix.as_str(),
+                    handler.route_path.as_deref().unwrap_or("/"),
+                );
+                if split_public_handler_path(normalized_path, &full_route).is_some() {
+                    unserved_len = unserved_len.max(Some(full_route.len()));
+                }
                 continue;
             }
             let route_match = match handler.class {
@@ -5818,7 +5831,19 @@ pub fn resolve_public_route(
                 deployment.current_service_version.clone(),
                 handler.handler_name.to_string(),
             );
+            is_served = true;
             consider((std::cmp::Reverse(route_len), false, sort_key), route_match);
+        }
+        if let (false, Some(route_len)) = (is_served, unserved_len) {
+            let sort_key = (
+                service_name.clone(),
+                deployment.current_service_version.clone(),
+                String::new(),
+            );
+            consider(
+                (std::cmp::Reverse(route_len), true, sort_key),
+                PublicRouteMatch::Unserved(service_name),
+            );
         }
     }
     best_match.map(|(_rank, route_match)| route_match)
@@ -10967,6 +10992,27 @@ mod tests {
             }
             other => panic!("expected local-read saved searches route, got {other:?}"),
         }
+        // No handler of the vault serves these methods. The hosted service has a shorter route
+        // for the first path, and must not receive what is meant for the vault.
+        for (method, path) in [
+            ("OPTIONS", "/api/v1/user/saved-searches"),
+            ("OPTIONS", "/api/auth/me"),
+            ("POST", "/api/auth/me"),
+        ] {
+            assert_eq!(
+                resolve_public_route(&app, "travel.sora", method, path),
+                Some(PublicRouteMatch::Unserved("travel_ops_vault".to_owned())),
+                "{method} {path}"
+            );
+        }
+        let live_preflight = resolve_public_route(&app, "travel.sora", "OPTIONS", "/api/v1/search");
+        assert!(
+            matches!(
+                &live_preflight,
+                Some(PublicRouteMatch::HostedHttp(route)) if route.service_name == "travel_ops_live"
+            ),
+            "{live_preflight:?}"
+        );
     }
     #[tokio::test]
     async fn resolve_public_route_rejects_http_service_with_expired_lease() {

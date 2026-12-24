@@ -79,13 +79,11 @@ impl<'a> Intake<'a> {
     /// Refuses a frame that is not an authentic proof for this network, and a proof whose record
     /// is not durable. An authentic proof that does not count is discarded without an error.
     async fn take(&self, frame: &[u8], current: u32) -> Result<(), IncentiveStreamError> {
-        let mut rest = frame;
+        let mut encoded = frame;
+        // The decoder refuses a frame that is longer than its proof.
         let proof = norito::with_decode_limits_scope(BANDWIDTH_PROOF_DECODE_LIMITS_V1, || {
-            RelayBandwidthProofV1::decode(&mut rest)
+            RelayBandwidthProofV1::decode(&mut encoded)
         })?;
-        if !rest.is_empty() {
-            return Err(IncentiveStreamError::TrailingBytes(rest.len()));
-        }
         let log = self
             .incentives
             .ok_or(IncentiveStreamError::IncentivesDisabled)?;

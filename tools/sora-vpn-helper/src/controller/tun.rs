@@ -9,7 +9,7 @@ use std::{
     ffi::CStr,
     fs, io,
     os::{
-        fd::{AsFd as _, AsRawFd as _, OwnedFd},
+        fd::{AsRawFd as _, OwnedFd},
         unix::fs::OpenOptionsExt as _,
     },
 };

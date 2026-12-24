@@ -891,12 +891,12 @@ mod tests {
         foreign.pay(&treasury(), transfers(), true);
         assert_ne!(foreign.native.network_id(), chain.native.network_id());
         let endpoint = Endpoint::serve(&foreign, None);
-        read_over_http(&chain, &endpoint, 600).unwrap_err();
+        assert!(read_over_http(&chain, &endpoint, 600).is_err());
         assert!(endpoint.proofs_requested() > 0);
 
         for (fault, proof_timeout) in [(Fault::Truncated, 600), (Fault::Silent, 3)] {
             let endpoint = Endpoint::serve(&chain, Some(fault));
-            read_over_http(&chain, &endpoint, proof_timeout).unwrap_err();
+            assert!(read_over_http(&chain, &endpoint, proof_timeout).is_err());
             assert!(endpoint.proofs_requested() > 0);
         }
     }

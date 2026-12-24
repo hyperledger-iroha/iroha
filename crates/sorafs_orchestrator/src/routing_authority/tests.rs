@@ -400,8 +400,8 @@ fn certifying_one_view_does_not_hold_up_the_other_lookups() {
     let (answered, answer) = std::sync::mpsc::channel();
     // While this lookup still reads its certificate from disk, another one is answered.
     let (view, outcome) = cache.open(|| {
-        let (cache, ledger) = (Arc::clone(&cache), ledger.clone());
-        std::thread::spawn(move || answered.send(cache.open(|| ledger).1));
+        let (other_cache, other_ledger) = (Arc::clone(&cache), ledger.clone());
+        std::thread::spawn(move || answered.send(other_cache.open(|| other_ledger).1));
         assert_eq!(
             answer.recv_timeout(Duration::from_secs(30)),
             Ok(RoutingAuthorityCacheOutcome::Hit)

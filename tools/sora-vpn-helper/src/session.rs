@@ -86,8 +86,8 @@ impl<C: Connector, N: Fn() -> u64> Session<C, N> {
         let ticket = payer.ticket();
         let identity = CellIdentity::new(ticket.session_id, padding_budget_ms);
         let addresses = VpnClientAddressesV1 {
-            ipv4: ticket.client_ipv4_address,
-            ipv6: ticket.client_ipv6_address,
+            ipv4: ticket.client_ipv4_address.into(),
+            ipv6: ticket.client_ipv6_address.into(),
         };
         // A step of the wall clock must not extend the session.
         let lifetime = Duration::from_millis(ticket.expires_at_ms.saturating_sub(now_ms()));

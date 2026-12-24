@@ -294,7 +294,7 @@ impl Payer {
             .map_err(|error| PaymentError::Voucher(error.to_string()))?;
         let voucher = VpnUsageVoucherV1::try_sign(body, self.key.private_key())
             .map_err(|error| PaymentError::Voucher(error.to_string()))?;
-        circuit.signed = Some((voucher.body.clone(), now));
+        circuit.signed = Some((voucher.body, now));
         self.newest = Some(voucher.clone());
         let envelope = VpnUsageVoucherEnvelopeV1 {
             voucher,

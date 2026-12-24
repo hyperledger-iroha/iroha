@@ -280,6 +280,8 @@ pub(in crate::runtime) struct VpnService {
     relay_id: [u8; 32],
     identity: Arc<KeyPair>,
     limits: CreditLimits,
+    /// Longest lifetime of a helper ticket.
+    lease_ms: u64,
     pub(super) store: Arc<SessionStore>,
     sessions: StdMutex<HashMap<[u8; 16], Arc<PaidSession>>>,
     /// Circuits that have not proved yet that they hold the keys of their own handshake.
@@ -364,11 +366,13 @@ impl VpnService {
             .ok_or("vpn.receipt_spool_dir is required for paid VPN sessions")?;
         let spent_path = absolute_replay_state_path(&config.helper_ticket_replay_store_path)
             .map_err(|error| format!("failed to resolve the replay path: {error}"))?;
+        let lease_ms = u64::from(config.lease_secs) * 1_000;
         let spent = load_spent_tickets(
             &spent_path,
             &relay_id,
             config.helper_ticket_replay_store_capacity,
-            config.lease_secs,
+            // A ticket that starts within the clock allowance also ends that much later.
+            lease_ms + config.clock_skew_allowance_ms,
             now_ms,
         )?;
         let (store, found) = SessionStore::open(spool, spent, now_ms)?;
@@ -382,6 +386,7 @@ impl VpnService {
             relay_id,
             identity,
             limits,
+            lease_ms,
             store: Arc::new(store),
             sessions: StdMutex::new(HashMap::with_capacity(found.len())),
             claims: StdMutex::new(HashMap::new()),
@@ -438,6 +443,9 @@ impl VpnService {
         let ticket = VpnHelperTicketV1::parse_at_any_time(&open.ticket, issuer)?;
         if ticket.relay_id != self.relay_id {
             return Err(VpnHelperTicketError::InvalidRelay.into());
+        }
+        if ticket.expires_at_ms.saturating_sub(ticket.valid_after_ms) > self.lease_ms {
+            return Err(VpnOpenError::Lifetime);
         }
         if ticket.expires_at_ms > trust.valid_until_ms {
             return Err(VpnOpenError::OutlivesTrust);

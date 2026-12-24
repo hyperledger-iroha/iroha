@@ -613,13 +613,52 @@ impl Run for IncentivesServiceAdoptBudgetArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Localizer;
     use crate::commands::sorafs::tests::{
         TestContext, incentives_submission_fixture, initialize_incentives_state, sample_account_id,
         sample_account_literal, sample_bond_entry, sample_budget_id, sample_budget_id_hex,
         sample_metrics, sample_reward_config, write_bond_file, write_metrics_file,
         write_sample_reward_config_file,
     };
+    use iroha::config::Config;
     use iroha_data_model::isi::TransferBox;
+    use norito::json::JsonSerialize;
+    use std::fmt::Display;
+
+    /// Releases the ledger when the daemon first reports something, and fails at the next report.
+    struct SlowOperator {
+        context: TestContext,
+        lock: Option<fs::File>,
+    }
+
+    impl RunContext for SlowOperator {
+        fn config(&self) -> &Config {
+            self.context.config()
+        }
+        fn transaction_metadata(&self) -> Option<&Metadata> {
+            None
+        }
+        fn input_instructions(&self) -> bool {
+            false
+        }
+        fn output_instructions(&self) -> bool {
+            false
+        }
+        fn i18n(&self) -> &Localizer {
+            self.context.i18n()
+        }
+        fn print_data<T>(&mut self, data: &T) -> Result<()>
+        where
+            T: JsonSerialize + ?Sized,
+        {
+            self.context.print_data(data)
+        }
+        fn println(&mut self, data: impl Display) -> Result<()> {
+            self.context.println(data)?;
+            ensure!(self.lock.take().is_some(), "stopped by the test");
+            Ok(())
+        }
+    }
 
     /// The transfer lands next to the ledger, under a name of its own.
     fn process(state: &Path, budget: &str, epoch: u32, bytes: u128) -> Result<()> {
@@ -801,12 +840,58 @@ mod tests {
         }
         assert_eq!(fs::read(&path).unwrap(), halted);
         // Filing a dispute pays nothing, so relays can still object.
-        process(&path, &sample_budget_id_hex(), 9, 500).unwrap_err();
+        let error = process(&path, &sample_budget_id_hex(), 9, 500).unwrap_err();
+        assert!(format!("{error:#}").contains("wrong bond"), "{error:#}");
         file_dispute(&path, 7).unwrap();
 
         assert!(resume("11".repeat(32)).is_err());
         resume(sample_budget_id_hex()).unwrap();
         process(&path, &sample_budget_id_hex(), 8, 500).unwrap();
+    }
+
+    #[test]
+    fn incentives_daemon_waits_for_a_locked_and_for_a_halted_ledger() {
+        let (dir, path) = ledger();
+        IncentivesServiceHaltArgs {
+            state: path.clone(),
+            reason: "wrong bond".into(),
+        }
+        .run(&mut TestContext::new())
+        .unwrap();
+        let halted = fs::read(&path).unwrap();
+        let config = dir.path().join("daemon.json");
+        fs::write(&config, r#"{"relays": []}"#).unwrap();
+        let reports = dir.path().join("closed");
+        fs::create_dir(&reports).unwrap();
+        let daemon = |once| IncentivesServiceDaemonArgs {
+            approved_budget: sample_budget_id_hex(),
+            state: path.clone(),
+            config: config.clone(),
+            metrics_dir: reports.clone(),
+            instruction_out_dir: None,
+            transfer_out_dir: dir.path().join("transfers"),
+            archive_dir: None,
+            poll_interval: 1,
+            once,
+            pretty: false,
+        };
+        let mut operator = SlowOperator {
+            context: TestContext::new(),
+            lock: Some(reward_exports::lock_state(&path).unwrap()),
+        };
+        // A single pass must not end as if it had paid something.
+        let error = daemon(true).run(&mut operator).unwrap_err();
+        assert!(error.to_string().contains("holds"), "{error}");
+        assert!(operator.context.outputs().is_empty());
+
+        let error = daemon(false).run(&mut operator).unwrap_err();
+        assert_eq!(error.to_string(), "stopped by the test");
+        let [locked, stopped] = operator.context.outputs() else {
+            panic!("{:?}", operator.context.outputs())
+        };
+        assert!(locked.contains("is locked"), "{locked}");
+        assert!(stopped.contains("wrong bond"), "{stopped}");
+        assert_eq!(fs::read(&path).unwrap(), halted);
     }
 
     #[test]
@@ -848,6 +933,7 @@ mod tests {
 
     #[test]
     fn incentives_interleaved_resolutions_replay_in_their_original_order() {
+        use IncentivesDisputeResolutionKind::{Credit, Debit};
         let (dir, path) = ledger();
         let out = || Some(dir.path().join("credit.to"));
         // 75 of 100 is paid, which leaves 25 for credits.
@@ -855,7 +941,6 @@ mod tests {
         for _ in 0..3 {
             file_dispute(&path, 7).unwrap();
         }
-        use IncentivesDisputeResolutionKind::{Credit, Debit};
         assert!(resolve(&path, 1, Credit, "26", out()).is_err());
         resolve(&path, 1, Credit, "25", out()).unwrap();
         // Only possible after the credit, although this dispute has the lower number.
@@ -864,7 +949,11 @@ mod tests {
         resolve(&path, 2, Debit, "10", None).unwrap();
 
         let (state, service) = load_accounting_state(&path).unwrap();
-        let sequences: Vec<_> = state.disputes.iter().map(|d| d.sequence()).collect();
+        let sequences: Vec<_> = state
+            .disputes
+            .iter()
+            .map(StoredDisputeRecord::sequence)
+            .collect();
         assert_eq!(sequences, [Some(1), Some(0), Some(2)]);
         let snapshot = service.ledger_snapshot(sample_metrics().relay_id).unwrap();
         assert_eq!(snapshot.outstanding_recovery, 100_u32.into());

@@ -260,6 +260,25 @@ fn a_transition_that_never_arrives_ends_the_circuit() {
     assert_eq!(sent, CONSTANT_RATE_DELIVERY_WINDOW);
 }
 
+/// The peer starts its schedule before the relay has finished the handshake, and a path delays
+/// its first cells more than the later ones.
+#[test]
+fn a_late_first_cell_does_not_end_the_circuit() {
+    let epoch = TokioInstant::now();
+    let mut client = Peer::new(RecordEndpoint::Client, 0xc7, epoch);
+    let mut relay = Peer::new(RecordEndpoint::Relay, 0xc7, epoch);
+    client.fill(1);
+    let late = 12;
+    for slot in 0..3 * STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS {
+        let (up, _) = client.send(slot);
+        relay.receive(&up, epoch + TICK * slot.max(late));
+        let (down, _) = relay.send(slot);
+        client.receive(&down, epoch + TICK * slot);
+    }
+    relay.check_complete(1);
+    assert!(client.repairs.is_empty());
+}
+
 #[test]
 fn sparse_arrivals_bank_no_more_than_the_silence_deadline() {
     let epoch = TokioInstant::now();

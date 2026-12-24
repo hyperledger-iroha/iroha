@@ -5,9 +5,20 @@ from __future__ import annotations
 import ast
 import re
 import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import inrou_guest_qualification as harness
+finally:
+    sys.path.remove(str(ROOT / "scripts"))
+
+devnet = harness.devnet
 WORKFLOWS = ROOT / ".github/workflows"
 WORKFLOW = (WORKFLOWS / "pr_soracloud_scripts.yml").read_text(encoding="utf-8")
 QUALIFICATION = (WORKFLOWS / "inrou_guest_qualification.yml").read_text(encoding="utf-8")
@@ -131,3 +142,45 @@ def test_the_guest_qualification_runs_the_shared_harness_and_skips_nothing() -> 
     assert all(
         re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", action) for action in re.findall(r"uses: (\S+)", QUALIFICATION)
     )
+
+
+@pytest.mark.parametrize(
+    ("failing", "status"),
+    [("", 0), ("down", 1), ("slot 0", 1), ("slot 3", 1), ("unbuilt", 0), ("unbuilt down", 1)],
+)
+def test_a_cancelled_qualification_stops_the_network_and_releases_every_slot(
+    tmp_path: Path, failing: str, status: int
+) -> None:
+    [step] = re.findall(
+        r"(?ms)^      - name: Stop what a cancelled run left\n        if: cancelled\(\)\n(.*?)(?=^      - )",
+        QUALIFICATION,
+    )
+    script = textwrap.dedent(re.split(r"        run: (?:\|\n)?", step)[1])
+    calls = tmp_path / "calls"
+    calls.write_text("", encoding="ascii")
+    # The harness and `up` build the CLI here by default, and nothing in the workflow changes that.
+    built = f"{devnet.DEFAULT_DIR}/cargo-target/*/{devnet.TAIRA_BUILD_PROFILE}/iroha"
+    assert script.count(built) == 1 and "--dir" not in QUALIFICATION and "--target-dir" not in QUALIFICATION
+    iroha = tmp_path / "cargo-target/x86_64-unknown-linux-gnu" / devnet.TAIRA_BUILD_PROFILE / "iroha"
+    iroha.parent.mkdir(parents=True)
+    programs = {tmp_path / "bin/python3": '"$2"', iroha: '"slot $4"'}
+    if "unbuilt" in failing:
+        del programs[iroha]
+    for program, what in programs.items():
+        program.parent.mkdir(exist_ok=True)
+        program.write_text(
+            f'#!/bin/bash\nprintf "%s\\n" "$*" >> {calls}\n[[ "{failing}" != *{what}* ]]\n', encoding="ascii"
+        )
+        program.chmod(0o755)
+    # GitHub runs `shell: bash` with these options.
+    result = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+         script.replace(built, f"{tmp_path}/cargo-target/*/{devnet.TAIRA_BUILD_PROFILE}/iroha")],
+        env={"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin"}, capture_output=True, text=True, timeout=60,
+    )
+    assert (result.returncode, result.stderr) == (status, "")
+    slots = [] if "unbuilt" in failing else range(devnet.TAIRA_INROU_IDENTITY_SLOTS)
+    assert calls.read_text(encoding="ascii").splitlines() == [
+        "scripts/taira_devnet.py down",
+        *(" ".join(harness.reclaim_command("iroha", slot)[1:]) for slot in slots),
+    ]

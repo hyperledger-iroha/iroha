@@ -241,6 +241,10 @@ async fn pump(
 /// A sender that may not delegate requests is refused first, so it cannot take any place in the
 /// lane. The client counts by the address that the sender determined, as it does at the gateway. A
 /// malformed address counts as an unknown one here, and execution refuses the request.
+///
+/// The client counts across all senders. With one share per sender, any client could use up a
+/// service's places here by going through two nodes. The price is that a faulty registered node
+/// can name the address of a client and take its places. That node could also refuse the client.
 fn admit_hosted(
     app: &AppState,
     peer: &Peer,

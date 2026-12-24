@@ -19,6 +19,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "scripts/ci/run_soracloud_production_readiness.sh"
 GATE = ROOT / "scripts/ci/run_soracloud_test_gate.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import inrou_guest_qualification as harness
+finally:
+    sys.path.remove(str(ROOT / "scripts"))
+
+devnet = harness.devnet
 # Ends a hung child. It is no performance limit: each run starts dozens of processes.
 HANG_SECONDS = 600
 NETWORK_ARGS = [
@@ -256,84 +263,211 @@ def test_config_fixture_gate_uses_the_consolidated_integration_target() -> None:
     assert "--test fixtures" not in source
 
 
-RUST_TEST = re.compile(
-    r"(?m)^(?:pub(?:\([a-z]+\))? )?mod (?P<module>[a-z0-9_]+) \{"
-    r"|^ *#\[(?P<attribute>(?:tokio::)?test|ignore)\b"
-    r"|^ *(?:pub(?:\([a-z]+\))? )?(?:async )?fn (?P<function>[a-z0-9_]+)"
-    r"|^state_test! \{ [a-z_]+ (?P<state_test>[a-z0-9_]+)"
+# The systems that run this runner: `target_os` in Rust and the answer of `uname -s`.
+HOSTS = {"linux": "Linux", "macos": "Darwin"}
+RUST_ATTRIBUTE = r"#!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]"
+RUST_ITEM = re.compile(
+    rf"(?m)^(?= *[#/pmiafs}}])(?P<attributes>(?: *(?:{RUST_ATTRIBUTE} *(?://.*)?|//.*)?\n)*)"
+    r"^(?P<indent> *)(?:"
+    r"(?:pub(?:\([a-z]+\))? )?mod (?P<module>[a-z0-9_]+)(?: (?P<inline>\{)|;)"
+    r'|include!\(\s*"(?P<include>[^"]+)"\s*,?\s*\);'
+    r"|(?:pub(?:\([a-z]+\))? )?(?:async )?fn (?P<function>[a-z0-9_]+)"
+    r"|state_test! \{ [a-z_]+ (?P<state_test>[a-z0-9_]+)"
+    r"|(?P<end>\})"
+    r")"
 )
-RUST_MODULE_FILE = re.compile(r'(?m)^ *#\[path = "([^"]+)"\]\n *(?:pub(?:\([a-z]+\))? )?mod ([a-z0-9_]+);')
+
+
+def cfg_holds(predicate: str, host: str) -> bool | None:
+    """Evaluate one cfg predicate for a host. None: it depends on something other than the host."""
+    name, _, inner = predicate.strip().partition("(")
+    if not inner:
+        if system := re.fullmatch(r'target_os = "(\w+)"', name):
+            return system[1] == host
+        return {"unix": True, "windows": False, "test": True}.get(name)
+    parts, depth, start = [], 0, 0
+    inner = inner.removesuffix(")") + ","
+    for index, character in enumerate(inner):
+        depth += {"(": 1, ")": -1}.get(character, 0)
+        if character == "," and depth == 0:
+            if part := inner[start:index].strip():
+                parts.append(cfg_holds(part, host))
+            start = index + 1
+    if name == "not":
+        return None if parts[0] is None else not parts[0]
+    decisive = {"any": True, "all": False}[name]
+    if decisive in parts:
+        return decisive
+    return None if None in parts else not decisive
+
+
+def cfg_hosts(attributes: str) -> frozenset[str]:
+    """The hosts on which every cfg among these attributes can hold."""
+    predicates = re.findall(r"#!?\[cfg\(([^\[\]]*)\)\]", attributes)
+    return frozenset(
+        host for host in HOSTS
+        if all(cfg_holds(predicate, host) is not False for predicate in predicates)
+    )
 
 
 @cache
-def crate_tests(package: str) -> dict[str, bool]:
-    """Path of every test in one package's sources, and whether it is ignored.
+def crate_tests(package: str) -> dict[str, tuple[bool, frozenset[str]]]:
+    """Path of every test in one package's sources, whether it is ignored, and its hosts.
 
     The sources are not compiled. A path holds the last segments of the name that libtest prints:
-    the module of the file, one inline module and the function.
+    the module of the file, its inline modules and the function. A cfg counts wherever it stands:
+    on the test, on an enclosing module or on the declaration of the file.
     """
     manifests = [*ROOT.glob("crates/*/Cargo.toml"), ROOT / "integration_tests/Cargo.toml"]
     [root] = [
         manifest.parent for manifest in manifests
         if re.search(rf'(?m)^name = "{re.escape(package)}"$', manifest.read_text(encoding="utf-8"))
     ]
-    texts = {source: source.read_text(encoding="utf-8") for source in sorted(root.rglob("*.rs"))}
-    names = {
-        source.parent / path: name
-        for source, text in texts.items()
-        for path, name in RUST_MODULE_FILE.findall(text)
-    }
+    root = root.resolve()
+    names: dict[Path, str] = {}
+    declared: dict[Path, list[tuple[Path, frozenset[str]]]] = {}
+    found = []
+    for source in sorted(root.rglob("*.rs")):
+        text = source.read_text(encoding="utf-8")
+        whole_file = cfg_hosts("".join(re.findall(r"(?m)^#!\[cfg\([^\[\]]*\)\]", text)))
+        # Indentation, name and hosts of the inline modules around an item.
+        inline: list[tuple[str, str, frozenset[str]]] = []
+        for item in RUST_ITEM.finditer(text):
+            if item["end"]:
+                if inline and inline[-1][0] == item["indent"]:
+                    inline.pop()
+                continue
+            attributes = re.sub(r"(?m)(?:^| )//.*$", "", item["attributes"])
+            test = item["state_test"] or (
+                item["function"] if re.search(r"#\[(?:tokio::)?test\b", attributes) else None
+            )
+            if item["function"] and not test:
+                continue
+            hosts = whole_file.intersection(cfg_hosts(attributes), *(outer[2] for outer in inline))
+            if item["inline"]:
+                inline.append((item["indent"], item["module"], hosts))
+            elif test:
+                within = "".join(f"::{name}" for _, name, _ in inline)
+                found.append((source, f"{within}::{test}", "#[ignore" in attributes, hosts))
+            else:
+                path = re.search(r'#\[path = "([^"]+)"\]', attributes)
+                if path:
+                    names[(source.parent / path[1]).resolve()] = item["module"]
+                if path or item["include"]:
+                    files = [source.parent / (path[1] if path else item["include"])]
+                else:
+                    owner = source.stem in {"mod", "lib", "main"}
+                    base = source.parent if owner else source.with_suffix("")
+                    base = base.joinpath(*(name for _, name, _ in inline))
+                    files = [base / f"{item['module']}.rs", base / item["module"] / "mod.rs"]
+                for file in files:
+                    declared.setdefault(file.resolve(), []).append((source, hosts))
+
+    @cache
+    def file_hosts(source: Path) -> frozenset[str]:
+        if source not in declared:
+            return frozenset(HOSTS)
+        return frozenset().union(*(hosts & file_hosts(by) for by, hosts in declared[source]))
+
     tests = {}
-    for source, text in texts.items():
+    for source, name, ignored, hosts in found:
         relative = source.relative_to(root).with_suffix("").parts
         modules = "::".join(part for part in relative if part not in {"src", "mod", "lib", "main"})
-        modules = names.get(source, modules)
-        inline, attributes = "", set()
-        for item in RUST_TEST.finditer(text):
-            if item["module"]:
-                inline = f"::{item['module']}"
-            elif item["attribute"]:
-                attributes.add(item["attribute"].removeprefix("tokio::"))
-            elif item["state_test"]:
-                tests[f"{modules}{inline}::{item['state_test']}"] = "ignore" in attributes
-                attributes.clear()
-            else:
-                if "test" in attributes:
-                    tests[f"{modules}{inline}::{item['function']}"] = "ignore" in attributes
-                attributes.clear()
+        tests[names.get(source, modules) + name] = (ignored, hosts & file_hosts(source))
     return tests
 
 
-def runner_selections() -> list[tuple[list[str], list[str]]]:
-    """The packages and filters of every Cargo gate in the runner."""
-    source = RUNNER.read_text(encoding="utf-8").replace("\\\n", " ")
-    commands = re.findall(r'"python3 scripts/ci/run_soracloud_test_gate\.py ([^"]*)"', source)
-    assert len(commands) == source.count("run_soracloud_test_gate.py") > 15
-    selections = []
-    for command in map(shlex.split, commands):
-        if command == ["--preseed-interop"]:
-            continue
-        split = command.index("--")
-        packages = [name for flag, name in zip(command, command[1:split]) if flag == "-p"]
-        selections.append((packages, command[split + 1 :]))
-    return selections
+@pytest.mark.parametrize(
+    ("attributes", "hosts"),
+    [
+        ("#[test]\n", {"linux", "macos"}),
+        ('#[cfg(target_os = "linux")]\n#[test]\n', {"linux"}),
+        ('#[cfg(not(target_os = "linux"))]\n', {"macos"}),
+        ('#[cfg(all(\n    unix,\n    any(target_os = "linux", test),\n))]\n', {"linux", "macos"}),
+        ('#[cfg(any(target_os = "macos", windows))]\n', {"macos"}),
+        # A feature does not tell on which host a test compiles.
+        ('#[cfg(feature = "app_api")]\n#[cfg(not(feature = "x"))]\n', {"linux", "macos"}),
+        ('#[cfg(all(feature = "x", target_os = "linux"))]\n', {"linux"}),
+        ('#[cfg_attr(target_os = "linux", allow(dead_code))]\n', {"linux", "macos"}),
+    ],
+)
+def test_a_cfg_is_read_as_the_compiler_reads_it(attributes: str, hosts: set[str]) -> None:
+    assert cfg_hosts(attributes) == hosts
 
 
-def test_every_filter_selects_a_real_test() -> None:
-    """The fake Cargo accepts any name, so compare the names with the Rust sources."""
-    missing = [
-        f"{package}: {name}"
-        for packages, filters in runner_selections()
-        for package in packages
-        for name in filters
-        if not any(name in test for test, ignored in crate_tests(package).items() if not ignored)
-    ]
+def test_the_scan_finds_the_host_of_a_test_wherever_the_cfg_stands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = {
+        "Cargo.toml": '[package]\nname = "scanned"\n',
+        "src/lib.rs": (
+            '#[cfg(target_os = "linux")]\nmod worker;\n'
+            '#[cfg(test)]\n#[path = "other/tests.rs"]\nmod tests;\n'
+        ),
+        "src/worker.rs": "mod inner;\n#[test]\nfn starts() {}\n",
+        "src/worker/inner.rs": "#[tokio::test]\nasync fn stops() {}\n",
+        "src/other/tests.rs": 'include!("part.rs");\n#[test]\n#[ignore]\nfn slow() {}\n',
+        "src/other/part.rs": (
+            '#[cfg(not(target_os = "linux"))]\n// Why.\n#[test]\nfn elsewhere() {}\n'
+            '#[cfg(target_os = "linux")]\nmod only {\n    #[test]\n    fn there() {}\n}\n'
+            '#[cfg(target_os = "linux")]\nfn helper() {}\n#[test]\nfn everywhere() {}\n'
+        ),
+    }
+    for name, text in sources.items():
+        path = tmp_path / "crates/scanned" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    (tmp_path / "integration_tests").mkdir()
+    (tmp_path / "integration_tests/Cargo.toml").write_text('name = "other"\n', encoding="utf-8")
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    everywhere = frozenset(HOSTS)
+    assert crate_tests("scanned") == {
+        "worker::starts": (False, frozenset({"linux"})),
+        "worker::inner::stops": (False, frozenset({"linux"})),
+        "tests::slow": (True, everywhere),
+        "other::part::elsewhere": (False, frozenset({"macos"})),
+        "other::part::only::there": (False, frozenset({"linux"})),
+        "other::part::everywhere": (False, everywhere),
+    }
+
+
+def test_every_filter_keeps_a_test_on_every_host_that_runs_its_step(tmp_path: Path) -> None:
+    """Cargo fails a gate without a passing test, but only on the host that runs it.
+
+    So compare the filters of each step with the Rust sources, for each host. The runner itself
+    says which steps run there.
+    """
+    env = readiness_environment(tmp_path)
+    accept_every_gate(tmp_path)
+    gates, missing = set(), []
+    for host, system in HOSTS.items():
+        env["FIXTURE_OS"] = system
+        for _, log in full_report(tmp_path, env).values():
+            gate = re.match(r"\+ python3 scripts/ci/run_soracloud_test_gate\.py (.*)", log)
+            if not gate:
+                continue
+            gates.add(gate[1])
+            arguments = shlex.split(gate[1])
+            if arguments == ["--preseed-interop"]:
+                continue
+            split = arguments.index("--")
+            packages = [name for flag, name in zip(arguments, arguments[1:split]) if flag == "-p"]
+            missing += [
+                f"{host}: {package}: {name}"
+                for package in packages
+                for name in arguments[split + 1 :]
+                if not any(
+                    name in test and host in hosts and not ignored
+                    for test, (ignored, hosts) in crate_tests(package).items()
+                )
+            ]
+    assert len(gates) == RUNNER.read_text(encoding="utf-8").count("run_soracloud_test_gate.py") > 15
     assert not missing
     gate = GATE.read_text(encoding="utf-8")
     interop = re.search(r'(?m)^INTEROP = "([a-z0-9_:]+)"$', gate)[1]
     assert any(
-        interop.rsplit("::", 1)[1] in test and ignored
-        for test, ignored in crate_tests("iroha_cli_lib").items()
+        interop.rsplit("::", 1)[1] in test and ignored and hosts == frozenset(HOSTS)
+        for test, (ignored, hosts) in crate_tests("iroha_cli_lib").items()
     )
 
 
@@ -397,6 +531,7 @@ def test_focused_success_reports_only_the_local_profile(tmp_path: Path) -> None:
         "evidence; this profile does not execute or satisfy them."
     ) in report
     assert "All required Soracloud production readiness gates passed" not in report
+    assert "Skipped Steps" not in report
     for gate in (
         "service grants, quota and restoration",
         "ordered writes and exact revision ingress",
@@ -405,6 +540,25 @@ def test_focused_success_reports_only_the_local_profile(tmp_path: Path) -> None:
         "worker custody, lease disks and terminal usage",
     ):
         assert gate in report
+
+
+def test_the_summary_names_every_skipped_step(tmp_path: Path) -> None:
+    env = readiness_environment(tmp_path)
+    accept_every_gate(tmp_path)
+    env["FIXTURE_OS"] = "Darwin"
+    result = subprocess.run(
+        ["/bin/bash", str(RUNNER), "--out", "report", "--step-timeout-seconds", "0"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=HANG_SECONDS,
+    )
+    assert result.returncode == 0, result.stderr
+    summary = (tmp_path / "report/soracloud_production_readiness.md").read_text().split("## Summary\n")[1]
+    assert "readiness profile `focused` passed" in summary
+    rows = (tmp_path / "report/soracloud_production_readiness.tsv").read_text().splitlines()
+    skipped = [row.split("\t")[0] for row in rows if row.split("\t")[1] == "skipped"]
+    assert skipped == ["Linux worker launch and network isolation"]
+    assert summary.split("### Skipped Steps\n\n")[1].split("\n\n")[0].splitlines() == [
+        f"- {step}: These component tests compile only on Linux." for step in skipped
+    ]
 
 
 @pytest.mark.parametrize("scan_result", ["0", "2", "127"])
@@ -514,6 +668,22 @@ def test_the_guest_harness_may_stop_its_validators_after_the_time_limit(tmp_path
     status, log = steps[GUEST_STEP]
     assert status == "fail(124)"
     assert "validators stopped" in log
+
+
+def test_the_guest_step_waits_for_the_longest_teardown_of_the_harness() -> None:
+    # The signal can arrive while a start script runs, which is not interrupted. Then the harness
+    # stops four validators, lists what is left, releases four owner slots and lists again.
+    longest = (
+        devnet.START_TIMEOUT_SECONDS
+        + devnet.PEER_COUNT * devnet.STOP_PEER_TIMEOUT_SECONDS
+        + devnet.TAIRA_INROU_IDENTITY_SLOTS * harness.RECLAIM_SECONDS
+        + 2 * harness.LISTING_SECONDS
+    )
+    source = RUNNER.read_text(encoding="utf-8")
+    gate = source[source.index("run_guest_gate() {") : source.index("run_integration_load_gates() {")]
+    allowed = int(re.search(r"(?m)^  STEP_CLEANUP_SECONDS=(\d+)\n  run_step ", gate)[1])
+    # The rest is for reading logs and removing files.
+    assert longest + 60 <= allowed
 
 
 @pytest.mark.parametrize(

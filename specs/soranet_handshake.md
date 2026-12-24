@@ -444,14 +444,15 @@ external revocation list loaded from disk.
   have no group/other permissions, and have exactly one link. Use
   `--issuer-secret-file -` for bounded standard-input delivery.
 
-  The general `iroha sorafs handshake token issue` command applies the same
+  The general `iroha app sorafs handshake token issue` command applies the same
   non-argv rule: `--issuer-secret-key` names an owner-private, single-link raw
   key file whose length must exactly match `--suite`; the public-key file is
   opened without following links and must match that suite's exact public-key
   width. `--output` is mandatory, creates a new mode-0600 file without
   clobbering an existing path, and the command reports only token metadata on
-  stdout. `iroha sorafs handshake token id` likewise accepts bearer bytes only
-  from an owner-private bounded binary `--token` file; the retired
+  stdout. `iroha app sorafs handshake token id` likewise accepts bearer bytes only
+  from an owner-private bounded binary `--token` file. `issue` writes base64url
+  unless `--token-encoding binary` is given, and prints the same identifier. The retired
   `--issuer-secret-hex`, `--token-hex`, and `--token-base64` argv forms are not
   accepted. Explicit `--issued-at`/`--expires-at` values must use whole-second
   precision, matching the v1 wire fields; only the implicit current-time
@@ -1167,6 +1168,10 @@ Both paths remain behind the relay QUIC gate.
   endpoints and its lifetime remain observable.
 
 ## Directory Publication Flow (Draft)
+
+Not implemented. The directory that ships is the signed `GuardDirectorySnapshotV2`, which
+`soranet-directory` builds and clients pin by its digest
+(`specs/sorafs/developer/orchestrator.md`).
 
 1. Directory authority aggregates relay descriptors + capability vectors.
 2. Generates consensus bundle `consensus.car` with:

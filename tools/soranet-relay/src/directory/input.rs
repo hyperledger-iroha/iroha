@@ -79,13 +79,14 @@ pub(super) fn read_json<T: json::JsonDeserialize>(path: &Path) -> Result<T, Publ
 }
 
 /// Read one lowercase hexadecimal secret from an owner-private file.
+///
+/// A relative path starts at the working directory, like every other path of the ceremony.
 pub(super) fn read_secret(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, PublishError> {
-    let bytes =
-        read_bounded_private_regular_file(path, 16 * 1024, "issuer key").map_err(|source| {
-            PublishError::Read {
-                path: path.to_path_buf(),
-                source,
-            }
+    let bytes = std::path::absolute(path)
+        .and_then(|path| read_bounded_private_regular_file(&path, 16 * 1024, "issuer key"))
+        .map_err(|source| PublishError::Read {
+            path: path.to_path_buf(),
+            source,
         })?;
     let mut decoded = zeroize::Zeroizing::new(vec![0; bytes.trim_ascii().len() / 2]);
     hex::decode_to_slice(bytes.trim_ascii(), &mut decoded).map_err(|_| PublishError::Parse {

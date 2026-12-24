@@ -277,9 +277,12 @@ pub(super) fn audit_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::sorafs::tests::{
-        incentives_submission_fixture, sample_account_id, sample_budget_id, sample_reward_config,
-        write_bond_file,
+    use crate::commands::sorafs::{
+        reward_state::StoredDisputeRecord,
+        tests::{
+            incentives_submission_fixture, sample_account_id, sample_budget_id,
+            sample_reward_config, write_bond_file,
+        },
     };
 
     /// Daemon configuration with the approved bond file for every route.

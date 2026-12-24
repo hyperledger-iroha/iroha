@@ -229,6 +229,9 @@ fn incumbent_custody_config(
         [
             Account::new(ALICE_ID.clone()).build(&ALICE_ID),
             Account::new(validator.clone()).build(&validator),
+            // A policy change after genesis must name a registered slash sink.
+            Account::new(staking.slash_sink_account_id.clone())
+                .build(&staking.slash_sink_account_id),
         ],
         [AssetDefinition::new(
             definition,

@@ -19,10 +19,11 @@ use iroha_data_model::{
 };
 use iroha_fs::{PrivateDirectory, PublishMode};
 use iroha_model_base::domain::DomainId;
-use norito::json::{self, Value, json};
+use iroha_service_model::soranet::TransportPolicy;
+use norito::{json, json::Value};
 use quinn::{Connection, ConnectionError, Endpoint, crypto::rustls::QuicClientConfig};
 use sorafs_orchestrator::{
-    OrchestratorConfig, TransportPolicy,
+    OrchestratorConfig,
     soranet::{
         DirectoryArchive, DirectoryEvidence, DirectoryHead, PrivateReader,
         circuit::{
@@ -576,9 +577,8 @@ async fn reads_survive_a_rotation_a_revocation_and_a_restart() {
     assert!(alice.read(&object, |_| ()).await.is_err());
 
     // A restarted relay continues with its spent tickets, or not at all.
-    let ledger = site
-        .root
-        .join(format!("{}.state/tickets.nrt", site.relay(next).name));
+    let name = site.relay(next).name;
+    let ledger = site.root.join(format!("{name}.state/tickets.nrt"));
     let spent = std::fs::read(&ledger).unwrap();
     std::fs::remove_file(&ledger).unwrap();
     let refused = site.relay(next).start().unwrap_err();

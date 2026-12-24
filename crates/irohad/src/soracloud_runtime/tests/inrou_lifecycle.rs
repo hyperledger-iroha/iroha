@@ -431,22 +431,26 @@ fn a_booting_guest_ends_with_its_process_its_plan_or_the_daemon() -> Result<()> 
 
 /// Takes away what proves the end of a worker, or gives it back.
 #[cfg(unix)]
-fn set_end_is_provable(worker: &mut HostedHttpWorker, provable: bool) -> Result<()> {
+fn set_end_is_provable(worker: &mut HostedHttpWorker, provable: bool) {
     #[cfg(target_os = "linux")]
     {
         worker.confinement = provable.then_some(InrouWorkerConfinement::DirectChild);
     }
     #[cfg(not(target_os = "linux"))]
     if provable {
-        worker.child = Command::new("/bin/sleep").arg("60").spawn()?;
+        worker.child = Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .expect("start a process that can be stopped");
     } else {
         // Its exit status is gone, so the worker cannot learn whether it ended.
-        let child = rustix::process::Pid::from_raw(i32::try_from(worker.pid())?)
-            .expect("a process ID is not zero");
-        rustix::process::kill_process(child, rustix::process::Signal::KILL)?;
-        rustix::process::waitpid(Some(child), rustix::process::WaitOptions::empty())?;
+        let pid = i32::try_from(worker.pid()).expect("a process ID fits i32");
+        let child = rustix::process::Pid::from_raw(pid).expect("a process ID is not zero");
+        rustix::process::kill_process(child, rustix::process::Signal::KILL)
+            .expect("kill the guest");
+        rustix::process::waitpid(Some(child), rustix::process::WaitOptions::empty())
+            .expect("take its exit status");
     }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -466,7 +470,7 @@ fn a_failed_launch_whose_end_is_unproven_keeps_the_host_fenced() -> Result<()> {
         &endpoint,
         booting(Duration::from_secs(600), || Ok(())),
     )?;
-    set_end_is_provable(&mut worker, false)?;
+    set_end_is_provable(&mut worker, false);
     manager
         .register_launch(
             order.reporter.clone(),
@@ -502,7 +506,7 @@ fn a_failed_launch_whose_end_is_unproven_keeps_the_host_fenced() -> Result<()> {
     );
 
     let worker = manager.hosted_http_workers.lock()[&order.reporter].clone();
-    set_end_is_provable(&mut worker.lock(), true)?;
+    set_end_is_provable(&mut worker.lock(), true);
     manager.reconcile_once()?;
     assert!(!worker.lock().is_running());
     assert!(manager.hosted_http_workers.lock().is_empty());
@@ -1433,6 +1437,48 @@ fn a_shutdown_ends_the_preparation_of_a_pass_without_a_failure() -> Result<()> {
         published,
         "the shutdown unpublishes the guests"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shutdown_ends_a_pass_that_is_checking_its_artifact_cache() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (manager, _bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    let cached = |manager: &SoracloudRuntimeManager| -> Result<bool> {
+        let plan = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
+        Ok(plan
+            .snapshot
+            .services
+            .values()
+            .flat_map(BTreeMap::values)
+            .flat_map(|service| &service.artifacts)
+            .all(|artifact| artifact.available_locally))
+    };
+    let prepared = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
+    assert!(cached(&manager)?);
+    manager.shutdown_signal.send();
+    assert!(
+        !cached(&manager)?,
+        "no cached file is hashed after the signal"
+    );
+
+    // Neither step acts on a plan that misses what the cache holds.
+    let published = Arc::clone(&manager.snapshot.read());
+    let targets = prepared.targets.clone();
+    assert!(!manager.publish_reconciled_runtime(&targets, true)?);
+    let mut outdated = prepared;
+    outdated.snapshot.observed_height += 1;
+    assert!(
+        manager
+            .reconcile_hydrated_workers(outdated, true)?
+            .is_none()
+    );
+    manager.reconcile_once()?;
+    assert_eq!(manager.failures.lock().count(), 0);
+    assert_eq!(*manager.snapshot.read(), published);
+    assert!(sink.submitted_inrou_replica_runtime_states().is_empty());
     Ok(())
 }
 

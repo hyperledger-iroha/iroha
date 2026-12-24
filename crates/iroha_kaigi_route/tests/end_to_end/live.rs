@@ -197,7 +197,7 @@ impl LiveCall {
         &mut self,
         what: &str,
         speaker: Option<(usize, &[u8])>,
-        done: impl Fn(&[Party]) -> bool,
+        done: impl Fn(&[Party]) -> bool + Send + Sync,
     ) {
         let ended = self.ledger.call.ended_at_ms.is_some();
         let mut microphone = tokio::time::interval(Duration::from_millis(50));

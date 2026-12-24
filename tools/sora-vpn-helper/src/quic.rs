@@ -332,7 +332,7 @@ fn circuit_end(error: &ConnectionError) -> Option<VpnCircuitEndV1> {
 }
 
 async fn read_frame(recv: &mut RecvStream) -> io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncReadExt;
     let length = usize::from(recv.read_u16().await?);
     if length > MAX_RELAY_HELLO_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
@@ -343,7 +343,7 @@ async fn read_frame(recv: &mut RecvStream) -> io::Result<Vec<u8>> {
 }
 
 async fn write_frame(send: &mut SendStream, frame: &[u8]) -> io::Result<()> {
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::io::AsyncWriteExt;
     let length = u16::try_from(frame.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     send.write_u16(length).await?;
     AsyncWriteExt::write_all(send, frame).await

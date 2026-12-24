@@ -1803,12 +1803,20 @@ fn ensure_inrou_portable_root_disk_copies_once_and_reuses_existing_rootfs() -> R
         .find(|volume| volume.kind == SoraLeaseVolumeKindV1::PersistentRootLeaseVolume)
         .expect("root volume");
     let base_binding = Hash::new(b"authenticated-base-rootfs-v1");
-    let first_root_disk =
-        ensure_inrou_portable_root_disk(&base_rootfs_image_path, root_volume, base_binding)?;
+    let first_root_disk = ensure_inrou_portable_root_disk(
+        &base_rootfs_image_path,
+        root_volume,
+        base_binding,
+        &ShutdownSignal::new(),
+    )?;
     assert_eq!(fs::read(&first_root_disk.image_path)?, b"base-rootfs-v1");
     fs::write(&base_rootfs_image_path, b"base-rootfs-v2")?;
-    let second_root_disk =
-        ensure_inrou_portable_root_disk(&base_rootfs_image_path, root_volume, base_binding)?;
+    let second_root_disk = ensure_inrou_portable_root_disk(
+        &base_rootfs_image_path,
+        root_volume,
+        base_binding,
+        &ShutdownSignal::new(),
+    )?;
     assert_eq!(first_root_disk.image_path, second_root_disk.image_path);
     assert_eq!(fs::read(&second_root_disk.image_path)?, b"base-rootfs-v1");
     Ok(())
@@ -2227,7 +2235,12 @@ fn inrou_root_disk_copy_handles_empty_zero_and_non_aligned_images() -> Result<()
     source.sync_all()?;
     let (input, metadata) = open_soracloud_regular_file_no_follow(&source_path, "test rootfs")?;
     assert!(rustix::fs::fcntl_getfl(&input)?.contains(rustix::fs::OFlags::NONBLOCK));
-    let prepared = ensure_inrou_portable_root_disk(&source_path, root_volume, Hash::new(b"base"))?;
+    let prepared = ensure_inrou_portable_root_disk(
+        &source_path,
+        root_volume,
+        Hash::new(b"base"),
+        &ShutdownSignal::new(),
+    )?;
     let disk = fs::metadata(&prepared.image_path)?;
     assert_eq!(prepared.exact_bytes, length);
     assert_eq!(disk.len(), length);
@@ -2246,6 +2259,37 @@ fn inrou_root_disk_copy_handles_empty_zero_and_non_aligned_images() -> Result<()
         copy_inrou_root_disk(&mut zeros.as_slice(), &mut disk, size as u64)?;
         assert_eq!(fs::read(path)?, zeros);
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shutdown_ends_the_copy_of_a_root_disk_and_a_later_launch_repeats_it() -> Result<()> {
+    let bundle = sample_inrou_test_bundle()?;
+    let (temp, plan, _) = materialize_inrou_replica_plan_for_tests(&bundle)?;
+    let root_volume = plan
+        .lease_volumes
+        .iter()
+        .find(|volume| volume.kind == SoraLeaseVolumeKindV1::PersistentRootLeaseVolume)
+        .expect("root lease");
+    let source_path = temp.path().join("base");
+    fs::write(&source_path, b"rootfs")?;
+    let binding = Hash::new(b"base");
+    let shutdown = ShutdownSignal::new();
+    shutdown.send();
+    let error = ensure_inrou_portable_root_disk(&source_path, root_volume, binding, &shutdown)
+        .expect_err("a shutdown must not wait for a root disk");
+    assert_report_contains(&error, "the daemon is shutting down");
+    let disk = Path::new(&root_volume.local_materialization_dir).join("rootfs.ext4");
+    assert!(!disk.exists());
+
+    let prepared = ensure_inrou_portable_root_disk(
+        &source_path,
+        root_volume,
+        binding,
+        &ShutdownSignal::new(),
+    )?;
+    assert_eq!(fs::read(prepared.image_path)?, b"rootfs");
     Ok(())
 }
 
@@ -2284,8 +2328,12 @@ fn ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy() -> Resul
         .find(|volume| volume.kind == SoraLeaseVolumeKindV1::PersistentRootLeaseVolume)
         .expect("root volume");
     let base_binding = Hash::new(b"authenticated-base-rootfs-v1");
-    let root_disk =
-        ensure_inrou_portable_root_disk(&base_rootfs_image_path, root_volume, base_binding)?;
+    let root_disk = ensure_inrou_portable_root_disk(
+        &base_rootfs_image_path,
+        root_volume,
+        base_binding,
+        &ShutdownSignal::new(),
+    )?;
     let root_disk_path = root_disk.image_path;
     assert_eq!(
         root_disk_path.file_name().and_then(|name| name.to_str()),
@@ -2294,8 +2342,12 @@ fn ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy() -> Resul
     assert_eq!(fs::read(&root_disk_path)?, b"base-rootfs-v1");
     assert!(inrou_root_disk_binding_path(&root_disk_path)?.is_file());
     fs::remove_file(&root_disk_path)?;
-    let retried =
-        ensure_inrou_portable_root_disk(&base_rootfs_image_path, root_volume, base_binding)?;
+    let retried = ensure_inrou_portable_root_disk(
+        &base_rootfs_image_path,
+        root_volume,
+        base_binding,
+        &ShutdownSignal::new(),
+    )?;
     assert_eq!(retried.image_path, root_disk_path);
     assert_eq!(fs::read(retried.image_path)?, b"base-rootfs-v1");
     Ok(())
@@ -2314,17 +2366,28 @@ fn ensure_inrou_portable_root_disk_reuse_requires_matching_authenticated_base() 
     let base_bytes = b"authenticated-base-rootfs";
     fs::write(&base_rootfs, base_bytes)?;
     let base_binding = Hash::new(b"authenticated-base-rootfs-v1");
-    let root_disk = ensure_inrou_portable_root_disk(&base_rootfs, root_volume, base_binding)?;
+    let root_disk = ensure_inrou_portable_root_disk(
+        &base_rootfs,
+        root_volume,
+        base_binding,
+        &ShutdownSignal::new(),
+    )?;
     let root_disk_path = root_disk.image_path;
     let mutated = vec![0xA5; base_bytes.len()];
     fs::write(&root_disk_path, &mutated)?;
-    let reused = ensure_inrou_portable_root_disk(&base_rootfs, root_volume, base_binding)?;
+    let reused = ensure_inrou_portable_root_disk(
+        &base_rootfs,
+        root_volume,
+        base_binding,
+        &ShutdownSignal::new(),
+    )?;
     assert_eq!(reused.image_path, root_disk_path);
     assert_eq!(fs::read(&reused.image_path)?, mutated);
     let error = ensure_inrou_portable_root_disk(
         &base_rootfs,
         root_volume,
         Hash::new(b"authenticated-base-rootfs-v2"),
+        &ShutdownSignal::new(),
     )
     .expect_err("a root disk from another authenticated base must not be reused");
     assert!(
@@ -2334,8 +2397,13 @@ fn ensure_inrou_portable_root_disk_reuse_requires_matching_authenticated_base() 
     );
     fs::remove_file(inrou_root_disk_binding_path(&root_disk_path)?)?;
     assert_eyre_error_contains(
-        &ensure_inrou_portable_root_disk(&base_rootfs, root_volume, base_binding)
-            .expect_err("an existing unbound root disk must fail closed"),
+        &ensure_inrou_portable_root_disk(
+            &base_rootfs,
+            root_volume,
+            base_binding,
+            &ShutdownSignal::new(),
+        )
+        .expect_err("an existing unbound root disk must fail closed"),
         "has no authenticated replica binding",
     );
     Ok(())
@@ -2358,6 +2426,7 @@ fn ensure_inrou_portable_root_disk_rejects_base_larger_than_budget() -> Result<(
         &base_rootfs_image_path,
         &root_volume,
         Hash::new(b"authenticated-oversized-base-rootfs"),
+        &ShutdownSignal::new(),
     )
     .expect_err("oversized base rootfs should fail before copying");
     let message = error.to_string();

@@ -191,7 +191,13 @@ impl std::fmt::Debug for TapSocket {
 }
 
 impl TapSocket {
-    pub(super) fn bind(address: SocketAddr, seed: u64) -> io::Result<Arc<Self>> {
+    /// Bind `address`. Its outgoing path has these faults from the first packet on, as a real
+    /// path does, so they meet the handshake and the first cells too.
+    pub(super) fn bind(
+        address: SocketAddr,
+        profile: LinkProfile,
+        seed: u64,
+    ) -> io::Result<Arc<Self>> {
         let socket = UdpSocket::bind(address)?;
         assert!(socket.local_addr()?.ip().is_loopback());
         let outgoing = socket.try_clone()?;
@@ -206,16 +212,11 @@ impl TapSocket {
             inner,
             tap: Mutex::new(Tap {
                 departures: Vec::new(),
-                faults: FaultModel::new(LinkProfile::CLEAR, seed),
+                faults: FaultModel::new(profile, seed),
                 order: 0,
             }),
             wire,
         }))
-    }
-
-    /// Change the path. Connection setup normally precedes this on a clear link.
-    pub(super) fn set_profile(&self, profile: LinkProfile) {
-        self.tap.lock().unwrap().faults.profile = profile;
     }
 
     /// Discard earlier records and return the start of the observation.

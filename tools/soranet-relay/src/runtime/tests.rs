@@ -10,7 +10,6 @@ mod tests {
         config::VpnConfig,
         constant_rate,
         privacy::{PrivacyAggregator, PrivacyConfig, ProxyPolicyEventBuffer},
-        vpn::VpnSession,
     };
     use ed25519_dalek::SigningKey;
     use iroha_crypto::{
@@ -34,30 +33,24 @@ mod tests {
             privacy_metrics::{
                 SoranetPowFailureReasonV1, SoranetPrivacyModeV1, SoranetPrivacyThrottleScopeV1,
             },
-            vpn::{
-                VPN_CELL_LEN, VpnCellFlagsV1, VpnCellV1, VpnUsageVoucherBodyV1, VpnUsageVoucherV1,
-            },
+            vpn::{VpnCellFlagsV1, VpnFlowLabelV1},
         },
     };
 
     #[cfg(windows)]
     use crate::tests::PrivateTestDir as TempDir;
-    use iroha_primitives::numeric::Numeric;
-    use norito::codec::Encode;
     use rand::{SeedableRng, rngs::StdRng};
     use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
     use std::{
         io::ErrorKind,
         num::NonZeroU32,
         path::Path,
-        sync::Arc,
+        sync::{Arc, atomic::Ordering},
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
     use tempfile::NamedTempFile;
     #[cfg(not(windows))]
     use tempfile::TempDir;
-    #[cfg(unix)]
-    use tokio::net::UnixListener;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, duplex},
         net::TcpStream,
@@ -142,15 +135,6 @@ mod tests {
         #[cfg(not(windows))]
         crate::tests::private_test_tempdir_in(
             std::env::current_dir().expect("current test directory"),
-        )
-    }
-    /// A directory for a Unix socket endpoint. A socket path must fit `sockaddr_un` (104
-    /// bytes on macOS), which a deep checkout's current directory can exceed, so the endpoint
-    /// lives under the canonical system temporary directory instead.
-    #[cfg(unix)]
-    fn socket_test_tempdir() -> TempDir {
-        crate::tests::private_test_tempdir_in(
-            std::fs::canonicalize(std::env::temp_dir()).expect("canonical temporary directory"),
         )
     }
     #[test]
@@ -788,15 +772,20 @@ mod tests {
             .into_parts();
         assert_eq!(sample_account(0x21), AccountId::new(public_key));
     }
+    /// Key of the compliance log of a test relay. The relay refuses a key of equal bytes.
+    pub(super) const COMPLIANCE_KEY: [u8; 32] = *b"relay test key of compliance log";
     /// A compliance log in `directory`, which must be owner-private, and the path of its file.
     pub(super) fn compliance_log_in(directory: &Path) -> (Arc<ComplianceLogger>, PathBuf) {
         let key = directory.join("compliance.key");
         #[cfg(windows)]
         drop(iroha_fs::RetainedFile::create_new_private(&key).expect("create key file"));
-        std::fs::write(&key, hex::encode([0x55; 32])).expect("write key file");
+        std::fs::write(&key, hex::encode(COMPLIANCE_KEY)).expect("write key file");
         #[cfg(unix)]
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))
-            .expect("protect key file");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))
+                .expect("protect key file");
+        }
         let path = directory.join("compliance.jsonl");
         let config = config::ComplianceConfig {
             enable: true,
@@ -1016,12 +1005,12 @@ mod tests {
         test_quic_pair(client, true, RelayRuntime::quic_transport_config(true)).await
     }
 
-    /// One validated connection between `client` and a relay endpoint.
-    pub(super) async fn test_quic_pair(
+    /// A relay endpoint, and `client` with the trust and the transport to reach it.
+    fn test_quic_endpoints(
         mut client: Endpoint,
         strict_relay: bool,
         client_transport: Arc<TransportConfig>,
-    ) -> (Endpoint, Endpoint, Connection, Connection) {
+    ) -> (Endpoint, Endpoint) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()])
                 .expect("generate test certificate");
@@ -1053,21 +1042,39 @@ mod tests {
         let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
         client_config.transport_config(client_transport);
         client.set_default_client_config(client_config);
+        (server, client)
+    }
+
+    /// The first attempt from a validated address. The relay answers every other one with a retry.
+    /// A client causes more than one of them if it repeats its first packet before the retry
+    /// arrives, so the second attempt is not always the validated one.
+    async fn validated_attempt(server: &Endpoint) -> Incoming {
+        let validated = async {
+            loop {
+                let incoming = server.accept().await.expect("open relay endpoint");
+                if let Some(validated) = RelayRuntime::require_validated_quic_address(incoming) {
+                    return validated;
+                }
+            }
+        };
+        timeout(Duration::from_secs(10), validated)
+            .await
+            .expect("validated connection attempt timed out")
+    }
+
+    /// One validated connection between `client` and a relay endpoint.
+    pub(super) async fn test_quic_pair(
+        client: Endpoint,
+        strict_relay: bool,
+        client_transport: Arc<TransportConfig>,
+    ) -> (Endpoint, Endpoint, Connection, Connection) {
+        let (server, client) = test_quic_endpoints(client, strict_relay, client_transport);
         let connecting = client
             .connect(server.local_addr().expect("relay address"), "relay.test")
             .expect("start QUIC connection");
         let client_task = tokio::spawn(connecting);
-        let initial = timeout(Duration::from_secs(10), server.accept())
+        let server_connecting = validated_attempt(&server)
             .await
-            .expect("initial connection attempt timed out")
-            .expect("initial incoming connection");
-        assert!(RelayRuntime::require_validated_quic_address(initial).is_none());
-        let retried = timeout(Duration::from_secs(10), server.accept())
-            .await
-            .expect("retried connection attempt timed out")
-            .expect("retried incoming connection");
-        let server_connecting = RelayRuntime::require_validated_quic_address(retried)
-            .expect("retry token validates peer")
             .accept()
             .expect("accept validated connection");
         let (server_connection, client_connection) = timeout(Duration::from_secs(10), async {
@@ -1086,65 +1093,60 @@ mod tests {
 
     #[tokio::test]
     async fn relay_quic_address_gate_requires_retry_validation() {
-        let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()])
-                .expect("generate test certificate");
-        let key =
-            PrivateKeyDer::try_from(signing_key.serialize_der()).expect("encode test private key");
-        let server_config = RelayRuntime::server_config(vec![cert.der().clone()], key, false)
-            .expect("build relay QUIC configuration");
-        let server = Endpoint::server(
-            server_config,
-            "127.0.0.1:0".parse().expect("parse loopback address"),
-        )
-        .expect("bind relay QUIC endpoint");
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+        let dialer = Endpoint::client(loopback).expect("bind QUIC client endpoint");
+        let transport = Arc::new(TransportConfig::default());
+        let (server, client) = test_quic_endpoints(dialer, false, transport);
+        let relay = server.local_addr().expect("relay address");
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(cert.der().clone())
-            .expect("trust test relay certificate");
-        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("test TLS 1.3 provider")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        client_tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
-        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
-            .expect("build QUIC client crypto");
-        let mut client = Endpoint::client(
-            "127.0.0.1:0"
-                .parse()
-                .expect("parse client loopback address"),
-        )
-        .expect("bind QUIC client endpoint");
-        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
+        // The first packet of a client whose relay never answers.
+        let silent = tokio::net::UdpSocket::bind(loopback).await.expect("bind");
+        let _unanswered = client
+            .connect(silent.local_addr().expect("silent address"), "relay.test")
+            .expect("start QUIC connection");
+        let mut first = [0; 2_048];
+        let length = timeout(Duration::from_secs(10), silent.recv(&mut first))
+            .await
+            .expect("first packet timed out")
+            .expect("first packet");
+        let first = &first[..length];
+        // Each copy of it is an attempt of its own. It gets a retry and leaves nothing behind.
+        let repeating = tokio::net::UdpSocket::bind(loopback).await.expect("bind");
+        for _ in 0..2 {
+            repeating.send_to(first, relay).await.expect("send");
+            let repeated = timeout(Duration::from_secs(10), server.accept())
+                .await
+                .expect("repeated attempt timed out")
+                .expect("repeated attempt");
+            assert!(!repeated.remote_address_validated());
+            assert!(RelayRuntime::require_validated_quic_address(repeated).is_none());
+            let mut answer = [0; 2_048];
+            timeout(Duration::from_secs(10), repeating.recv(&mut answer))
+                .await
+                .expect("retry timed out")
+                .expect("retry");
+            assert_eq!(answer[0] & 0xf0, 0xf0, "a QUIC retry packet");
+            assert_eq!(server.open_connections(), 0);
+        }
+
+        // One more copy arrives before the client that answers its retry.
+        repeating.send_to(first, relay).await.expect("send");
         let connecting = client
-            .connect(server.local_addr().expect("relay address"), "relay.test")
+            .connect(relay, "relay.test")
             .expect("start QUIC connection");
         let client_task = tokio::spawn(connecting);
-
-        let initial = timeout(Duration::from_secs(2), server.accept())
-            .await
-            .expect("initial connection attempt timed out")
-            .expect("initial incoming connection");
-        assert!(!initial.remote_address_validated());
-        assert!(RelayRuntime::require_validated_quic_address(initial).is_none());
-
-        let retried = timeout(Duration::from_secs(2), server.accept())
-            .await
-            .expect("retried connection attempt timed out")
-            .expect("retried incoming connection");
-        let retried = RelayRuntime::require_validated_quic_address(retried)
-            .expect("retry token must validate the peer address");
+        let retried = validated_attempt(&server).await;
         assert!(retried.remote_address_validated());
+        assert_eq!(
+            retried.remote_address(),
+            client.local_addr().expect("client address")
+        );
         let pending = preauth::PendingHandshakes::new(1);
         let slot = pending
             .acquire(retried.remote_address())
             .expect("pending TLS slot");
         let server_connecting = retried.accept().expect("accept validated connection");
-        let (server_connection, client_connection) = timeout(Duration::from_secs(2), async {
+        let (server_connection, client_connection) = timeout(Duration::from_secs(10), async {
             let (server_result, client_result) = tokio::join!(server_connecting, client_task);
             (
                 server_result.expect("server QUIC handshake"),
@@ -1227,13 +1229,7 @@ mod tests {
                 .connect(server.local_addr().unwrap(), "relay.test")
                 .unwrap();
             let accept = async {
-                let validated = loop {
-                    let incoming = server.accept().await.unwrap();
-                    if let Some(validated) = RelayRuntime::require_validated_quic_address(incoming)
-                    {
-                        break validated;
-                    }
-                };
+                let validated = validated_attempt(&server).await;
                 let slot = pending.acquire(validated.remote_address()).unwrap();
                 assert!(slot.matches(other_port));
                 let circuits = shutdown::Circuits::new();
@@ -1254,68 +1250,11 @@ mod tests {
 
     #[tokio::test]
     async fn finished_quic_stream_delivers_final_protected_vpn_record() {
-        let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()])
-                .expect("generate test certificate");
-        let key =
-            PrivateKeyDer::try_from(signing_key.serialize_der()).expect("encode test private key");
-        let server_config = RelayRuntime::server_config(vec![cert.der().clone()], key, false)
-            .expect("build relay QUIC configuration");
-        let server = Endpoint::server(
-            server_config,
-            "127.0.0.1:0".parse().expect("parse loopback address"),
-        )
-        .expect("bind relay QUIC endpoint");
-
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(cert.der().clone())
-            .expect("trust test relay certificate");
-        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("test TLS 1.3 provider")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        client_tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
-        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
-            .expect("build QUIC client crypto");
-        let mut client = Endpoint::client(
-            "127.0.0.1:0"
-                .parse()
-                .expect("parse client loopback address"),
-        )
-        .expect("bind QUIC client endpoint");
-        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
-        let connecting = client
-            .connect(server.local_addr().expect("relay address"), "relay.test")
-            .expect("start QUIC connection");
-        let client_task = tokio::spawn(connecting);
-        let initial = timeout(Duration::from_secs(2), server.accept())
-            .await
-            .expect("initial connection attempt timed out")
-            .expect("initial incoming connection");
-        assert!(RelayRuntime::require_validated_quic_address(initial).is_none());
-        let retried = timeout(Duration::from_secs(2), server.accept())
-            .await
-            .expect("retried connection attempt timed out")
-            .expect("retried incoming connection");
-        let server_connecting = RelayRuntime::require_validated_quic_address(retried)
-            .expect("retry token must validate the peer address")
-            .accept()
-            .expect("accept validated connection");
-        let (server_connection, client_connection) = timeout(Duration::from_secs(2), async {
-            let (server_result, client_result) = tokio::join!(server_connecting, client_task);
-            (
-                server_result.expect("server QUIC handshake"),
-                client_result
-                    .expect("client task")
-                    .expect("client QUIC handshake"),
-            )
-        })
-        .await
-        .expect("validated QUIC handshake timed out");
+        let dialer = Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("bind QUIC client endpoint");
+        let transport = Arc::new(TransportConfig::default());
+        let (server, client, server_connection, client_connection) =
+            test_quic_pair(dialer, false, transport).await;
 
         let sender = async {
             let (mut send, _recv) = client_connection.open_bi().await.expect("open stream");
@@ -1328,7 +1267,7 @@ mod tests {
             let cell = overlay
                 .data_cell(
                     [0xB6; 16],
-                    vpn_flow_label_from_session_id([0xB6; 16]),
+                    VpnFlowLabelV1::for_session(&[0xB6; 16]),
                     0,
                     0,
                     VpnCellFlagsV1::new(false, false, false, false),
@@ -1864,10 +1803,6 @@ mod tests {
         let expected_pair =
             KeyPair::from_private_key(expected_private).expect("configured keypair derive");
         assert_eq!(
-            context.identity_key.public_key(),
-            expected_pair.public_key()
-        );
-        assert_eq!(
             context.relay_authentication_signer.ed25519_public_key(),
             expected_pair.public_key()
         );
@@ -2004,7 +1939,7 @@ mod tests {
         let expected_pair =
             KeyPair::from_private_key(expected_private).expect("manifest keypair derive");
         assert_eq!(
-            context.identity_key.public_key(),
+            context.relay_authentication_signer.ed25519_public_key(),
             expected_pair.public_key()
         );
     }

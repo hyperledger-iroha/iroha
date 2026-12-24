@@ -2202,6 +2202,10 @@ order. The record adds no header, field count, offset table or presence bitset:
   payload length encoded per `COMPACT_LEN` (a compact varint when set, a fixed
   8-byte little-endian `u64` otherwise).
 - A `[u8; N]` field is `[len = N][N raw bytes]`, with no per-byte prefixes.
+  The derive macro goes by the type as it is written. A field declared through an
+  alias, such as `RelayId` for `[u8; 32]`, has the generic array form instead: one
+  element prefix before each byte in minor-0 layouts, and raw bytes only in the
+  dense layout. Replacing an alias by its type therefore changes the encoding.
 - A `#[norito(flatten)]` field is inlined with no prefix of its own, and its
   nested fields follow the frame's layout flags. Flattening never switches a
   frame to compact lengths: a `0x00` frame containing a flattened field carries

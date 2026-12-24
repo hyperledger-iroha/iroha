@@ -496,8 +496,7 @@ where
     let failure = match timeout(routes.connect_timeout, hub.connect()).await {
         Ok(Ok(socket)) => {
             let session = Session::new(circuit, route, reader, writer, socket);
-            let (end, told) = session.run().await;
-            account.end = Some(end);
+            let told = session.run(&mut account.end).await;
             return told.then_some(()).ok_or(ExitStreamError::Undelivered);
         }
         Ok(Err(error)) => error.kind(),

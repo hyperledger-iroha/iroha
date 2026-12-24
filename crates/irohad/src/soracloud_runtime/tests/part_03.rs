@@ -1,3 +1,18 @@
+impl SoracloudRuntimeMutationSink for RefusingRuntimeMutationSink {
+    fn submit_instruction(
+        &self,
+        _instruction: InstructionBox,
+        _endpoint: &'static str,
+    ) -> eyre::Result<()> {
+        eyre::bail!("the fee sponsor does not allow this instruction")
+    }
+    fn submit_inrou_host_capability(
+        &self,
+        _capability: &SoraInrouHostCapabilityRecordV1,
+    ) -> eyre::Result<()> {
+        eyre::bail!("the fee sponsor does not allow this instruction")
+    }
+}
 impl SoracloudRuntimeMutationSink for RecordingRuntimeMutationSink {
     fn submit_instruction(
         &self,
@@ -1321,8 +1336,25 @@ async fn a_custody_check_has_the_manager_for_itself_and_survives_a_panic() -> Re
     assert!(manager.startup_custody_retry_is_due());
     Ok(())
 }
-// On Linux the check needs the root-owned slot, which only the KVM suite has.
-#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_slot_that_was_not_released_is_checked_again_although_it_looks_vacant() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let mut manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?),
+        test_state(),
+    );
+    // A killed process can end between the two looks at the slot.
+    manager.examine_inrou_startup(|_| eyre::bail!("a killed process still ends"), |_| Ok(()));
+    assert!(manager.startup_custody_is_unproven());
+    let reason = manager.startup_fence.as_ref().expect("fence").reason();
+    assert!(reason.contains("a killed process still ends"), "{reason}");
+
+    manager.examine_inrou_startup(|_| Ok(()), |_| Ok(()));
+    assert!(!manager.startup_custody_is_unproven());
+    let reason = manager.startup_fence.as_ref().expect("fence").reason();
+    assert!(reason.contains("requires a preseed store"), "{reason}");
+    Ok(())
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn the_reconcile_task_checks_unproven_custody_again() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
@@ -1335,8 +1367,11 @@ async fn the_reconcile_task_checks_unproven_custody_again() -> Result<()> {
     });
     let snapshot = Arc::clone(&manager.snapshot);
     let shutdown = ShutdownSignal::new();
-    let task = Arc::new(manager).spawn_reconcile_task(shutdown.clone());
-    // Nothing is left of the earlier process, but this host has no preseed store.
+    // Nothing is left of the earlier process, but this host has no preseed store. The check itself
+    // is a stand-in, because the real one needs the root-owned slot of a Linux host.
+    let task = Arc::new(manager).spawn_reconcile_task_with(shutdown.clone(), |manager| {
+        manager.examine_inrou_startup(|_| Ok(()), |_| Ok(()));
+    });
     tokio::time::timeout(Duration::from_secs(60), async {
         while !snapshot
             .read()
@@ -1350,6 +1385,39 @@ async fn the_reconcile_task_checks_unproven_custody_again() -> Result<()> {
     .await?;
     shutdown.send();
     task.await?;
+    Ok(())
+}
+#[test]
+fn a_refused_submission_is_the_condition_of_the_node_while_it_lasts() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let mut config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?);
+    config.inrou.enabled = false;
+    let manager = SoracloudRuntimeManager::new(config, test_state())
+        .with_mutation_sink(Arc::new(RefusingRuntimeMutationSink));
+    let condition_after_pass = || -> Result<Option<String>> {
+        manager.reconcile_once()?;
+        Ok(manager.snapshot.read().last_error.clone())
+    };
+    assert_eq!(condition_after_pass()?, None);
+
+    manager.request_inrou_placement_reconcile_if_needed(true);
+    let reason = condition_after_pass()?.expect("reason");
+    assert!(
+        reason.contains("a placement request of this node"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("the fee sponsor does not allow"),
+        "{reason}"
+    );
+
+    manager
+        .refused_submission
+        .lock()
+        .as_mut()
+        .expect("the refusal")
+        .0 = 1;
+    assert_eq!(condition_after_pass()?, None, "nothing was refused since");
     Ok(())
 }
 #[test]
@@ -2218,8 +2286,8 @@ fn build_runtime_snapshot_projects_authoritative_inrou_placement() -> Result<()>
     let snapshot = build_runtime_snapshot(
         &view,
         &bundle_registry,
-        (&config.state_dir, &config.state_dir.join("artifacts")),
-        &config.cache_budgets,
+        &config.state_dir,
+        artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
         config.local_validator_account_id.as_ref(),
         config.local_peer_id.as_deref(),
         true,
@@ -2278,8 +2346,8 @@ fn build_runtime_snapshot_projects_authoritative_inrou_placement() -> Result<()>
     let refreshed = build_runtime_snapshot(
         &view,
         &bundle_registry,
-        (&config.state_dir, &config.state_dir.join("artifacts")),
-        &config.cache_budgets,
+        &config.state_dir,
+        artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
         config.local_validator_account_id.as_ref(),
         config.local_peer_id.as_deref(),
         true,
@@ -2416,8 +2484,8 @@ fn corrupt_hosted_http_runtime_state_fails_only_its_service() -> Result<()> {
     let snapshot = build_runtime_snapshot(
         &view,
         &bundle_registry,
-        (&config.state_dir, &config.state_dir.join("artifacts")),
-        &config.cache_budgets,
+        &config.state_dir,
+        artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
         config.local_validator_account_id.as_ref(),
         config.local_peer_id.as_deref(),
         true,
@@ -2839,8 +2907,8 @@ fn local_inrou_worker_fixture() -> Result<LocalInrouWorkerFixture> {
         build_runtime_snapshot(
             &view,
             &bundle_registry,
-            (&config.state_dir, &config.state_dir.join("artifacts")),
-            &config.cache_budgets,
+            &config.state_dir,
+            artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
             config.local_validator_account_id.as_ref(),
             config.local_peer_id.as_deref(),
             true,
@@ -3121,8 +3189,8 @@ fn build_runtime_snapshot_rejects_active_inrou_canary() -> Result<()> {
     let snapshot = build_runtime_snapshot(
         &view,
         &bundle_registry,
-        (&config.state_dir, &config.state_dir.join("artifacts")),
-        &config.cache_budgets,
+        &config.state_dir,
+        artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
         config.local_validator_account_id.as_ref(),
         config.local_peer_id.as_deref(),
         true,
@@ -3163,8 +3231,8 @@ fn synthetic_inrou_snapshots_require_current_exact_revision() -> Result<()> {
     let mut snapshot = build_runtime_snapshot(
         &view,
         &bundle_registry,
-        (&config.state_dir, &config.state_dir.join("artifacts")),
-        &config.cache_budgets,
+        &config.state_dir,
+        artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
         config.local_validator_account_id.as_ref(),
         config.local_peer_id.as_deref(),
         true,
@@ -3309,8 +3377,8 @@ fn startup_rebuilds_snapshot_after_atomic_inrou_revision_switch() -> Result<()> 
         build_runtime_snapshot(
             &view,
             &bundle_registry,
-            (&config.state_dir, &config.state_dir.join("artifacts")),
-            &config.cache_budgets,
+            &config.state_dir,
+            artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
             config.local_validator_account_id.as_ref(),
             config.local_peer_id.as_deref(),
             false,
@@ -3504,8 +3572,8 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
         build_runtime_snapshot(
             &view,
             &bundle_registry,
-            (&config.state_dir, &config.state_dir.join("artifacts")),
-            &config.cache_budgets,
+            &config.state_dir,
+            artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
             config.local_validator_account_id.as_ref(),
             config.local_peer_id.as_deref(),
             true,
@@ -3521,6 +3589,11 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
         1,
         "a missing authoritative row must not enqueue a duplicate inside the bounded retry window"
     );
+    let unheard = SoracloudRuntimeManager::new(config.clone(), Arc::clone(&state))
+        .with_mutation_sink(Arc::new(RefusingRuntimeMutationSink));
+    unheard.submit_http_service_runtime_state_updates(&state.view(), &snapshot)?;
+    let reason = unheard.refused_submission_reason().expect("reason");
+    assert!(reason.contains("a replica report of this node"), "{reason}");
     let submission_key = (
         bundle.service.service_name.to_string(),
         bundle.service.service_version.clone(),
@@ -3654,8 +3727,8 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
         let snapshot_after_catch_up = build_runtime_snapshot(
             &view,
             &bundle_registry,
-            (&config.state_dir, &config.state_dir.join("artifacts")),
-            &config.cache_budgets,
+            &config.state_dir,
+            artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
             config.local_validator_account_id.as_ref(),
             config.local_peer_id.as_deref(),
             true,
@@ -3759,8 +3832,8 @@ fn submit_http_service_runtime_state_retries_stale_row_after_cooldown() -> Resul
         build_runtime_snapshot(
             &view,
             &bundle_registry,
-            (&config.state_dir, &config.state_dir.join("artifacts")),
-            &config.cache_budgets,
+            &config.state_dir,
+            artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
             config.local_validator_account_id.as_ref(),
             config.local_peer_id.as_deref(),
             true,

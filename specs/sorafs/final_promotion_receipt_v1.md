@@ -189,6 +189,10 @@ cryptography. Its invocation is exactly `verify-blob --bundle <bundle>
 --trusted-root <root> --certificate-identity <identity> --certificate-oidc-issuer
 <issuer> --use-signed-timestamps <subject>`. Success requires exit zero, empty
 stdout and exactly `Verified OK\n` on stderr through the bounded private process helper.
+Any other output is a refusal, including a notice beside a valid signature. Cosign
+v3.1.7 prints one, because it deprecates `--use-signed-timestamps` in favor of
+`--timestamp-threshold=1`. Moving the pin to such a release changes this invocation
+in the same patch.
 
 Redundant proof fields must agree with the values cosign consumes: canonical
 nonnegative int64 indices must match and be below the checkpoint tree size;

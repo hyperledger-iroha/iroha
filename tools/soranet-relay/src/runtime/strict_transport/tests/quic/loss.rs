@@ -5,7 +5,12 @@ use quinn::{
     AsyncUdpSocket, Runtime, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
-use std::{io::IoSliceMut, net::Ipv4Addr, task::ready};
+use std::{
+    io::IoSliceMut,
+    net::Ipv4Addr,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 use tokio::sync::oneshot;
 
 #[derive(Debug)]
@@ -92,7 +97,9 @@ async fn cells_lost_on_the_wire_are_repaired_without_extra_packets() {
                 session.client.state.receive(&cell, now);
             }
         }
-        assert_eq!(session.relay.state.repairs, [16, 17, 18, 24]);
+        // A cell counts as lost once one that is six or more numbers newer has arrived. For cell 10
+        // that would be cell 16, which is lost too, so cell 17 proves the loss one slot later.
+        assert_eq!(session.relay.state.repairs, [16, 17, 19, 24]);
         assert!(session.client.state.repairs.is_empty());
         session.client.state.check_complete(2);
         session.relay.state.check_complete(1);

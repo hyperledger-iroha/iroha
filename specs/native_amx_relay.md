@@ -144,6 +144,11 @@ with fixed zero-length locks. The maximum payload reservation is therefore
 defers fresh carriers before signing, while admitted updates remain possible.
 The dedicated handoff carrier and effect scan are admitted together, so a cold
 route with full ordinary custody can still verify the authority needed to resume it.
+The cold-restart test fills all 64 ordinary slots and both handoff slots, then
+advances the approval floor. After reopening it checks each original signed
+identity, checkpoint digest and authenticated height, including the handoff
+inspection frontier. Neither the newer approval floor nor a fresh carrier can
+replace an outstanding walk.
 On a cold sweep an older boundary can encounter the pair already reserved for a
 later handoff. Only the handoff matching that authenticated reservation may resume
 through this capacity barrier. It still requires the original certified source,
@@ -388,9 +393,10 @@ an existing exact carrier journal then receives only read-only outcome recovery.
 unknown or rejected carrier is never relabelled Applied because another carrier decided
 the obligation. Restart reconstructs authority from history without an extra journal.
 
-TODO: qualify this native idle path on the current whole-node candidate, including a
-carrier delayed beyond the first-Prepare freshness limit, resource refusal, partitions
-and restart. Fresh proposals retain the same signed input while choosing an authenticated
+The independent-root test covers an idle deadline across a pre-expiry relay
+restart with one bank offline. TODO: qualify the combined whole-node path with a
+carrier delayed beyond the first-Prepare freshness limit, resource refusal and
+partitions. Fresh proposals retain the same signed input while choosing an authenticated
 timestamp above the deterministic floors; retained same-view output and certified replay
 keep the original timestamp. A local stale-time refusal is neither rejection nor absence
 and cannot authorize a replacement identity. A valid pre-expiry PrepareQC can finalize
