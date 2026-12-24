@@ -125,6 +125,9 @@ Endpoints
     While `more_available` is true, clients promote `evaluated_context_id` and
     request the next page; an incomplete, skipped, reordered, rollback, or
     equivocal chain is not deployable evidence.
+  - Every page pays the finality rate cost and holds one heavy-query permit while
+    it is built, as the bridge finality routes do. A caller over either limit
+    receives `429`.
   - Clients verify locally with the immutable chain id, genesis hash,
   policy-chain genesis hash, checkpoint height, and checkpoint context id.
     The resulting verified projection includes, for both the policy and payout
@@ -439,33 +442,18 @@ beacon are not post-quantum; ML-DSA use elsewhere in Iroha does not change that
 claim boundary. The [ballot decision](parliament_private_ballot_design.md)
 replaces the threshold release and timed-OVN ballot with a canonical V1
 post-quantum membership/nullifier ballot; the classical beacon remains.
-The authenticated
-`GET /v1/gov/parliament/ballots/{ballot_attempt_id}/release-context` endpoint
-returns Core's exact opening authorization as public data, including the full
-proof-revalidated DKG transcript needed to verify partials independently. The
-app-signed, rate-limited
-`POST /v1/gov/parliament/ballots/{ballot_attempt_id}/partial-release` endpoint
-accepts no body or caller-selected identity, height, transcript, or participant
-seat. It asks the injected runtime signer only after Core authorizes committed
-state, discards signer diagnostics, and independently verifies the returned
-proof before exposing it. The in-process coordinator canonicalizes a supplied
-partial set, combines and final-verifies it, and builds the existing
-`FinalizeOpenedBallot` transition for submission through the ordinary
-authenticated transaction path; there is no parallel release-mutation route.
-The operator CLI adds the bounded network corridor: it accepts at most 31
-distinct signer-peer root URLs, permits HTTP only on loopback, and rejects
-credentials, paths, queries, and fragments. It validates the primary full
-public transcript and identity, requires every peer context to match that
-immutable release statement, independently verifies and de-duplicates shares,
-rejects conflicting valid shares for one participant, and combines the lowest
-canonical threshold. After peer collection it re-fetches the primary context,
-requires the statement to remain identical and finalized height not to regress,
-revalidates the `Opening` inclusive height window, and final-verifies the
-aggregate against that refreshed projection immediately before ordinary
-operator-signed submission. Peer failures may be tolerated only while an exact
-valid threshold remains; there is no plaintext or manual-release fallback.
 
-Software deployments may inject the non-enumerable multi-session custody
+Nothing shipped in this release can complete a timed-OVN ballot. No Torii route, CLI
+command, SDK method or native wallet function builds a registration or ballot proof,
+and none requests or serves a partial release. The daemon has no Parliament release
+signer. Core keeps the library code until timed-OVN is retired. Its release
+coordinator authorizes committed state before it calls an injected signer, discards
+signer diagnostics, and independently verifies the returned share.
+`FinalizeOpenedBallot` carries a combined release through the ordinary authenticated
+transaction path, and Core verifies it. There is no plaintext or manual-release
+fallback.
+
+The same library code contains a non-enumerable multi-session custody
 registry. It validates imported zeroizing scalar components against the exact
 committed public transcript, selects only the context's key session, and drops
 retired shares only after the session is no longer consensus-selectable and the
@@ -480,37 +468,14 @@ history. An install or rotation committed at `H` retains the predecessor for
 new ballots through `H` and activates the successor at `H + 1`; registration
 fails closed outside the selected interval or at the use ceiling. Replacement
 or explicit retirement retains the public transcript, frozen roster, and
-historical lifecycle record for already committed ballots. Validator startup
-scans the session selectable at the committed height plus every historical
-session whose greatest committed opening deadline has not passed, using an
-inclusive deadline boundary. It derives the local one-based seat from
-each session's frozen roster rather than the current topology. A seated local
-validator must obtain a live, non-signing capability attestation from the same
-runtime signer later used for release; the returned key-session id, transcript
-hash, and participant index must all match independently. The authenticated
-external-provider operation requalifies before and after the lookup and poisons
-the session on a substituted result. The active session must additionally match
-the exact startup network and topology. This attestation proves only a
-point-in-time exact custody lookup, not future availability, hardware backing,
-or secure erasure. An opaque Core
-authorization can produce one bounded Norito broker projection containing the
-complete public transcript and exact fixed release payload, digest, and height
-bindings. The broker revalidates those bindings into a nonserializable projected
-signer input, but that public projection does not prove committed-state origin;
-an operational transport must authenticate and scope the daemon, and the daemon
-must independently verify the returned share. This is not an OS-custody,
-hardware-backed, secure-erasure, or operational-availability guarantee.
+historical lifecycle record for already committed ballots.
 This release path is retired by the ballot decision; its signer, restart and
-four-peer collection evidence are no longer release gates. Signer implementation
-details are deployment-owned, and neither signer mode permits a plaintext ballot
-or manual-release fallback.
+four-peer collection evidence are no longer release gates.
 
-The app-signed
-`GET /v1/gov/parliament/ballots/{ballot_attempt_id}/casting-context` source path
-calls Core's one-view authorization for the pre-seal `Registered`,
-`RegistrationClosed`, or `SurvivorsFrozen` lifecycle only. It returns public
-session/schedule/TLE transcript/registration material and, only after survivor
-freeze, the public survivor hashes and release identity. Core accepts the read
+Core authorizes a read-only casting context for the pre-seal `Registered`,
+`RegistrationClosed`, or `SurvivorsFrozen` lifecycle only; no route serves it. It
+holds public session/schedule/TLE transcript/registration material and, only after
+survivor freeze, the public survivor hashes and release identity. Core accepts the read
 only when its finalized height `H` lies in the exact reducer window:
 `registered_at <= H < registration_close`,
 `registration_close <= H < survivor_freeze`, or
@@ -523,54 +488,16 @@ attempt and one of those half-open phase windows; attempt replacement and
 restore rebuild keep it exact. Core filters the window before point lookups,
 then rejects a missing or cross-bound attempt/evidence row instead of scanning
 all historical timed-OVN evidence.
-The response also
-carries the sole padded-standard-base64 encoding of the canonical
+The context has one canonical archive,
 `ParliamentTimedOvnCastingContextArchiveV1`, whose complete header-framed Norito
 encoding is bounded at 4,194,304 bytes. The archive's public validator replays
 the TLE transcript, exact timed-OVN session, registration proofs, phase/option
 coherence, and frozen prepared attempt. It contains no registration secret,
-keystore seed, dropout set, masked ballot, release share, or opening. This
-source surface does not make the archive a ledger authorization and is not yet
-workspace-qualified. Deadlines are not duplicated into the V1 archive, so its
+keystore seed, dropout set, masked ballot, release share, or opening. It is not a
+ledger authorization. Deadlines are not duplicated into the V1 archive, so its
 independent validator proves the recorded point-in-time snapshot rather than
-freshness at a later height. A client must refresh an aged archive; every ledger
-mutation independently rechecks current lifecycle and height. The public archive
-is therefore diagnostic material, not wallet authorization. Wallets instead use
-the app-signed
-`/v1/gov/parliament/ballots/{ballot_attempt_id}/casting-proof` response and exact
-ABI 23 proof-only native entry points. Every call supplies an immutable trust
-anchor containing a raw 32-byte network ID, nonzero trusted checkpoint height,
-exact 32-byte checkpoint height-context ID, and exact expected ballot-attempt ID;
-there are no defaults or process-global network values. The proof-page native
-entry point canonical-decodes and authenticates every page without reading the
-keystore seed. An intermediate page must strictly advance the checkpoint,
-contain no casting state, and returns only its authenticated height, context id,
-and `more_available = 1` for durable promotion. A terminal page may leave the
-height unchanged, but must contain the fixed casting witness and membership
-proof; the verifier replay-validates the embedded Core archive, rederives its
-compact binding, and requires exact binding equality. Seed-bearing registration
-and ballot entry points accept terminal pages only, so intermediate pages can
-never authorize secret access.
-Archive-only C and JNI wallet exports have been removed so an untrusted public
-archive cannot remain a callable authorization path. The builders then derive
-purpose-, session-, participant-, survivor-, release-, and choice-separated
-randomness from the exact 32-byte caller-keystore seed, regenerate and compare
-the committed registration, and return only public registration or masked-ballot
-bytes.
-
-The Swift, Android Kotlin, and delegating Java Android APIs snapshot all mutable
-anchor and proof inputs and require the immutable trust anchor explicitly.
-Android Kotlin keeps the seed behind a generation-bound opaque handle, persists
-only an AES-GCM envelope protected by a non-exportable AndroidKeyStore key,
-rejects stale handles after delete/recreate under the per-alias lock, zeroes each
-borrowed seed after one JNI operation, and returns only fixed-width public
-records. Focused Kotlin, isolated Java, JavaScript, static native-contract, and
-Swift parse checks cover legitimate proofs plus malformed, fake-chain,
-wrong-network, wrong-context, wrong-ballot, intermediate-page, and archive-binding
-tampering. These checks are not native artifact execution. These timed-OVN
-wallet entry points are retired by the ballot decision rather than qualified;
-the packaged ABI-21 XCFramework is intentionally not relabeled. No OS-backed erasure of caller or
-cryptographic-library temporaries is claimed.
+freshness at a later height; every ledger mutation independently rechecks current
+lifecycle and height.
 
 - POST `/v1/gov/proposals/deploy-contract`
   - Request (JSON):
@@ -908,16 +835,67 @@ RBAC
   - Manual `SlashGovernanceLock`/`RestituteGovernanceLock` instructions support operator-driven penalties and appeals; restitution is capped by recorded slashes, restores funds to the bond escrow, updates the ledger, and emits `LockRestituted` while keeping the lock active until expiry.
 
 Protected Namespaces
+
+Two independent rules use this name. A transaction must satisfy both.
+
+**The chain parameter `gov_protected_namespaces`** covers contract addresses.
+
 - Custom parameter `gov_protected_namespaces` (JSON array of strings) enables admission gating for deploys into listed namespaces.
-- Each namespace is an exact non-empty printable-ASCII token (`[!-~]+`). Torii
+- Each namespace is an exact non-empty printable-ASCII token (`[!-~]+`).
+  `SetParameter` refuses any other value and a repeated entry, at genesis too. Torii
   rejects whitespace, control characters, non-ASCII text, and unknown request
   fields; it never trims or silently drops an entry.
-- Clients must include transaction metadata key `gov_contract_address` for deploys targeting protected namespaces.
+- An entry covers a contract address in exactly four ways: `*` covers every
+  address; the exact contract address covers itself; `dataspace:<id>` covers the
+  data space with that decimal ID; a data space alias such as `universal` covers
+  the data space it resolves to. Any other entry is stored but covers nothing.
+- `CommitContractDeployment` is refused for a covered address: the deployment
+  needs Parliament. Addresses that no entry covers are not affected, and an empty
+  list covers nothing.
+- Direct calls are checked too: a `ContractCall` transaction to a covered address,
+  and a raw IVM transaction whose `gov_contract_address` metadata is covered. They
+  need an Enacted `DeployContract` proposal for the tuple
+  `(contract_address, code_hash, abi_hash)`; otherwise validation fails with a
+  NotPermitted error.
+- **Before committing a list, check which contracts it covers.** Direct calls to
+  these contracts are refused as soon as the entry is committed:
+  - a contract that was deployed directly, before the entry was added;
+  - a contract that Parliament deployed and whose owner has activated a new
+    revision, before or after the entry was added. `ActivateContractInstance` does
+    not read the list, so the activation itself succeeds.
+
+  No proposal can restore the calls: a `DeployContract` proposal can be enacted only
+  for an address that was never bound, and an enacted lifecycle activation does not
+  count. They work again once the list no longer covers the address, or once the
+  owner activates the exact code that the enacted proposal names. In this release no
+  supported Parliament ballot can approve a contract deployment, so expect that
+  nobody can deploy to a covered address until the list changes.
+- These paths run a contract without reading the list:
+  - a contract call inside a batch transaction;
+  - a raw IVM transaction that selects the contract with `contract_address` or
+    `contract_alias` metadata and sets no `gov_contract_address`;
+  - a call from another contract;
+  - a call made by a trigger.
+
+**The lane manifest's `protected_namespaces`** applies to transactions in that lane, and only if
+the lane's catalog entry names a governance module. An empty set turns the rule off. The names
+are not compared with any address.
+
+- Every transaction with a contract operation or a contract call needs an authority
+  from the validator set that the lane manifests of the data space declare, and the
+  approvals of the manifest quorum. Any other account is refused with
+  `authority not part of lane validator set`, with or without the metadata key
+  below. If those manifests declare no validators, neither check applies.
+- A transaction with contract operations must set the metadata key
+  `gov_contract_address`, and every contract address it names must equal that value.
+  Contract operations are code uploads, registrations and removals, deployments,
+  activations, deactivations, and raw IVM transactions with `contract_address`
+  metadata. A transaction that only calls contracts may omit the key.
+- A transaction may contain one `CommitContractDeployment`, and then no activation
+  or deactivation. It may not contain both an activation and a deactivation.
 - `gov_manifest_approvers`: optional JSON array of <i105-account-id> account IDs. When a lane manifest declares a quorum greater than one, admission requires the transaction authority plus the listed accounts to satisfy the manifest quorum.
 - Telemetry exposes holistic admission counters via `governance_manifest_admission_total{result}` so operators can distinguish successful admits from `missing_manifest`, `non_<i105-account-id>_authority`, `quorum_rejected`, `protected_namespace_rejected`, and `runtime_hook_rejected` paths.
 - Telemetry surfaces the enforcement path via `governance_manifest_quorum_total{outcome}` (values `satisfied` / `rejected`) so operators can audit missing approvals.
-- Lanes enforce the namespace allowlist published in their manifests. Any transaction that sets `gov_contract_address` must resolve into a protected dataspace alias present in the manifest's `protected_namespaces` set. `RegisterSmartContractCode` submissions without this metadata are rejected when protection is enabled.
-- Admission enforces that an Enacted governance proposal exists for the tuple `(contract_address, code_hash, abi_hash)`; otherwise validation fails with a NotPermitted error.
 
 Runtime Upgrade Hooks
 - Lane manifests may declare `hooks.runtime_upgrade` to gate runtime change-set instructions (`ProposeRuntimeUpgradeProposal` and `AttestRuntimeSupportV1`).
@@ -934,20 +912,28 @@ Runtime Upgrade Hooks
 - Telemetry tracks enforcement outcomes via `governance_manifest_hook_total{hook="runtime_upgrade", outcome="allowed|rejected"}`.
 - Transactions satisfying the hook must include metadata `gov_upgrade_id=<value>` (or the manifest-defined key) alongside any <i105-account-id> approvals required by the manifest quorum.
 
-Convenience Endpoint
-- POST `/v1/gov/protected-namespaces` — applies `gov_protected_namespaces` directly on the node.
-  - Request: { "namespaces": ["apps", "system"] }
-  - Response: { "ok": true, "applied": 1 }
-  - Notes: The closed request accepts only `namespaces` and optional
-    `authority`; it contains no signing secret. Intended for admin/testing and
-    requires an API token if configured. For production, prefer submitting a
-    signed transaction with `SetParameter(Custom)`.
+Changing the Protected Namespaces
+- A signed `SetParameter` transaction replaces the complete list. The signing
+  account needs `CanSetParameters`.
+- `iroha --fee-payer authority app gov protected set --namespaces universal`
+  signs and submits it, waits for the result, and fails when the transaction does
+  not commit. `protected clear` does the same with an empty list, which `set`
+  refuses. With the global `--emit-instructions` flag both print the instruction
+  and submit nothing.
+- POST `/v1/gov/protected-namespaces` drafts that transaction for an external
+  signer. It never submits a transaction or changes chain state.
+  - Authentication: operator request signature.
+  - Request: { "namespaces": ["universal", "dataspace:7"], "authority": "<i105-account-id>"? }
+  - Response: { "ok": true, "namespace_count": 2, "submitted": false,
+    "tx_instructions": [{ "wire_id": "iroha.set_parameter", "payload_hex": "…" }],
+    "signable_transaction_b64": "…" | null }
+  - The closed request accepts only these two fields and contains no signing
+    secret. `signable_transaction_b64` is null unless `authority` is given.
+  - Namespaces must be unique, non-empty ASCII tokens without whitespace.
+  - The policy changes only when the caller signs and submits the instruction
+    and the transaction commits. Confirm with GET `/v1/gov/protected-namespaces`.
 
 CLI Helpers
-- Both standalone ballot modes take `authority` and the exact canonical
-  `network_id` from the client configuration and authenticate that request
-  through the configured account signer. Public-input files cannot override
-  either identity or introduce alternate chain selectors.
 - `iroha --output-format text app gov deploy audit --contract-address irohac1...`
   - Fetches the active binding for the governed contract address and cross-checks that:
     - Torii stores bytecode for the active `code_hash`, and its canonical
@@ -957,20 +943,15 @@ CLI Helpers
     - An enacted governance proposal exists for `(contract_address, code_hash, abi_hash)` as derived by the same proposal-id hashing the node uses.
 - `iroha app gov deploy meta --contract-address irohac1... [--approver <i105-account-id> --approver <i105-account-id>]`
   - Emits the JSON metadata skeleton used when submitting deployments into protected namespaces, including `gov_contract_address` and optional `gov_manifest_approvers` for satisfying manifest quorum rules.
-- `iroha app gov vote --mode zk --referendum-id <id> --backend <tag> --envelope-b64 <b64> [--owner <i105-account-id> --nullifier <32-byte-hex> --amount <Quantity> --duration-blocks <u64> --direction <Aye|Nay|Abstain>]`
-  - Submits the canonical flat ZK V1 envelope for a standalone
-    referendum. It does not submit a Parliament timed-OVN ballot. It validates canonical
-    I105 account ids, canonicalizes 32-byte nullifier hints, and merges the
-    closed optional hint set from `--public <path>` into the request.
-  - The nullifier is derived from the proof commitment (public input) plus `domain_tag`, exact `network_id`, and `election_id`; `--nullifier` is validated against the proof when supplied.
-  - The one-line summary now surfaces a deterministic `fingerprint=<hex>` derived from the encoded `CastZkBallot` along with any decoded hints (`owner`, `amount`, `duration_blocks`, `direction` when provided).
-  - CLI responses annotate `tx_instructions[]` with `payload_fingerprint_hex` plus decoded fields so downstream tooling can verify the skeleton without reimplementing Norito decoding.
-  - When any lock hint is provided, ZK ballots must supply `owner`, `amount`, and `duration_blocks`; partial hints are rejected. When `min_bond_amount > 0`, lock hints are required. Direction remains optional and is treated as a hint only.
-- `iroha app gov vote --mode plain --referendum-id <id> --owner <i105-account-id> --amount <Quantity> --duration-blocks <u64> --direction <Aye|Nay|Abstain>`
-  - Standalone referendum helper only. `--owner` accepts canonical I105
-    literals; pass domain context through the surrounding scoped interface when
-    required.
-  - Summary output mirrors `vote --mode zk` by including the encoded instruction fingerprint and human-readable ballot fields (`owner`, `amount`, `duration_blocks`, `direction`), providing quick confirmation before signing the skeleton.
+- `iroha app gov vote --referendum-id <id> --owner <i105-account-id> --amount <Quantity> --duration-blocks <u64> --direction <Aye|Nay|Abstain>`
+  - Casts a plain ballot on an existing standalone referendum. It builds
+    `CastPlainBallot` locally, signs and submits it, waits for the result, and
+    fails when the chain refuses the ballot. It does not submit a Parliament
+    ballot.
+  - `--owner` must be the configured signing account.
+  - The command refuses a referendum that the node reports in ZK mode before
+    signing anything. No CLI command drafts or casts a standalone ZK ballot,
+    because Core refuses every one of them.
 
 Governed Contract Lookup
 - GET `/v1/gov/contracts/{contract_address}` — returns the retained revisioned lifecycle for a canonical contract address, including inactive addresses.

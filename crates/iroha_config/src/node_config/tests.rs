@@ -1250,7 +1250,7 @@ fn absolute_lexical_resolves_against_the_working_directory() {
     assert_eq!(absolute_lexical(Path::new("a/../b")), Some(cwd.join("b")));
     assert_eq!(
         absolute_lexical(Path::new("/x/y/../../../z")),
-        Some(cwd.join("/z"))
+        Some(cwd.join(Path::new("/z")))
     );
     assert_eq!(absolute_lexical(Path::new("")), None);
 }

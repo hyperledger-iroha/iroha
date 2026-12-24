@@ -28,6 +28,7 @@ def checkpointId : String := "runtime_checkpoint_policy_v1"
 def operatorId : String := "sccp_test_network_operator"
 def pqBeaconId : String := "sumeragi_pq_beacon"
 def votingId : String := "validator_voting_upgrade_v1"
+def protectedNamespacesId : String := "gov_protected_namespaces"
 
 /-- Publication is strictly before selection. Read the previous order from the original table,
 so an undecodable value cannot free the election or its preparation epoch. -/
@@ -40,10 +41,12 @@ def votingPublication (v : VotingInputs) (p : Nat) (s : State) : Bool :=
         old.valid && old.network == plan.network && decide (satAdd old.selectionEpoch 2 ≤ current.index)
 
 /-- Policies with a strict payload schema. `typedOk` additionally checks the proposed
-ballot budgets at the signed cadence against the retained live casting windows. -/
+ballot budgets at the signed cadence against the retained live casting windows. For the protected
+contract namespaces, `policyOk` is the parser that the deployment and call gates read with. -/
 def policyIds : List String :=
   ["runtime_upgrade_policy_v1", "runtime_provenance_policy_v1", "runtime_emergency_panel_v1",
-   "parliament_lifecycle_v1", "parliament_ballot_v1", "private_dataspace_admission_v1"]
+   "parliament_lifecycle_v1", "parliament_ballot_v1", "private_dataspace_admission_v1",
+   protectedNamespacesId]
 
 /-- Never written by SetParameter. -/
 def reservedIds : List String :=
@@ -134,6 +137,32 @@ theorem setCustom_reserved {e a id p} {w w' : World State} (r : id ∈ reservedI
   rcases r with r | r
   · have := g.1.1.1.1.1; simp [r] at this
   · have := g.1.1.1.1.2.1; simp [r] at this
+
+/-- Every strict policy can be decoded in the committed parameter table. -/
+def PoliciesReadable (e : Env) (s : State) : Prop :=
+  ∀ id ∈ policyIds, ∀ p, s.custom id = some p → e.policyOk id p = true
+
+/-- A policy with a strict payload is stored as proposed, and only if its own parser accepts it.
+This holds at every height, genesis included. -/
+theorem setCustom_policy {e a id p} {w w' : World State} (policy : id ∈ policyIds)
+    (h : (setCustom e a id p).run w = .ok ((), w')) :
+    e.policyOk id p = true ∧ w'.fam.custom id = some p := by
+  obtain ⟨_, g, _, rfl⟩ := (setCustom_ok ..).1 h
+  have accepted := g (!policyIds.contains id || e.policyOk id p, .malformed) (by simp [classGuards])
+  have ordinary : id ≠ settlementId := by rintro rfl; revert policy; decide
+  exact ⟨by simpa [policy] using accepted, by simp [withCustom, stored, ordinary]⟩
+
+/-- No custom update leaves an unreadable strict policy behind. -/
+theorem setCustom_policies_readable {e a id p} {w w' : World State} (readable : PoliciesReadable e w.fam)
+    (h : (setCustom e a id p).run w = .ok ((), w')) : PoliciesReadable e w'.fam := by
+  intro other policy raw found
+  by_cases same : other = id
+  · subst same
+    obtain ⟨accepted, written⟩ := setCustom_policy policy h
+    rw [written] at found
+    exact Option.some.inj found ▸ accepted
+  · obtain ⟨_, _, _, rfl⟩ := (setCustom_ok ..).1 h
+    exact readable other policy raw (by simpa [withCustom, put_ne same] using found)
 
 /-- Installing the test-network operator requires the authenticated Global genesis input, a vacant
 slot and a decodable account. Even an identical second assignment fails the vacancy check. -/

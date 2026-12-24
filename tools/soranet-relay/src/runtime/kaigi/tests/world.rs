@@ -344,12 +344,9 @@ impl Stream {
     pub(super) async fn route(&mut self, channel_id: &Digest32) {
         let mut frame = vec![crate::exit::ExitStreamTag::KaigiStream.as_u8(), 0];
         frame.extend_from_slice(channel_id);
-        soon(async {
-            self.send.write_all(&frame).await?;
-            self.send.flush().await
-        })
-        .await
-        .expect("route open");
+        soon(self.send.write_all(&frame)).await.expect("route open");
+        // Nothing may follow, so the sealed record must leave now.
+        soon(self.send.flush()).await.expect("route open");
     }
 
     pub(super) async fn write(&mut self, kind: Kind, body: &[u8]) {

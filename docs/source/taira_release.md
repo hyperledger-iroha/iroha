@@ -82,10 +82,37 @@ Without it the operator could register routes but not activate them.
 Create the key with `kagami keys --algorithm ed25519`, because other algorithms are refused.
 
 Before anything stops, the host proves both live networks from its own records,
-including the four original BPNG validators, which keep running. The native
-coordinator then archives the four state directories, starts the new network and
-restores the old one if that fails. The command checks every archived block and
+including the four original BPNG validators, which keep running. The signed
+inventory names the state directory of every validator by device and inode. The
+native coordinator then archives the four state directories and starts the new
+network. If a step up to the edge check fails, it rolls back: first the edge, if
+it was touched, then every validator to its old unit, release and state directory,
+and it starts the validator again. It never stops a validator whose original state
+directory it cannot identify. Once the edge check has passed, the new network
+stays: a later failure leaves only bookkeeping unfinished. A rolled back attempt
+can leave its release directories on the host, so the next attempt needs a new
+signed commit. While another attempt still holds the host, preflight refuses the
+next one before it changes anything. The command checks every archived block and
 reports a changed BPNG validator.
+
+A rollback can also stop half way, for example when a connection drops. Nothing
+resumes it automatically, and until you do, validators can stay stopped and every
+deployment is refused. See [Resume a rollback](#resume-a-rollback).
+
+The dispatcher that is installed on the host performs these steps, not the new
+release. A dispatcher from before the inventory named the state directories
+refuses the inventory at preflight, before anything stops. Replace it first:
+
+1. Stop the four `iroha3d-taira-validator-*` units.
+2. Capture the current runtime and run the
+   [dispatcher transition](../../crates/iroha_cli/DISPATCHER_TRANSITION.md). It
+   needs the four validators stopped.
+3. Start the four units again and wait until all four validators are ready. The
+   replacement refuses a stopped validator.
+4. Capture the host pair and `native-edge-capability.json` again. The transition
+   changed the dispatcher and the four guards, and both records contain their
+   hashes.
+5. Run the replacement.
 
 Move `https://taira.sora.org` back to the original network before a replacement.
 Every deployment publishes `taira.conf` from the authority directory over the live
@@ -102,7 +129,9 @@ Prepare the host first:
   replaced by hand, so rehearse the adoption before relying on it.
 - Refresh `native-edge-capability.json` so that its incumbent is the running
   network and its publication is the moved file. The capability from the first
-  installation names the original network.
+  installation names the original network. Do this again after every rollback that
+  touched the edge. The edge refuses an old capability only after the validators
+  have been replaced.
 - Serve the five new names from the host's system nginx: a certificate that covers
   them, a route from `reset` to ports 28880–28883 and one from each `reset-N` to
   port 28879 + N. `/etc/nginx/nginx.conf` includes each site file by name, so add
@@ -111,6 +140,47 @@ Prepare the host first:
   paths need their own locations there.
 - Remove unit drop-ins from the four `iroha3d-taira-validator-*` units, such as
   a runtime `CPUQuota`. Every deployment refuses them.
+- Keep the unit files of the four BPNG validators installed. The command refuses
+  a host without them.
+- Start `taira.conf` from the published nginx file. Keep every route of the BPNG
+  network, all servers in their order with their listeners and host names, every
+  setting outside the `server` and `upstream` blocks, and every `include`. A
+  server that shares a port with the BPNG network also keeps its settings outside
+  the `location` blocks. The command refuses any other candidate, so publish such
+  a change separately. It does not read other nginx files. If the BPNG network has
+  routes there, check them through the public address after the replacement.
+
+#### Resume a rollback
+
+The attempt is unfinished while
+`/private/runtime/taira-public-reset/journal-v1/DEPLOYMENT.journal.json` exists on
+the host. Resume the rollback only if its `status` is `rolling_back`. Its
+`deployment_id` also stands in the `assembly/inventory.json` of the attempt, which
+is one of the `cutover-*` directories next to `journal-v1`. The inventory names the
+release commit. As root on the host, repeat the native apply with the retained
+inputs of that attempt:
+
+```sh
+cd /private/runtime/taira-public-reset
+release-import-COMMIT-RESULT/artifacts/bin/iroha taira public-reset apply \
+  --inventory "$PWD/cutover-OPERATION/assembly/inventory.json" \
+  --authorization "$PWD/cutover-OPERATION/assembly/authorization.json" \
+  --trusted-public-key "$PWD/authority/trusted-public-key.json" \
+  --ssh-identity "$PWD/authority/id_ed25519" \
+  --known-hosts "$PWD/authority/known_hosts"
+```
+
+A journal in this state can only roll back, also after the signed window has
+ended. The command continues where the rollback stopped. It ends with an error
+that says `resumed public-reset rollback completed`, and the journal moves to
+`journal-v1/rolled-back/`. Check that the four validators run, then prepare the
+next attempt.
+
+If it stops again, correct the reported cause and repeat it. The edge comes first:
+while its rollback fails, no validator is rolled back and the four new validators
+keep running. Do not start a unit, change a `current` link or move a state
+directory by hand. The rollback compares them with the signed inventory and
+refuses what it did not leave there.
 
 Missing inputs, a failed configuration check, unreadable history, a timeout
 or disagreement between validators stop deployment. None authorizes a reset.
@@ -124,6 +194,18 @@ AppArmor template](../../configs/soranexus/taira/inrou-ovh.apparmor.in), and
 loads the release profile. Fresh installs bind the four native validator
 paths. Updates bind the exact executable path for that update. A mismatch
 with an existing profile stops deployment before the service switch.
+An update makes the same checks first, before it records an attempt, prepares
+configuration or replays history. After loading the profile and before stopping
+any validator, an update runs the candidate once with `--version` and requires
+that process to carry the release profile. The approved replacement makes no such
+test run. After start, each validator must run under its own release profile in
+enforce mode. An update that finds another label stops the new validators like
+any other failed start; a fresh installation or the approved replacement reports
+the failure and leaves them running. The replacement checks the label after
+`network.json` names the new network. Repeating the deployment of an installed
+release checks the label again. After such a failure of the replacement, repeat
+plain `make deploy-taira`: the network that `--replace-network` names is no longer
+installed, so the command refuses the option.
 
 During commissioning the initial processes defer automatic Inrou host
 adverts until restart with the seated beacon provider. This reserves the
@@ -139,8 +221,18 @@ An interrupted apply retains its journal. Reconcile the reported attempt before
 retrying. If the local `network.json` is missing, a rerun can recover it from
 the completed native deployment after checking its retained proof, genesis,
 validator units, running binaries and the network identity on all four ports.
-An existing pin remains authoritative. Separate service credentials and
-governance decisions still apply.
+An existing pin remains authoritative, with one exception. If the connection ends
+during the [approved replacement](#replace-the-one-approved-network), the host
+can finish without the controller. Run the same command again, or a routine
+deployment. The controller recorded the operation that it started, and the host
+must prove that exactly this operation completed: the native receipt, the owner's
+decision, the four running validators and the four archived ledgers. Only then
+does the controller replace the pin, and it says so. An operation that did not
+complete leaves the pin unchanged. While the first operation still runs on the
+host, the command says so and starts no second one. Another controller, or one
+that lost its attempt directories, keeps refusing the new network. Compare the
+network identity with the controller that ran the replacement before you change
+that pin. Separate service credentials and governance decisions still apply.
 
 ## Local Taira release preparation
 
@@ -729,23 +821,30 @@ match the explicit validator unit input and digest. Reset execution durably
 retains the prior unit, records publication intent, atomically installs the
 candidate unit and records the exact service-manager reload. Interrupted forward
 and rollback publication resume only from that durable evidence. An occupied
-validator additionally signs its required prior `service_state`: `running`, or
-`stopped` with the independently selected state-root device/inode. There is no
-implicit state or fallback from a failed running-process check. Both modes retain
-all exact prior artifact, loaded-unit, selector and custody checks. Stopped mode
-also proves no service job, PID, populated cgroup or escaped state reference.
+validator additionally signs its required prior `service_state`: `running` or
+`stopped`, each with the independently selected state-root device/inode. There is
+no implicit state or fallback from a failed running-process check. Both modes
+retain all exact prior artifact, loaded-unit, selector, state identity and custody
+checks. Stopped mode also proves no service job, PID, populated cgroup or escaped
+state reference.
 
 Reset retains the original state inode at
 `<reset_guard>/rollback/<authorization_nonce>/state` by same-filesystem rename;
 it does not copy old ledger contents into the newly initialized chain or create
 an off-host backup. Approval must identify the old/new genesis and resulting
 active-state loss. Rollback before deployment proof restores the old unit,
-selector and retained state. Running mode proves the restored old process;
+selector and retained state. Before it stops a validator, it proves that the state
+root or the retained directory is the signed original. A marker of an earlier reset
+in that directory is accepted as history and never replaces this proof; a marker of
+the failed reset is refused. A validator that the reset did not change stays
+running. Running mode proves the restored old process;
 stopped mode stays stopped and proves absence, without claiming recovery or
 health. Cached and conservative rollback use the same signed state. Cleanup
 protects the selected prior configuration release and every admitted runtime
 artifact root using authenticated occupied-target records. Malformed or
-inconsistent prior state cannot authorize cleanup. Proven deployments cannot roll backthrough this workflow, and ambiguous writes require their retained recovery path.
+inconsistent prior state cannot authorize cleanup. Proven deployments cannot roll
+back through this workflow, and ambiguous writes require their retained recovery
+path.
 
 These preparation operations do not authorize replacement of shared network
 state. The reviewed inventory, explicit reset authorization, and independently
@@ -911,6 +1010,10 @@ it. The second requires all nine binaries and rechecks their x86_64 ELF headers,
 digests, sizes, source and root-owned mode 0755 custody. Neither phase builds
 code or overwrites an existing release.
 
+The updater executes the candidate daemon and `iroha` itself. Each must be larger
+than 1 MB and must report its own name for `--version`. A failure ends the update
+before any validator stops.
+
 The updater preserves validator signing custody, committed configuration and
 ledger state. It submits no transactions. Scheduling epochs retain the incumbent
 authenticated authority. Helpers that run as separate services still need their
@@ -968,7 +1071,8 @@ an application transaction as state-resolved Applied after installation.
 A v2 failure after startup requires explicit reconciliation. Preserve the
 last completed deployment and all attempts. The native maintenance command
 requires a v2 plan without a failed start. The updater rejects incompatible
-live requests before transfer or shutdown.
+live requests before transfer. The guest refuses a v1 plan before it creates an
+attempt or stops a validator.
 
 To inspect historical v1 attempts offline use `--plan-only` with
 `--failed-start-chain /absolute/owner-private/taira/failed-chain.json`.
@@ -984,8 +1088,19 @@ The chain admits 1–16 distinct operations, with an 8 MiB bound per public reco
 and a 32 MiB aggregate read budget. Each intent must authenticate the exact earlier
 prefix. Installed unit bytes follow the immediately preceding attempt; accepted
 health remains the unchanged completed baseline. Every ancestor must have all
-four units installed and a recorded startup failure, with no completion or
-rollback marker. Partial observations remain diagnostic. A historical
+four units installed and a recorded startup failure.
+
+The review does not detect an attempt that also has a `result.json` or
+`rollback.json`. It reads only the five named records, never the attempt
+directory, and it refuses a chain whose `records` name any other file. No other
+updater step checks a v1 attempt for those two files. The review does require
+`failure.json` to record a started candidate, which excludes an attempt that
+rolled back before the start. An attempt that failed after it wrote
+`result.json` passes as a failed start. Look for both files in each attempt
+directory before you capture its records, and reconcile an attempt that has
+either one by hand.
+
+Partial observations remain diagnostic. A historical
 review cannot promote a failed attempt to completed health. After a transfer
 failure before installation, reuse the same retained preparation with a fresh
 operation. Preserve the original executable digests and all attempt records.

@@ -24,6 +24,10 @@ const MIN_INPUTS: usize = 128;
 /// Called only after refusing an original proposal containing merged entries.
 /// A missing gate decision, including one held local refusal, disables the
 /// whole pass. In that case even the accepted prefix must stay cold (D2).
+#[expect(
+    clippy::large_stack_arrays,
+    reason = "one 20 KiB window on the 64 MiB Sumeragi stack avoids an unadmitted heap allocation"
+)]
 pub(super) fn prepare_identities(
     proposal: &SignedBlock,
     gate: &BlockInputsChecked<'_>,

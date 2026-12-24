@@ -11,7 +11,8 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         "validator_generation", "epoch_authorization", "dkg_session", "dkg_transcript",
         "committee_transition", "monetary_plan", "monetary_bond_plan", "monetary_unbond_plan",
         "monetary_slash_plan", "fee_reward_claim_plan", "rebind_peer",
-        "pq_validator_generation", "pq_epoch_authorization", "voting_upgrade_authorization",
+        "pq_validator_generation", "pq_epoch_authorization", "pq_retention_authorization",
+        "voting_upgrade_authorization",
     ]
 
     func testCanonicalRustFixtures() throws {
@@ -131,6 +132,14 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         guard case .pqV1 = genesis.beacon else { return XCTFail("expected PQ beacon") }
         XCTAssertEqual(genesis.noritoPayload, pqGenesis)
 
+        let pqRetention = try XCTUnwrap(rows["pq_retention_authorization"], "regenerate norito_v1.tsv")
+        let retention = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: pqRetention)
+        XCTAssertEqual(retention.version, 1)
+        XCTAssertEqual(retention.epoch, 1)
+        XCTAssertEqual(retention.decision, .retain)
+        guard case .pqV1 = retention.beacon else { return XCTFail("expected PQ beacon") }
+        XCTAssertEqual(retention.noritoPayload, pqRetention)
+
         let original = try XCTUnwrap(rows["voting_upgrade_authorization"], "regenerate norito_v1.tsv")
         let upgrade = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: original)
         XCTAssertEqual(upgrade.version, 2)
@@ -148,35 +157,70 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         }
     }
 
+    func testEveryRowThatRustRefusesIsRefused() throws {
+        let refused = try fixtureLines().filter { $0.key.hasPrefix("refused_") }
+        let decoders: [String: (Data) throws -> Void] = [
+            "refused_validator_generation_": { _ = try ValidatorStakingNoritoV1.ValidatorGeneration(noritoPayload: $0) },
+            "refused_epoch_authorization_": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
+        ]
+        for prefix in decoders.keys {
+            XCTAssertTrue(refused.keys.contains { $0.hasPrefix(prefix) }, "missing \(prefix) rows")
+        }
+        for (name, bytes) in refused {
+            let decode = try XCTUnwrap(decoders.first { name.hasPrefix($0.key) }?.value, name)
+            XCTAssertThrowsError(try decode(bytes), "\(name) was accepted")
+        }
+    }
+
+    /// One change per clause of Rust `ValidatorEpochAuthorizationV1::validate`, refused for its reason.
     func testEpochAuthorizationsThatRustRefusesDoNotDecode() throws {
         typealias Authorization = ValidatorStakingNoritoV1.EpochAuthorization
         let rows = try fixtureRows()
         let absent = Data(repeating: 0, count: 32)
         let named = Data(repeating: 7, count: 32)
-        let genesis = try fields(XCTUnwrap(rows["epoch_authorization"]))
-        let genesisChanges: [(Int, Data)] = [
-            (2, uint(1)), (3, uint(2)), (5, uint(1)), (6, absent), (8, named), (9, named),
-        ]
-        for (index, value) in genesisChanges {
-            XCTAssertThrowsError(try Authorization(
-                noritoPayload: replacing(genesis, index: index, value: value)), "genesis field \(index)")
+        let interval = "invalid epoch authorization"
+        let beacon = "incompatible beacon decision"
+        let authority = "epoch authorization names no authority"
+        let identity = "epoch authorization contradicts its decision"
+        func installed(_ session: Data, _ transcript: Data) -> Data {
+            uint(1, bytes: 4) + record([record([session, transcript])])
         }
+        func assertRefused(_ name: String, _ fields: [Data], _ changes: [(Int, Data, String)], line: UInt = #line) {
+            for (index, value, reason) in changes {
+                let bytes = replacing(fields, index: index, value: value)
+                XCTAssertThrowsError(try Authorization(noritoPayload: bytes), "\(name) field \(index)", line: line) { error in
+                    guard case CanonicalNoritoDecodingError.invalidField(let actual) = error else {
+                        return XCTFail("\(name) field \(index): unexpected \(error)", line: line)
+                    }
+                    XCTAssertEqual(actual, reason, "\(name) field \(index)", line: line)
+                }
+            }
+        }
+
+        for name in ["epoch_authorization", "pq_epoch_authorization"] {
+            assertRefused(name, try fields(XCTUnwrap(rows[name])), [
+                (2, uint(1), identity), (3, uint(2), identity), (5, uint(1), identity), (6, absent, authority),
+                (7, installed(named, named), beacon), (8, named, identity), (9, named, identity),
+            ])
+        }
+
         var activation = try fields(XCTUnwrap(rows["voting_upgrade_authorization"]))
         activation[0] = uint(1, bytes: 2)
         XCTAssertNoThrow(try Authorization(noritoPayload: record(activation)))
-        let activationChanges: [(Int, Data)] = [
-            (2, uint(0)), (3, uint(1)), (6, absent), (8, absent), (9, absent), (10, uint(2, bytes: 4)),
-        ]
-        for (index, value) in activationChanges {
-            XCTAssertThrowsError(try Authorization(
-                noritoPayload: replacing(activation, index: index, value: value)), "activation field \(index)")
-        }
+        XCTAssertNoThrow(try Authorization(
+            noritoPayload: replacing(activation, index: 7, value: installed(named, named))))
+        assertRefused("activation", activation, [
+            (2, uint(0), identity), (3, uint(0), interval), (3, uint(1), identity), (4, uint(300), interval),
+            (6, absent, authority), (7, uint(0, bytes: 4), beacon),
+            (7, installed(absent, named), beacon), (7, installed(named, absent), beacon),
+            (8, absent, identity), (9, absent, identity), (10, uint(2, bytes: 4), identity),
+        ])
+
         var retention = activation
         retention[9] = absent
         retention[10] = uint(2, bytes: 4)
         XCTAssertEqual(try Authorization(noritoPayload: record(retention)).decision, .retain)
-        XCTAssertThrowsError(try Authorization(
-            noritoPayload: replacing(retention, index: 10, value: uint(3, bytes: 4))))
+        assertRefused("retention", retention, [(9, named, identity), (10, uint(3, bytes: 4), identity)])
     }
 
     func testValidatorGenerationRequiresAnExactOrderedSingleSuiteRoster() throws {
@@ -463,6 +507,7 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
             "rebind_peer": { _ = try ValidatorStakingNoritoV1.RebindPeer(noritoPayload: $0) },
             "pq_validator_generation": { _ = try ValidatorStakingNoritoV1.ValidatorGeneration(noritoPayload: $0) },
             "pq_epoch_authorization": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
+            "pq_retention_authorization": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
             "voting_upgrade_authorization": { _ = try ValidatorStakingNoritoV1.EpochAuthorization(noritoPayload: $0) },
         ]
         for (kind, bytes) in rows {
@@ -812,7 +857,12 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         record([uint(UInt64(mantissa.count), bytes: 4) + Data(mantissa), uint(UInt64(scale), bytes: 4)])
     }
 
+    /// The rows that Rust accepts; rows named `refused_*` hold encodings that Rust refuses.
     private func fixtureRows() throws -> [String: Data] {
+        try fixtureLines().filter { !$0.key.hasPrefix("refused_") }
+    }
+
+    private func fixtureLines() throws -> [String: Data] {
         var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         while directory.path != "/" {
             let fixture = directory.appendingPathComponent("fixtures/validator_staking/norito_v1.tsv")
@@ -821,7 +871,8 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
                 for line in try String(contentsOf: fixture, encoding: .utf8).split(separator: "\n") {
                     if line.isEmpty || line.hasPrefix("#") { continue }
                     let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
-                    guard fields.count == 2, expectedKinds.contains(String(fields[0])), rows[String(fields[0])] == nil,
+                    guard fields.count == 2, rows[String(fields[0])] == nil,
+                          expectedKinds.contains(String(fields[0])) || fields[0].hasPrefix("refused_"),
                           fields[1].count.isMultiple(of: 2) else {
                         throw FixtureError.invalidRow(String(line))
                     }

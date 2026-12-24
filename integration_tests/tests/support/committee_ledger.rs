@@ -40,7 +40,7 @@ use iroha::{
     },
 };
 use iroha_primitives::{json::Json, numeric::Numeric};
-use std::cell::{Cell, RefCell};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[path = "committee_ledger/fees.rs"]
 mod fees;
@@ -224,8 +224,8 @@ pub struct Ledger<'a> {
     /// Checkpoint of the signed genesis block itself.
     genesis: SumeragiFinalityCheckpoint,
     /// Newest checkpoint promoted from the signed genesis by verified finality alone.
-    trusted: RefCell<SumeragiFinalityCheckpoint>,
-    active_release_key: Cell<Option<TleKeySessionId>>,
+    trusted: Mutex<SumeragiFinalityCheckpoint>,
+    active_release_key: Mutex<Option<TleKeySessionId>>,
 }
 
 impl<'a> Ledger<'a> {
@@ -274,9 +274,21 @@ impl<'a> Ledger<'a> {
             network,
             admin,
             genesis: trusted.clone(),
-            trusted: RefCell::new(trusted),
-            active_release_key: Cell::new(None),
+            trusted: Mutex::new(trusted),
+            active_release_key: Mutex::new(None),
         })
+    }
+
+    /// The newest trusted checkpoint. Never hold it while waiting for the network.
+    fn trusted(&self) -> MutexGuard<'_, SumeragiFinalityCheckpoint> {
+        self.trusted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The release key that the newest installation made active, if there is one.
+    fn active_release_key(&self) -> MutexGuard<'_, Option<TleKeySessionId>> {
+        self.active_release_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn height(&self) -> Result<u64> {
@@ -287,7 +299,7 @@ impl<'a> Ledger<'a> {
     async fn submit(
         &self,
         client: &Client,
-        instructions: impl IntoIterator<Item = impl Into<InstructionBox>>,
+        instructions: impl IntoIterator<Item = impl Into<InstructionBox>> + Send,
     ) -> Result<SignedTransaction> {
         committee_parliament::submit_and_observe(
             client,
@@ -345,11 +357,11 @@ impl<'a> Ledger<'a> {
     /// Authenticate every block after the trusted checkpoint through `end`, in order.
     async fn blocks_through(&self, end: u64) -> Result<Vec<VerifiedSumeragiBlock>> {
         let mut blocks = Vec::new();
-        while self.trusted.borrow().height() < end {
-            let trusted = self.trusted.borrow().clone();
+        while self.trusted().height() < end {
+            let trusted = self.trusted().clone();
             let (page, promoted) = self.next_page(trusted, end).await?;
             blocks.extend(page);
-            self.trusted.replace(promoted);
+            *self.trusted() = promoted;
         }
         Ok(blocks)
     }
@@ -554,8 +566,7 @@ impl<'a> Ledger<'a> {
     async fn committee(&self) -> Result<Vec<PeerId>> {
         self.authenticate(&self.admin).await?;
         Ok(self
-            .trusted
-            .borrow()
+            .trusted()
             .tip()
             .committee
             .iter()
@@ -581,15 +592,17 @@ impl<'a> Ledger<'a> {
 
     /// Verify a peer's fee-policy registry against finality chained from the signed genesis.
     async fn authenticate(&self, client: &Client) -> Result<ValidationFeePolicyProofCatchUp> {
-        let trusted = self.trusted.borrow().clone();
+        let trusted = self.trusted().clone();
         let proof = read_on_dedicated_thread({
             let reader = client.client().clone();
             move || reader.catch_up_validation_fee_current_policy_proof(&trusted)
         })
         .await?;
-        if proof.promoted_checkpoint.height() > self.trusted.borrow().height() {
-            self.trusted.replace(proof.promoted_checkpoint.clone());
+        let mut trusted = self.trusted();
+        if proof.promoted_checkpoint.height() > trusted.height() {
+            *trusted = proof.promoted_checkpoint.clone();
         }
+        drop(trusted);
         Ok(proof)
     }
 
@@ -643,7 +656,7 @@ impl<'a> Ledger<'a> {
         let kind = proposal.proposal_kind(&operator);
         let content = kind.fingerprint();
         let history = self.history(self.height().await?).await?;
-        self.active_release_key.set(history.release_key);
+        *self.active_release_key() = history.release_key;
         if !history.proposals.contains(&content) {
             let client = self.member(&operator)?;
             read_on_dedicated_thread(move || {
@@ -750,7 +763,7 @@ impl<'a> Ledger<'a> {
 
     async fn ledger_time_ms(&self) -> Result<u64> {
         self.authenticate(&self.admin).await?;
-        let header = self.trusted.borrow().tip().block_header.clone();
+        let header = self.trusted().tip().block_header.clone();
         Ok(u64::try_from(header.creation_time().as_millis())?)
     }
 }

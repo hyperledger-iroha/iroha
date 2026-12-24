@@ -725,7 +725,6 @@ fn forge_qc(qc: &mut Qc, members: usize, named: &[u32], signers: &[&KeyPair], me
         .collect();
     qc.agg_sig = AggregateSignature(consensus::aggregate(&signatures).unwrap());
 }
-/// `context` with its equal-vote BLS signing generation replaced by `keys`.
 fn members(keys: &[KeyPair]) -> Vec<ValidatorCommitteeMemberV1> {
     validators(keys)
         .into_iter()
@@ -735,6 +734,7 @@ fn members(keys: &[KeyPair]) -> Vec<ValidatorCommitteeMemberV1> {
         })
         .collect()
 }
+/// `context` with its equal-vote BLS signing generation replaced by `keys`.
 fn with_committee(context: &ValidatorEpochContextV1, keys: &[KeyPair]) -> ValidatorEpochContextV1 {
     let committee = members(keys);
     let generation = ValidatorGenerationV1::from_committee(
@@ -1003,7 +1003,9 @@ fn epoch_boundaries_use_exact_native_quorums_without_application_seals() {
 
 #[test]
 fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
-    let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..7, 9)], 6);
+    // Activate the prior election without opening another one. A simultaneous
+    // preparation would also bind the anchor and the next authorization ID.
+    let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..7, 9)], 8);
     for mutation in 0..4 {
         let mut p = chain.proof(6).clone();
         let h = core(&p);
@@ -1017,6 +1019,12 @@ fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
             2 => b.predecessor_context_id[0] ^= 1,
             _ => b.next.authorization.transition_id[0] ^= 1,
         }
+        // Only the broken predecessor link is locally invalid. The other
+        // substitutions require the certified history to detect them.
+        assert_eq!(
+            b.validate_against(&r.schedule.current).is_ok(),
+            mutation != 2
+        );
         // Re-sign the entire changed result. A genuine incumbent quorum is still insufficient
         // to bypass deterministic epoch/parent/pulse bindings.
         if let Some(b) = &r.schedule.boundary {
@@ -1042,6 +1050,15 @@ fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
                 "{error:?}"
             );
         }
+        assert_eq!(*verifier.checkpoint(), cp);
+        // A checkpoint just below the boundary refuses it too, as the next decision and as
+        // history on the way to a later genuine one.
+        source.proofs.borrow_mut().insert(6, p.clone());
+        let mut verifier = chain.verifier_at(5);
+        let cp = verifier.checkpoint().clone();
+        assert!(verifier.advance(&source, &p).is_err());
+        assert_eq!(*verifier.checkpoint(), cp);
+        assert!(verifier.advance(&source, chain.proof(8)).is_err());
         assert_eq!(*verifier.checkpoint(), cp);
     }
 }
@@ -1469,7 +1486,7 @@ fn native_result_decode_bounds_complete_committee_graphs_and_preserves_outer_lim
         Err(iroha_data_model::sumeragi_finality::CertifiedResultError::PreimageLength(_))
     ));
     // A boundary repeats complete target credentials in its exact atomic successor slots.
-    let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..31, 9)], 8);
+    let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..31, 9), (0..4, 12)], 8);
     let mut verifier = chain.verifier();
     verifier
         .advance(&Source::new(&chain), chain.proof(8))

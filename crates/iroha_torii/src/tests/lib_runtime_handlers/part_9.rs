@@ -1589,13 +1589,16 @@ fn isolated_router_config() -> (iroha_config::parameters::actual::Root, tempfile
     cfg.torii.da_ingest.manifest_store_dir = root.join("da_manifests");
     (cfg, data_dir)
 }
-struct RuntimeApiRouterFixture {
-    router: crate::TestApiRouterRuntime,
+pub(crate) struct RuntimeApiRouterFixture {
+    pub(crate) router: crate::TestApiRouterRuntime,
     _kiso_child: iroha_futures::supervisor::Child,
     _data_dir: tempfile::TempDir,
 }
 impl RuntimeApiRouterFixture {
-    fn native_state(chain_id: &'static str, world: World) -> (Arc<Kura>, Arc<IrohaState>) {
+    pub(crate) fn native_state(
+        chain_id: &'static str,
+        world: World,
+    ) -> (Arc<Kura>, Arc<IrohaState>) {
         let mut config = iroha_core::sumeragi::test_chain::TestChainConfig::new(world, 1_000);
         config.chain_id = ChainId::from(chain_id);
         let chain = iroha_core::sumeragi::test_chain::CertifiedTestChain::start(config)
@@ -1629,7 +1632,7 @@ impl RuntimeApiRouterFixture {
         Self::with_configured_runtime(chain_id, kura, state, runtime_deps, |_| {})
     }
 
-    fn with_configured_runtime(
+    pub(crate) fn with_configured_runtime(
         chain_id: &'static str,
         kura: Arc<Kura>,
         state: Arc<IrohaState>,
@@ -1679,7 +1682,7 @@ impl RuntimeApiRouterFixture {
         }
     }
 
-    async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         self.router.shutdown().await;
     }
 }

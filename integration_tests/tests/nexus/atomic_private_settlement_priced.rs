@@ -1235,11 +1235,11 @@ struct TxGossip {
     resend_ticks: u32,
 }
 
-/// Without a value every process keeps the node default: a peer forwards the
-/// transactions it admitted once per second, so one submitted to a peer that
-/// is not proposing waits up to a second before the proposer can see it. A
-/// value selects the generated localnet's profile at that period: fanout every
-/// `period` and a resend and target reshuffle horizon of 100 ms.
+/// Without a value every process keeps the node default of one second. The
+/// period paces resends. A peer forwards a newly admitted transaction after at
+/// most 5 ms, so one submitted to a peer that is not proposing waits for a tick
+/// only when it has to be sent again. A value selects the generated localnet's
+/// profile: that period and a resend and target reshuffle horizon of 100 ms.
 fn parse_tx_gossip(value: Option<&str>) -> Result<Option<TxGossip>> {
     use iroha_config::parameters::defaults::network::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS as HORIZON;
 

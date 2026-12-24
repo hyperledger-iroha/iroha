@@ -14,14 +14,12 @@ import org.hyperledger.iroha.android.client.transport.TransportResponse;
 import org.hyperledger.iroha.android.client.transport.UrlConnectionTransportExecutor;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
 import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchOptions;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchRequest;
 import org.hyperledger.iroha.android.sorafs.GatewayProvider;
 import org.hyperledger.iroha.android.sorafs.SorafsGatewayClient;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
-import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 
@@ -258,13 +256,11 @@ public final class HttpClientTransportHarnessTests {
       throw new IllegalStateException("Failed to encode transaction payload", ex);
     }
     final byte[] signature = new byte[64];
-    final byte[] publicKey = new byte[32];
     Arrays.fill(signature, (byte) (seed + 3));
-    Arrays.fill(publicKey, (byte) (seed + 5));
     return new SignedTransaction(
         encoded,
         signature,
-        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        TestAccountIds.ed25519Witness(0x23),
         codec.schemaName());
   }
 

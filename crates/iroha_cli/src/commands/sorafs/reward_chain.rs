@@ -526,6 +526,7 @@ mod tests {
         testing::native_finality::NativeFinalityFixture,
         transaction::{TransactionEntrypoint, signed::SealedTransactionReveal},
     };
+    use iroha_deploy::verify::http::HttpFinalityError;
     use iroha_model_base::topology::{DataSpaceId, LaneId};
     use std::{
         io::{BufRead as _, BufReader, Write as _},
@@ -896,7 +897,8 @@ mod tests {
 
         for (fault, proof_timeout) in [(Fault::Truncated, 600), (Fault::Silent, 3)] {
             let endpoint = Endpoint::serve(&chain, Some(fault));
-            assert!(read_over_http(&chain, &endpoint, proof_timeout).is_err());
+            let error = read_over_http(&chain, &endpoint, proof_timeout).unwrap_err();
+            assert!(error.is::<HttpFinalityError>(), "{error:#}");
             assert!(endpoint.proofs_requested() > 0);
         }
     }

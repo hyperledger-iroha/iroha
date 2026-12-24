@@ -42,8 +42,8 @@ use crate::{
     client::{
         AccountClient as AsyncAccountClient, Client as AsyncClient, ContractCallDraftIntent,
         FeeQuoteRequest, OperatorClient as AsyncOperatorClient, PreparedTransactionPayload,
-        SorafsPinRegisterArgs, TransactionFinalityFailure, TransactionWaitOptions,
-        TransactionWaitOutcome, validate_validation_fee_draft_response,
+        ProtectedNamespacesDraftV1, SorafsPinRegisterArgs, TransactionFinalityFailure,
+        TransactionWaitOptions, TransactionWaitOutcome, validate_validation_fee_draft_response,
     },
     config::Config,
     http::HttpTransport,
@@ -698,6 +698,22 @@ impl OperatorClient {
     pub fn get_proof_retention_status(&self) -> Result<iroha_torii_shared::ProofRetentionStatus> {
         self.runtime
             .block_on(self.inner.get_proof_retention_status())?
+    }
+
+    /// Draft the transaction that replaces the protected contract namespaces.
+    ///
+    /// This never changes chain state; see [`AsyncOperatorClient::draft_protected_namespaces`].
+    ///
+    /// # Errors
+    /// Returns signing, transport, response-validation, or
+    /// [`BlockingCallError`] failures.
+    pub fn draft_protected_namespaces(
+        &self,
+        namespaces: &[String],
+        authority: Option<&AccountId>,
+    ) -> Result<ProtectedNamespacesDraftV1> {
+        self.runtime
+            .block_on(self.inner.draft_protected_namespaces(namespaces, authority))?
     }
 }
 

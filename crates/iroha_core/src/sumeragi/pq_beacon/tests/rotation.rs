@@ -47,6 +47,8 @@ use std::{num::NonZeroU64, time::Duration};
 
 #[path = "rotation/publication.rs"]
 mod publication;
+#[path = "rotation/refusals.rs"]
+mod refusals;
 #[path = "rotation/snapshot.rs"]
 mod snapshot;
 
@@ -202,12 +204,11 @@ fn join(chain: &CertifiedTestChain, index: usize, validator: &KeyPair) -> Transa
     paid(chain, index, admission.into())
 }
 
-fn ready(
-    chain: &CertifiedTestChain,
+fn readiness_command(
     preparation: &ValidatorCommitteePreparationV1,
     index: usize,
     validator: &KeyPair,
-) -> TransactionEntrypoint {
+) -> ValidatorCommitteeOperationV1 {
     assert_eq!(
         preparation.committee[index].validator.public_key(),
         validator.public_key()
@@ -222,11 +223,20 @@ fn ready(
             .to_vec(),
     };
     readiness.verify(preparation).unwrap();
-    let command = ValidatorCommitteeOperationV1::AdmitPqSeat(AdmitPqSeatV1 {
+    ValidatorCommitteeOperationV1::AdmitPqSeat(AdmitPqSeatV1 {
         target_epoch: preparation.target_epoch,
         transition_id: preparation.transition_id().unwrap(),
         readiness,
-    });
+    })
+}
+
+fn ready(
+    chain: &CertifiedTestChain,
+    preparation: &ValidatorCommitteePreparationV1,
+    index: usize,
+    validator: &KeyPair,
+) -> TransactionEntrypoint {
+    let command = readiness_command(preparation, index, validator);
     paid(
         chain,
         index,
@@ -281,8 +291,7 @@ fn run_epoch_step(
     replacement: &[KeyPair],
 ) {
     let height = chain.height() + 1;
-    let mut freezing = None;
-    if height % EPOCH == EPOCH - 2 {
+    let freezing = if height % EPOCH == EPOCH - 2 {
         let round = {
             let view = chain.state().view();
             let current = &view
@@ -299,8 +308,10 @@ fn run_epoch_step(
             Committee::prepare(round, replacement)
         };
         publish_beacon(inbox, height, committee.proposal.evidence()).unwrap();
-        freezing = Some(committee);
-    }
+        Some(committee)
+    } else {
+        None
+    };
     let entries = match height {
         2 => replacement
             .iter()
@@ -419,21 +430,26 @@ fn assert_restorable(chain: &CertifiedTestChain) {
     .unwrap_or_else(|error| panic!("restore at height {}: {error:?}", chain.height()));
 }
 
-#[test]
-fn funded_pq_candidates_activate_and_recover_their_native_generation() {
+/// Native ML-DSA execution needs a large stack and an entered runtime.
+fn run(body: fn()) {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(async { rotate() });
+                .block_on(async { body() });
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn funded_pq_candidates_activate_and_recover_their_native_generation() {
+    run(rotate);
 }
 
 fn rotate() {

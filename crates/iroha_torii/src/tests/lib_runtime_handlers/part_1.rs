@@ -2888,6 +2888,10 @@ fn mk_app_state_for_tests_with_native_scope(
             &norito_rpc_cfg.mtls_trusted_proxy_cidrs,
         )),
         preauth_gate: Arc::new(limits::PreAuthGate::disabled()),
+        stream_admission: {
+            let http = iroha_config::parameters::actual::ToriiHttpTransport::default();
+            SocketAdmission::new(http.max_streams, http.max_streams_per_client)
+        },
         queue,
         pipeline_status_cache,
         mcp,

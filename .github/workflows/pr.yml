@@ -325,8 +325,15 @@ jobs:
         with:
           distribution: "temurin"
           java-version: "21"
+      - name: Build the native bridge that validates account addresses
+        run: >-
+          cargo build --locked -p connect_norito_bridge --lib
+          --no-default-features --features privacy-production-enabled
+          --target-dir "$RUNNER_TEMP/norito"
       - name: Android fixture compatibility
         working-directory: java/iroha_android
+        env:
+          IROHA_NATIVE_LIBRARY_PATH: ${{ runner.temp }}/norito/debug
         run: |
           chmod +x ./gradlew
           ./gradlew :core:test \

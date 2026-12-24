@@ -1163,11 +1163,11 @@ mod tests {
             else {
                 unreachable!()
             };
-            let n = u64::try_from(i).unwrap();
-            assert_eq!(units(t.destination_before), Some(2 + n));
-            assert_eq!(units(t.destination_after), Some(3 + n));
+            let step = u64::try_from(i).unwrap();
+            assert_eq!(units(t.destination_before), Some(2 + step));
+            assert_eq!(units(t.destination_after), Some(3 + step));
             assert_eq!(t.source_after, f.balance_before);
-            assert_eq!(units(f.supply_after), Some(17 - n));
+            assert_eq!(units(f.supply_after), Some(17 - step));
         }
         assert!(scan.next(&a, context).is_none());
         let own = seed(&ALICE_ID, &ALICE_ID, 10);

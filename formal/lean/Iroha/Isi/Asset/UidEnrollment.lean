@@ -51,6 +51,7 @@ theorem exclusive {a v w w'} (h : (exec a v).run w = .ok ((), w')) :
 isi "iroha.asset.uid.system.set.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::impl Execute for SetAssetUidSystemAccountV1",
     "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::fn owner(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn binding_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::fn validate_binding(",
     "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::fn system_with_owner("]

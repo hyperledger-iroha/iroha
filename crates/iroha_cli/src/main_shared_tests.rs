@@ -1841,8 +1841,9 @@ fn taira_inrou_guest_qualification_needs_a_checkout_and_no_client_options() {
             .chain(harness),
     )
     .expect("parse");
-    reject_irrelevant_local_tool_globals(&args, "taira inrou-guest-qualification")
+    let error = reject_irrelevant_local_tool_globals(&args, "taira inrou-guest-qualification")
         .expect_err("a client configuration has no use here");
+    assert!(format!("{error:?}").contains("credential-free local tooling"));
 }
 #[cfg(unix)]
 #[test]

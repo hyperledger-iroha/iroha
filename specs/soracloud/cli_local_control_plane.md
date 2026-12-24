@@ -25,26 +25,16 @@ hashes decoded through Norito JSON, including each hash literal's type tag and
 checksum. Bare hexadecimal strings and malformed literals fail before artifact
 publication or mutation signing.
 
-A rollback, a rollout step and a config or secret change name the state that
-their signer observed, in `precondition`, `expected_updated_sequence` or
-`expected_generation`. A client reads these values from the status.
-`expected_generation` is `config_generation` for a config and
-`secret_generation` for a secret. It is zero if the service never had an entry
-of that class. The requests have the same fields on every network, but
-`hosting_rules_active` in the status decides what their provenance signature
-covers:
+A rollback and a rollout step name the state that their signer observed, in
+`precondition` and `expected_updated_sequence`. A client reads both from the
+status. The provenance signature covers them, Torii copies them into the
+instruction that it drafts, and the ledger refuses the transaction if the state
+has changed. `precondition` names the active version, both manifest hashes, the
+process generation and the config and secret generations.
 
-- `true`: the signature covers the observed state, and Torii drafts the
-  instruction of the [hosting rules](manifest_schemas.md#hosting-rules). The
-  ledger refuses it if the state has changed.
-- `false`: the signature covers the baseline payload, and Torii drafts the
-  baseline instruction. Neither names the observed state. Torii compares it with
-  the committed state of its node and answers 409 if they differ. This check is
-  only advice, because the state can change before the transaction executes.
-
-Torii answers 401 to a signature for the other rules. If the network activates
-the hosting rules after the draft, the ledger refuses the baseline instruction,
-and the client has to read the status and sign again.
+A config or secret write names no observed state. The ledger applies the entry
+to the active revision and raises `config_generation` or `secret_generation`.
+Two concurrent writes of one entry both succeed and the later one stays.
 
 Aggregate, status, config, secret, health, training, model, host, and agent
 GETs use the same exact-network canonical account boundary. The CLI signs the
@@ -81,14 +71,12 @@ generic embedded store; a storage-disabled validator returns not found.
 - `HttpService + Inrou` manifests and split-plane apps are shipping surfaces on
   an explicitly enabled host. The default-disabled or unqualified posture
   fails closed without advertising or materializing them.
-- Guests need the hosting rules of the governed addition
-  `iroha.soracloud.hosting.v1`. A new network selects them in genesis with
-  `--runtime-foundation soracloud-hosting`. A running network activates them
-  through a change set. Until then every host reports its hosting as `Fenced`,
-  names this reason in `last_error` and withdraws an advert that it still has on
-  the ledger, so that no placement stays with it. The CLI refuses an Inrou
-  release before it signs or pays for anything.
-  Every other command works before and after the activation.
+- A host runs guests only while it can prove that hosting is safe. If its startup
+  check fails or a guest cannot be proven dead, the host reports its hosting as
+  `Fenced`, names the reason in `last_error` of its local snapshot file and
+  withdraws an advert that it still has on the ledger, so that no placement
+  stays with it. A failed startup check holds until the node restarts. An
+  unproven guest holds hosting back until a later attempt proves that it ended.
 - Hosted topology uses authoritative longest-prefix routing.
 - Readiness requires a successful HTTP response from the declared healthcheck
   path. The supervisor owns the listener while the guest boots. The launch
@@ -634,10 +622,8 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
   - accept `--service-name` directly or resolve the owning service from
     `--container` plus `--service`
   - keep service-scoped material operations aligned with manifest workspaces
-  - a write reads status first and signs `config_generation` or
-    `secret_generation` as the generation that it replaces, so a concurrent
-    write makes the transaction fail. While `hosting_rules_active` is false the
-    CLI signs the baseline write, which names no generation
+  - a write names no generation, so a concurrent write of the same entry is not
+    detected. The status reports `config_generation` and `secret_generation`
   - with `--api-token-file` a failed `config-set` prints no detail, because the
     error could repeat the value. It still names a transaction that may commit
   - when driven by `--container` plus `--service`, attach the same local
@@ -650,10 +636,6 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
   - read status first and sign the exact current revision (`rollback`) or the
     exact rollout sequence (`rollout`), so a concurrent change makes the
     transaction fail
-  - sign the baseline step while `hosting_rules_active` is false in status. That
-    step names no observed state, so nothing protects it from a concurrent
-    change. Use it to finish or abandon an active rollout, because the
-    activation of the hosting rules waits for that
   - rollback starts a new process generation. For an Inrou service it accepts
     `--receipt-out` for `soracloud wait`
   - keep rollback and rollout control aligned with manifest workspaces
@@ -1316,9 +1298,8 @@ hosts that the named service reserves are unknown.
 `runtime_manager.snapshot` describes the node's own replicas without paths,
 process ids, listener addresses or environment values. `hosting` is `Disabled`,
 `Fenced`, `Hosting` or `Stopping`. A `Fenced` node is configured to host but
-runs no guest, because the network has not activated the hosting rules or the
-node cannot prove that hosting is safe. `failed_services` and
-`failed_apartments` name what the node cannot run. `last_pass_clean` is false
+runs no guest, because it cannot prove that hosting is safe. `failed_services`
+and `failed_apartments` name what the node cannot run. `last_pass_clean` is false
 after an error of the node itself, while the node cannot start a guest, and
 after the network refused one of the node's own transactions. The
 reasons can name host paths, so only the node's log and its local snapshot file

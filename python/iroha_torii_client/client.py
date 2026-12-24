@@ -178,6 +178,7 @@ from .native_sumeragi import (
     parse_native_lanes_json,
     parse_native_status_json,
 )
+from .norito_frame import set_protected_namespaces_frame
 from .orderbook_submission import (
     SorafsOrderbookSubmissionAmbiguousError,
     SorafsOrderbookSubmissionIdentity,
@@ -712,7 +713,7 @@ __all__ = [
     "GovernanceContractLifecycle",
     "GovernanceContractResponse",
     "BallotDraftResult",
-    "ProtectedNamespacesApplyResult",
+    "ProtectedNamespacesDraft",
     "ProtectedNamespacesStatus",
     "PeerInfo",
     "PeerTelemetryConfig",
@@ -3049,12 +3050,136 @@ class BallotDraftResult:
     tx_instructions: List[TransactionInstruction]
 
 
+def protected_namespace_list(namespaces: Sequence[str]) -> List[str]:
+    """Return the exact namespace tokens, rejecting what the node would reject."""
+
+    if isinstance(namespaces, (str, bytes)):
+        raise TypeError("namespaces must be a sequence of strings")
+    values = list(namespaces)
+    for index, value in enumerate(values):
+        if not isinstance(value, str):
+            raise TypeError(f"namespaces[{index}] must be a string")
+        if re.fullmatch(r"[!-~]+", value) is None:
+            raise ValueError(
+                f"namespaces[{index}] must be a non-empty ASCII token without whitespace"
+            )
+        if value in values[:index]:
+            raise ValueError(f"namespaces[{index}] is a duplicate")
+    return values
+
+
+def _require_requested_protected_namespaces_payload(
+    signable: str,
+    *,
+    network_id: bytes,
+    authority: str,
+    instruction: bytes,
+    context: str,
+) -> None:
+    """Reject a signable payload that differs from the request.
+
+    The network, authority, instruction, fee terms, metadata and attachments must
+    be exactly the requested ones. Creation time, time to live and nonce are not
+    checked.
+    """
+
+    wire_id = b"iroha.set_parameter"
+    boxed = _multisig_norito_struct(
+        (
+            _multisig_norito_field(wire_id),
+            len(instruction).to_bytes(8, "little") + instruction,
+        )
+    )
+    expected = {
+        "domain": (0).to_bytes(4, "little") + _multisig_norito_field(network_id),
+        "authority": _multisig_account_id_archive(authority),
+        "executable": (0).to_bytes(4, "little")
+        + _multisig_norito_field((1).to_bytes(8, "little") + _multisig_norito_field(boxed)),
+        "fee_payment": _multisig_fee_payment_archive(
+            {"payer": "authority", "value": {"charge_limits": [], "gas_limit": None}}
+        ),
+        "metadata": bytes(8),
+        "attachments": b"\x00",
+    }
+    try:
+        payload = _trusted_intent_archive(signable, f"{context} signable_transaction_b64")
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
+    bindings = _transaction_payload_bindings(payload)
+    for name, value in expected.items():
+        if getattr(bindings, name) != value:
+            raise RuntimeError(
+                f"{context} signable transaction does not match the requested {name}"
+            )
+
+
 @dataclass(frozen=True)
-class ProtectedNamespacesApplyResult:
-    """Outcome of ``POST /v1/gov/protected-namespaces``."""
+class ProtectedNamespacesDraft:
+    """Unsigned draft from ``POST /v1/gov/protected-namespaces``; it changes nothing by itself."""
 
     ok: bool
-    applied: int
+    namespace_count: int
+    submitted: bool
+    tx_instructions: List[TransactionInstruction]
+    signable_transaction_b64: Optional[str]
+
+    @classmethod
+    def from_payload(
+        cls, payload: Any, request: Mapping[str, Any], *, network_id: bytes
+    ) -> "ProtectedNamespacesDraft":
+        """Return the draft only if it carries exactly the change that ``request`` asks for."""
+
+        context = "protected namespaces draft response"
+        if not isinstance(payload, Mapping) or set(payload) != {
+            "ok",
+            "namespace_count",
+            "submitted",
+            "tx_instructions",
+            "signable_transaction_b64",
+        }:
+            raise RuntimeError(f"{context} must contain exactly the draft fields")
+        if payload["ok"] is not True or payload["submitted"] is not False:
+            raise RuntimeError(f"{context} must be an unsubmitted draft")
+        count = payload["namespace_count"]
+        if type(count) is not int or count != len(request["namespaces"]):
+            raise RuntimeError(f"{context} namespace_count does not match the requested list")
+        instructions = payload["tx_instructions"]
+        if (
+            not isinstance(instructions, list)
+            or len(instructions) != 1
+            or not isinstance(instructions[0], Mapping)
+            or set(instructions[0]) != {"wire_id", "payload_hex"}
+            or instructions[0]["wire_id"] != "iroha.set_parameter"
+        ):
+            raise RuntimeError(
+                f"{context} must contain exactly one iroha.set_parameter instruction"
+            )
+        payload_hex = instructions[0]["payload_hex"]
+        expected = set_protected_namespaces_frame(request["namespaces"])
+        if payload_hex != expected.hex():
+            raise RuntimeError(f"{context} instruction does not match the requested list")
+        signable = payload["signable_transaction_b64"]
+        if (signable is not None) != ("authority" in request):
+            raise RuntimeError(
+                f"{context} must carry a signable transaction exactly when authority is requested"
+            )
+        if signable is not None:
+            _require_requested_protected_namespaces_payload(
+                signable,
+                network_id=network_id,
+                authority=request["authority"],
+                instruction=expected,
+                context=context,
+            )
+        return cls(
+            ok=True,
+            namespace_count=count,
+            submitted=False,
+            tx_instructions=[
+                TransactionInstruction(wire_id="iroha.set_parameter", payload_hex=payload_hex)
+            ],
+            signable_transaction_b64=signable,
+        )
 
 
 @dataclass(frozen=True)
@@ -6143,21 +6268,34 @@ class ToriiClient(
         )
         return GovernanceProposalDraft(proposal_id=proposal_id, tx_instructions=instructions)
 
-    def apply_protected_namespaces(
+    def draft_protected_namespaces(
         self,
         namespaces: Sequence[str],
-    ) -> ProtectedNamespacesApplyResult:
-        """Apply the `gov_protected_namespaces` parameter."""
+        *,
+        authority: Optional[str] = None,
+    ) -> ProtectedNamespacesDraft:
+        """Draft the transaction that replaces the protected contract namespaces.
 
-        cleaned = [ns.strip() for ns in namespaces if ns and ns.strip()]
-        body = self._post_json(
+        ``namespaces`` is the complete new list. The request is signed with the
+        client's ``operator_signing_context`` and changes nothing on the chain.
+        A draft that carries any other change is refused. Sign and submit the
+        returned one with an account that holds ``CanSetParameters``.
+        ``signable_transaction_b64`` is ``None`` unless ``authority`` names that
+        account.
+        """
+
+        request: Dict[str, Any] = {"namespaces": protected_namespace_list(namespaces)}
+        if authority is not None:
+            request["authority"] = self._require_exact_i105_account_id(authority, "authority")
+        response = self._operator_post(
             "/v1/gov/protected-namespaces",
-            {"namespaces": cleaned},
-            context="protected namespaces apply",
+            json.dumps(request, separators=(",", ":")).encode("utf-8"),
         )
-        return ProtectedNamespacesApplyResult(
-            ok=bool(body.get("ok")),
-            applied=self._coerce_int(body.get("applied"), "protected.applied"),
+        self._expect_status(response, {200})
+        return ProtectedNamespacesDraft.from_payload(
+            self._maybe_json(response),
+            request,
+            network_id=bytes.fromhex(self._operator_signing_context.network_id[5:69]),
         )
 
     def get_protected_namespaces(

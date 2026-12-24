@@ -368,8 +368,7 @@ impl Worker {
         };
         self.copy = Some((scope.manifest, scope.provider));
         let mut attempts = Attempts::open(&self.root, &scope)?;
-        let mut ended = None;
-        if let Some(attempt) = attempts.current().read()? {
+        let ended = if let Some(attempt) = attempts.current().read()? {
             let slot = attempts.current();
             let end = match self.standing(&scope, slot, &attempt)? {
                 Standing::Current(outcome) => return Ok(outcome),
@@ -389,8 +388,10 @@ impl Worker {
             if !self.may_retry(&attempt, attempts.count())? {
                 return Ok(self.notify(&scope, Outcome::Ended(end)));
             }
-            ended = Some(end);
-        }
+            Some(end)
+        } else {
+            None
+        };
         let next = match self.prepare(&scope, task.ticket_id)? {
             Preparation::Signed(next) => next,
             Preparation::Refused(reason) => {

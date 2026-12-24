@@ -5880,6 +5880,21 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #endif
     }
 
+    #if canImport(Darwin)
+    /// Overwrite a native buffer that held a secret, then release it. `connect_norito_free`
+    /// does not know the length, so the reader clears the bytes. `memset_s` is never removed.
+    static func eraseAndRelease(_ buffer: UnsafeMutablePointer<UInt8>, count: Int,
+                                free: (UnsafeMutablePointer<UInt8>?) -> Void) {
+        _ = memset_s(buffer, count, 0, count)
+        free(buffer)
+    }
+
+    /// Overwrite an array that received a secret, after its bytes were copied for the caller.
+    static func erase(_ bytes: inout [UInt8]) {
+        bytes.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) }
+    }
+    #endif
+
     func keypairFromSeed(algorithm: SigningAlgorithm, seed: Data) -> (privateKey: Data, publicKey: Data)? {
         #if canImport(Darwin)
         guard let keypairFromSeedFn, let freeFn else { return nil }
@@ -5900,13 +5915,15 @@ public final class NoritoNativeBridge: @unchecked Sendable {
             )
         }
         guard status == 0, let privatePtr = outPrivatePtr, let publicPtr = outPublicPtr else {
-            if let outPrivatePtr { freeFn(outPrivatePtr) }
+            if let outPrivatePtr {
+                Self.eraseAndRelease(outPrivatePtr, count: Int(outPrivateLen), free: freeFn)
+            }
             if let outPublicPtr { freeFn(outPublicPtr) }
             return nil
         }
         let privateKey = Data(bytes: privatePtr, count: Int(outPrivateLen))
         let publicKey = Data(bytes: publicPtr, count: Int(outPublicLen))
-        freeFn(privatePtr)
+        Self.eraseAndRelease(privatePtr, count: Int(outPrivateLen), free: freeFn)
         freeFn(publicPtr)
         return (privateKey, publicKey)
         #else
@@ -6001,6 +6018,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         #if canImport(Darwin)
         guard let sm2KeypairFromSeedFn else { return nil }
         var privateKey = [UInt8](repeating: 0, count: 32)
+        defer { Self.erase(&privateKey) }
         var publicKey = [UInt8](repeating: 0, count: 65)
         let distData = distid?.data(using: .utf8)
         let seedCount = seed.count
@@ -6431,6 +6449,7 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         guard let connectGenerateKeypairFn else { return nil }
         var publicKey = [UInt8](repeating: 0, count: 1184)
         var privateKey = [UInt8](repeating: 0, count: 2400)
+        defer { Self.erase(&privateKey) }
         let status = publicKey.withUnsafeMutableBytes { pkBuffer -> Int32 in
             guard let pkBase = pkBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return privateKey.withUnsafeMutableBytes { skBuffer -> Int32 in
@@ -6472,6 +6491,10 @@ public final class NoritoNativeBridge: @unchecked Sendable {
               sessionID.count == 32 else { return nil }
         var appKey = [UInt8](repeating: 0, count: 32)
         var walletKey = [UInt8](repeating: 0, count: 32)
+        defer {
+            Self.erase(&appKey)
+            Self.erase(&walletKey)
+        }
         let status = privateKey.withUnsafeBytes { skBuffer -> Int32 in
             guard let skBase = skBuffer.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return walletCiphertext.withUnsafeBytes { pkBuffer -> Int32 in
@@ -6501,6 +6524,10 @@ public final class NoritoNativeBridge: @unchecked Sendable {
         var ciphertext = [UInt8](repeating: 0, count: 1088)
         var appKey = [UInt8](repeating: 0, count: 32)
         var walletKey = [UInt8](repeating: 0, count: 32)
+        defer {
+            Self.erase(&appKey)
+            Self.erase(&walletKey)
+        }
         let status = publicKey.withUnsafeBytes { pk in
             sessionID.withUnsafeBytes { sid in
                 connectEncapsulateFn(pk.bindMemory(to: UInt8.self).baseAddress, 1184,
@@ -6572,11 +6599,10 @@ public final class NoritoNativeBridge: @unchecked Sendable {
                 )
             }
         }
-        guard status == 0, let outPtr else {
-            if status == 0, let outPtr { freeFn(outPtr) }
-            return nil
-        }
-        return takeData(pointer: outPtr, length: outLen)
+        // The native function writes its output only on success. The output is plaintext.
+        guard status == 0, let outPtr else { return nil }
+        defer { Self.eraseAndRelease(outPtr, count: Int(outLen), free: freeFn) }
+        return Data(bytes: outPtr, count: Int(outLen))
         #else
         return nil
         #endif

@@ -363,7 +363,9 @@ impl Nonces {
 }
 
 fn status_height(rt: &tokio::runtime::Runtime, peer: &NetworkPeer) -> Result<u64> {
-    Ok(rt.block_on(peer.status())?.blocks)
+    let timeout = peer.client().client().torii_request_timeout();
+    let read = crate::status_poll::read_once(timeout, || peer.status());
+    Ok(rt.block_on(read)?.blocks)
 }
 
 /// Wait until every validator has applied `height`; an idle chain creates no blocks, so commit

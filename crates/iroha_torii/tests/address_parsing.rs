@@ -928,10 +928,6 @@ async fn explorer_account_qr_returns_svg_literal() {
         )
         .await
         .unwrap();
-    if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-        app.shutdown().await;
-        return;
-    }
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp
         .into_body()

@@ -68,6 +68,21 @@ def test_reducer_scan_caller_is_the_registry_function(gate, monkeypatch):
     assert callers == [["reducer_refinement.programs"]] * len(translators)
 
 
+def test_every_translator_runs_in_a_gate(gate):
+    """A script that generates a Lean program is registered here or has its own `--check` step in CI."""
+    import sumeragi_reducer_refinement as registry
+
+    registered = {name for name, _ in gate._translators(registry)}
+    assert "sumeragi_verified_tc_mir" in registered
+    workflow = (ROOT / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
+    for path in sorted((ROOT / "scripts/formal").glob("sumeragi_*.py")):
+        source = path.read_text(encoding="utf-8")
+        if not (re.search(r"^OUTPUT = ", source, re.M) and re.search(r"^def generate\(", source, re.M)):
+            continue
+        if path.stem not in registered:
+            assert f"scripts/formal/{path.name} --check" in workflow, f"no gate runs {path.name}"
+
+
 def test_pool_collection_scan_uses_the_reviewed_caller(gate, monkeypatch, sumeragi_reducer_mir):
     """Each vote-pool closure lookup must originate directly in the collection translator."""
     import sumeragi_pool_mir as pool

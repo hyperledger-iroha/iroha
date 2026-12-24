@@ -81,7 +81,7 @@ pub(super) fn insert(owner: Owner) -> Result<u64, RegistryError> {
     let id = registry
         .next
         .checked_add(1)
-        .filter(|id| *id <= i64::MAX as u64)
+        .filter(|id| i64::try_from(*id).is_ok())
         .ok_or(RegistryError::Full)?;
     registry.next = id;
     registry.entries.insert(id, owner);

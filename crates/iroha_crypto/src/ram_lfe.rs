@@ -26,12 +26,13 @@
 use crate::{
     BFV_EXACT_EVALUATOR_MAX_MULTIPLICATIVE_DEPTH_U8, BfvAffineCircuit, BfvCiphertext, BfvError,
     BfvEvaluationKeyBundle, BfvIdentifierCiphertext, BfvIdentifierPublicParameters, BfvParameters,
-    BfvRnsModulusChain, BfvSecretKey, Hash, RAM_LFE_BFV_IDENTIFIER_MAX_INPUT_BYTES,
-    RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT, RAM_LFE_BFV_PLAINTEXT_MODULUS, add_ciphertexts_rns_exact,
-    add_plain_scalar, decrypt_identifier, derive_identifier_key_material_from_seed,
-    evaluate_affine_circuit, multiply_ciphertexts_rns_exact, multiply_plain_scalar,
-    registered_bfv_parameter_digest, registered_bfv_rns_modulus_chain,
-    subtract_ciphertexts_rns_exact, validate_registered_bfv_parameters,
+    BfvRnsModulusChain, BfvSecretKey, Hash, LocalCodecRefusal,
+    RAM_LFE_BFV_IDENTIFIER_MAX_INPUT_BYTES, RAM_LFE_BFV_IDENTIFIER_SLOT_COUNT,
+    RAM_LFE_BFV_PLAINTEXT_MODULUS, add_ciphertexts_rns_exact, add_plain_scalar, decrypt_identifier,
+    derive_identifier_key_material_from_seed, evaluate_affine_circuit,
+    multiply_ciphertexts_rns_exact, multiply_plain_scalar, registered_bfv_parameter_digest,
+    registered_bfv_rns_modulus_chain, subtract_ciphertexts_rns_exact,
+    validate_registered_bfv_parameters,
 };
 use hkdf::SimpleHkdf;
 use iroha_schema::IntoSchema;
@@ -627,6 +628,10 @@ pub enum RamLfeError {
     /// Norito failed to encode an internal transcript.
     #[error("policy transcript encoding failed: {0}")]
     TranscriptEncoding(String),
+    /// This process did not finish decoding or encoding public material. It says nothing about
+    /// the material, so no node may commit it as a verdict.
+    #[error("RAM-LFE codec work did not finish: {0}")]
+    CodecUnfinished(LocalCodecRefusal),
     /// HKDF failed to expand the requested output material.
     #[error("HKDF expansion failed")]
     DerivationFailed,
@@ -975,12 +980,18 @@ pub fn try_bfv_programmed_public_parameters_with_program(
 /// Decode programmed BFV public parameters.
 ///
 /// # Errors
-/// Returns [`RamLfeError`] when the public parameter payload is malformed.
+/// Returns [`RamLfeError`] when the public parameter payload is malformed, and
+/// [`RamLfeError::CodecUnfinished`] when this process could not finish reading it.
 pub fn decode_bfv_programmed_public_parameters(
     public_parameters: &[u8],
 ) -> Result<BfvProgrammedPublicParameters, RamLfeError> {
     let value: BfvProgrammedPublicParameters = norito::decode_from_bytes(public_parameters)
-        .map_err(|err| RamLfeError::TranscriptEncoding(err.to_string()))?;
+        .map_err(|err| {
+            LocalCodecRefusal::of_decode(&err).map_or_else(
+                || RamLfeError::TranscriptEncoding(err.to_string()),
+                RamLfeError::CodecUnfinished,
+            )
+        })?;
     value
         .encryption
         .validate()
@@ -2139,7 +2150,10 @@ fn decrypt_affine_outputs(
     Ok(std::mem::take(&mut *bytes))
 }
 fn map_bfv_error(err: &BfvError) -> RamLfeError {
-    RamLfeError::Bfv(err.to_string())
+    match err {
+        BfvError::EncodingUnfinished(refusal) => RamLfeError::CodecUnfinished(*refusal),
+        err => RamLfeError::Bfv(err.to_string()),
+    }
 }
 fn validate_request(request: &ClientRequest) -> Result<(), RamLfeError> {
     if request.normalized_input.is_empty() {
@@ -2458,6 +2472,71 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(scalars, vec![5, 6, 5]);
+    }
+    /// Reading published parameters under a caller's exhausted allowance is unfinished work. The
+    /// same bytes are accepted outside it, and malformed bytes keep their completed refusal.
+    #[test]
+    fn programmed_parameter_reads_separate_local_refusals_from_verdicts() {
+        let (public_parameters, _, relinearization_key) = derive_identifier_key_material_from_seed(
+            &ram_lfe_bfv_parameters_v1(),
+            63,
+            b"resolver-secret-local-refusal",
+            b"local-refusal",
+        )
+        .expect("derive BFV public parameters");
+        let params = try_bfv_programmed_public_parameters(
+            public_parameters,
+            BfvEvaluationKeyBundle {
+                relinearization_key,
+                rotation_keys: Vec::new(),
+                galois_keys: Vec::new(),
+                bootstrap_key: None,
+            },
+        )
+        .expect("programmed parameters");
+        let bytes = norito::encode_canonical(&params).expect("canonical parameters");
+        decode_bfv_programmed_public_parameters(&bytes).expect("a completed read");
+        let refused = norito::core::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+            || decode_bfv_programmed_public_parameters(&bytes),
+        );
+        assert_eq!(
+            refused,
+            Err(RamLfeError::CodecUnfinished(LocalCodecRefusal::CallerLimit))
+        );
+        assert!(matches!(
+            decode_bfv_programmed_public_parameters(&[0xFF, 0x00]),
+            Err(RamLfeError::TranscriptEncoding(_))
+        ));
+        let mut unfinished = None;
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: 64,
+        };
+        let _ = norito::core::with_bounded_encode_work(limits, || {
+            unfinished = Some((
+                registered_bfv_parameter_digest(&params.encryption.parameters),
+                crate::bfv_public_key_digest(
+                    &params.encryption.parameters,
+                    &params.encryption.public_key,
+                ),
+                params.evaluation_keys.digest(&params.encryption.parameters),
+                validate_programmed_public_parameters(&params),
+            ));
+            Ok(())
+        });
+        let refusal = BfvError::EncodingUnfinished(LocalCodecRefusal::CallerLimit);
+        assert_eq!(
+            unfinished,
+            Some((
+                Err(refusal.clone()),
+                Err(refusal.clone()),
+                Err(refusal),
+                Err(RamLfeError::CodecUnfinished(LocalCodecRefusal::CallerLimit)),
+            ))
+        );
     }
     #[test]
     fn try_bfv_programmed_public_parameters_rejects_unregistered_profile() {

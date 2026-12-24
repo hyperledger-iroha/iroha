@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -53,6 +57,34 @@ test("release test profiles separate provisioned lanes and reject skipped result
   ]) {
     assert.ok(runner.includes(required), `test profile runner must contain ${required}`);
   }
+});
+
+test("a test profile fails when a file that it names is missing", (t) => {
+  const sdk = mkdtempSync(path.join(tmpdir(), "iroha-js-test-profile-"));
+  t.after(() => rmSync(sdk, { recursive: true, force: true }));
+  mkdirSync(path.join(sdk, "scripts"));
+  mkdirSync(path.join(sdk, "test"));
+  const runner = path.join(sdk, "scripts", "run-test-profile.mjs");
+  copyFileSync(path.join(SDK_DIRECTORY, "scripts", "run-test-profile.mjs"), runner);
+  writeFileSync(path.join(sdk, "scripts", "build-dist.mjs"), "export async function buildDistribution() {}\n");
+  const environment = { ...process.env, NODE_OPTIONS: "" };
+  delete environment.NODE_TEST_CONTEXT; // Set by the outer runner; it changes the reporter.
+  const add = (name) => writeFileSync(
+    path.join(sdk, "test", name),
+    'import test from "node:test";\ntest("present", () => {});\n',
+  );
+  const runProfile = () => spawnSync(process.execPath, [runner, "payment-native"], {
+    cwd: sdk, encoding: "utf8", env: environment, timeout: 60_000,
+  });
+
+  add("nativePayment.native.test.js");
+  const partial = runProfile();
+  assert.equal(partial.status, 1, partial.stdout);
+  assert.match(partial.stderr, /payment-native names missing files: nativePayment\.positive\.native\.test\.js/u);
+  add("nativePayment.positive.native.test.js");
+  const complete = runProfile();
+  assert.equal(complete.status, 0, complete.stderr);
+  assert.match(complete.stdout, /^# pass 2$/mu);
 });
 
 test("release-scoped JavaScript tests contain no capability skip declarations", () => {

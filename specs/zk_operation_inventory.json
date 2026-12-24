@@ -5770,9 +5770,7 @@
    "kotodama": {"binding": "none"},
    "routes": ["governance.ballot.zk_v1", "governance.ballot.zk_v1_proof"],
    "sdk": {
-    "rust": [
-     {"path": "crates/iroha_cli/src/gov/vote.rs", "via": ["type_name"]}
-    ],
+    "rust": [],
     "kotlin_java_android": [
      {
       "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/instructions/CastZkBallotInstruction.java",
@@ -5808,6 +5806,7 @@
     "delivery": "not_delivered",
     "missing": "Credential-linked ballot and closed-corpus tally relations (P.8); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
+   "note": "No Rust client or CLI code builds this instruction. The CLI command `gov vote` casts CastPlainBallot only, and refuses a referendum that the node reports in ZK mode before it signs.",
    "owner_tasks": ["P.8"],
    "native_bridges": [
     {"path": "crates/connect_norito_bridge/src/lib.rs", "via": ["type_name"]},
@@ -8064,18 +8063,17 @@
      ]
     },
     "kotlin_java_android": {
-     "state": "fails explicitly",
+     "state": "no helper",
+     "note": "Owner-input requests, receipt and policy models and HTTP adapters only.",
      "evidence": [
-      {
-       "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeEncryptionUnavailableException.kt",
-       "symbol": "ram_lfe_encryption_unavailable"
-      }
+      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteRequest.kt", "symbol": "fun ownerInput("}
      ]
     },
     "swift": {
-     "state": "fails explicitly",
+     "state": "no helper",
+     "note": "Owner-input requests, receipt and policy models and HTTP adapters only.",
      "evidence": [
-      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "symbol": "ram_lfe_encryption_unavailable"}
+      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "symbol": "public struct ToriiRamLfeExecuteRequest"}
      ]
     },
     "javascript": {
@@ -8565,7 +8563,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]}
      ],
      "swift": [
@@ -8618,10 +8615,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierNormalization.java", "via": ["route_path"]},
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierPolicyListResponse.java", "via": ["route_path"]},
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierPolicySummary.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/IdentifierNormalization.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/IdentifierPolicyListResponse.kt", "via": ["route_path"]},
@@ -8656,7 +8649,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]}
      ],
      "swift": [
@@ -8686,7 +8678,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]}
      ],
      "swift": [
@@ -8983,12 +8974,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
-      {
-       "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProgramPolicyListResponse.java",
-       "via": ["route_path"]
-      },
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProgramPolicySummary.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeProgramPolicyListResponse.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeProgramPolicySummary.kt", "via": ["route_path"]}
@@ -9022,7 +9007,6 @@
       {"path": "crates/iroha/src/client/taira_bfv.rs", "via": ["route_path"]}
      ],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]}
      ],
      "swift": [
@@ -9050,8 +9034,6 @@
     "sdk_files": {
      "rust": [],
      "kotlin_java_android": [
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "via": ["route_path"]},
-      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeReceiptVerifyResponse.java", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt", "via": ["route_path"]},
       {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeReceiptVerifyResponse.kt", "via": ["route_path"]}
      ],
@@ -14545,6 +14527,8 @@
    {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver.rs", "product": "voting", "symbols": ["ballot_board"]},
    {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs", "product": "voting", "symbols": ["ballot_peer"]},
    {"family": "rust", "path": "crates/iroha_cli/src/gov/parliament/member.rs", "product": "voting", "symbols": ["parse_election_attempt_id"]},
+   {"family": "rust", "path": "crates/iroha_cli/src/gov/vote.rs", "product": "generic_proof", "symbols": ["refuse_zk_referendum"]},
+   {"family": "rust", "path": "crates/iroha_cli/src/gov/vote.rs", "product": "voting", "symbols": ["ballot"]},
    {"family": "rust", "path": "crates/iroha_cli/src/main_shared.rs", "product": "generic_proof", "symbols": ["parse_data_verifying_key_id"]},
    {
     "family": "rust",
@@ -14658,28 +14642,8 @@
    {
     "family": "kotlin_java_android",
     "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java",
-    "product": "ram_lfe",
-    "symbols": [
-     "executeRamLfeProgram",
-     "getIdentifierClaimByReceiptHash",
-     "issueIdentifierClaimReceipt",
-     "listIdentifierPolicies",
-     "listRamLfeProgramPolicies",
-     "resolveIdentifier",
-     "verifyRamLfeReceipt"
-    ]
-   },
-   {
-    "family": "kotlin_java_android",
-    "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java",
     "product": "voting",
     "symbols": ["draftParliamentAttemptV1", "draftParliamentTransitionV1", "getParliamentAttemptV1"]
-   },
-   {
-    "family": "kotlin_java_android",
-    "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProofVerifierMetadata.java",
-    "product": "generic_proof",
-    "symbols": ["verifyingKeyBytesB64"]
    },
    {
     "family": "kotlin_java_android",
@@ -15258,14 +15222,14 @@
     "product": "voting",
     "symbols": [
      "draftAnonymousParliamentInstructionV1",
+     "draftGovernancePlainBallot",
+     "draftGovernanceZkBallotProofV1",
+     "draftGovernanceZkBallotV1",
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
      "getParliamentAttemptV1",
-     "postGovernanceBallotJSON",
-     "submitGovernancePlainBallot",
-     "submitGovernanceZkBallotProofV1",
-     "submitGovernanceZkBallotV1"
+     "postGovernanceBallotJSON"
     ]
    },
    {
@@ -15336,13 +15300,7 @@
     "family": "swift",
     "path": "IrohaSwift/Sources/IrohaSwift/TxBuilder.swift",
     "product": "voting",
-    "symbols": [
-     "buildCastPlainBallot",
-     "buildCastZkBallot",
-     "submitGovernancePlainBallot",
-     "submitGovernanceZkBallotProofV1",
-     "submitGovernanceZkBallotV1"
-    ]
+    "symbols": ["buildCastPlainBallot", "buildCastZkBallot", "draftGovernancePlainBallot", "draftGovernanceZkBallotProofV1", "draftGovernanceZkBallotV1"]
    },
    {
     "family": "javascript",
@@ -15507,13 +15465,13 @@
      "buildSubmitBallotInstruction",
      "buildSubmitBallotTransaction",
      "draftAnonymousParliamentInstructionV1",
+     "draftGovernancePlainBallot",
+     "draftGovernanceZkBallotProofV1",
+     "draftGovernanceZkBallotV1",
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
      "getParliamentAttemptV1",
-     "governanceSubmitPlainBallot",
-     "governanceSubmitZkBallotProofV1",
-     "governanceSubmitZkBallotV1",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
      "normalizeParliamentTransitionDraftResponseV1",
@@ -16105,13 +16063,13 @@
     "product": "voting",
     "symbols": [
      "draftAnonymousParliamentInstructionV1",
+     "draftGovernancePlainBallot",
+     "draftGovernanceZkBallotProofV1",
+     "draftGovernanceZkBallotV1",
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
-     "getParliamentAttemptV1",
-     "governanceSubmitPlainBallot",
-     "governanceSubmitZkBallotProofV1",
-     "governanceSubmitZkBallotV1"
+     "getParliamentAttemptV1"
     ]
    },
    {
@@ -16259,8 +16217,8 @@
      "get_zk_verifying_key",
      "register_zk_verifying_key",
      "request_zk_verifying_key",
-     "submit_zk_verifying_key_registration",
-     "submit_zk_verifying_key_update",
+     "request_zk_verifying_key_registration_draft",
+     "request_zk_verifying_key_update_draft",
      "update_zk_verifying_key",
      "verify_proof_and_wait",
      "zk_verifying_key_active"
@@ -16549,9 +16507,9 @@
      "_post_governance_ballot",
      "bind_governance_ballot_network_id",
      "create_torii_client_governance_ballot_mixin",
-     "governance_submit_plain_ballot",
-     "governance_submit_zk_ballot_proof_v1",
-     "governance_submit_zk_ballot_v1"
+     "draft_governance_plain_ballot",
+     "draft_governance_zk_ballot_proof_v1",
+     "draft_governance_zk_ballot_v1"
     ]
    },
    {
@@ -16657,8 +16615,8 @@
      "_parse_governance_ballot_draft",
      "_post_network_governance_ballot_json",
      "create_governance_ballot_client_mixin",
-     "submit_plain_ballot",
-     "submit_zk_ballot_v1"
+     "draft_plain_ballot",
+     "draft_zk_ballot_v1"
     ]
    },
    {

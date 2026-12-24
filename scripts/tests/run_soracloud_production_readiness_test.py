@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -659,6 +660,51 @@ def test_guest_harness_receives_prepared_or_fresh_images(tmp_path: Path) -> None
         script, "--prepare-guest-assets", "--guest-assets-dir",
         str(tmp_path / "report/guest-assets"), *evidence,
     ]
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_stopped_step_leaves_no_process_that_ignores_the_signal(tmp_path: Path, stopped: bool) -> None:
+    source = RUNNER.read_text(encoding="utf-8")
+    start = source.index("supervise_step() {")
+    function = source[start:source.index("\nPY\n}\n", start) + len("\nPY\n}\n")]
+    alive = tmp_path / "alive"
+    os.mkfifo(alive)
+    # The step's shell ends at SIGTERM. Its child ignores SIGTERM and holds the FIFO open.
+    step = f"(trap '' TERM; exec 3>{shlex.quote(str(alive))}; echo started >&3; exec sleep 60) & wait"
+    settings = {"ROOT_DIR": str(tmp_path), "STEP_CLEANUP_SECONDS": "2",
+                "STEP_TIMEOUT_SECONDS": "0" if stopped else "5"}
+    reader = os.open(alive, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        # A surviving child would keep a captured pipe open, so write the output to a file.
+        with (tmp_path / "step.log").open("w+", encoding="utf-8") as log:
+            supervisor = subprocess.Popen(
+                ["/bin/bash", "-c", function + 'supervise_step "$1"', "step", step],
+                env=os.environ | settings, stdout=log, stderr=log,
+            )
+            try:
+                # Before the child opens the FIFO, a read reports end of file.
+                deadline = time.monotonic() + HANG_SECONDS
+                started = b""
+                while started != b"started\n" and time.monotonic() < deadline:
+                    with contextlib.suppress(BlockingIOError):
+                        started += os.read(reader, 64)
+                    time.sleep(0.05)
+                assert started == b"started\n"
+                if stopped:
+                    supervisor.terminate()
+                status = supervisor.wait(timeout=HANG_SECONDS)
+            finally:
+                supervisor.kill()
+                supervisor.wait()
+            log.seek(0)
+            output = log.read()
+        assert status == (143 if stopped else 124), output
+        assert ("was stopped by SIGTERM" if stopped else "timed out after 5s") in output
+        # End of file: no process of the step holds the FIFO any more.
+        ready, _, _ = select.select([reader], [], [], 5)
+        assert ready and os.read(reader, 1) == b"", "a process of the step still runs"
+    finally:
+        os.close(reader)
 
 
 def test_the_guest_harness_may_stop_its_validators_after_the_time_limit(tmp_path: Path) -> None:

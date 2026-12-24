@@ -843,7 +843,7 @@ Generate a Sora network bundle without starting validators
   Default value: `1337`
 * `-o`, `--out-dir <DIR>` — Output directory for configs/genesis/scripts
 * `--block-cadence-ms <MILLISECONDS>` — Override the immutable signed block cadence in milliseconds. Leave unset to use the one-second default cadence
-* `--runtime-foundation <FOUNDATION>` — Found the network on one compiled runtime addition instead of the plain baseline. Inrou guests require `soracloud-hosting`
+* `--runtime-foundation <FOUNDATION>` — Found the network on one compiled runtime addition instead of the plain baseline. Inrou guests run on the plain baseline
 
   Possible values:
   - `private-swap`:
@@ -1196,7 +1196,7 @@ Generate per-client CLI configs from a base client.toml
 ###### **Options:**
 
 * `--base-config <PATH>` — Base client config to copy the chain, exact network identity, account network context, Torii URL, and credentials from
-* `--out-dir <DIR>` — Output directory for generated client configs (default: <base-config-dir>/clients)
+* `--out-dir <DIR>` — Output directory for generated client configs (default: `<base-config-dir>/clients`)
 * `--seed-hex <HEX>` — A 32-byte secret master seed encoded as 64 hexadecimal characters.
 
    Per-client keys are derived with an explicit domain and client name. Omit this option for independent operating-system-random keys.

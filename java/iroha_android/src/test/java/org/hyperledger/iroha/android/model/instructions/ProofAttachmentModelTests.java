@@ -13,7 +13,7 @@ public final class ProofAttachmentModelTests {
   @Test
   public void portableVerifierIdentifiersMatchRustGrammar() {
     final ProofVerifierKeyRef namespaced =
-        new ProofVerifierKeyRef("halo2/ipa", "halo2/ipa::transfer_v1");
+        new ProofVerifierKeyRef("pipa-r/pasta", "pipa-r/pasta::transfer_v1");
     assert namespaced.equals(ProofVerifierKeyRef.fromWireId(namespaced.wireId()));
 
     for (final String invalid :
@@ -22,20 +22,20 @@ public final class ProofAttachmentModelTests {
           "a:::b", "a/:b", "a:/b", "a/.b", "a./b", "a:.b", "a.:b", "a\\b",
           "a\u200bb", "a\nb", "a+b"
         }) {
-      expectThrows(() -> new ProofVerifierKeyRef("halo2/ipa", invalid));
+      expectThrows(() -> new ProofVerifierKeyRef("pipa-r/pasta", invalid));
     }
-    expectThrows(() -> new ProofVerifierKeyRef("halo2/ipa", repeated('a', 257)));
+    expectThrows(() -> new ProofVerifierKeyRef("pipa-r/pasta", repeated('a', 257)));
   }
 
   @Test
   public void completeProofBoxBoundIsCheckedWithoutLargeAllocations() {
     final long maximum = ProofAttachment.MAXIMUM_ENCODED_PROOF_BOX_BYTES;
-    final long backendBytes = "halo2/ipa".getBytes(StandardCharsets.UTF_8).length;
+    final long backendBytes = "pipa-r/pasta".getBytes(StandardCharsets.UTF_8).length;
     assert ProofAttachment.canonicalProofBoxEncodedLength(
-            backendBytes, maximum - 23L)
+            backendBytes, maximum - 26L)
         == maximum;
     assert ProofAttachment.canonicalProofBoxEncodedLength(
-            backendBytes, maximum - 22L)
+            backendBytes, maximum - 25L)
         == maximum + 1L;
     assert ProofAttachment.canonicalProofBoxEncodedLength(126L, 0L) == 137L;
     assert ProofAttachment.canonicalProofBoxEncodedLength(127L, 0L) == 139L;
@@ -68,9 +68,9 @@ public final class ProofAttachmentModelTests {
     final byte[] proof = new byte[] {1, 2};
     final String json =
         new ProofAttachment(
-                "halo2/ipa",
+                "pipa-r/pasta",
                 proof,
-                new ProofVerifierKeyRef("halo2/ipa", "vk_transfer"),
+                new ProofVerifierKeyRef("pipa-r/pasta", "vk_transfer"),
                 fill(0x55, 32),
                 IrohaHash.prehash(proof),
                 lane)
@@ -86,23 +86,23 @@ public final class ProofAttachmentModelTests {
     expectThrows(
         () ->
             new ProofAttachment(
-                "halo2/ipa",
+                "pipa-r/pasta",
                 proof,
-                new ProofVerifierKeyRef("halo2/ipa", "vk_transfer"),
+                new ProofVerifierKeyRef("pipa-r/pasta", "vk_transfer"),
                 new byte[32],
                 null));
     expectThrows(
         () ->
             new ProofAttachment(
-                "halo2/ipa",
+                "pipa-r/pasta",
                 proof,
-                new ProofVerifierKeyRef("halo2/ipa", "vk_transfer"),
+                new ProofVerifierKeyRef("pipa-r/pasta", "vk_transfer"),
                 null,
                 fill(0x66, 32)));
     expectThrows(
         () ->
             new ProofAttachment(
-                "halo2/ipa",
+                "pipa-r/pasta",
                 proof,
                 new ProofVerifierKeyRef("stark/fri", "vk_transfer")));
   }

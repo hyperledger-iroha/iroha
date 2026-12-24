@@ -611,13 +611,12 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Python environment. Missing native ownership is a failure, not a skipped gate.
 - `core_api::config::startup_configuration_is_read_only_on_four_validators` reads the explicit startup configuration through native operator authentication on four validators. It requires a signed POST to `/v1/configuration` to fail with HTTP 405 and `method_not_allowed`, and verifies that the complete effective configuration remains unchanged. Runtime HTTP configuration mutation is not supported.
 - The `network_functional` harness includes two offline suites.
-  [Retained Kura](tests/retained_kura.rs) checks anchor timestamps, original
-  lane frame identity, the published `blocks.count.norito` marker and each
-  durable block hash. Fast inspection must preserve any unpublished suffix.
+  [Retained Kura](tests/retained_kura.rs) checks the published
+  `blocks.count.norito` marker and each durable block hash. Fast inspection
+  must preserve any unpublished suffix.
   [Staking genesis](tests/staking_genesis.rs) checks the signed election
   schedule, fee asset, funded validator registrations and staking custody
   for a four-validator NPoS genesis. Neither suite starts daemons.
-- Pipeline block rejection scaffold lives at `tests/pipeline_block_rejected.rs` inside the `core_api` harness and is `#[ignore]` until a deterministic trigger is available.
 - Canonical native Jindo actions use the default policy, then exercise signed
   future decreases and increases, malformed proofs, profile binding, atomic
   policy rollback, exact replay, and restarted-peer catch-up in
@@ -692,7 +691,7 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   The test reserves 32-MiB stacks for its entry and runtime workers, and sets an explicit 1-GiB SORA Nexus storage budget per validator for the finite local workload.
   Finalized ledger-state observations are retained under each peer's
   `game-finality-evidence/`.
-  Run with `IROHA_TEST_REQUIRE_NETWORK=1 cargo iroha-fast -- test -p integration_tests --test core_api native_game_sessions::generic_game_pending_inputs_forfeit_and_restart_four_validators -- --exact --ignored --nocapture`.
+  Run with `IROHA_TEST_REQUIRE_NETWORK=1 scripts/cargo_fast.sh -- test -p integration_tests --test core_api native_game_sessions::generic_game_pending_inputs_forfeit_and_restart_four_validators -- --exact --ignored --nocapture`.
 - To check paid Stock racing at 1 XOR per seat, build the test-only
   `stock_pq_validator` example and set `TEST_NETWORK_BIN_IROHAD` to its
   absolute path. Use a private temporary directory outside the checkout.

@@ -548,8 +548,9 @@ exit_teu = 50000000
 ```
 
 The signed genesis binds `chain` and the consensus settings in `nexus`, `gov` and
-`oracle`, including Parliament TLE limits and the public signer-provider binding.
-Changing one locally causes a signed genesis policy mismatch at startup.
+`oracle`, including Parliament TLE limits. The three slots of the removed Parliament
+signer-provider binding are always absent, and no setting can fill them.
+Changing a bound setting locally causes a signed genesis policy mismatch at startup.
 To join a network created some other way, put its chain,
 roster, `[genesis]` and the consensus-bound sections its reference node configuration
 sets into `network.toml` (Kagami localnets set `[nexus.fusion] exit_teu`).

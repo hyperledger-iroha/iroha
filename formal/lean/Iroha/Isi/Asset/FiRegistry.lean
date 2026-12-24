@@ -130,8 +130,9 @@ theorem setLink_revision {a v n w w'} (h : (setLink a v n).run w = .ok ((),w')) 
 isi "iroha.asset.fi.set.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::impl Execute for SetAssetFiV1",
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::fn next_revision(",
-    "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
+    "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn binding_with_owner(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::fn system_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn encode<"]
   model := setFi
@@ -143,7 +144,7 @@ isi "iroha.asset.fi.set.v1" where
 isi "iroha.asset.fi.link.attestation.set.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::impl Execute for SetAssetFiLinkAttestationV1",
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::fn next_revision(",
-    "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
+    "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn attestation(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn encode<"]
   model := setAtt
@@ -157,10 +158,11 @@ isi "iroha.asset.fi.link.set.v1" where
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::fn next_revision(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn validate_link_shape(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn link(",
-    "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
+    "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn attestation(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn member_policy(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn binding_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::fn validate_binding(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn policy(",
     "crates/iroha_data_model/src/asset/uid.rs::fn validate_uid_shape(",

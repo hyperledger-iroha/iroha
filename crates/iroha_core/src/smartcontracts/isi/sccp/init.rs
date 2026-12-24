@@ -32,7 +32,7 @@ fn refuse(reason: impl core::fmt::Display) -> Error {
 ///   Missing original monetary authority cannot be replaced by local configuration
 ///   or a pending transaction write; the Taira parameters require at least 21 d;
 /// * the lower bound of `fast_pause_hold_ms` reads the Parliament attempt latency through
-///   [`super::parliament_iface::parliament_sccp_attempt_latency_ms`]; while the Parliament pipeline
+///   `super::parliament_iface::parliament_sccp_attempt_latency_ms`; while the Parliament pipeline
 ///   provides none, that bound is deferred, never treated as met by a zero latency.
 ///
 /// Parliament attempts and registration independently require a covered bound (§10.2).

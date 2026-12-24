@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Rows = BTreeMap<(String, WorldStateElementKindV1, Option<Hash>), Hash>;
 
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    ::hex::encode(bytes)
 }
 
 pub fn rows(snapshot: &WorldStateSnapshotV1) -> Rows {

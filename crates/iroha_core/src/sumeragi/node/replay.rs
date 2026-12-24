@@ -166,6 +166,7 @@ impl NativeReplaySeed {
 
     // A failed initial bootstrap publishes only into its own disposable Kura.
     // Rebuilding that unfinished local seed cannot change the original source.
+    // The budget admits a start and the caller checks it again before the next step.
     #[expect(
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
@@ -175,10 +176,12 @@ impl NativeReplaySeed {
         target: &super::super::certified_chain::AuthenticatedExecutionBlock,
         deadline: Instant,
     ) -> Result<IsolatedNativeReplay, IsolatedReplayError> {
-        self.begin_isolated(target, deadline, Some(target.committed().height()))
+        check_replay_deadline(deadline)?;
+        self.begin_isolated(target, Some(target.committed().height()))
     }
 
-    /// Provider catch-up uses the same execution checks and no FASTPQ transport.
+    /// Provider catch-up uses the same execution checks and no FASTPQ transport. Its caller's
+    /// budget bounds the steps after this one, so a slow start is still kept for the next call.
     #[expect(
         clippy::result_large_err,
         reason = "Retain the original typed replay refusal."
@@ -186,11 +189,12 @@ impl NativeReplaySeed {
     pub(crate) fn begin_provider_archive(
         &self,
         target: &super::super::certified_chain::AuthenticatedExecutionBlock,
-        deadline: Instant,
     ) -> Result<IsolatedNativeReplay, IsolatedReplayError> {
-        self.begin_isolated(target, deadline, None)
+        self.begin_isolated(target, None)
     }
 
+    /// Reconstruct through signed genesis as one step. No local budget interrupts it: only the
+    /// finished replay can be retained, and abandoning it here would repeat the same work forever.
     #[expect(
         clippy::result_large_err,
         reason = "Retain the original typed replay refusal."
@@ -198,10 +202,8 @@ impl NativeReplaySeed {
     fn begin_isolated(
         &self,
         target: &super::super::certified_chain::AuthenticatedExecutionBlock,
-        deadline: Instant,
         fastpq_target: Option<u64>,
     ) -> Result<IsolatedNativeReplay, IsolatedReplayError> {
-        check_replay_deadline(deadline)?;
         // This engine reconstructs from genesis. A store's learned boundary
         // applies to isolated replay too; copying into a fresh Kura cannot erase it.
         // TODO(live_runtime_upgrades.md §7.3): seed isolated replay from an
@@ -231,10 +233,8 @@ impl NativeReplaySeed {
                 "original genesis differs from startup pin",
             ));
         }
-        check_replay_deadline(deadline)?;
         let state = self.initialize_destination(&genesis)?;
         let (events, _) = tokio::sync::broadcast::channel(1);
-        check_replay_deadline(deadline)?;
         let prepared = prepare_genesis(
             PrepareInputs {
                 state: Arc::clone(&state),
@@ -248,7 +248,6 @@ impl NativeReplaySeed {
                 fastpq_target,
             }),
         )?;
-        check_replay_deadline(deadline)?;
         let scope = state
             .try_view_once()?
             .native_execution_tip()

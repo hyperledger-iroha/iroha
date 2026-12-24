@@ -104,7 +104,7 @@ function unsignedInteger(value, context) {
   return value;
 }
 function exactHex(value, context, uppercase, bytes = null, maxBytes = null) {
-  const pattern = uppercase ? /^(?:[0-9A-F]{2})+$/u : /^(?:[0-9a-f]{2})+$/u;
+  const pattern = uppercase ? /^(?:[0-9A-F]{2})+$/ : /^(?:[0-9a-f]{2})+$/;
   if (typeof value !== "string" || !pattern.test(value)
       || (bytes !== null && value.length !== bytes * 2)
       || (maxBytes !== null && value.length > maxBytes * 2)) fail(context, "has invalid exact hex grammar or width");

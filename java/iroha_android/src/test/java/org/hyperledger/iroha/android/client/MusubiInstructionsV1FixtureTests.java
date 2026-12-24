@@ -838,7 +838,8 @@ public final class MusubiInstructionsV1FixtureTests {
   }
 
   @Test
-  public void recoveryRejectsAlternateMultisigSpellingsOfTheSameAccount() throws Exception {
+  public void recoveryRejectsDuplicateOwnersAfterCanonicalMultisigConstruction()
+      throws Exception {
     final AccountAddress.MultisigMemberPayload firstMember =
         AccountAddress.MultisigMemberPayload.of(
             1, 1, TestEd25519Keys.publicKey(0x41));
@@ -855,7 +856,8 @@ public final class MusubiInstructionsV1FixtureTests {
                 AccountAddress.MultisigPolicyPayload.of(
                     1, 2, Arrays.asList(secondMember, firstMember)))
             .toI105(TairaTestnetProfile.I105_DISCRIMINANT);
-    assertTrue(!forward.equals(reverse));
+    // Construction sorts the members, so both orders name one account.
+    assertEquals(forward, reverse);
     assertArrayEquals(
         TransferWirePayloadEncoder.encodeAccountIdPayload(forward),
         TransferWirePayloadEncoder.encodeAccountIdPayload(reverse));
@@ -867,6 +869,13 @@ public final class MusubiInstructionsV1FixtureTests {
     final PackageId packageId =
         new PackageId(
             BigInteger.ZERO, PackageScope.dataspaceRoot(), new PackageName("multisig-recovery"));
+    assertArrayEquals(
+        new RecoverMusubiPackageV1(
+                decision, packageId, Collections.singletonList(forward), BigInteger.ONE)
+            .barePayload(),
+        new RecoverMusubiPackageV1(
+                decision, packageId, Collections.singletonList(reverse), BigInteger.ONE)
+            .barePayload());
 
     assertThrows(
         IllegalArgumentException.class,
@@ -898,7 +907,8 @@ public final class MusubiInstructionsV1FixtureTests {
                 AccountAddress.MultisigPolicyPayload.of(
                     1, 2, Arrays.asList(secondMember, firstMember)))
             .toI105(TairaTestnetProfile.I105_DISCRIMINANT);
-    assertTrue(!forward.equals(reverse));
+    // Construction sorts the members, so both orders name one account.
+    assertEquals(forward, reverse);
     assertArrayEquals(
         TransferWirePayloadEncoder.encodeAccountIdPayload(forward),
         TransferWirePayloadEncoder.encodeAccountIdPayload(reverse));

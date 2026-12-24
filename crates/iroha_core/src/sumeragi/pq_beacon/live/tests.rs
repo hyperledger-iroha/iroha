@@ -426,7 +426,16 @@ fn bounded_packets_reject_wrong_offsets_totals_and_oversize() {
     let mut invalid = get.reply(&payload).unwrap();
     invalid.total += 1;
     assert!(Packet::decode(&invalid.encode().unwrap()).is_none());
-    assert!(Packet::decode(&vec![0; MAX_PACKET_BYTES + 1]).is_none());
+    // A longer frame is refused by its length alone. The chunk limit also refuses the body of
+    // any such packet, so check the frame bound by itself as well as the complete decoder.
+    assert!(Packet::frame_limits(&vec![0; MAX_PACKET_BYTES]).is_some());
+    assert!(Packet::frame_limits(&vec![0; MAX_PACKET_BYTES + 1]).is_none());
+    let mut oversized = get.reply(&payload).unwrap();
+    oversized.body = vec![17; MAX_PACKET_BYTES];
+    assert!(oversized.encode().is_none());
+    let frame = norito::encode_canonical(&oversized).unwrap();
+    assert!(norito::decode_canonical::<Packet>(&frame).is_ok());
+    assert!(Packet::decode(&frame).is_none());
     assert!(Packet::decode(&Packet::request(&round, 0, 0).encode().unwrap()).is_none());
     assert!(Packet::decode(&Packet::request(&round, DELIVERY, 1).encode().unwrap()).is_none());
 }

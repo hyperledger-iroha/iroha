@@ -78,9 +78,13 @@ use iroha_torii_shared::{
 };
 use iroha_version::codec::{DecodeVersioned as _, EncodeVersioned as _};
 use ivm::{AccelerationConfig, BackendRuntimeStatus};
-use libc::{c_char, c_int, c_uchar, c_ulong, free, malloc};
+#[cfg(not(test))]
+use libc::free;
+use libc::{c_char, c_int, c_uchar, c_ulong, malloc};
 use norito::decode_from_bytes;
 use norito::json::{Map as JsonMap, Value as JsonValue};
+#[cfg(test)]
+use privacy_release_tests::free;
 use sorafs_car::{
     ChunkStore, ChunkStoreError, InMemoryPayload, PorProof, build_plan_from_da_manifest,
     local_fetch::{
@@ -142,6 +146,8 @@ mod connect_approval_ffi;
 #[cfg(test)]
 mod privacy_capability_ffi_tests;
 mod privacy_construction;
+#[cfg(test)]
+mod privacy_release_tests;
 #[cfg(test)]
 use connect_approval_ffi::{
     connect_norito_connect_approval_preimage, connect_norito_connect_verify_approval,
@@ -1201,6 +1207,10 @@ unsafe fn privacy_buffer_header_from_payload(ptr_: *mut c_uchar) -> *mut Privacy
             .cast::<PrivacyBufferHeader>()
     }
 }
+/// Erase one live privacy buffer and return the allocation that holds it.
+///
+/// The erasure is volatile. An ordinary write directly before `free` is a dead
+/// store that the optimizer may remove.
 unsafe fn clear_privacy_allocated_buffer(ptr_: *mut c_uchar) -> *mut c_uchar {
     if ptr_.is_null() {
         return ptr_;
@@ -1214,11 +1224,10 @@ unsafe fn clear_privacy_allocated_buffer(ptr_: *mut c_uchar) -> *mut c_uchar {
     if !valid {
         return ptr_;
     }
-    let len = unsafe { (*header).len };
-    unsafe {
-        ptr::write_bytes(ptr_, 0, len);
-        ptr::write_bytes(header.cast::<u8>(), 0, PRIVACY_BUFFER_HEADER_BYTES);
-    }
+    let fields = unsafe { &mut *header };
+    unsafe { slice::from_raw_parts_mut(ptr_, fields.len) }.zeroize();
+    fields.len.zeroize();
+    fields.magic.zeroize();
     header.cast::<c_uchar>()
 }
 fn write_privacy_compiled_profile_catalog(
@@ -1832,7 +1841,7 @@ pub unsafe extern "C" fn connect_norito_keypair_from_seed(
             Ok(()) => Ok(()),
             Err(code) => {
                 unsafe {
-                    free(*out_private_ptr as *mut _);
+                    erase_and_free(*out_private_ptr, private_bytes.len());
                     *out_private_ptr = ptr::null_mut();
                     *out_private_len = 0;
                 }
@@ -2489,6 +2498,19 @@ pub unsafe extern "C" fn connect_norito_generate_confidential_memo_keypair_v1(
     0
 }
 
+/// Erase `len` secret bytes of one bridge allocation, then release it.
+///
+/// `zeroize` writes volatile, so the optimizer cannot drop the erasure as a dead
+/// store in front of `free`.
+///
+/// # Safety
+///
+/// `allocation` must be a live bridge allocation of at least `len` initialized bytes.
+unsafe fn erase_and_free(allocation: *mut c_uchar, len: usize) {
+    unsafe { slice::from_raw_parts_mut(allocation, len) }.zeroize();
+    unsafe { free(allocation.cast()) };
+}
+
 /// Zeroize and release one confidential-memo secret output.
 ///
 /// # Safety
@@ -2504,9 +2526,7 @@ pub unsafe extern "C" fn connect_norito_confidential_memo_secret_free_v1(
     if secret_key.is_null() {
         return;
     }
-    let secret = unsafe { slice::from_raw_parts_mut(secret_key, secret_key_len as usize) };
-    secret.zeroize();
-    unsafe { free(secret_key.cast()) };
+    unsafe { erase_and_free(secret_key, secret_key_len as usize) };
 }
 
 #[unsafe(no_mangle)]

@@ -1,8 +1,6 @@
 //! One stock non-validator endpoint communicating with the independent Makoto observer over the
 //! ordinary TLS, authenticated SoraNet and encrypted receive-credit pipeline. No validators run.
 #![allow(dead_code)]
-#[path = "makoto_peer/bootstrap.rs"]
-mod bootstrap;
 #[path = "makoto_peer/original_rows.rs"]
 mod original_rows;
 #[path = "makoto_peer_profile.rs"]
@@ -22,6 +20,7 @@ use iroha_primitives::addr::SocketAddr;
 use iroha_sumeragi::message::{
     PayloadManifest, SyncEntry, SyncRequest, SyncResponse, TrafficClass, WireMessage,
 };
+use profile::bootstrap;
 use std::{fs, io::Write, net::TcpListener, path::Path, time::Duration};
 use transport::{Endpoint, Result};
 

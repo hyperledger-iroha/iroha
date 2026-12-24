@@ -15,7 +15,7 @@ object RamLfeJsonParser {
             val item = expectObject(itemValues[i], "ram-lfe program policy list.items[$i]")
             items.add(
                 RamLfeProgramPolicySummary(
-                    requiredExactString(item["program_id"], "ram-lfe program policy list.items[$i].program_id"),
+                    RamLfeWireTags.parseProgramId(item["program_id"], "ram-lfe program policy list.items[$i].program_id"),
                     requiredExactString(item["owner"], "ram-lfe program policy list.items[$i].owner"),
                     asBoolean(item["active"], "ram-lfe program policy list.items[$i].active"),
                     requiredPublicKeyLiteral(item["resolver_public_key"], "ram-lfe program policy list.items[$i].resolver_public_key"),
@@ -67,7 +67,7 @@ object RamLfeJsonParser {
         check(root["verification_mode"] == "signed") { "ram-lfe execute response.verification_mode requires signed metadata" }
         IdentifierOwnerInputV1.originalLease(asLong(root["executed_at_ms"], "execute.executed_at_ms"), asLong(root["expires_at_ms"], "execute.expires_at_ms"))
         return RamLfeExecuteResponse(
-            requiredExactString(root["program_id"], "ram-lfe execute response.program_id"),
+            RamLfeWireTags.parseProgramId(root["program_id"], "ram-lfe execute response.program_id"),
             requiredExactString(root["program_id_canonical"], "ram-lfe execute response.program_id_canonical"),
             IdentifierOwnerInputV1.rawHash32(requiredExactString(root["opaque_hash"], "ram-lfe execute response.opaque_hash"), "ram-lfe execute response.opaque_hash"),
             IdentifierOwnerInputV1.rawHash32(requiredExactString(root["receipt_hash"], "ram-lfe execute response.receipt_hash"), "ram-lfe execute response.receipt_hash"),
@@ -87,7 +87,7 @@ object RamLfeJsonParser {
         val root = expectObject(parse(payload, "ram-lfe receipt verify response"), "ram-lfe receipt verify response")
         return RamLfeReceiptVerifyResponse(
             asBoolean(root["valid"], "ram-lfe receipt verify response.valid"),
-            requiredExactString(root["program_id"], "ram-lfe receipt verify response.program_id"),
+            RamLfeWireTags.parseProgramId(root["program_id"], "ram-lfe receipt verify response.program_id"),
             RamLfeWireTags.parseBackend(root["backend"], "ram-lfe receipt verify response.backend"),
             RamLfeWireTags.parseVerificationMode(root["verification_mode"], "ram-lfe receipt verify response.verification_mode"),
             canonicalizeExactHash32(root["output_hash"], "ram-lfe receipt verify response.output_hash"),

@@ -3446,7 +3446,7 @@ impl<'tx> AcceptedTransaction<'tx> {
             .map_err(|error| Self::signature_admission_failure(tx, &error))?;
         Ok((referenced, encoded_len))
     }
-    /// Every check before step S ([`Self::pre_signature_checks`]) at the instant `at`, for a
+    /// Every check before step S (`Self::pre_signature_checks`) at the instant `at`, for a
     /// caller outside Core that then verifies the signature itself, such as a Torii route that
     /// builds and submits a transaction. A refusal is the one ordinary admission would return
     /// first; an unimplemented referenced key is the `CryptoImplementationUnavailable` that
@@ -5651,12 +5651,18 @@ impl StateBlock<'_> {
                 state_transaction.world.parameters.get(),
             )
             .map_err(|error| {
-                TransactionRejectionReason::Validation(ValidationFail::InternalError(format!(
-                    "invalid protected-contract namespace policy: {error}"
-                )))
+                error.map_rejection(|error| {
+                    TransactionRejectionReason::Validation(ValidationFail::InternalError(format!(
+                        "invalid protected-contract namespace policy: {error}"
+                    )))
+                })
             })?
             .unwrap_or_default();
-            if !protected.is_empty() {
+            if crate::smartcontracts::code::protected_contract_namespaces_cover(
+                &protected,
+                &contract_address,
+                &state_transaction.nexus.dataspace_catalog,
+            ) {
                 // Require an enacted proposal matching the governed contract address and hashes.
                 let want_code = hex::encode(<[u8; 32]>::from(code_hash));
                 let want_abi = hex::encode(<[u8; 32]>::from(abi_hash));
@@ -16424,6 +16430,77 @@ pub mod tests {
             &mut ivm_cache,
         );
         assert!(result.is_ok(), "valid manifest should pass: {result:?}");
+    }
+    /// Validation decodes other state before the policy. Give the decoder enough for those reads
+    /// and no more, so that only the policy read can stay unfinished.
+    #[test]
+    fn validate_ivm_defers_an_unfinished_protected_namespace_read() {
+        use iroha_data_model::parameter::{CustomParameter, CustomParameterId, Parameter};
+        use iroha_primitives::nonzero;
+        let fixture = IvmAdmissionFixture::new();
+        let called = iroha_data_model::smart_contract::ContractAddress::derive(
+            &test_network_id(),
+            &fixture.authority_id,
+            0,
+            DataSpaceId::UNIVERSAL,
+        )
+        .expect("contract address");
+        let program = IvmBytecode::from_compiled(minimal_ivm_contract_program());
+        let name: Name = crate::smartcontracts::code::PROTECTED_CONTRACT_NAMESPACES_PARAMETER
+            .parse()
+            .expect("parameter name");
+        // A refusal stays recorded in its transaction, so every attempt starts a new one.
+        let validate = |allocated_bytes: usize, policy: Vec<String>| {
+            let header =
+                iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
+            let mut block = fixture.state.block(header);
+            let mut state_tx = block.transaction();
+            state_tx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+            state_tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+            if !policy.is_empty() {
+                state_tx
+                    .world
+                    .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+                        CustomParameterId::new(name.clone()),
+                        Json::new(policy),
+                    )))
+                    .expect("valid fixture parameters");
+            }
+            let limits = norito::DecodeLimits::new(
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                allocated_bytes,
+                usize::MAX,
+            );
+            norito::with_decode_limits_scope(limits, || {
+                StateBlock::validate_ivm(
+                    fixture.authority_id.clone(),
+                    &mut state_tx,
+                    &program,
+                    None,
+                    Some(called.clone()),
+                    &mut IvmCache::new(),
+                )
+            })
+        };
+        validate(usize::MAX, Vec::new()).expect("no policy is stored");
+        let other_reads = (0..=16)
+            .map(|shift| 1_usize << shift)
+            .find(|allocated_bytes| validate(*allocated_bytes, Vec::new()).is_ok())
+            .expect("64 KiB cover every read except the policy");
+
+        // One entry for every byte of the allowance cannot fit into it.
+        let policy: Vec<String> = (0..other_reads)
+            .map(|entry| format!("apps{entry}"))
+            .collect();
+        let refused = validate(other_reads, policy.clone());
+        assert!(
+            matches!(&refused, Err(ExecutionAttemptError::Deferred(original))
+                if original.decode_refusal().is_some()),
+            "{refused:?}"
+        );
+        validate(usize::MAX, policy).expect("the same policy is readable and covers nothing here");
     }
     #[test]
     fn validate_ivm_manifest_rejects_mismatched_hashes() {

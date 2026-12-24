@@ -175,7 +175,6 @@ fn config_paths(plan: &json::Value, role: &str) -> Result<(PathBuf, PathBuf, Pat
 
 #[cfg(target_os = "linux")]
 fn stamp(path: &Path) -> Result<json::Value> {
-    use std::os::unix::fs::MetadataExt as _;
     require_root_no_symlink_ancestors(path, "retirement config")?;
     let m = fs::symlink_metadata(path)?;
     ensure!(m.is_file(), "retirement config is not a regular file");

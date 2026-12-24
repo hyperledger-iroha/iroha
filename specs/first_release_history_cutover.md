@@ -439,7 +439,8 @@ This declaration changes no live network.
 
 **Architecture review, 2026-12-13.** This first-release cutover replaces
 the prior synthetic history. Its signed execution policy no longer matches
-the policy including Parliament TLE limits and signer-provider binding.
+the current policy, which binds the Parliament TLE limits and three
+signer-provider slots that are always absent.
 The [four-validator fixture](../fixtures/core/first_release_history/manifest.json)
 captures a signed genesis and two certified successors with the committed
 account layout and the revised policy.

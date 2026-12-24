@@ -63,7 +63,11 @@ case "${NODE_VERSION}" in
     ;;
 esac
 
-"${NODE_BIN}" --test --test-name-pattern "registerSorafsPinManifest|buildRegisterPinManifestInstruction|rejects a retired submitted epoch|SoraFS pin-register SDK guard|SoraFS .* SDK runner" \
+# One file for each call: Node exits 0 when only some of several files exist.
+for test_file in \
   test/toriiClient.test.js \
   test/transactionBuilder.test.js \
   test/sorafsPinRegisterSdkGuard.test.js
+do
+  "${NODE_BIN}" --test --test-name-pattern "registerSorafsPinManifest|buildRegisterPinManifestInstruction|rejects a retired submitted epoch|SoraFS pin-register SDK guard|SoraFS .* SDK runner" "${test_file}"
+done

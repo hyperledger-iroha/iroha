@@ -84,7 +84,9 @@ pub(super) fn reclaim(
             .wrap_err_with(|| format!("reclaim Inrou storage under {}", service.display()));
         first_error = first_error.and(result);
     }
-    first_error.and(evict_ended_leases(ended, retention.maximum_bytes))
+    // Also after an error: the disks that remain may not outgrow the storage.
+    let evicted = evict_ended_leases(ended, retention.maximum_bytes);
+    first_error.and(evicted)
 }
 
 /// Remove from the ended leases what does not fit in `maximum_bytes`.
@@ -123,7 +125,8 @@ fn evict_ended_leases(mut ended: Vec<(u64, PathBuf)>, maximum_bytes: u64) -> eyr
             maximum_bytes,
             "removing the disks of an ended Inrou lease before its retention ends, because the leases that ended later use the storage"
         );
-        first_error = first_error.and(remove(&lease).map_err(Into::into));
+        let result = remove(&lease).map_err(Into::into);
+        first_error = first_error.and(result);
     }
     first_error
 }
@@ -598,6 +601,39 @@ mod tests {
             host.lease("earliest", 3).is_dir(),
             "the removed lease no longer uses anything"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_removal_does_not_prevent_the_others() {
+        let host = Host::new();
+        for (service, ended_ms_ago, blocked) in [
+            ("expired", RETENTION_MS, true),
+            ("latest", 10, true),
+            ("earlier", 20, false),
+        ] {
+            let lease = host.lease(service, 3);
+            allocate(&lease.join(VOLUMES).join("large.raw"), 1);
+            end_before_now(&lease, ended_ms_ago);
+            if blocked {
+                // A directory cannot be renamed to a file.
+                let name = lease.file_name().expect("lease name").to_string_lossy();
+                fs::write(lease.with_file_name(format!("{REMOVED_PREFIX}{name}")), b"")
+                    .expect("blocker");
+            }
+        }
+        let retention = Retention {
+            time: RETENTION,
+            maximum_bytes: 0,
+        };
+        let error = reclaim(host.directory.path(), &BTreeMap::new(), retention, NOW)
+            .expect_err("the expired lease cannot be removed");
+        assert!(
+            format!("{error:#}").contains("reclaim Inrou storage under"),
+            "the first error is reported: {error:#}"
+        );
+        assert!(host.lease("expired", 3).is_dir() && host.lease("latest", 3).is_dir());
+        assert!(!host.lease("earlier", 3).exists());
     }
 
     #[cfg(unix)]

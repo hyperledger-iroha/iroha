@@ -27,9 +27,7 @@ fn transactions_should_be_applied() -> Result<()> {
                     env_dir.display()
                 )
             })?;
-        let mut target_height = iroha
-            .status()
-            .get()
+        let mut target_height = crate::status_poll::read_client(&rt, &iroha)
             .wrap_err_with(|| {
                 format!(
                     "initial status read; torii={torii}, env_dir={}",

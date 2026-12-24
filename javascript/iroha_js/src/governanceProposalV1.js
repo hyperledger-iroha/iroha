@@ -7,6 +7,16 @@ import { isSingleKeyAccountId } from "./accountId.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
 import { NetworkId } from "./networkId.js";
 import {
+  COMPACT_LEN_FLAG,
+  encodeNoritoField,
+  encodeNoritoStringValue,
+  frameNoritoPayload,
+  schemaHashForTypeName,
+  u32ToLittleEndianBuffer,
+  u64ToLittleEndianBuffer,
+  withNoritoWireLayout,
+} from "./noritoValueCodecs.js";
+import {
   ensureCanonicalAccountId,
   normalizeAssetDefinitionId,
 } from "./normalizers.js";
@@ -14,6 +24,49 @@ import { NumericV1, NumericV1Error } from "./numericV1.js";
 import { strictDecodeBase64 } from "./toriiClientEncoding.js";
 
 const MAX_UINT64_BIGINT = (1n << 64n) - 1n;
+
+/**
+ * @internal Encode the `SetParameter` that replaces `gov_protected_namespaces` with this list.
+ *
+ * Every name is a printable-ASCII token, for which JavaScript JSON and Norito JSON are the same
+ * text.
+ * @param {ReadonlyArray<string>} namespaces
+ * @returns {{instructionFrame: Buffer, executableArchive: Buffer}} the framed instruction, and the
+ *   executable of a transaction that contains only this instruction
+ */
+export function encodeSetProtectedNamespacesV1(namespaces) {
+  return withNoritoWireLayout("current", () => {
+    const newtype = (text) => encodeNoritoField(encodeNoritoField(encodeNoritoStringValue(text)));
+    const custom = Buffer.concat([
+      newtype("gov_protected_namespaces"),
+      newtype(JSON.stringify(namespaces)),
+    ]);
+    const parameter = Buffer.concat([u32ToLittleEndianBuffer(5), encodeNoritoField(custom)]);
+    const instructionFrame = Buffer.from(
+      frameNoritoPayload(
+        encodeNoritoField(parameter),
+        schemaHashForTypeName("iroha_data_model::isi::transparent::SetParameter"),
+        COMPACT_LEN_FLAG,
+        0,
+        "current",
+      ),
+    );
+    const boxed = Buffer.concat([
+      encodeNoritoField(encodeNoritoStringValue("iroha.set_parameter")),
+      encodeNoritoField(
+        Buffer.concat([u64ToLittleEndianBuffer(instructionFrame.length), instructionFrame]),
+      ),
+    ]);
+    const instructions = Buffer.concat([u64ToLittleEndianBuffer(1), encodeNoritoField(boxed)]);
+    return {
+      instructionFrame,
+      executableArchive: Buffer.concat([
+        u32ToLittleEndianBuffer(0),
+        encodeNoritoField(instructions),
+      ]),
+    };
+  });
+}
 
 /**
  * Validate and rebuild one exact canonical GovernanceProposalKind V1 JSON value.
@@ -206,7 +259,7 @@ export function normalizeRuntimeChangeSetEndorsementsV1(value, context = "proven
     const itemContext = `${context}[${index}]`;
     const endorsement = exactRecord(item, ["change_set", "signer", "signature"], itemContext);
     const signature = nonEmptyString(endorsement.signature, `${itemContext}.signature`);
-    if (!/^(?:[0-9A-F]{2})+$/u.test(signature)) {
+    if (!/^(?:[0-9A-F]{2})+$/.test(signature)) {
       throw new TypeError(`${itemContext}.signature must be uppercase byte-aligned hexadecimal`);
     }
     return {

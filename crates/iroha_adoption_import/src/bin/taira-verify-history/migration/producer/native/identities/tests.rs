@@ -258,16 +258,17 @@ fn recovery_history_carries_signers_and_prior_subjects() {
         guardian,
         1,
     );
-    let mut p = encode(&policy).unwrap();
-    let Value::Array(g) = at(&mut p, "guardians").unwrap() else {
+    let mut stored_policy = encode(&policy).unwrap();
+    let Value::Array(guardians) = at(&mut stored_policy, "guardians").unwrap() else {
         panic!()
     };
-    *at(&mut g[0], "account").unwrap() = Value::String(old(&single(2)));
-    let mut r = encode(&req).unwrap();
-    *at(&mut r, "active_account_id_at_proposal").unwrap() = Value::String(old(&single(4)));
-    *at(&mut r, "proposed_by").unwrap() = Value::String(old(&single(2)));
-    table(&mut w, "account_recovery_policies", "blocks").insert(k.clone(), p);
-    table(&mut w, "account_recovery_requests", "blocks").insert(k.clone(), r);
+    *at(&mut guardians[0], "account").unwrap() = Value::String(old(&single(2)));
+    let mut stored_request = encode(&req).unwrap();
+    *at(&mut stored_request, "active_account_id_at_proposal").unwrap() =
+        Value::String(old(&single(4)));
+    *at(&mut stored_request, "proposed_by").unwrap() = Value::String(old(&single(2)));
+    table(&mut w, "account_recovery_policies", "blocks").insert(k.clone(), stored_policy);
+    table(&mut w, "account_recovery_requests", "blocks").insert(k.clone(), stored_request);
     let before = w.clone();
     convert(&mut w, &escrow).unwrap();
     assert_eq!(

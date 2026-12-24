@@ -506,10 +506,7 @@ impl NposRows {
         for (id, expected) in &self.escrow_holdings {
             match assets.get(id) {
                 Some(value)
-                    if &value.0 == expected && definitions.get(id.definition()).is_some() =>
-                {
-                    ()
-                }
+                    if &value.0 == expected && definitions.get(id.definition()).is_some() => {}
                 None if definitions.get(id.definition()).is_none() => (),
                 _ => return Err("native escrow balance differs"),
             }

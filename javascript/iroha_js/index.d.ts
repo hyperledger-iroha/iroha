@@ -2005,7 +2005,11 @@ export interface ToriiExplorerBlock {
   /** Canonical uppercase hash:<HEX>#<CRC> literal, with checksum validated. */
   hash: string;
   height: number;
-  createdAt: string;
+  /**
+   * RFC 3339 UTC time, or null when Torii does not know it because it cannot read the block's
+   * body. The transaction counts are then unknown too, although they read zero.
+   */
+  createdAt: string | null;
   /** Canonical hash literal, or null for genesis. */
   prevBlockHash: string | null;
   /** Canonical hash literal, or null when the transaction root is unavailable. */
@@ -4758,9 +4762,14 @@ export interface ToriiGovernanceUnlockStats {
   last_sweep_height: number;
 }
 
-export interface ToriiProtectedNamespacesApplyResponse {
-  ok: boolean;
-  applied: number;
+/** Unsigned draft; the policy changes only after its instruction is signed and committed. */
+export interface ToriiProtectedNamespacesDraft {
+  ok: true;
+  namespace_count: number;
+  submitted: false;
+  tx_instructions: readonly [{ wire_id: "iroha.set_parameter"; payload_hex: string }];
+  /** Null unless the request named an `authority`. */
+  signable_transaction_b64: string | null;
 }
 
 export interface ToriiProtectedNamespacesGetResponse {
@@ -11645,22 +11654,23 @@ export declare class ToriiClient {
     payload: ToriiGovernanceDeployContractProposalRequest,
     options: RequiredCanonicalRequestOptions,
   ): Promise<ToriiGovernanceProposalDraftResponseV1>;
-  governanceSubmitPlainBallot(
+  draftGovernancePlainBallot(
     payload: ToriiGovernancePlainBallotRequest,
     options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth },
   ): Promise<ToriiGovernanceBallotResponse>;
-  governanceSubmitZkBallotV1(
+  draftGovernanceZkBallotV1(
     payload: ToriiGovernanceZkBallotV1Request,
     options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth },
   ): Promise<ToriiGovernanceBallotResponse>;
-  governanceSubmitZkBallotProofV1(
+  draftGovernanceZkBallotProofV1(
     payload: ToriiGovernanceZkBallotProofRequest,
     options: { signal?: AbortSignal; canonicalAuth: CanonicalRequestAuth },
   ): Promise<ToriiGovernanceBallotResponse>;
-  setProtectedNamespaces(
+  /** Requires `ToriiClientOptions.operatorSigningContext`. Changes nothing on the chain. */
+  draftProtectedNamespaces(
     namespaces: string | string[],
-    options?: { signal?: AbortSignal },
-  ): Promise<ToriiProtectedNamespacesApplyResponse>;
+    options?: { authority?: string; signal?: AbortSignal },
+  ): Promise<ToriiProtectedNamespacesDraft>;
   getProtectedNamespaces(options: RequiredCanonicalRequestOptions): Promise<ToriiProtectedNamespacesGetResponse>;
   getSumeragiStatus(options?: {
     signal?: AbortSignal;
@@ -11890,7 +11900,7 @@ export declare class ToriiClient {
     baseUrl: string,
     options: ConnectWebSocketParams,
   ): string;
-  setContractAlias(
+  draftContractAlias(
     request: SetContractAliasRequest,
   ): Promise<SetContractAliasResponse>;
   prepareContractCall(

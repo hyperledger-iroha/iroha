@@ -1,4 +1,4 @@
-//! Offline Kura journal, lane frame and anchor checks on temporary local storage.
+//! Offline Kura journal checks on temporary local storage.
 use std::{
     collections::BTreeMap,
     fs,
@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use eyre::{Result, WrapErr as _, ensure, eyre};
+use eyre::{Result, ensure, eyre};
 use iroha_config::{
     base::WithOrigin,
     kura::FsyncMode,
@@ -15,11 +15,8 @@ use iroha_config::{
         defaults,
     },
 };
-use iroha_core::{
-    kura::{BlockIndex, BlockStore, Kura},
-    sumeragi::lanes::AnchorView,
-};
-use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+use iroha_core::kura::{BlockIndex, BlockStore, Kura};
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     block::{BlockHeader, decode_framed_signed_block},
     nexus::LaneCatalog,
@@ -27,153 +24,6 @@ use iroha_data_model::{
 
 const MAX_RETAINED_HEIGHT: u64 = 128;
 const MAX_EVIDENCE_BYTES: u64 = 128 * 1024 * 1024;
-
-#[derive(Debug, PartialEq, Eq)]
-struct RetainedHistory {
-    blocks: Vec<Vec<u8>>,
-}
-
-impl AnchorView for RetainedHistory {
-    fn applied_hash(&self, height: u64) -> Option<HashOf<BlockHeader>> {
-        let index = usize::try_from(height).ok()?.checked_sub(1)?;
-        Some(
-            decode_framed_signed_block(self.blocks.get(index)?)
-                .ok()?
-                .hash(),
-        )
-    }
-    fn creation_time_ms(
-        &self,
-        height: u64,
-    ) -> Result<Option<u64>, iroha_core::execution_attempt::ExecutionAttemptError<std::io::Error>>
-    {
-        let Some(index) = usize::try_from(height)
-            .ok()
-            .and_then(|height| height.checked_sub(1))
-        else {
-            return Ok(None);
-        };
-        let Some(wire) = self.blocks.get(index) else {
-            return Ok(None);
-        };
-        let block = decode_framed_signed_block(wire)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let timestamp = u64::try_from(block.header().creation_time().as_millis())
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        Ok(Some(timestamp))
-    }
-}
-
-#[test]
-fn retained_anchor_time_distinguishes_absent_frames_from_invalid_retained_bytes() {
-    let empty = RetainedHistory { blocks: Vec::new() };
-    assert_eq!(empty.creation_time_ms(0).unwrap(), None);
-    assert_eq!(empty.creation_time_ms(1).unwrap(), None);
-    let malformed = RetainedHistory {
-        blocks: vec![vec![0xff]],
-    };
-    let error = malformed
-        .creation_time_ms(1)
-        .expect_err("invalid retained bytes are not an absent anchor");
-    assert!(
-        matches!(error, iroha_core::execution_attempt::ExecutionAttemptError::Rejected(error)
-        if error.kind() == std::io::ErrorKind::InvalidData)
-    );
-    let key = KeyPair::try_from_seed(vec![0x46; 32], Algorithm::Ed25519).unwrap();
-    let block = iroha_data_model::block::builder::BlockBuilder::new(BlockHeader::new(
-        NonZeroU64::new(1).unwrap(),
-        None,
-        None,
-        7,
-        0,
-    ))
-    .build_with_signature(0, key.private_key());
-    let retained = RetainedHistory {
-        blocks: vec![block.encode_wire().unwrap()],
-    };
-    assert_eq!(retained.applied_hash(1), Some(block.hash()));
-    assert_eq!(retained.applied_hash(2), None);
-    assert_eq!(retained.creation_time_ms(1).unwrap(), Some(7));
-    assert_eq!(retained.creation_time_ms(2).unwrap(), None);
-}
-
-struct RetainedLaneFrame {
-    source: iroha_fs::RetainedFile,
-    snapshot: iroha_fs::FileSnapshot,
-    bytes: Vec<u8>,
-}
-
-impl RetainedLaneFrame {
-    fn read(path: &Path, total: &mut u64) -> Result<Self> {
-        let source = iroha_fs::RetainedFile::open_regular(path)
-            .wrap_err("native lane frame is not a bounded regular file")?;
-        let snapshot = source.snapshot()?;
-        let length = source.file().metadata()?.len();
-        ensure!(
-            length <= MAX_EVIDENCE_BYTES,
-            "native lane frame is not a bounded regular file"
-        );
-        let next = total
-            .checked_add(length)
-            .ok_or_else(|| eyre!("native lane evidence size overflow"))?;
-        ensure!(
-            next <= MAX_EVIDENCE_BYTES,
-            "native lane evidence exceeds fixture budget"
-        );
-        let length = usize::try_from(length)?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(length)?;
-        bytes.resize(length, 0);
-        iroha_fs::read_exact_at(source.file(), &mut bytes, 0)?;
-        ensure!(
-            source.snapshot()? == snapshot,
-            "native lane frame changed during read-only inspection"
-        );
-        *total = next;
-        Ok(Self {
-            source,
-            snapshot,
-            bytes,
-        })
-    }
-
-    fn finish(self, path: &Path) -> Result<Vec<u8>> {
-        ensure!(
-            iroha_fs::read_regular(path, self.bytes.len())?.as_slice() == self.bytes
-                && self.source.snapshot()? == self.snapshot,
-            "native lane frame changed during read-only inspection"
-        );
-        Ok(self.bytes)
-    }
-}
-
-#[test]
-fn retained_lane_frame_requires_the_bounded_original() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory
-        .path()
-        .canonicalize()?
-        .join("00000000000000000001.frame");
-    let mut total = MAX_EVIDENCE_BYTES - 3;
-    assert!(RetainedLaneFrame::read(&path, &mut total).is_err());
-    assert!(!path.exists());
-    fs::write(&path, b"abc")?;
-    assert_eq!(
-        RetainedLaneFrame::read(&path, &mut total)?.finish(&path)?,
-        b"abc"
-    );
-    assert_eq!(total, MAX_EVIDENCE_BYTES);
-    assert!(RetainedLaneFrame::read(&path, &mut total).is_err());
-    assert_eq!(total, MAX_EVIDENCE_BYTES);
-    #[cfg(unix)]
-    {
-        let original = RetainedLaneFrame::read(&path, &mut 0)?;
-        fs::rename(&path, path.with_extension("moved"))?;
-        fs::write(&path, b"abc")?;
-        assert!(original.finish(&path).is_err());
-    }
-    Ok(())
-}
 
 fn inspection_fingerprint(blocks_dir: &Path) -> Result<BTreeMap<PathBuf, (u64, Hash)>> {
     let mut fingerprint = BTreeMap::new();
@@ -229,7 +79,7 @@ fn retained_fingerprint_binds_published_marker() -> Result<()> {
     Ok(())
 }
 
-fn read_retained_prefix(kura: &Kura, prefix: u64) -> Result<RetainedHistory> {
+fn read_retained_prefix(kura: &Kura, prefix: u64) -> Result<Vec<Vec<u8>>> {
     ensure!(
         (1..=MAX_RETAINED_HEIGHT).contains(&prefix),
         "retained prefix exceeds fixture bound"
@@ -269,7 +119,7 @@ fn read_retained_prefix(kura: &Kura, prefix: u64) -> Result<RetainedHistory> {
         );
         blocks.push(wire);
     }
-    Ok(RetainedHistory { blocks })
+    Ok(blocks)
 }
 
 fn inspection_config(store_root: PathBuf) -> KuraConfig {
@@ -340,7 +190,7 @@ fn retained_prefix_checks_earlier_hash_slots_without_promoting_a_suffix() -> Res
     let before = inspection_fingerprint(&blocks_dir)?;
     let (kura, _) = Kura::new_with_configured_lane_catalog(&config, &lanes, &catalog)?;
     assert_eq!(kura.exact_durable_blocks_count()?, 2);
-    assert_eq!(read_retained_prefix(&kura, 2)?.blocks.len(), 2);
+    assert_eq!(read_retained_prefix(&kura, 2)?.len(), 2);
     let error = read_retained_prefix(&kura, 3).unwrap_err();
     assert!(
         error

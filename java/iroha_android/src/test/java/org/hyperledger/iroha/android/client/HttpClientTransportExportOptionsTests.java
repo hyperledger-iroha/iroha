@@ -13,8 +13,6 @@ import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
-import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
-import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /** Tests focused on HttpClientTransport export options handling. */
@@ -68,7 +66,7 @@ public final class HttpClientTransportExportOptionsTests {
         new SignedTransaction(
             codec.encodeTransaction(payload),
             new byte[64],
-            AuthorityWitness.single(SigningAlgorithm.ED25519, new byte[32]),
+            TestAccountIds.ed25519Witness(0x37),
             codec.schemaName(),
             "alias");
 

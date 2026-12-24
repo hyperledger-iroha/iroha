@@ -179,3 +179,77 @@ def test_outgoing_clone_preserves_proposal_signature(gate, reducer_mir):
     mutated = replace_in_item(reducer_mir, "::clone(_1: &message::Proposal)", "sig: move _14", "sig: move _12")
     with pytest.raises(gate.Unsupported, match="proposal clone"):
         gate.generate(mutated)
+
+
+LAYOUTS = {
+    "Core": {"safety": 32, "build": 42, "fresh_build": 43, "high_pqc": 56, "high_tc": 57, "proposal": 34},
+    "FreshBuild": {"context": 0, "payload": 1, "admission": 2, "authoring": 3},
+    "SafetyRecord": {"proposal": 5},
+}
+
+
+@pytest.fixture
+def layout(gate, monkeypatch):
+    monkeypatch.setattr(gate.common, "layout", lambda mir, typ: LAYOUTS[typ])
+    monkeypatch.setattr(gate.learn, "call_sites", lambda mir: [])
+
+
+def one_statement(statement):
+    params = ("_1: &mut Core, _2: &mut FreshBuild, _3: SafetyRecord, _4: *mut SafetyRecord, "
+              "_5: [FreshBuild; 2], _6: Slots, _7: &mut std::option::Option<FreshBuild>")
+    return (f"fn handler({params}) -> () {{\n    let mut _8: usize;\n\n"
+            f"    bb0: {{\n        {statement}\n        return;\n    }}\n}}\n")
+
+
+FRESH = "((*_1).43: std::option::Option<machine::FreshBuild>)"
+INNER = f"(({FRESH} as Some).0: machine::FreshBuild)"
+RECORD = "((((*_1).32: std::option::Option<safety::SafetyRecord>) as Some).0: safety::SafetyRecord)"
+PROPOSAL = "5: std::option::Option<safety::RecordedProposal>"
+
+
+@pytest.mark.parametrize(("statement", "rows"), [
+    (f"{FRESH} = move _8;", ["handler | Core.fresh_build = move _;"]),
+    (f"_8 = &mut {FRESH};", ["handler | _ = &mut Core.fresh_build;"]),
+    ("((*_2).3: bool) = const true;", ["handler | FreshBuild.authoring = const true;"]),
+    (f"(_3.{PROPOSAL}) = move _8;", ["handler | SafetyRecord.proposal = move _;"]),
+    # A record behind a raw pointer is the same record.
+    (f"((*_4).{PROPOSAL}) = move _8;", ["handler | SafetyRecord.proposal = move _;"]),
+    (f"_8 = copy ({INNER}.3: bool);", []),
+    (f"_8 = &({RECORD}.{PROPOSAL});", []),
+    # The same field number of another type.
+    ("((*_2).2: std::option::Option<Admission>) = move _8;", []),
+])
+def test_field_scan_lists_direct_writes_and_skips_reads(gate, layout, statement, rows):
+    assert gate.state_writers(one_statement(statement)) == rows
+
+
+@pytest.mark.parametrize("statement", [
+    f"({INNER}.3: bool) = const true;",
+    f"{INNER} = move _8;",
+    f"_8 = &mut ({INNER}.3: bool);",
+    f"_8 = &mut {INNER};",
+    f"({RECORD}.{PROPOSAL}) = move _8;",
+    f"drop({RECORD}) -> [return: bb1, unwind: bb2];",
+    "((*(_8.0: &mut machine::Core)).42: std::option::Option<u64>) = move _8;",
+    "(_5[_8].3: bool) = const true;",
+    # The element type of a Slots value is unknown, and field 3 may be `authoring`.
+    "(_6[_8].3: bool) = const true;",
+    "discriminant(((*_1).42: std::option::Option<u64>)) = 0;",
+])
+def test_field_scan_refuses_nested_and_unknown_projections(gate, layout, statement):
+    with pytest.raises(gate.Unsupported, match="nested projection|unknown use"):
+        gate.state_writers(one_statement(statement))
+
+
+@pytest.mark.parametrize("statement", [
+    "(*_1) = move _8;",
+    "(*_7) = move _8;",
+    f"{INNER} = move _8;",
+    "(*(_8.0: &mut machine::Core)) = move _8;",
+    "(_8.1: machine::Core) = move _8;",
+])
+def test_whole_stores_are_refused_through_any_projection(gate, layout, statement):
+    with pytest.raises(gate.Unsupported, match="whole store"):
+        gate.high_tc_writers(one_statement(statement))
+    # A field of type Option<FreshBuild> is a row of `state_writers` instead.
+    assert gate.high_tc_writers(one_statement(f"{FRESH} = move _8;")) == []

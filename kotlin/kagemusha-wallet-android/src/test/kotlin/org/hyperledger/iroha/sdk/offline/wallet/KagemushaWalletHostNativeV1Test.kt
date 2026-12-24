@@ -82,7 +82,7 @@ class KagemushaWalletHostNativeV1Test {
         assertEquals(-1, validate(output, receipt = ByteArray(513)))
         assertEquals(0L, output[0])
         output[0] = 43
-        assertEquals(-1, validate(output, finality = ByteArray(256 * 1024 + 1)))
+        assertEquals(-1, validate(output, finality = ByteArray(1_064_961)))
         assertEquals(0L, output[0])
     }
 

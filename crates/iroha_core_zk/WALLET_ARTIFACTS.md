@@ -148,7 +148,8 @@ proving queue, finality storage initialization command or finality-specific serv
 configuration. The retired `finality-proof` endpoint and prover configuration
 are rejected rather than supported through aliases.
 
-The native Load evidence frame is bounded to 256 KiB and each epoch page to 1 MiB. A longer
+The native Load evidence frame is bounded to 1,064,960 bytes (one 1 MiB certificate plus
+16 KiB of path and framing) and each epoch page to 1 MiB. A longer
 epoch history is synchronized through separate pages and cannot enlarge the
 terminal receipt frame. This does not alter the peer Payment size bound.
 Native verification and wallet source tests are

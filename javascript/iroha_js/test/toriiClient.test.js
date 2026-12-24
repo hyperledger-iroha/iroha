@@ -12785,6 +12785,51 @@ test("getBlock preserves the canonical hashes in a raw Torii genesis response", 
   });
 });
 
+// The row that Torii's test `block_dto_from_hash_only_reports_verified_hash_fields` expects.
+const UNKNOWN_TIME_BLOCK = `{
+  "hash": "hash:2222222222222222222222222222222222222222222222222222222222222223#F3BF",
+  "height": 2,
+  "created_at": "",
+  "prev_block_hash": "hash:1111111111111111111111111111111111111111111111111111111111111111#4667",
+  "transactions_hash": null,
+  "transactions_rejected": 0,
+  "transactions_total": 0
+}`;
+
+test("getBlock reports a block whose time Torii does not know with a null time", async () => {
+  const client = new ToriiClient(BASE_URL, { fetchImpl: async () => createResponse({
+    status: 200, textBody: UNKNOWN_TIME_BLOCK, headers: { "content-type": "application/json" },
+  }) });
+  assert.deepEqual(await client.getBlock(2), {
+    hash: "hash:2222222222222222222222222222222222222222222222222222222222222223#F3BF",
+    height: 2,
+    createdAt: null,
+    prevBlockHash: "hash:1111111111111111111111111111111111111111111111111111111111111111#4667",
+    transactionsHash: null,
+    transactionsRejected: 0,
+    transactionsTotal: 0,
+  });
+});
+
+test("getBlock accepts exact UTC times and refuses every other nonempty time", async () => {
+  const read = (createdAt) => new ToriiClient(BASE_URL, { fetchImpl: async () => createResponse({
+    status: 200,
+    jsonData: { ...JSON.parse(UNKNOWN_TIME_BLOCK), created_at: createdAt },
+    headers: { "content-type": "application/json" },
+  }) }).getBlock(2);
+  for (const time of ["2023-11-14T22:13:20Z", "2023-11-14T22:13:20.123456789Z", "2024-02-29T23:59:59.5Z"]) {
+    assert.equal((await read(time)).createdAt, time);
+  }
+  for (const time of [" ", "now", "2023-11-14", "2023-11-14T22:13:20", "2023-11-14T22:13:20+00:00",
+    "2023-11-14T22:13:20.Z", "2023-11-14T22:13:20.1234567890Z", "2023-02-30T00:00:00Z",
+    "2023-11-14T24:00:00Z", " 2023-11-14T22:13:20Z", null, undefined, 0, 1_700_000_000]) {
+    await assert.rejects(() => read(time), {
+      name: "TypeError",
+      message: "explorer block response.created_at must be an RFC 3339 UTC time, or empty when the time is unknown",
+    }, String(time));
+  }
+});
+
 test("getBlock rejects noncanonical, corrupt, and unmarked hash fields", async () => {
   const valid = canonicalHashLiteral(Buffer.alloc(32, 0xab));
   const unmarkedBody = "00".repeat(32);
@@ -12933,7 +12978,7 @@ test("getBlock forwards AbortSignal", async () => {
       jsonData: {
         hash: canonicalHashLiteral(Buffer.alloc(32, 0xab)),
         height: 7,
-        created_at: "now",
+        created_at: "2026-01-01T00:00:00Z",
         prev_block_hash: null,
         transactions_hash: null,
         transactions_rejected: 0,
@@ -17240,7 +17285,7 @@ test("local manifest builder rejects forged branded manifest declarations before
 
 });
 
-test("setContractAlias posts payload and returns response", async () => {
+test("draftContractAlias posts payload and returns response", async () => {
   let captured;
   const responsePayload = verifyingKeyDraftForPayload(Buffer.from([4, 5]), {
     contract_alias: "router::universal",
@@ -17256,7 +17301,7 @@ test("setContractAlias posts payload and returns response", async () => {
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const result = await client.setContractAlias({
+  const result = await client.draftContractAlias({
     authority: FIXTURE_ALICE_ID,
     contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
     contractAlias: "router::universal",
@@ -17273,7 +17318,7 @@ test("setContractAlias posts payload and returns response", async () => {
   assert.deepEqual(result, responsePayload);
 });
 
-test("setContractAlias supports clear requests and rejects lease expiry without an alias", async () => {
+test("draftContractAlias supports clear requests and rejects lease expiry without an alias", async () => {
   let captured;
   const fetchImpl = async (url, init) => {
     captured = { url, init };
@@ -17287,7 +17332,7 @@ test("setContractAlias supports clear requests and rejects lease expiry without 
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const result = await client.setContractAlias({
+  const result = await client.draftContractAlias({
     authority: FIXTURE_ALICE_ID,
     contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
   });
@@ -17301,12 +17346,12 @@ test("setContractAlias supports clear requests and rejects lease expiry without 
 
   await assert.rejects(
     () =>
-      client.setContractAlias({
+      client.draftContractAlias({
         authority: FIXTURE_ALICE_ID,
         contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
         leaseExpiryMs: 1234,
       }),
-    /setContractAlias\.leaseExpiryMs requires contractAlias/,
+    /draftContractAlias\.leaseExpiryMs requires contractAlias/,
   );
 });
 
@@ -17318,7 +17363,7 @@ test("contract mutation drafts reject retired inline private-key fields", async 
   });
   await assert.rejects(
     () =>
-      client.setContractAlias({
+      client.draftContractAlias({
         authority: FIXTURE_ALICE_ID,
         privateKey: "secret",
         contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",

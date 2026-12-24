@@ -14,7 +14,7 @@ const load = { schemeId: "11".repeat(32), walletId: "22".repeat(32), requestId: 
 const ledger = { schemeId: load.schemeId, walletId: load.walletId, entrypointHash: "ab".repeat(32) };
 const cases = [
   ["LoadIssuance", load, `loads/${load.requestId}`, 512],
-  ["LoadFinality", load, `loads/${load.requestId}/finality`, 262_144],
+  ["LoadFinality", load, `loads/${load.requestId}/finality`, 1_064_960],
   ["LoadEpoch", { ...load, boundary: "2" }, `loads/${load.requestId}/epochs/2`, 1_048_576],
   ["LedgerFinality", ledger, `ledger/${ledger.entrypointHash}/finality`, 2_113_536],
   ["LedgerEpoch", { ...ledger, boundary: "18446744073709551615" }, `ledger/${ledger.entrypointHash}/epochs/18446744073709551615`, 1_048_576],
@@ -101,6 +101,19 @@ test("originals reject wrong media, compression, empty, truncated, oversize and 
   for (const [name, selection, , bound] of cases) {
     await assert.rejects(client(async () => response(original, { "Content-Length": String(bound + 1) }))[`getKagemushaWallet${name}OriginalV1`](selection, auth()));
   }
+});
+
+test("Load finality accepts originals up to the certificate bound plus framing", async () => {
+  // Opaque transport bytes, not finality objects. 262,145 bytes stand for the Load finality of
+  // an epoch boundary with a large ML-DSA committee, which exceeds 256 KiB.
+  const read = (length) => client(async () => response(new Uint8Array(length).fill(7)))
+    .getKagemushaWalletLoadFinalityOriginalV1(load, auth());
+  for (const length of [262_145, 1_064_960]) {
+    const { canonicalResponseOriginal } = await read(length);
+    assert.equal(canonicalResponseOriginal.length, length);
+    assert.ok(canonicalResponseOriginal.every((byte) => byte === 7));
+  }
+  await assert.rejects(read(1_064_961));
 });
 
 test("404 and 503 remain errors without retries or a fabricated settled state", async () => {

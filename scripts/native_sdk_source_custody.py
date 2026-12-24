@@ -24,7 +24,7 @@ EXCLUDED_OUTPUT_DIRECTORIES = {".git", "__pycache__"}
 NATIVE_PACKAGE_OWNERS = {"connect_norito_bridge", "iroha_js_host"}
 EXPLICIT_NATIVE_INPUTS = {
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config", ".cargo/config.toml",
-    ".cargo/iroha-fast", "scripts/cargo_fast.sh", "codec/rans/tables/rans_seed0.toml",
+    "scripts/cargo_fast.sh", "codec/rans/tables/rans_seed0.toml",
     "scripts/norito_schema_capture/derive_probe.rs", "artifacts/poseidon/constants.ron",
 }
 RUNTIME_INPUT_PREFIXES = ("fixtures/", "data_model/", "tests/interop/",
@@ -198,7 +198,7 @@ def source_identity(metadata, root, selected_names, digest):
         if p.is_symlink() or not p.is_file():
             raise RuntimeError("Declared public outside-package input custody changed")
         paths.add(original_file(p))
-    for relative in ["Cargo.toml","Cargo.lock","rust-toolchain.toml",".cargo/config",".cargo/config.toml", ".cargo/iroha-fast", "scripts/cargo_fast.sh"]:
+    for relative in ["Cargo.toml","Cargo.lock","rust-toolchain.toml",".cargo/config",".cargo/config.toml", "scripts/cargo_fast.sh"]:
         p=root/relative
         if p.is_file():
             if p.is_symlink():raise RuntimeError("Global Cargo input is a symlink")

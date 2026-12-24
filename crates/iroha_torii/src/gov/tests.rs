@@ -1,5 +1,7 @@
 //! Governance route and conversion tests.
 
+mod client_contract;
+
 use super::*;
 use crate::routing::MaybeTelemetry;
 use axum::body::Bytes;
@@ -1071,18 +1073,15 @@ async fn protected_namespaces_set_drafts_transaction_without_mutating_state() {
     assert!(!after.found);
     assert!(after.namespaces.is_empty());
 }
-#[tokio::test]
-async fn protected_namespaces_get_rejects_a_present_malformed_policy() {
+/// A state whose committed protected-namespace policy has exactly this payload.
+fn state_with_protected_namespaces(payload: iroha_primitives::json::Json) -> Arc<State> {
     let (state, _queue, _chain_id) = mk_basic_context();
     let id = iroha_data_model::parameter::CustomParameterId::new(
         iroha_core::smartcontracts::code::PROTECTED_CONTRACT_NAMESPACES_PARAMETER
             .parse()
             .expect("protected namespace parameter id"),
     );
-    let parameter = iroha_data_model::parameter::custom::CustomParameter::new(
-        id,
-        iroha_primitives::json::Json::new("apps"),
-    );
+    let parameter = iroha_data_model::parameter::custom::CustomParameter::new(id, payload);
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
     let mut transaction = block.transaction();
@@ -1093,8 +1092,34 @@ async fn protected_namespaces_get_rejects_a_present_malformed_policy() {
     transaction.apply();
     block
         .commit_world_overlay_for_testing()
-        .expect("commit malformed protected namespace fixture");
-
+        .expect("commit protected namespace fixture");
+    state
+}
+#[test]
+fn protected_namespaces_get_reports_an_unfinished_read_as_retryable() {
+    let state =
+        state_with_protected_namespaces(iroha_primitives::json::Json::new(vec!["apps".to_owned()]));
+    let read = || futures::executor::block_on(handle_gov_protected_get(state.clone()));
+    let no_allocation =
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let error = norito::with_decode_limits_scope(no_allocation, read)
+        .expect_err("the policy cannot be read without allocating");
+    assert!(
+        matches!(
+            &error,
+            crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            ))
+        ),
+        "a valid policy must not be reported as malformed: {error:?}"
+    );
+    let JsonBody(policy) = read().expect("the same policy is readable");
+    assert!(policy.found);
+    assert_eq!(policy.namespaces, ["apps"]);
+}
+#[tokio::test]
+async fn protected_namespaces_get_rejects_a_present_malformed_policy() {
+    let state = state_with_protected_namespaces(iroha_primitives::json::Json::new("apps"));
     let error = handle_gov_protected_get(state)
         .await
         .expect_err("malformed persisted policy must not project as an empty policy");

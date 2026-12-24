@@ -90,9 +90,9 @@ directories and names that npm would silently omit reject; this owner does not
 reimplement npm ignore rules.
 
 The recipe copies each source byte unchanged to `dist/`; literal members retain
-their bytes, and npm's implicit recipe README is included. The 289 source
-inputs and separate checksum manifest yield 286 package members, including
-241 copied source modules. Complete member names, content and
+their bytes, and npm's implicit recipe README is included. The 312 source
+inputs and separate checksum manifest yield 309 package members, including
+263 copied source modules. Complete member names, content and
 0644 permissions must match, with no extra native addon or test payload. The
 checksum manifest is a separately held original, never selected from a stale
 dist tree. Its public staged copy uses 0644; original custody permissions do not

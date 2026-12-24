@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { spawn } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -64,6 +64,11 @@ function selectedTests(profile) {
     throw new Error(
       `unknown JavaScript test profile ${JSON.stringify(profile)}; expected unit, native-provenance, payment-native, sorafs-native, or heavy`,
     );
+  }
+  // Node ignores a listed file that does not exist when another one does.
+  const missing = files.filter((file) => !existsSync(path.join(TEST_DIRECTORY, file)));
+  if (missing.length > 0) {
+    throw new Error(`JavaScript test profile ${profile} names missing files: ${missing.join(", ")}`);
   }
   return [...files];
 }

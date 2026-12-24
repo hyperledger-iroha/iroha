@@ -228,7 +228,7 @@ impl Session {
             return Err(REFUSED);
         }
         let mut wallets = Vec::new();
-        for (role, seed) in roles.into_iter().zip(seeds.chunks_exact(32)) {
+        for (role, seed) in roles.into_iter().zip(seeds.as_chunks::<32>().0) {
             let private = PrivateKey::from_bytes(Algorithm::Ed25519, seed).map_err(|_| REFUSED)?;
             let account = AccountId::new(PublicKey::from(private))
                 .to_i105_for_discriminant(prefix)

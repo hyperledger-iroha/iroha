@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Require actual, passing JUnit execution for every SoraFS mobile CI task.
 
-Run after the five canonical Gradle tasks in a newly created external build
+Run after the six canonical Gradle tasks in a newly created external build
 directory. No environment variables or native artifacts are consumed here;
 the workflow separately authenticates the exact JNI library before/after tests.
 Inputs are bounded, link-free Gradle JUnit reports, including Gradle's encoded
@@ -37,6 +37,7 @@ TASKS = (
     ("client-android", "testDebugUnitTest"),
     ("client-android", "testDebugHostNative"),
     ("kagemusha-wallet-android", "testDebugUnitTest"),
+    ("kagemusha-wallet-android", "testDebugHostNative"),
 )
 MAX_REPORT_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 64 * 1024 * 1024

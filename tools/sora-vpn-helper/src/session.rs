@@ -383,6 +383,7 @@ mod tests {
             relays.recv().await.expect("circuit").end(None);
             sleep(Duration::from_secs(1)).await;
             device.fail();
+            assert!(relays.recv().await.is_none(), "no further circuit");
         })
         .await;
         assert!(matches!(end, SessionEnd::Failed(CircuitError::Device(_))));

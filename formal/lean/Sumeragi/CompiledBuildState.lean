@@ -391,6 +391,117 @@ theorem reach_inv {s : St} (reach : Reach s) : Inv s := by
   | entry s₀ => exact inv_enter s₀
   | step _ step ih => exact step_inv ih step
 
+/-! ## The bounded wait for work (`specs/sumeragi.md` §6.10) -/
+
+/-- The build waits for work until some wake time. -/
+def Waiting (s : St) : Prop := ∃ req wake, s.build = .idleWait req wake
+
+theorem not_waiting_requestBuild (r : RequestIn) (s : St) : ¬ Waiting (requestBuild r s) := by
+  unfold requestBuild Waiting
+  split <;> simp
+
+/-- The admission owner defers an exact authored block: the build waits until the retry time. -/
+theorem deferred_waits {i : AuthoredIn} {b : Option Me} {s : St} {req deadline : UInt64} {ready : Bool}
+    (requested : s.build = .requested req deadline ready) (fresh : s.fresh = true)
+    (current : (authoredCandidate { i with requested := some req.toNat }).isSome = true)
+    (defer : i.deferReservation = true) :
+    (authoredEffect i b s).build = .idleWait req i.retryWake := by
+  obtain ⟨candidate, found⟩ := Option.isSome_iff_exists.mp current
+  simp only [authoredEffect, requested, fresh, Bool.not_true, Bool.false_eq_true, if_false, found]
+  rw [if_pos defer]
+
+/-- **No writer moves the wake time of a wait.** A step keeps the wait as it is or ends it. -/
+theorem step_waiting {s s' : St} {req wake : UInt64} (step : Step s s')
+    (waiting : s.build = .idleWait req wake) :
+    s'.build = .idleWait req wake ∨ ¬ Waiting s' := by
+  have block (b : Option Me) : (blockEffect b s).build = .idleWait req wake ∨ ¬ Waiting (blockEffect b s) := by
+    cases b <;> simp [blockEffect, waiting, Waiting]
+  cases step with
+  | propose i view high due r b =>
+    unfold proposeEffect
+    split
+    · exact .inr (by simp [Waiting])
+    · exact .inr (not_waiting_requestBuild r s)
+    · exact block b
+    · exact .inl waiting
+    · exact .inl waiting
+  | repropose i b =>
+    unfold reproposeEffect
+    split
+    · exact block b
+    · exact .inl waiting
+  | authored i b => exact .inl (by simp [authoredEffect, waiting])
+  | tick i =>
+    simp only [buildTick, waiting]
+    split
+    · exact .inr (not_waiting_requestBuild _ s)
+    · exact .inl waiting
+  | built i => exact .inl (by simp [onPayloadBuilt, waiting])
+  | ready i =>
+    simp only [onPayloadReady, waiting]
+    split
+    · exact .inl waiting
+    · split
+      · exact .inr (not_waiting_requestBuild _ s)
+      · exact .inl waiting
+  | witness i a => exact .inl (by simp [onControlWitnessBuilt, witnessCalls, waiting])
+  | commit => exact .inr (by simp [commitClear, Waiting])
+  | advance w awaiting =>
+    unfold advanceTo
+    split
+    · exact .inl waiting
+    · split
+      · exact .inl waiting
+      · exact .inr (by simp [resetView, Waiting])
+  | enter => exact .inr (by simp [enterHeight, resetView, Waiting])
+  | enterRestore r =>
+    refine .inr fun ⟨_, _, held⟩ => idle_restoreRound r (enter_idle s) (busy_of_ne ?_)
+    rw [held]; simp
+  | verifiedTc tc =>
+    refine .inl ?_
+    unfold storeTc
+    split
+    · split <;> exact waiting
+    · exact waiting
+
+/-- While a wait lasts, any number of steps leaves its request and wake time as they were. -/
+theorem waiting_fixed {path : Nat → St} {n : Nat} {req wake : UInt64}
+    (steps : ∀ k < n, Step (path k) (path (k + 1))) (start : (path 0).build = .idleWait req wake)
+    (lasts : ∀ k ≤ n, Waiting (path k)) : (path n).build = .idleWait req wake := by
+  induction n with
+  | zero => exact start
+  | succ n ih =>
+    have before := ih (fun k h => steps k (by omega)) (fun k h => lasts k (by omega))
+    exact (step_waiting (steps n (by omega)) before).resolve_right (not_not_intro (lasts _ (Nat.le_refl _)))
+
+/-- A tick at or after the wake time ends the wait. An eligible leader requests a new build in it. -/
+theorem wait_ends {i : TickIn} {s : St} {req wake : UInt64} (waiting : s.build = .idleWait req wake)
+    (due : wake ≤ i.now) :
+    ¬ Waiting (buildTick i s) ∧ ∀ me, i.request.eligible = some me →
+      (buildTick i s).build = .requested i.request.req i.request.deadline false ∧
+        (buildTick i s).fresh = true := by
+  have tick : buildTick i s = requestBuild i.request s := by simp [buildTick, waiting, due]
+  rw [tick]
+  exact ⟨not_waiting_requestBuild _ s, fun me eligible => by simp [requestBuild, eligible]⟩
+
+/-- **The wait after a deferred authoring is bounded by the retry interval.** If authoring at local
+time `now` arms a wake time of at most `now + interval`, as `now.saturating_add(interval)` does, then
+the wait it starts is over after the first tick at or after `now + interval`, whatever steps ran in
+between. Work that arrives earlier can only end it sooner. That the node delivers such a tick
+(`DriverTick`) and what the new request returns are outside this theorem. -/
+theorem deferred_wait_bounded {i : AuthoredIn} {b : Option Me} {path : Nat → St} {n : Nat} {s : St}
+    {req deadline : UInt64} {ready : Bool} {now interval : Nat} {tick : TickIn}
+    (requested : s.build = .requested req deadline ready) (fresh : s.fresh = true)
+    (current : (authoredCandidate { i with requested := some req.toNat }).isSome = true)
+    (defer : i.deferReservation = true) (armed : i.retryWake.toNat ≤ now + interval)
+    (start : path 0 = authoredEffect i b s) (steps : ∀ k < n, Step (path k) (path (k + 1)))
+    (lasts : ∀ k ≤ n, Waiting (path k)) (due : now + interval ≤ tick.now.toNat) :
+    ¬ Waiting (buildTick tick (path n)) := by
+  have first : (path 0).build = .idleWait req i.retryWake :=
+    start ▸ deferred_waits requested fresh current defer
+  exact (wait_ends (waiting_fixed steps first lasts)
+    (UInt64.le_iff_toNat_le.mpr (Nat.le_trans armed due))).1
+
 /-- **Where a build starts.** A step that makes an idle state busy is `propose` deciding to
 schedule (view zero) or to request a build for `TC(view − 1)` without a PrepareQC. -/
 theorem busy_created {s s' : St} (step : Step s s') (idle : ¬ Busy s) (busy : Busy s') :
@@ -573,6 +684,16 @@ theorem gate4 : ∀ tc, a.highTc = some tc → tc.view.toNat + 1 = a.view.toNat 
   gate_of_reach reach4 calls4 rfl rfl
 
 theorem stored4 : requestAuthoring a = some (some tcNoLock) := rfl
+
+/-- The deferred authoring of the built block waits until 5000. A tick one millisecond earlier
+keeps the wait; the tick at 5000 requests build 1. -/
+theorem deferred4 :
+    let i : AuthoredIn := ⟨false, some me, true, false, false, some 0, 0, some (some tcNoLock), false, 1, 1, 1, 1,
+      false, false, false, true, true, 5000, 40⟩
+    let waits := authoredEffect i (some me) s4
+    let tick (now : UInt64) := buildTick ⟨now, ⟨some me, 1, now + 100⟩, now + 5000⟩ waits
+    waits.build = .idleWait 0 5000 ∧ tick 4999 = waits ∧ (tick 5000).build = .requested 1 5100 false := by
+  decide +kernel
 
 /-- The store after `on_body` of block body `40` with the hash `b / 10`. -/
 def hash : Nat → Nat := fun b => b / 10

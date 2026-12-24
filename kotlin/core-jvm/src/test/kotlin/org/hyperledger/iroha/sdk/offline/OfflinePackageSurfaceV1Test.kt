@@ -149,6 +149,12 @@ class OfflinePackageSurfaceV1Test {
             "$WALLET/test/kotlin/$WALLET_PACKAGE/KagemushaSpartanWalletV1Test.kt",
             "$WALLET/androidTest/java/$WALLET_PACKAGE/KagemushaSpartanHardwareProbeTest.kt",
             "$WALLET/androidTest/java/$WALLET_PACKAGE/KagemushaSpartanRuntimeDeviceTest.kt",
+            // The experimental ML-DSA-65 authenticated Spartan exchange (2026-12-15).
+            "$WALLET/main/java/$WALLET_PACKAGE/KagemushaAndroidPqKeyV1.kt",
+            "$WALLET/main/java/$WALLET_PACKAGE/KagemushaSpartanPqWalletV1.kt",
+            "$WALLET/test/kotlin/$WALLET_PACKAGE/KagemushaAndroidPqKeyV1Test.kt",
+            "$WALLET/test/kotlin/$WALLET_PACKAGE/KagemushaSpartanPqHostNativeV1Test.kt",
+            "$WALLET/test/kotlin/$WALLET_PACKAGE/KagemushaSpartanPqWalletV1Test.kt",
             "$WALLET/androidTest/java/$WALLET_PACKAGE/KagemushaWalletAndroidPlatformDeviceV1Test.kt",
             "$WALLET/androidTest/java/$WALLET_PACKAGE/KagemushaActivationRetention.kt",
             "$WALLET/androidTest/java/$WALLET_PACKAGE/KagemushaEnrollmentAbandonmentContractTest.kt",

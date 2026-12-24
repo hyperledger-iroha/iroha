@@ -57,7 +57,8 @@ fn jdg_signature_schemes_includes_simple_threshold() {
 fn soracloud_public_runtime_defaults_are_non_zero() {
     assert_eq!(torii::SORACLOUD_PUBLIC_RATE_PER_IP_PER_SEC, Some(1_000_000));
     assert_eq!(torii::SORACLOUD_PUBLIC_BURST_PER_IP, Some(10_000_000));
-    assert_eq!(torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get(), 32);
+    // The gateway holds eight full services or sixteen full clients at once.
+    assert_eq!(torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get(), 128);
     assert_eq!(torii::SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES.get(), 960 * 1024);
     assert_eq!(
         torii::SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC,

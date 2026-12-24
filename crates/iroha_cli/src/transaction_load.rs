@@ -532,7 +532,7 @@ struct Prepared<P> {
     account_index: usize,
 }
 trait Backend: Send + Sync + 'static {
-    type Payload: Send + 'static;
+    type Payload: Send + Sync + 'static;
     fn prepare(
         self: Arc<Self>,
         plan: Planned,

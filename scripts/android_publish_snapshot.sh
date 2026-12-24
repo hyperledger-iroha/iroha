@@ -38,6 +38,9 @@ SIGN_ARTIFACTS="${ANDROID_PUBLISH_SIGN:-0}"
 [[ -z "${ANDROID_PUBLISH_SKIP_SAMPLE:-}" ]] || {
   echo 'error: retired quality publication waiver is not admitted' >&2; exit 64;
 }
+[[ -z "${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" ]] || {
+  echo 'error: canonical publication refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG' >&2; exit 64;
+}
 REMOTE_URL="${ANDROID_PUBLISH_REPO_URL:-}"
 REMOTE_USERNAME="${ANDROID_PUBLISH_REPO_USERNAME:-}"
 REMOTE_PASSWORD="${ANDROID_PUBLISH_REPO_PASSWORD:-}"

@@ -4,9 +4,16 @@
 Requires Python 3.11+, the matching Iroha CLI and a funded test client in a
 writable directory. Per-peer client files are owner-only and temporary.
 
-The script prefers to estimate admitted/committed throughput using `/status` and `/metrics`, but those
-endpoints may be operator-protected. When they are unavailable (for example HTTP 401/403), the script
-still drives load and prints a "submitted" throughput summary from CLI results.
+The script estimates admitted/committed throughput using `/status` and `/metrics`. Those endpoints may
+be operator-protected. Without `/metrics` the committed estimate is marked as assumed. Without `/status`
+(for example HTTP 401/403) the script still drives load and prints a "submitted" throughput summary from
+CLI results, but the run fails, because nothing shows that a transaction was committed.
+
+The exit code is 0 only when every submission succeeded, the queue drained before --drain-timeout and
+`/status` counts at least as many approved transactions as the run was asked to submit. A transaction
+that was refused, rejected or lost is a shortfall, which is printed and fails the run. The exit code is
+3 when the queues refused every missing transaction and the node approved all that they accepted, and 1
+for every other failure. The script compares no rate with a target.
 """
 
 from __future__ import annotations
@@ -27,6 +34,8 @@ from typing import Optional
 
 DEFAULT_STATUS_URL = "http://127.0.0.1:8080/status"
 DEFAULT_METRICS_URL = "http://127.0.0.1:8080/metrics"
+# The load fell short only because the transaction queues were full.
+QUEUE_REFUSED_EXIT_CODE = 3
 
 
 def parse_metric_value(metrics_text: str, metric: str) -> Optional[float]:
@@ -87,6 +96,70 @@ def extract_status_snapshot_with_delta(payload: dict, baseline_queue_size: int) 
     return status, status["queue_size"] - baseline_queue_size
 
 
+def has_drained(sample: dict, baseline_status: dict, submit_end: float, submitted: int) -> bool:
+    """Whether a sample taken after the last submission shows the load processed.
+
+    An empty queue alone is not enough: the transactions may not have reached the sampled peer yet, or
+    may have been lost, so as many as were submitted must have been approved or rejected.
+    """
+    status = sample["status"]
+    processed = sum(
+        status[name] - baseline_status[name] for name in ("txs_approved", "txs_rejected")
+    )
+    return (
+        sample["ts"] >= submit_end
+        and status["queue_size"] <= baseline_status["queue_size"]
+        and processed >= max(submitted, 1)
+    )
+
+
+@dataclass(frozen=True)
+class CommittedEstimate:
+    txs: int
+    new_blocks: int
+    assumed_blocks: int
+    first_block_ts: Optional[float]
+    last_block_ts: Optional[float]
+
+    def basis(self, block_max: int) -> str:
+        """Say what the number is made of."""
+        if self.assumed_blocks:
+            return (
+                f"ASSUMED, not measured: {self.assumed_blocks} of {self.new_blocks} new blocks "
+                f"counted as --block-max {block_max} inputs because /metrics gave no input count"
+            )
+        return "new blocks times the inputs of the latest block at each sample"
+
+
+def estimate_committed(
+    samples: list[dict], baseline_status: dict, block_max: int
+) -> CommittedEstimate:
+    """Estimate committed inputs from new non-empty blocks, counting the blocks with no input count."""
+    txs = 0
+    new_blocks = 0
+    assumed_blocks = 0
+    last_block = baseline_status["blocks_non_empty"]
+    first_block_ts = None
+    last_block_ts = None
+    for sample in samples:
+        blocks = sample["status"]["blocks_non_empty"]
+        if blocks <= last_block:
+            continue
+        added = blocks - last_block
+        block_inputs = sample["block_inputs"]
+        if block_inputs is None:
+            assumed_blocks += added
+            txs += block_max * added
+        else:
+            txs += int(round(block_inputs)) * added
+        new_blocks += added
+        last_block = blocks
+        if first_block_ts is None:
+            first_block_ts = sample["ts"]
+        last_block_ts = sample["ts"]
+    return CommittedEstimate(txs, new_blocks, assumed_blocks, first_block_ts, last_block_ts)
+
+
 @dataclass(frozen=True)
 class LoadShard:
     torii_url: str
@@ -108,6 +181,7 @@ class LoadShardResult:
     elapsed: float
     rate_limit_hits: int
     submitted: int
+    queue_refused: int
     timed_out: bool
 
 
@@ -208,8 +282,9 @@ def parse_ping_submitted(output: str) -> Optional[tuple[int, int]]:
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Drive transaction ping load via iroha CLI. When available, estimate admitted/committed "
-            "throughput from /status and /metrics; otherwise fall back to submission stats."
+            "Drive transaction ping load via iroha CLI and estimate admitted/committed throughput "
+            "from /status and /metrics. Exit 0 only when /status counts every requested transaction "
+            "as approved."
         )
     )
     parser.add_argument("--iroha-bin", default="target/release/iroha")
@@ -290,7 +365,15 @@ def main() -> int:
             "aborting that shard batch (0 = wait forever)."
         ),
     )
-    parser.add_argument("--block-max", type=int, default=10_000)
+    parser.add_argument(
+        "--block-max",
+        type=int,
+        default=10_000,
+        help=(
+            "Inputs assumed for a new block when /metrics gives no input count. The summary marks "
+            "an estimate made this way as assumed."
+        ),
+    )
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument(
         "--continue-on-failure",
@@ -459,6 +542,8 @@ def main() -> int:
 
     def poller() -> None:
         while not stop_event.is_set():
+            # The sample's time is when it was asked for, so none counts as later than it is.
+            requested = time.monotonic()
             try:
                 status_raw, status_source = fetch_status_with_fallback()
                 status = extract_status_snapshot(status_raw)
@@ -474,7 +559,7 @@ def main() -> int:
             with lock:
                 snapshots.append(
                     {
-                        "ts": time.monotonic(),
+                        "ts": requested,
                         "status": status,
                         "block_inputs": block_inputs,
                         "status_source": status_source,
@@ -607,6 +692,7 @@ def main() -> int:
         rate_limit_hits = 0
         returncode = 0
         submitted = 0
+        queue_refused = 0
         timed_out = False
         start = time.monotonic()
 
@@ -683,12 +769,13 @@ def main() -> int:
             submitted += batch_submitted
             if result.returncode == 124:
                 timed_out = True
-            # Backpressure is the bounded-queue success path for burst repros:
-            # report the admitted count and keep attempting the configured load window.
+            # A full queue does not end the load window: keep attempting the remaining batches.
+            # What the queue refused is still a shortfall at the end of the run.
             if returncode == 0 and result.returncode != 0 and not batch_backpressure:
                 returncode = result.returncode
 
             missing = batch - batch_submitted
+            refused_by_queue = batch_backpressure
             if (
                 missing > 0
                 and not batch_backpressure
@@ -709,6 +796,7 @@ def main() -> int:
                 r_submitted = extract_submitted(r_combined, missing, retry.returncode)
                 submitted += r_submitted
                 missing -= r_submitted
+                refused_by_queue = r_backpressure
                 if retry.returncode == 124:
                     timed_out = True
                 if returncode == 0 and retry.returncode != 0 and not r_backpressure:
@@ -716,6 +804,8 @@ def main() -> int:
                 # If the retry also fails, reduce parallelism for subsequent batches.
                 if missing > 0 and not r_backpressure and retry_parallel > 1:
                     parallel = retry_parallel
+            if refused_by_queue:
+                queue_refused += missing
 
             if paced:
                 elapsed = time.monotonic() - batch_start
@@ -732,6 +822,7 @@ def main() -> int:
             elapsed=elapsed,
             rate_limit_hits=rate_limit_hits,
             submitted=submitted,
+            queue_refused=queue_refused,
             timed_out=timed_out,
         )
 
@@ -774,7 +865,8 @@ def main() -> int:
                     print(result.stderr, end="")
                 if result.returncode != 0:
                     submit_failed = True
-        submit_elapsed = time.monotonic() - submit_start
+        submit_end = time.monotonic()
+        submit_elapsed = submit_end - submit_start
     finally:
         for path in temp_configs:
             path.unlink(missing_ok=True)
@@ -786,14 +878,17 @@ def main() -> int:
         print("load submission failed")
         return 1
 
+    submitted_total = sum(result.submitted for result in results)
+    drained = False
     if status_enabled:
         drain_deadline = time.monotonic() + args.drain_timeout
-        while time.monotonic() < drain_deadline:
+        while True:
             with lock:
-                if snapshots:
-                    last = snapshots[-1]["status"]
-                    if last["queue_size"] <= baseline_status["queue_size"]:
-                        break
+                drained = bool(snapshots) and has_drained(
+                    snapshots[-1], baseline_status, submit_end, submitted_total
+                )
+            if drained or time.monotonic() >= drain_deadline:
+                break
             time.sleep(args.poll_interval)
 
     stop_event.set()
@@ -803,7 +898,6 @@ def main() -> int:
     with lock:
         samples = list(snapshots)
 
-    submitted_total = sum(result.submitted for result in results)
     submit_tps = submitted_total / max(submit_elapsed, 1e-6)
     total_rate_limits = sum(result.rate_limit_hits for result in results)
     total_timeouts = sum(1 for result in results if result.timed_out)
@@ -816,9 +910,14 @@ def main() -> int:
             print(f"- cli_timeouts: {total_timeouts} shard(s)")
         if not status_enabled:
             print("- status: unavailable (skipping admitted/committed estimates)")
-        else:
-            print("- status: sampling failed (skipping admitted/committed estimates)")
-        return 1 if submit_failed else 0
+            print(
+                "load run failed: /status was not readable, so nothing shows that a transaction "
+                "was committed"
+            )
+            return 1
+        print("- status: sampling failed (skipping admitted/committed estimates)")
+        print("load run failed: /status gave no sample after the baseline")
+        return 1
 
     start_ts = samples[0]["ts"]
     end_ts = samples[-1]["ts"]
@@ -829,38 +928,22 @@ def main() -> int:
     rejected = final_status["txs_rejected"] - baseline_status["txs_rejected"]
     admit_tps = admitted / elapsed
 
-    committed = 0
-    last_block = baseline_status["blocks_non_empty"]
-    first_block_ts = None
-    last_block_ts = None
-    for sample in samples:
-        status = sample["status"]
-        blocks = status["blocks_non_empty"]
-        if blocks <= last_block:
-            continue
-        block_inputs = sample["block_inputs"]
-        txs_in_block = (
-            int(round(block_inputs))
-            if block_inputs is not None
-            else args.block_max
-        )
-        committed += txs_in_block * (blocks - last_block)
-        last_block = blocks
-        if first_block_ts is None:
-            first_block_ts = sample["ts"]
-        last_block_ts = sample["ts"]
-
+    estimate = estimate_committed(samples, baseline_status, args.block_max)
+    first_block_ts = estimate.first_block_ts
+    last_block_ts = estimate.last_block_ts
     if first_block_ts is None or last_block_ts is None or last_block_ts <= first_block_ts:
         commit_window = elapsed
     else:
         commit_window = last_block_ts - first_block_ts
-    commit_tps = committed / max(commit_window, 1e-6)
+    commit_tps = estimate.txs / max(commit_window, 1e-6)
 
     print("Load summary")
     print(f"- submitted: {submitted_total} tx in {submit_elapsed:.2f}s ({submit_tps:.1f} tps)")
-    print(f"- admitted: {admitted} tx (rejected: {rejected}) in {elapsed:.2f}s ({admit_tps:.1f} tps)")
+    print(f"- admitted: {admitted} tx in {elapsed:.2f}s ({admit_tps:.1f} tps)")
+    print(f"- rejected: {rejected} tx")
     print(
-        f"- committed estimate: {committed} tx in {commit_window:.2f}s ({commit_tps:.1f} tps)"
+        f"- committed estimate: {estimate.txs} tx in {commit_window:.2f}s ({commit_tps:.1f} tps); "
+        f"{estimate.basis(args.block_max)}"
     )
     print(
         f"- blocks_non_empty delta: {final_status['blocks_non_empty'] - baseline_status['blocks_non_empty']}"
@@ -869,7 +952,32 @@ def main() -> int:
     print(f"- rate_limit_hits (status 429): {total_rate_limits}")
     if total_timeouts:
         print(f"- cli_timeouts: {total_timeouts} shard(s)")
-    return 1 if submit_failed else 0
+
+    problems = []
+    if submit_failed:
+        problems.append("a submission failed")
+    if not drained:
+        problems.append(f"the load was not processed within --drain-timeout {args.drain_timeout:g}s")
+    requested = sum(shard.count for shard in shards)
+    if admitted < requested:
+        problems.append(
+            f"{requested - admitted} of {requested} requested transactions were not approved in a "
+            f"block (submitted {submitted_total}, rejected {rejected})"
+        )
+    if problems:
+        print(f"load run failed: {'; '.join(problems)}")
+        queue_refused = sum(result.queue_refused for result in results)
+        if (
+            not submit_failed
+            and not total_timeouts
+            and drained
+            and admitted >= submitted_total
+            and queue_refused == requested - submitted_total
+        ):
+            print(f"the queues refused all {queue_refused} missing transactions")
+            return QUEUE_REFUSED_EXIT_CODE
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

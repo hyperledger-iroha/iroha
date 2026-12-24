@@ -165,7 +165,10 @@ theorem requestAuthoring_some {i : AuthoringIn} {j : Option TcHead} (h : request
           exact Or.inr ⟨tc, h.symm, rfl, checkedAdd_one hn⟩
         · simp [hn] at h
 
-theorem deferred_no_reservation (i : AuthoredIn) (defer : i.deferReservation = true) :
+/-- A deferred authoring reaches no `propose_block` call. The model has no
+`proposal_admission` field. That the Rust branch also writes none is pinned by the
+MIR template in `sumeragi_own_proposal_mir.py`, not proved here. -/
+theorem deferred_no_proposal (i : AuthoredIn) (defer : i.deferReservation = true) :
     onPayloadAuthored i = none := by
   simp [onPayloadAuthored, defer]
 

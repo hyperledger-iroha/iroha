@@ -3,13 +3,14 @@
 use super::*;
 use crate::{
     runtime::{catalog::additions::PARLIAMENT_ANONYMOUS, taira_activation::queue_admits},
-    state::World,
+    state::{World, WorldBlock},
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, fixture_keys},
 };
 use iroha_crypto::{KeyPair, Signature};
 use iroha_data_model::{
     parameter::{Parameter, runtime_upgrade_policy::RuntimeUpgradePolicyV1},
     runtime::{
+        child_admin::{ChildRootIdentityV1, ChildRuntimeAdminPolicyV1, ChildRuntimeAdminStateV1},
         lifecycle::{ChangeSetStatusV1, RuntimeNoticeV1},
         parliament_candidate_activation::{
             ParliamentCandidateActivationPlanV1, parliament_candidate_activation_grant_v1,
@@ -17,6 +18,7 @@ use iroha_data_model::{
     },
     transaction::SignedTransaction,
 };
+use iroha_model_base::topology::DataSpaceId;
 
 const NOTICE: RuntimeNoticeV1 = RuntimeNoticeV1 {
     blocks: 2,
@@ -247,6 +249,64 @@ fn candidate_scope_and_policy_refusals_defer_and_retry_the_same_signed_plan() {
             .get(&certificate_path())
             .is_none()
     );
+}
+
+/// Guards the child administrator condition in `validate_context`. The signed root scope stays
+/// Global here, so only the presence of that state separates the refusal from the accepted plan.
+#[test]
+fn a_root_with_child_administrator_state_refuses_the_same_signed_plan() {
+    let (chain, admin) = start(true);
+    let certificate = certify(plan(&chain)).certificate;
+    let expected = certificate.plan.id().unwrap();
+    let mut world = chain.state().world.block();
+    let check = |world: &WorldBlock<'_>| {
+        validate_context(
+            &certificate,
+            world,
+            &certificate.plan.chain_id,
+            chain.network_id(),
+            2,
+            1_001,
+            &certificate.plan.committee,
+        )
+    };
+    assert_eq!(check(&world).unwrap(), expected);
+
+    let child = ChildRuntimeAdminStateV1 {
+        root: ChildRootIdentityV1 {
+            network: chain.network_id(),
+            parent_network: chain.network_id(),
+            dataspace: DataSpaceId::new(7),
+            instance: [0x37; 32],
+        },
+        policy: ChildRuntimeAdminPolicyV1 {
+            revision: 1,
+            admins: vec![admin.public_key().clone()],
+            threshold: 1,
+            notice: RuntimeUpgradePolicyV1 {
+                activation: NOTICE,
+                disable: NOTICE,
+                support_window_blocks: 3.try_into().unwrap(),
+            },
+            provenance: None,
+        },
+        next_nonce: 0,
+    };
+    child.validate().unwrap();
+    *world.runtime_child_admin_state.get_mut() = Some(child);
+    let refusal = check(&world).unwrap_err();
+    assert!(
+        matches!(
+            &refusal,
+            ExecutionAttemptError::Rejected(ValidationFail::NotPermitted(reason))
+                if reason == "Parliament candidate activation: requires the unqualified Global \
+                              testing network and its four validators"
+        ),
+        "{refusal:?}"
+    );
+
+    *world.runtime_child_admin_state.get_mut() = None;
+    assert_eq!(check(&world).unwrap(), expected);
 }
 
 #[test]

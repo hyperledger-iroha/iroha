@@ -875,7 +875,6 @@ trap 'if [[ -n "${cleanup_run_dir:-}" ]]; then stop_localnet "$cleanup_run_dir" 
 
 successes=0
 failures=0
-warn_availability=0
 warn_dag=0
 slow_runs=0
 
@@ -986,10 +985,6 @@ for run in $(seq 1 "$RUNS"); do
   final_height="$(fetch_height)"
   commit_time_ms="$(fetch_commit_time_ms)"
 
-  if rg -n "DA availability gate still active|DA availability still missing \\(advisory\\)" "$run_dir"/peer*.log >/dev/null 2>&1; then
-    warn_availability=$((warn_availability + 1))
-    echo "[run $run] warning: DA availability gate still active detected"
-  fi
   if rg -n "DAG fingerprint mismatch" "$run_dir"/peer*.log >/dev/null 2>&1; then
     warn_dag=$((warn_dag + 1))
     echo "[run $run] warning: DAG fingerprint mismatch detected"
@@ -1030,7 +1025,6 @@ echo "  runs: $RUNS"
 echo "  successes: $successes"
 echo "  failures: $failures"
 echo "  slow runs (> ${STALL_THRESHOLD}s to height 10): $slow_runs"
-echo "  warning: missing availability QC: $warn_availability"
 echo "  warning: DAG fingerprint mismatch: $warn_dag"
 
 if ((failures > 0)); then

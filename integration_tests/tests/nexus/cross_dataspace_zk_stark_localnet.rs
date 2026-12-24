@@ -1031,13 +1031,18 @@ async fn fetch_proof_record_payload(
 // A 404 from a peer that has only persisted the carrier is inconclusive.
 // Wait for applied State before inspecting a single public response.
 async fn wait_for_proof_observer(observer: &Client, height: NonZeroU64) -> Result<()> {
-    tokio::time::timeout(STATUS_WAIT_TIMEOUT, async {
-        while observer.status().get().await?.blocks < height.get() {
-            sleep(STATUS_POLL_INTERVAL).await;
+    let deadline = tokio::time::Instant::now() + STATUS_WAIT_TIMEOUT;
+    loop {
+        let status = crate::status_poll::read_until(deadline, || async {
+            observer.status().get().await.map_err(Into::into)
+        })
+        .await?;
+        if status.blocks >= height.get() {
+            return Ok(());
         }
-        Ok::<_, eyre::Report>(())
-    })
-    .await?
+        let wake = tokio::time::Instant::now() + STATUS_POLL_INTERVAL;
+        tokio::time::sleep_until(wake.min(deadline)).await;
+    }
 }
 
 async fn require_public_proof(

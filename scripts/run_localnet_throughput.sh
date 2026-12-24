@@ -5,17 +5,27 @@ usage() {
   cat <<'EOF'
 Usage: run_localnet_throughput.sh [OPTIONS]
 
-Runs the ignored 7-peer localnet throughput regression with deterministic inputs
-and captures artifacts when enabled.
+Measures the 7-peer permissioned localnet with deterministic inputs and stores the
+artifacts. It builds the daemon in the selected profile from the current sources, runs
+the ignored permissioned_localnet_throughput_10k_tps test and prints the measured rates.
+
+This is a measurement. The test fails when a commit time, view-change or queue
+saturation limit is exceeded; nothing compares the measured rate with the 10,000
+transactions per second in the test's name. The script fails when the test ran without
+measuring, for example because the host refused its sockets.
+
+Environment:
+  TEST_NETWORK_BIN_IROHAD       Measure this iroha3d instead of building one. Its profile
+                                and sources are then the caller's responsibility
+  TEST_NETWORK_IROHAD_FEATURES  Cargo features for the daemon build
 
 Options:
-  --release                     Run with --release (default: debug)
+  --release                     Build and measure the release profile (default: debug)
   --artifact-dir <DIR>          Output directory for artifacts (default: ./artifacts/localnet-throughput)
-  --target-dir <DIR>            Set CARGO_TARGET_DIR for cargo and binary reuse
+  --target-dir <DIR>            Set CARGO_TARGET_DIR
   --fast                        Run cargo via scripts/cargo_fast.sh when available
   --fast-zero-debug             With --fast, set CARGO_PROFILE_{DEV,TEST}_DEBUG=0
   --fast-no-incremental         With --fast, set CARGO_INCREMENTAL=0
-  --no-skip-build               Do not auto-set IROHA_TEST_SKIP_BUILD when binaries already exist
   --keep-dirs                   Preserve test network tempdirs (IROHA_TEST_NETWORK_KEEP_DIRS=1)
   --target-blocks <N>           Total blocks (warmup + steady)
   --warmup-blocks <N>           Warmup blocks
@@ -28,7 +38,6 @@ Options:
   --slo-p95-ms <N>              Commit p95 SLO (ms)
   --slo-p99-ms <N>              Commit p99 SLO (ms)
   --slo-view-change-rate <N>    View-change rate SLO (per sec)
-  --slo-backpressure-rate <N>   Backpressure deferral rate SLO (per sec)
   --slo-queue-sat-frac <N>      Queue saturation fraction SLO (0..1)
   --env <KEY=VALUE>             Extra environment variable (repeatable)
   -h, --help                    Show this help
@@ -50,7 +59,6 @@ TARGET_DIR=""
 USE_CARGO_FAST=false
 FAST_ZERO_DEBUG=false
 FAST_NO_INCREMENTAL=false
-AUTO_SKIP_BUILD=true
 KEEP_DIRS=false
 TARGET_BLOCKS=""
 WARMUP_BLOCKS=""
@@ -63,7 +71,6 @@ RNG_SEED=""
 SLO_P95_MS=""
 SLO_P99_MS=""
 SLO_VIEW_CHANGE_RATE=""
-SLO_BACKPRESSURE_RATE=""
 SLO_QUEUE_SAT_FRAC=""
 EXTRA_ENV=()
 
@@ -93,10 +100,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --fast-no-incremental)
       FAST_NO_INCREMENTAL=true
-      shift
-      ;;
-    --no-skip-build)
-      AUTO_SKIP_BUILD=false
       shift
       ;;
     --keep-dirs)
@@ -158,11 +161,6 @@ while [[ $# -gt 0 ]]; do
       SLO_VIEW_CHANGE_RATE="$2"
       shift 2
       ;;
-    --slo-backpressure-rate)
-      require_option_value "--slo-backpressure-rate" "${2-}"
-      SLO_BACKPRESSURE_RATE="$2"
-      shift 2
-      ;;
     --slo-queue-sat-frac)
       require_option_value "--slo-queue-sat-frac" "${2-}"
       SLO_QUEUE_SAT_FRAC="$2"
@@ -212,23 +210,6 @@ bin_name() {
       printf '%s\n' "${raw}"
       ;;
   esac
-}
-
-resolve_existing_binary() {
-  local root="$1"
-  local bin
-  bin="$(bin_name "$2")"
-  local candidate
-  for candidate in \
-    "${root}/debug/${bin}" \
-    "${root}/release/${bin}"
-  do
-    if [[ -f "${candidate}" ]]; then
-      printf '%s\n' "${candidate}"
-      return 0
-    fi
-  done
-  return 1
 }
 
 export_if_unset() {
@@ -309,9 +290,6 @@ fi
 if [[ -n "$SLO_VIEW_CHANGE_RATE" ]]; then
   ENV_VARS+=("IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE=$SLO_VIEW_CHANGE_RATE")
 fi
-if [[ -n "$SLO_BACKPRESSURE_RATE" ]]; then
-  ENV_VARS+=("IROHA_THROUGHPUT_SLO_BACKPRESSURE_RATE=$SLO_BACKPRESSURE_RATE")
-fi
 if [[ -n "$SLO_QUEUE_SAT_FRAC" ]]; then
   ENV_VARS+=("IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC=$SLO_QUEUE_SAT_FRAC")
 fi
@@ -320,27 +298,44 @@ for extra in ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}; do
   ENV_VARS+=("$extra")
 done
 
-if irohad_bin="$(resolve_existing_binary "${target_root}" "iroha3d")"; then
-  export_if_unset TEST_NETWORK_BIN_IROHAD "${irohad_bin}"
-fi
-if iroha_bin="$(resolve_existing_binary "${target_root}" "iroha")"; then
-  export_if_unset TEST_NETWORK_BIN_IROHA "${iroha_bin}"
-fi
-if [[ "${AUTO_SKIP_BUILD}" == true ]] \
-  && [[ -n "${TEST_NETWORK_BIN_IROHAD:-}" ]] \
-  && [[ -z "${IROHA_TEST_SKIP_BUILD+x}" ]]; then
-  export IROHA_TEST_SKIP_BUILD=1
+profile_args=()
+if [[ "$PROFILE" == "release" ]]; then
+  profile_args+=(--release)
 fi
 
-CMD=("${cargo_runner[@]}" test --locked -p integration_tests)
-if [[ "$PROFILE" == "release" ]]; then
-  CMD+=("--release")
+# The harness takes an explicit binary as it is and cannot build one under Cargo, so the
+# measured daemon is either the caller's or the one Cargo finds up to date here.
+if [[ -n "${TEST_NETWORK_BIN_IROHAD:-}" ]]; then
+  daemon="${TEST_NETWORK_BIN_IROHAD}"
+  # The harness reads a relative path from the repository root.
+  [[ "${daemon}" = /* ]] || daemon="${repo_root}/${daemon}"
+  daemon_note="chosen by the caller; its profile and sources were not checked"
+else
+  BUILD_CMD=("${cargo_runner[@]}" build --locked -p irohad --bin iroha3d
+    ${profile_args[@]+"${profile_args[@]}"})
+  if [[ -n "${TEST_NETWORK_IROHAD_FEATURES:-}" ]]; then
+    BUILD_CMD+=(--features "${TEST_NETWORK_IROHAD_FEATURES}")
+  fi
+  echo "Build: ${BUILD_CMD[*]}"
+  "${BUILD_CMD[@]}"
+  # Cargo adds a directory for an explicit target, even for the host's own triple.
+  daemon="${target_root}/${CARGO_BUILD_TARGET:+${CARGO_BUILD_TARGET}/}${PROFILE}/$(bin_name iroha3d)"
+  daemon_note="${PROFILE} profile, built from the current sources"
 fi
-CMD+=(
+if [[ ! -f "${daemon}" ]]; then
+  echo "No daemon to measure at ${daemon}" >&2
+  exit 1
+fi
+
+CMD=(
+  "${cargo_runner[@]}" test --locked -p integration_tests
+  ${profile_args[@]+"${profile_args[@]}"}
   --test consensus_and_da
   sumeragi_localnet_smoke::permissioned_localnet_throughput_10k_tps
   -- --ignored --exact --nocapture
 )
+
+RUN_LOG="${ARTIFACT_DIR}/run-$(date +%Y%m%dT%H%M%S)-$$.log"
 
 run_throughput() {
   local -a run_env=(
@@ -349,10 +344,28 @@ run_throughput() {
   for extra in ${ENV_VARS[@]+"${ENV_VARS[@]}"}; do
     run_env+=("$extra")
   done
+  # Last, so that no --env value can change the daemon or turn refused sockets into a pass.
+  run_env+=("TEST_NETWORK_BIN_IROHAD=${daemon}" "IROHA_TEST_REQUIRE_NETWORK=1")
   echo "Artifacts: $ARTIFACT_DIR"
   echo "Target dir: ${CARGO_TARGET_DIR}"
+  echo "Daemon: ${daemon} (${daemon_note})"
   echo "Command: ${run_env[*]} ${CMD[*]}"
-  env "${run_env[@]}" "${CMD[@]}"
+  env "${run_env[@]}" "${CMD[@]}" 2>&1 | tee "${RUN_LOG}"
 }
 
-run_throughput
+status=0
+run_throughput || status=$?
+
+measured="$(sed -n 's/^.*localnet throughput metrics: //p' "${RUN_LOG}" | tail -n 1)"
+if [[ -z "${measured}" ]]; then
+  echo "Nothing was measured: the test printed no metrics (test exit code ${status}, log ${RUN_LOG})" >&2
+  if [[ "${status}" -eq 0 ]]; then
+    status=1
+  fi
+  exit "${status}"
+fi
+echo "Measured: ${measured}"
+echo "Daemon: ${daemon} (${daemon_note})"
+echo "Test exit code: ${status}. The test checks commit times, view changes and queue saturation;"
+echo "nothing compares the measured rate with 10,000 transactions per second."
+exit "${status}"

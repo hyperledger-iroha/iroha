@@ -1272,6 +1272,30 @@ fn partial_batch_abort_retains_each_backing_until_metal_deallocation() {
     assert!(weak_backings[1].upgrade().is_none());
 }
 #[test]
+fn late_metal_release_is_the_final_owner_and_is_observed_from_the_staging_thread() {
+    let observed = crate::gpu_secret::ErasureObservation::begin();
+    let buffer = PooledBuffer::sensitive_from_slice(&[31, 37, 41]).unwrap();
+    let weak = buffer.weak_backing_for_tests();
+    let retention = MetalBufferBackingRetention::new(buffer.backing());
+    let (start, started) = std::sync::mpsc::channel();
+    let callback = thread::spawn(move || {
+        started.recv().unwrap();
+        retention.release();
+    });
+    drop(buffer);
+    // The device still owns the staging: neither released nor erased early.
+    assert_eq!(
+        weak.upgrade().expect("device retention").pages[0].words[..3],
+        [31, 37, 41]
+    );
+    assert_eq!(observed.counts(), (0, 0));
+    start.send(()).unwrap();
+    observed.wait_for_cleared(METAL_BUFFER_PAGE_WORDS);
+    assert!(weak.upgrade().is_none());
+    callback.join().unwrap();
+    assert_eq!(observed.counts(), (METAL_BUFFER_PAGE_WORDS, 0));
+}
+#[test]
 fn callback_release_paths_recover_poisoned_locks() {
     let buffer = PooledBuffer::zeroed(4).expect("allocate pooled buffer");
     let weak_backing = buffer.weak_backing_for_tests();
@@ -1768,9 +1792,10 @@ fn abandoned_fft_ticket_drains_before_release_and_partial_error_restores_inputs(
         pending.wait().unwrap();
         weak
     });
+    // One staged page and the sixteen-word rollback copy of the inputs.
+    observed.wait_for_cleared(METAL_BUFFER_PAGE_WORDS + 16);
     assert!(weak.upgrade().is_none());
     assert_eq!(columns, expected);
-    assert!(observed.counts().0 >= METAL_BUFFER_PAGE_WORDS + 16);
     assert_eq!(observed.counts().1, 0);
     let before = columns.clone();
     {

@@ -669,6 +669,37 @@ fn malformed_committee_command_is_terminal_and_never_installs_credentials() {
     assert!(block.world.validator_committee_transitions.is_empty());
 }
 
+/// The PQ direction is in `sumeragi::pq_beacon::tests::rotation::refusals`.
+#[test]
+fn threshold_epoch_refuses_a_pq_seat_acknowledgement() {
+    use iroha_data_model::nexus::{AdmitPqSeatV1, PqSeatReadinessV1};
+    let (chain, owner_key) = original_incumbent();
+    let owner = AccountId::new(owner_key.public_key().clone());
+    let (_, authorization) = current_authority(&chain.state().view()).unwrap();
+    assert_eq!(authorization.beacon, BeaconEpochBindingV1::Bootstrap);
+    // No attempt is frozen at H2, so a missing protocol check would report that instead.
+    let command = ValidatorCommitteeOperationV1::AdmitPqSeat(AdmitPqSeatV1 {
+        transition_id: [1; 32],
+        target_epoch: 2,
+        readiness: PqSeatReadinessV1 {
+            validator_index: 0,
+            signature: vec![0; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES],
+        },
+    });
+    let proposal = chain.proposal(Some(2_000), Vec::new());
+    let mut block = chain.state().block(proposal.header());
+    let mut tx = block.transaction();
+    match tx.apply_validator_committee_operation(&owner, command) {
+        Err(Attempt::Rejected(reason)) => assert_eq!(
+            reason,
+            "committee command differs from the signed beacon protocol"
+        ),
+        other => panic!("a PQ command must be a completed refusal: {other:?}"),
+    }
+    assert!(!tx.is_execution_deferred());
+    assert!(tx.world.validator_committee_transitions.is_empty());
+}
+
 #[test]
 fn original_beacon_public_state_decode_refusal_defers_before_installation() {
     use crate::beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1;

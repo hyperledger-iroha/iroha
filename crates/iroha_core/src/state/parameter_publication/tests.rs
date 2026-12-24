@@ -815,3 +815,57 @@ fn staking_policy_change_requires_registered_custody() {
         .expect("registered custody may change its terms");
     assert!(before.same_version(tx.world.parameters.get()));
 }
+
+#[test]
+fn staking_custody_check_defers_a_local_enrollment_refusal() {
+    use crate::{
+        smartcontracts::isi::domain::monetary_test_support,
+        state::asset_uid_enrollment::enrollment_key,
+    };
+    use iroha_data_model::{
+        Registrable as _, account::Account, asset::uid_enrollment::AssetUidEnrollmentV1,
+    };
+    use iroha_test_samples::ALICE_ID;
+    let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+    monetary_test_support::install(&mut world);
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut policy = monetary_test_support::staking();
+    policy.unbonding_delay_ms += 1;
+    policy.stake_escrow_account_id = ALICE_ID.clone();
+    policy.slash_sink_account_id = ALICE_ID.clone();
+    let row = AssetUidEnrollmentV1 {
+        asset_definition_id: policy.stake_asset_id.clone(),
+        activated_at_height: 1,
+    };
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    tx.world.smart_contract_state.insert(
+        enrollment_key(&row.asset_definition_id),
+        norito::to_bytes(&row).unwrap(),
+    );
+    // Rows that were read are a verdict: this custody has no enrollment.
+    let change = Parameter::Custom(policy.clone().into_custom_parameter().unwrap());
+    assert!(matches!(
+        tx.prepare_parameter_change(&change, None, None),
+        Err(ParameterChangeError::Invalid(
+            "staking policy names custody without an enabled enrollment"
+        ))
+    ));
+    assert!(!tx.is_execution_deferred());
+    // An exhausted local decoder is not: another node reads the same rows.
+    let limits = norito::DecodeLimits::new(0, 0, 0, 0, 0);
+    assert!(matches!(
+        norito::with_decode_limits_scope(limits, || tx.check_staking_custody_accounts(&policy)),
+        Err(ParameterChangeError::Deferred(_))
+    ));
+    assert!(
+        tx.borrow_execution_deferral()
+            .unwrap()
+            .decode_refusal()
+            .is_some()
+    );
+}

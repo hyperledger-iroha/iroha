@@ -901,6 +901,11 @@ RELEASE_VERSION_MAP_CONTRACT_MARKERS: dict[str, tuple[str, ...]] = {
 }
 WORKFLOWS: dict[str, tuple[str, ...]] = {
     ".github/workflows/sorafs-cli-release.yml": (
+        # An explicit bash shell runs with pipefail, so tee cannot hide a failure.
+        "        id: version\n"
+        "        shell: bash\n"
+        "        run: |\n"
+        "          python3 scripts/check_sorafs_release_automation.py | tee release-automation-summary.json\n",
         '- "scripts/sorafs_javascript_test_events.mjs"',
         '- "scripts/tests/sorafs_javascript_test_events_test.mjs"',
         '"sorafs-cli-v*"',
@@ -1201,7 +1206,11 @@ WORKFLOWS: dict[str, tuple[str, ...]] = {
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
         "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
         'python-version: "3.12"',
-        "bash ci/check_sorafs_fixtures.sh",
+        # An explicit bash shell runs with pipefail, so tee cannot hide a failure.
+        "        shell: bash\n"
+        "        run: |\n"
+        "          mkdir -p artifacts/sorafs-fixtures\n"
+        "          bash ci/check_sorafs_fixtures.sh 2>&1 | tee artifacts/sorafs-fixtures/conformance.log\n",
         "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
         'go-version: "1.27.x"',
         "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
@@ -1209,7 +1218,11 @@ WORKFLOWS: dict[str, tuple[str, ...]] = {
         "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     ),
     ".github/workflows/sorafs-orchestrator-sdk.yml": (
-        "node --test scripts/tests/sorafs_javascript_test_events_test.mjs scripts/tests/sorafs_javascript_child_files_test.mjs scripts/tests/sorafs_javascript_child_input_test.mjs scripts/tests/sorafs_javascript_child_loads_test.mjs scripts/tests/sorafs_javascript_child_session_test.mjs",
+        "          node --test scripts/tests/sorafs_javascript_test_events_test.mjs\n",
+        "          node --test scripts/tests/sorafs_javascript_child_files_test.mjs\n",
+        "          node --test scripts/tests/sorafs_javascript_child_input_test.mjs\n",
+        "          node --test scripts/tests/sorafs_javascript_child_loads_test.mjs\n",
+        "          node --test scripts/tests/sorafs_javascript_child_session_test.mjs\n",
         '- "scripts/sorafs_javascript_test_events.mjs"',
         '- "scripts/tests/sorafs_javascript_test_events_test.mjs"',
         'cron: "41 3 * * *"',
@@ -1301,7 +1314,10 @@ SORAFS_JAVASCRIPT_CHILD_PATHS = frozenset({
     "scripts/tests/sorafs_javascript_test_events_test.mjs",
 })
 SORAFS_JAVASCRIPT_PARITY_RUNNER = "ci/sdk_sorafs_orchestrator.sh"
-SORAFS_JAVASCRIPT_SOURCE_COMMAND = '    "${node_binary}" --test "${REPO_ROOT}/scripts/tests/sorafs_javascript_child_contract_test.mjs" "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"'
+SORAFS_JAVASCRIPT_SOURCE_COMMAND = (
+    '    "${node_binary}" --test "${REPO_ROOT}/scripts/tests/sorafs_javascript_child_contract_test.mjs"\n'
+    '    "${node_binary}" --test "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"'
+)
 SORAFS_JAVASCRIPT_CHILD_PYTHON_TESTS = (
     "scripts/tests/sorafs_javascript_child_abi_contract_test.py",
     "scripts/tests/sorafs_javascript_input_files_test.py",
@@ -1316,10 +1332,21 @@ SORAFS_JAVASCRIPT_CHILD_WORKFLOWS = (
     ".github/workflows/sorafs-cli-release.yml",
     ".github/workflows/sorafs-orchestrator-sdk.yml",
 )
-SORAFS_JAVASCRIPT_CHILD_COMMAND = "node --test scripts/tests/sorafs_javascript_test_events_test.mjs scripts/tests/sorafs_javascript_child_files_test.mjs scripts/tests/sorafs_javascript_child_input_test.mjs scripts/tests/sorafs_javascript_child_loads_test.mjs scripts/tests/sorafs_javascript_child_session_test.mjs"
+# One file for each call: Node exits 0 when only some of several files exist.
+SORAFS_JAVASCRIPT_CHILD_TESTS = (
+    "scripts/tests/sorafs_javascript_test_events_test.mjs",
+    "scripts/tests/sorafs_javascript_child_files_test.mjs",
+    "scripts/tests/sorafs_javascript_child_input_test.mjs",
+    "scripts/tests/sorafs_javascript_child_loads_test.mjs",
+    "scripts/tests/sorafs_javascript_child_session_test.mjs",
+)
+SORAFS_JAVASCRIPT_CHILD_COMMAND = "\n".join(
+    f"          node --test {test}" for test in SORAFS_JAVASCRIPT_CHILD_TESTS
+)
 SORAFS_JAVASCRIPT_CHILD_STEP = (
     "      - name: Verify fixed JavaScript child-custody ownership\n"
-    f"        run: {SORAFS_JAVASCRIPT_CHILD_COMMAND}"
+    "        run: |\n"
+    f"{SORAFS_JAVASCRIPT_CHILD_COMMAND}"
 )
 SORAFS_JAVASCRIPT_NODE_STEP = (
     "      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0\n"
@@ -2602,7 +2629,8 @@ def _validate_workflow_source(relative: str, source: str) -> list[str]:
                 ":core-jvm:test :tools:test",
                 ":client-android:testDebugUnitTest",
                 ":client-android:testDebugHostNative",
-                ":kagemusha-wallet-android:testDebugUnitTest --console=plain",
+                ":kagemusha-wallet-android:testDebugUnitTest",
+                ":kagemusha-wallet-android:testDebugHostNative --console=plain",
                 "Validate every mobile parity test lane",
                 "python3 -I scripts/check_sorafs_mobile_parity_reports.py",
                 '--report-root "$MOBILE_SDK_ANDROID_ARTIFACT_DIR/gradle-build/iroha_kotlin_sdk"',

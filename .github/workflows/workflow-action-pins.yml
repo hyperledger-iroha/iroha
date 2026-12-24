@@ -4,6 +4,11 @@ on:
   pull_request:
     paths:
       - ".github/workflows/**"
+      - "ci/**/*.sh"
+      - "javascript/*/package.json"
+      - "javascript/*/scripts/**/*.sh"
+      - "scripts/**/*.sh"
+      - "tools/**/package.json"
       - "scripts/check_workflow_action_pins.py"
       - "scripts/tests/check_sorafs_fixture_workflow_contract_test.py"
       - "scripts/tests/check_workflow_action_pins_test.py"
@@ -11,6 +16,11 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/**"
+      - "ci/**/*.sh"
+      - "javascript/*/package.json"
+      - "javascript/*/scripts/**/*.sh"
+      - "scripts/**/*.sh"
+      - "tools/**/package.json"
       - "scripts/check_workflow_action_pins.py"
       - "scripts/tests/check_sorafs_fixture_workflow_contract_test.py"
       - "scripts/tests/check_workflow_action_pins_test.py"

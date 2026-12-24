@@ -137,6 +137,22 @@ test("buildDaIngestRequest derives client blob ids without the native addon", ()
   assert.deepEqual(request.client_blob_id, [Array.from(expected)]);
 });
 
+test("an oversized DA signature is refused for its length", () => {
+  // A capturing group per byte pair exhausted the pattern stack from 6,710,860 characters.
+  assert.throws(
+    () => buildDaIngestRequest({
+      payload: PAYLOAD,
+      networkId: NETWORK_ID,
+      owner: OWNER,
+      signerPublicKey:
+        "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245",
+      signatureHex: "aa".repeat(64),
+      pinScopeSignatureHex: "aa".repeat(4 * 1024 * 1024),
+    }),
+    /pinScopeSignatureHex must be a 64-byte Ed25519 signature/u,
+  );
+});
+
 test("DA signing digest rejects pre-release requests with omitted V1 fields", () => {
   const { request } = buildDaIngestRequest({
     payload: PAYLOAD,

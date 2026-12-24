@@ -16,10 +16,90 @@ export function pipelineWaitFailure(error, hash) {
   return failure?.hash === hash ? failure : null;
 }
 
+// Callers own their signal objects and can shadow `aborted`, `reason` and the
+// listener methods. Read cancellation only through intrinsics captured here.
+const AbortControllerIntrinsic = globalThis.AbortController;
+const AbortSignalIntrinsic = globalThis.AbortSignal;
+const getter = (type, name) =>
+  type && Object.getOwnPropertyDescriptor(type.prototype, name)?.get;
+const signalAborted = getter(AbortSignalIntrinsic, "aborted");
+const signalReason = getter(AbortSignalIntrinsic, "reason");
+const controllerSignal = getter(AbortControllerIntrinsic, "signal");
+const controllerAbort = AbortControllerIntrinsic?.prototype.abort;
+const addEventListener = globalThis.EventTarget?.prototype.addEventListener;
+const combineSignals = AbortSignalIntrinsic?.any;
+
+// Browsers and newer Node versions combine signals by internal state. Node 22
+// reads each source's public `aborted` and `reason`, which a caller can shadow.
+const combineReadsShadows = typeof combineSignals === "function" && (() => {
+  const probe = new AbortControllerIntrinsic().signal;
+  let read = false;
+  Object.defineProperty(probe, "aborted", { get() { read = true; return false; } });
+  Reflect.apply(combineSignals, AbortSignalIntrinsic, [[probe]]);
+  return read;
+})();
+// Node's own abort subscription also runs after stopImmediatePropagation.
+const addAbortListener = combineReadsShadows
+  ? globalThis.process?.getBuiltinModule?.("node:events")?.addAbortListener
+  : undefined;
+
+// Where combining reads shadows, each caller signal has one private copy, which
+// is never handed out. A follower keeps its copies and the caller's signals alive.
+const privateSources = new WeakMap();
+
+function createPrivateSource(caller) {
+  const controller = new AbortControllerIntrinsic();
+  const forward = () => Reflect.apply(
+    controllerAbort, controller, [Reflect.apply(signalReason, caller, [])],
+  );
+  // Throws TypeError for anything but a real AbortSignal.
+  if (!Reflect.apply(signalAborted, caller, [])) {
+    if (typeof addAbortListener !== "function") {
+      throw new Error("this runtime cannot observe an AbortSignal independently of its caller");
+    }
+    // The subscription sees this view, so it cannot reach a shadowed property.
+    addAbortListener({
+      aborted: false,
+      addEventListener(type, listener, options) {
+        Reflect.apply(addEventListener, caller, [type, listener, options]);
+      },
+      removeEventListener() {},
+    }, forward);
+  }
+  return { caller, copy: Reflect.apply(controllerSignal, controller, []), forward };
+}
+
+function privateSourcesOf(signal) {
+  let sources = privateSources.get(signal);
+  if (!sources) {
+    sources = [createPrivateSource(signal)];
+    privateSources.set(signal, sources);
+  }
+  // An earlier listener of the same abort event can start an operation before
+  // the subscription runs. Repeated forwarding has no effect.
+  for (const { caller, forward } of sources) {
+    if (Reflect.apply(signalAborted, caller, [])) forward();
+  }
+  return sources;
+}
+
+/** A private signal that aborts with the first of `signals`, whatever their public properties say. */
+export function followAbortSignals(signals) {
+  if (!combineReadsShadows) {
+    return Reflect.apply(combineSignals, AbortSignalIntrinsic, [signals]);
+  }
+  const sources = signals.flatMap(privateSourcesOf);
+  const follower = Reflect.apply(
+    combineSignals, AbortSignalIntrinsic, [sources.map(({ copy }) => copy)],
+  );
+  privateSources.set(follower, sources);
+  return follower;
+}
+
 // A sibling listener can stop propagation on the caller's signal before a
 // transaction wait or request sees it. A private follower still aborts.
 export function followAbortSignal(signal) {
-  return signal == null ? signal : AbortSignal.any([signal]);
+  return signal == null ? signal : followAbortSignals([signal]);
 }
 
 /** A delegated waiter can reuse a status as its result and retain its callback. */

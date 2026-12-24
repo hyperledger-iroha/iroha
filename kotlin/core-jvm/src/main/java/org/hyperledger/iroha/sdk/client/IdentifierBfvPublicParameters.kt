@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.client
 
+import java.util.Collections
+
 /** Structured BFV public parameters published by identifier policies. */
 class IdentifierBfvPublicParameters(
     @JvmField val parameters: Parameters,
@@ -20,7 +22,7 @@ class IdentifierBfvPublicParameters(
         b: List<Long>,
         a: List<Long>,
     ) {
-        @JvmField val b: List<Long> = b.toList()
-        @JvmField val a: List<Long> = a.toList()
+        @JvmField val b: List<Long> = Collections.unmodifiableList(ArrayList(b))
+        @JvmField val a: List<Long> = Collections.unmodifiableList(ArrayList(a))
     }
 }

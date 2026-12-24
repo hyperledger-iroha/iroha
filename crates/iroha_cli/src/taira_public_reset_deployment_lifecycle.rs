@@ -19,6 +19,10 @@ struct ResetOwnerV1 {
     inventory_sha256: String,
 }
 
+fn state_root() -> PathBuf {
+    guest_path(STATE_ROOT)
+}
+
 fn owner(admitted: &HostAdmission) -> ResetOwnerV1 {
     ResetOwnerV1 {
         schema: OWNER_SCHEMA.into(),
@@ -152,9 +156,9 @@ pub(super) struct Guard {
 
 impl Guard {
     pub(super) fn revalidate(&self) -> Result<()> {
-        require_root_directory(Path::new(STATE_ROOT), true, "deployment lifecycle root")?;
+        require_root_directory(&state_root(), true, "deployment lifecycle root")?;
         let held = self.root.metadata()?;
-        let named = fs::symlink_metadata(STATE_ROOT)?;
+        let named = fs::symlink_metadata(state_root())?;
         if held.dev() != self.root_device
             || held.ino() != self.root_inode
             || named.dev() != self.root_device
@@ -171,7 +175,7 @@ impl Guard {
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn revalidate_unowned(&self) -> Result<()> {
         self.revalidate()?;
-        match fs::symlink_metadata(Path::new(STATE_ROOT).join(OWNER_FILE)) {
+        match fs::symlink_metadata(state_root().join(OWNER_FILE)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
             Ok(_) => Err(eyre!("a durable reset owns the deployment lifecycle")),
@@ -180,7 +184,7 @@ impl Guard {
 
     fn read_owner(&self, name: &str) -> Result<Option<ResetOwnerV1>> {
         self.revalidate()?;
-        let path = Path::new(STATE_ROOT).join(name);
+        let path = state_root().join(name);
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -215,13 +219,16 @@ impl Guard {
         Ok(())
     }
 
+    /// The intent follows the owner and precedes every effect of the operation.
+    pub(super) fn publish_ownership(&self, admitted: &HostAdmission) -> Result<()> {
+        self.publish(OWNER_FILE, &owner(admitted))?;
+        self.require_owner(admitted)?;
+        self.publish(&persistent_name(admitted, "intent"), &owner(admitted))
+    }
+
     fn publish(&self, name: &str, value: &ResetOwnerV1) -> Result<()> {
         self.revalidate()?;
-        publish_root_private_noreplace(
-            Path::new(STATE_ROOT),
-            name,
-            json::to_json(value)?.as_bytes(),
-        )?;
+        publish_root_private_noreplace(&state_root(), name, json::to_json(value)?.as_bytes())?;
         self.revalidate()
     }
 }
@@ -241,15 +248,15 @@ fn validate_lock_snapshot(snapshot: &FileSnapshot, gid: u32) -> Result<()> {
 }
 
 fn acquire_lock(deadline: Instant, create: bool) -> Result<Guard> {
-    if rustix::process::geteuid().as_raw() != 0 {
+    if effective_uid() != 0 {
         return Err(eyre!("deployment lifecycle custody requires root"));
     }
     if create {
-        ensure_root_private_directory(Path::new(STATE_ROOT))?;
+        ensure_root_private_directory(&state_root())?;
     }
-    require_root_directory(Path::new(STATE_ROOT), true, "deployment lifecycle root")?;
+    require_root_directory(&state_root(), true, "deployment lifecycle root")?;
     let root = File::from(rustix::fs::open(
-        STATE_ROOT,
+        state_root(),
         rustix::fs::OFlags::RDONLY
             | rustix::fs::OFlags::DIRECTORY
             | rustix::fs::OFlags::NOFOLLOW
@@ -257,7 +264,7 @@ fn acquire_lock(deadline: Instant, create: bool) -> Result<Guard> {
         rustix::fs::Mode::empty(),
     )?);
     let root_metadata = root.metadata()?;
-    let path = Path::new(STATE_ROOT).join(LOCK_FILE);
+    let path = state_root().join(LOCK_FILE);
     let mut flags =
         rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW;
     if create {
@@ -345,9 +352,7 @@ pub(super) fn acquire(admitted: &HostAdmission, action: HostAction) -> Result<Op
                     "new deployment ownership requires current signed forward authority"
                 ));
             }
-            guard.publish(OWNER_FILE, &owner(admitted))?;
-            guard.require_owner(admitted)?;
-            guard.publish(&persistent_name(admitted, "intent"), &owner(admitted))?;
+            guard.publish_ownership(admitted)?;
         }
         OwnerAdmission::Existing => {
             guard.require_owner(admitted)?;
@@ -368,6 +373,65 @@ pub(super) fn acquire(admitted: &HostAdmission, action: HostAction) -> Result<Op
     }
     guard.revalidate()?;
     Ok(Some(guard))
+}
+
+/// Read-only part of the ownership check: no other operation may own the deployment lifecycle.
+pub(super) fn require_obtainable(admitted: &HostAdmission) -> Result<()> {
+    let path = state_root().join(OWNER_FILE);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).wrap_err("inspect deployment lifecycle owner"),
+        Ok(_) => {}
+    }
+    let (actual, _) = read_private_json::<ResetOwnerV1>(&path, "deployment lifecycle record")?;
+    ensure!(
+        actual == owner(admitted),
+        "deployment lifecycle is owned by another operation"
+    );
+    Ok(())
+}
+
+/// Hold the deployment lock for an operation that has no durable intent here, which is `None`
+/// for one that has it. A crash between the two ownership records leaves its owner only.
+pub(super) fn acquire_unstarted(admitted: &HostAdmission) -> Result<Option<Guard>> {
+    if !owns_validator(admitted) {
+        return Ok(None);
+    }
+    let guard = acquire_lock(admitted.action_deadline, true)?;
+    if guard.retained(admitted, "intent")? {
+        return Ok(None);
+    }
+    ensure!(
+        !guard.retained(admitted, "sealed")? && !guard.retained(admitted, "restored")?,
+        "terminal deployment evidence lacks its durable intent"
+    );
+    ensure!(
+        guard
+            .read_owner(OWNER_FILE)?
+            .is_none_or(|actual| actual == owner(admitted)),
+        "deployment lifecycle is owned by another operation"
+    );
+    Ok(Some(guard))
+}
+
+/// Every local target must be its signed predecessor without any trace of this operation.
+pub(super) fn require_untouched_targets(admitted: &HostAdmission) -> Result<()> {
+    let nonce = &admitted.inventory.authorization_nonce;
+    for target in local_targets(admitted) {
+        let guard = Path::new(target.reset_guard());
+        for path in [
+            guard.join("receipts").join(nonce),
+            guard.join("rollback").join(nonce),
+            Path::new(&upload_parent(target.service_root())).join(nonce),
+        ] {
+            require_path_absent(&path, "trace of an unstarted operation")?;
+        }
+    }
+    require_terminal_postconditions(
+        admitted,
+        &initial_host_progress(admitted),
+        Terminal::Restored,
+    )
 }
 
 fn require_initial_progress(admitted: &HostAdmission, progress: &HostProgressV1) -> Result<()> {

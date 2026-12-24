@@ -476,6 +476,13 @@ permissions for group or others. Every parent directory of the files and of the
 socket belongs to that account or to root, and neither group nor others can write
 to it.
 
+The backend creates the socket with its own user and group and mode `0660`. The
+relay account must therefore be a member of the backend's group, or the backend
+must run with a group of which the relay account is a member (for example systemd
+`Group=soranet`). Otherwise the relay cannot open the socket, and every session
+ends with an unavailable backend. The two `allowed` and `expected` settings compare
+the primary group of the other process; they give no access to the socket.
+
 ### Prepare the backend host
 
 - The backend runs `ip`, `iptables`, `ip6tables`, `sysctl` and `conntrack` from

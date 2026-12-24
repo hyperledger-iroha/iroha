@@ -248,10 +248,10 @@ async fn assert_replicas(
     Ok(())
 }
 
-async fn assert_replica_records<F: Future<Output = Result<bool>>>(
+async fn assert_replica_records<F: Future<Output = Result<bool>> + Send>(
     network: &Network,
     expected_running: usize,
-    matches: impl Fn(Client) -> F,
+    matches: impl Fn(Client) -> F + Send + Sync,
 ) -> Result<()> {
     // Convergence waits on block sync, for example a restarted validator catching up, so it
     // uses the harness sync timeout (180 s by default; IROHA_TEST_SYNC_TIMEOUT_SECS on slower

@@ -123,8 +123,8 @@ def check_responses(
 
     problems: List[str] = []
     facts: Dict[str, Any] = {"responses": len(raw_bodies)}
-    if not raw_bodies:
-        return None, facts, ["no response was given"]
+    if len(raw_bodies) < 2:
+        return None, facts, [f"two or more peers' responses are required, got {len(raw_bodies)}"]
     for index, raw in enumerate(raw_bodies[1:], 1):
         if raw != raw_bodies[0]:
             problems.append(f"response {index} differs from response 0")
@@ -233,7 +233,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "--response", action="append", required=True, help="a peer's JSON body (repeat per peer)"
+        "--response",
+        action="append",
+        required=True,
+        help="a peer's JSON body (repeat per peer, at least two)",
     )
     parser.add_argument("--vectors", default=str(DEFAULT_VECTORS), help="QR vectors fixture")
     parser.add_argument("--case", help="vector case the account must equal (for example V4)")

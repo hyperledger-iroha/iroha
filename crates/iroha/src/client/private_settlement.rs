@@ -3374,9 +3374,16 @@ impl Client {
     ///
     /// Fails under the same conditions as
     /// [`Self::build_private_settlement_prepare_registration_request_v1`] and
-    /// [`Self::submit_private_settlement_bundle_v1`], or when the exact signed
-    /// registration transaction is rejected, expires, or does not reach
-    /// state-resolved `Applied` finality within `wait_options`.
+    /// [`Self::submit_private_settlement_bundle_v1`]. After Torii accepts the
+    /// submission, the error chain tells the two remaining failures apart:
+    ///
+    /// - [`TransactionFinalityFailure`]: the registration was rejected or
+    ///   expired in global State. It can no longer become `Applied`.
+    /// - [`TransactionDispatchOutcomeUnknownError`]: the wait ended without a
+    ///   final answer, for example at the end of `wait_options`. The
+    ///   registration can still become `Applied`. Wait for the transaction hash
+    ///   that the error carries, or read the bundle status. Do not call this
+    ///   method again: it signs a new transaction, which pays its own fee.
     pub fn register_private_settlement_prepare_and_wait_v1(
         &self,
         barrier: &PrivateSettlementPrepareBarrierV1,
@@ -3385,9 +3392,13 @@ impl Client {
     ) -> Result<PrivateSettlementBundleSubmitResponseV1> {
         let request = self
             .build_private_settlement_prepare_registration_request_v1(barrier, max_carrier_bytes)?;
-        let transaction_hash = request.transaction.hash();
+        let identity =
+            TransactionDispatchOutcomeUnknownIdentity::for_transaction(&request.transaction);
         let accepted = self.submit_private_settlement_bundle_v1(&request)?;
-        self.wait_for_transaction_applied(transaction_hash, wait_options)?;
+        self.wait_for_transaction_applied(request.transaction.hash(), wait_options)
+            .map_err(|error| {
+                finalize_transaction_confirmation_error(error, Some(&identity.into()))
+            })?;
         Ok(accepted)
     }
 
@@ -8020,7 +8031,11 @@ mod tests {
                     .expect("status cannot precede admission");
                 let mut polls = status_polls.lock().expect("status poll lock");
                 *polls += 1;
-                let resolved_from = if *polls == 1 { "cache" } else { "state" };
+                let resolved_from = match *polls {
+                    1 => "cache",
+                    2 => "state",
+                    _ => panic!("no status read may follow state finality"),
+                };
                 let response = norito::json!({
                     "hash": hash,
                     "status": { "kind": "Applied", "block_height": 10 },
@@ -8047,9 +8062,11 @@ mod tests {
                 &barrier,
                 u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
                     .expect("hard carrier ceiling fits u64"),
+                // The scripted responses end this wait after two polls, whatever the host's
+                // speed. `transaction_wait_tests` covers the deadline.
                 TransactionWaitOptions {
-                    timeout: Duration::from_millis(50),
                     poll_interval: Duration::from_millis(1),
+                    ..TransactionWaitOptions::default()
                 },
             )
         })
@@ -8076,6 +8093,93 @@ mod tests {
                 "/v1/pipeline/transactions/status",
             ]
         );
+    }
+
+    #[test]
+    fn prepare_registration_wait_types_an_unknown_outcome_apart_from_a_final_failure() {
+        // A zero wait ends before the first status read, so no clock decides this test.
+        for (timeout, expected_reads) in [(Duration::ZERO, 0), (Duration::from_secs(30), 1)] {
+            let submitted: Arc<Mutex<Option<Hash>>> = Arc::new(Mutex::new(None));
+            let reads = Arc::new(Mutex::new(0_u64));
+            let client = client_with_base_url(base_url());
+            let (barrier, _) = finalization_fixture_v1(&client);
+            let responder = {
+                let submitted = Arc::clone(&submitted);
+                let reads = Arc::clone(&reads);
+                move |snapshot: crate::http_default::RequestSnapshot| {
+                    let (status, body) = if snapshot.url.path()
+                        == "/v1/nexus/private-settlements/bundles"
+                    {
+                        let request: PrivateSettlementBundleSubmitRequestV1 =
+                            norito::json::from_slice(&snapshot.body)
+                                .expect("decode submitted Prepare registration");
+                        let manifest = exact_private_settlement_carrier_v1(&request.transaction)
+                            .expect("submitted registration is exact");
+                        let carrier_id = Hash::from(request.transaction.hash());
+                        assert_eq!(
+                            submitted.lock().expect("lock").replace(carrier_id),
+                            None,
+                            "one registration is submitted"
+                        );
+                        let response = PrivateSettlementBundleSubmitResponseV1 {
+                            bundle_id: manifest.bundle_id,
+                            accepted_at_height: 9,
+                            carrier_id,
+                        };
+                        (StatusCode::ACCEPTED, norito::json::to_vec(&response))
+                    } else {
+                        assert_eq!(snapshot.url.path(), "/v1/pipeline/transactions/status");
+                        *reads.lock().expect("lock") += 1;
+                        let hash = submitted.lock().expect("lock").expect("submitted first");
+                        let response = norito::json!({
+                            "hash": (hash.to_string()),
+                            "status": { "kind": "Expired" },
+                            "scope": "global",
+                            "resolved_from": "state"
+                        });
+                        (StatusCode::OK, norito::json::to_vec(&response))
+                    };
+                    Ok(Response::builder()
+                        .status(status)
+                        .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
+                        .body(body.expect("encode response"))
+                        .expect("response"))
+                }
+            };
+            let error = with_mock_http(responder, |mock_transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(mock_transport.clone())
+                    .register_private_settlement_prepare_and_wait_v1(
+                        &barrier,
+                        u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
+                            .expect("hard carrier ceiling fits u64"),
+                        TransactionWaitOptions {
+                            timeout,
+                            poll_interval: Duration::from_millis(1),
+                        },
+                    )
+            })
+            .expect_err("the registration is not applied");
+            let unknown = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<TransactionDispatchOutcomeUnknownError>());
+            let failure = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<TransactionFinalityFailure>());
+            assert_eq!(*reads.lock().expect("lock"), expected_reads);
+            if expected_reads == 0 {
+                let unknown = unknown.expect("an unanswered wait keeps the transaction identity");
+                assert_eq!(
+                    Some(Hash::from(*unknown.signed_transaction_hash())),
+                    *submitted.lock().expect("lock")
+                );
+                assert!(failure.is_none());
+            } else {
+                assert!(failure.is_some(), "an expired registration is final");
+                assert!(unknown.is_none());
+            }
+        }
     }
 
     #[test]

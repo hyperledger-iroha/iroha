@@ -676,8 +676,14 @@ captures and two tracking pairs in `petal_captures_v6.json`, whose turn and kana
 lanes it reads exactly as the reference) and ports the reference unit tests;
 `test/petalKana.test.js` ports the reference's glyph, card layout, kana lane and
 band reader tests and pins the reader's intermediates on the golden captures, and
-`test/petalMerge.test.js` the merge sets. Run them on their own with
-`node --test test/petal.test.js test/petalKana.test.js test/petalMerge.test.js`.
+`test/petalMerge.test.js` the merge sets. Run them on their own, one file per
+command: Node ignores a listed file that does not exist when another one does.
+
+```bash
+node --test test/petal.test.js
+node --test test/petalKana.test.js
+node --test test/petalMerge.test.js
+```
 
 Run `node scripts/benchmark-petal.mjs` in this directory to measure encoding,
 vector preparation, software rendering, camera decoding and repair-only
@@ -2156,15 +2162,27 @@ Subscription plans are stored on asset definitions and billed by triggers. Use
 on the first for last month's usage); fixed-price plans typically bill the next
 period in advance.
 
-```js
-import { ToriiClient } from "@iroha/iroha-js";
+The methods that create, change, charge or record usage for a subscription do not
+submit anything. Each one returns an unsigned draft, and the ledger changes only
+after the account signs it and submits the transaction. They need per-request
+`canonicalAuth` for the account named as `authority`, and an exact-network
+`LocalSigningContext` on the client. Requests never carry a private key: the
+client rejects one before it sends anything.
 
-const torii = new ToriiClient("http://127.0.0.1:8080", {
-  authToken: "provider-token",
+```js
+import { LocalSigningContext, NetworkId, ToriiClient } from "@iroha/iroha-js";
+
+const torii = new ToriiClient(toriiUrl, {
+  localSigningContext: new LocalSigningContext(NetworkId.parse(exactNetworkId), networkPrefix),
 });
 
+const provider = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
+const subscriber = "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U";
+const providerAuth = { accountId: provider, privateKey: providerPrivateKey };
+const subscriberAuth = { accountId: subscriber, privateKey: subscriberPrivateKey };
+
 const usagePlan = {
-  provider: "<provider_account_i105>",
+  provider,
   billing: {
     cadence: {
       kind: "monthly_calendar",
@@ -2185,30 +2203,38 @@ const usagePlan = {
   },
 };
 
-await torii.createSubscriptionPlan({
-  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
-  plan_id: "aws_compute#commerce",
-  plan: usagePlan,
-});
+const planDraft = await torii.createSubscriptionPlan(
+  { authority: provider, plan_id: "aws_compute#commerce", plan: usagePlan },
+  { canonicalAuth: providerAuth },
+);
+console.log(planDraft.submitted); // false
 
-await torii.createSubscription({
-  authority: "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
-  private_key: "subscriber-private-key-hex",
-  subscription_id: "sub-001",
-  plan_id: "aws_compute#commerce",
-});
+const subscriptionDraft = await torii.createSubscription(
+  {
+    authority: subscriber,
+    subscription_id: "sub-001$subscriptions",
+    plan_id: "aws_compute#commerce",
+  },
+  { canonicalAuth: subscriberAuth },
+);
+console.log(subscriptionDraft.tx_instructions.length);
 
-await torii.recordSubscriptionUsage("sub-001", {
-  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
-  unit_key: "compute_ms",
-  delta: "3600000",
-});
+const usageDraft = await torii.recordSubscriptionUsage(
+  "sub-001$subscriptions",
+  { authority: provider, unit_key: "compute_ms", delta: "3600000" },
+  { canonicalAuth: providerAuth },
+);
 
-await torii.chargeSubscriptionNow("sub-001", {
-  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
-  private_key: "provider-private-key-hex",
-});
+const chargeDraft = await torii.chargeSubscriptionNow(
+  "sub-001$subscriptions",
+  { authority: provider },
+  { canonicalAuth: providerAuth },
+);
 ```
+
+The plan and usage drafts carry `transaction_payload_b64` and
+`signing_message_b64`, to be signed locally. The others carry `tx_instructions`,
+to be put into a transaction that the account signs.
 
 ## Multisig TTL preview and enforcement
 
@@ -5602,7 +5628,7 @@ file; selecting the live suite without `IROHA_TORII_INTEGRATION_URL` fails.
 - `IROHA_TORII_INTEGRATION_CONNECT_PREVIEW` — optional JSON object consumed by the Connect preview bootstrapper test (`{"network_id":"hash:<64 uppercase hex>#<CRC16>","node":"torii.devnet.example","sessionOptions":{"node":"ingress.devnet.example"}}`). When present and `IROHA_TORII_INTEGRATION_MUTATE=1`, the suite calls `bootstrapConnectPreviewSession()`, validates the deeplink URIs/tokens, and deletes the staged session.
 - `IROHA_TORII_INTEGRATION_CONNECT_APP` — optional JSON object describing a Connect app registration payload (`{"appId":"demo","namespaces":["apps"],"metadata":{"suite":"ci"}}`); when present and `IROHA_TORII_INTEGRATION_MUTATE=1`, the suite registers the app, verifies that list/get/iterator APIs return it, and then deletes it.
 - `IROHA_TORII_INTEGRATION_CONTRACT_CALL` — optional JSON object describing a contract call payload (for example: `{"contractAddress":"irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw","entrypoint":"ping","payload":{"value":1},"feePayment":{"payer":"authority","value":{"charge_limits":[{"kind":{"kind":"pipeline_gas","value":null},"asset_definition_id":"xor#universal","max_amount":"1500000"}],"gas_limit":1500000}}}`). When supplied alongside `IROHA_TORII_INTEGRATION_MUTATE=1`, the suite invokes `ToriiClient.prepareContractCall` and validates the returned local-signing draft. The helper accepts camelCase keys plus overrides for `authority` and the required exact quoted `feePayment` intent.
-- `IROHA_TORII_INTEGRATION_GOV_BALLOT` — optional JSON object ({`referendumId`,`owner`,`amount`,`durationBlocks`,`direction`} are the common keys) drafted via `governanceSubmitPlainBallot` when `IROHA_TORII_INTEGRATION_MUTATE=1`. Missing fields default to the configured `authority` and exact `NetworkId`, so the env var only needs vote-specific fields.
+- `IROHA_TORII_INTEGRATION_GOV_BALLOT` — optional JSON object ({`referendumId`,`owner`,`amount`,`durationBlocks`,`direction`} are the common keys) drafted via `draftGovernancePlainBallot` when `IROHA_TORII_INTEGRATION_MUTATE=1`. Missing fields default to the configured `authority` and exact `NetworkId`, so the env var only needs vote-specific fields.
 - `IROHA_TORII_INTEGRATION_NETWORK_ID` — canonical checksummed genesis-derived `NetworkId` used by Connect, governance drafts, and ordinary mutation transactions.
 - `IROHA_TORII_INTEGRATION_ACCOUNT_ID` / `IROHA_TORII_INTEGRATION_PRIVATE_KEY_HEX` — optional overrides for the default signer (`defaults/client.toml`); the defaults target the canonical encoded account id derived from `account.public_key`.
 - `IROHA_TORII_INTEGRATION_MUTATE` — set to `1` to enable mutation tests (registering disposable domains via the builder helpers). The docker harness described below enables this flag automatically.
@@ -5968,6 +5994,8 @@ console.log(qr.svg); // inline SVG (192x192) ready to drop into your UI
 
 const block = await torii.getBlock(42);
 console.log(block?.height); // null when the block is missing
+// createdAt is null when Torii cannot read the block's body; its transaction counts are then
+// unknown too, although they read zero.
 // hash, prevBlockHash, and transactionsHash retain canonical hash:<HEX>#<CRC>
 // literals after checksum and marker validation; optional hash fields may be null.
 
@@ -6077,7 +6105,7 @@ const deployDraft = await torii.governanceProposeDeployContract({
 }, { canonicalAuth: governanceCanonicalAuth, signal: writeController.signal });
 console.log("proposal instructions", deployDraft.tx_instructions.length);
 
-const ballot = await torii.governanceSubmitPlainBallot({
+const ballot = await torii.draftGovernancePlainBallot({
   authority,
   networkId,
   referendumId: "ref-plain",
@@ -6089,7 +6117,7 @@ const ballot = await torii.governanceSubmitPlainBallot({
 console.log("ballot draft instructions", ballot.tx_instructions.length);
 
 const zkOwner = "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U"; // canonical I105 account id for ZK public inputs
-await torii.governanceSubmitZkBallotV1({
+await torii.draftGovernanceZkBallotV1({
   authority,
   networkId,
   electionId: "ref-zk",
@@ -6101,7 +6129,7 @@ await torii.governanceSubmitZkBallotV1({
   direction: "Aye",
 }, { canonicalAuth: governanceCanonicalAuth, signal: writeController.signal });
 
-// governanceSubmitZkBallotProofV1 accepts the BallotProof DTO described in
+// draftGovernanceZkBallotProofV1 accepts the BallotProof DTO described in
 // specs/governance_api.md.
 
 // Governance mutation payloads are closed, secret-free DTOs. Deploy proposals
@@ -6120,14 +6148,21 @@ await torii.governanceSubmitZkBallotV1({
 // Protected namespace labels are exact printable-ASCII tokens and are never
 // trimmed.
 
+//
+// Replacing the protected namespaces takes a signed transaction. This call only
+// drafts it, needs the client's `operatorSigningContext` and refuses a draft that
+// carries another list. Nothing changes until an account with `CanSetParameters`
+// signs and submits the instruction.
 const protectedNamespaceAbort = new AbortController();
-await torii.setProtectedNamespaces(["apps", "system"], {
+const protectedDraft = await torii.draftProtectedNamespaces(["universal"], {
   signal: protectedNamespaceAbort.signal,
 });
+console.log(protectedDraft.submitted, protectedDraft.tx_instructions); // false, [SetParameter]
 const protectedNamespaces = await torii.getProtectedNamespaces({
+  canonicalAuth: governanceCanonicalAuth,
   signal: protectedNamespaceAbort.signal,
 });
-console.log(protectedNamespaces.namespaces); // ["apps", "system"]
+console.log(protectedNamespaces.namespaces); // the committed list, not the draft
 
 // Triggers are registered and removed through transactions; Torii has no
 // `/v1/triggers` registry routes. The builders below serialise a trigger

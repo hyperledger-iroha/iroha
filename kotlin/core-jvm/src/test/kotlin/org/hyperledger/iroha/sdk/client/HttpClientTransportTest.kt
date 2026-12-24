@@ -876,8 +876,17 @@ class HttpClientTransportTest {
     fun identifierOwnerFactoriesRefuseRetiredBfvPolicies() {
         val policy = sampleBfvPolicy(sampleBfvParameters())
         for (input in listOf("", "private@example.org", "x".repeat(1_000))) {
-            assertFailsWith<IllegalArgumentException> { policy.prepareRequest(input, "12".repeat(32)) }
-            assertFailsWith<IllegalArgumentException> { policy.claimRequest(input, "12".repeat(32), sampleOpening()) }
+            val refusals = listOf(
+                assertFailsWith<IllegalArgumentException> { policy.prepareRequest(input, "12".repeat(32)) },
+                assertFailsWith<IllegalArgumentException> { policy.claimRequest(input, "12".repeat(32), sampleOpening()) },
+            )
+            if (input.isEmpty()) continue
+            for (refusal in refusals) {
+                assertTrue(
+                    generateSequence<Throwable>(refusal) { it.cause }.none { input in it.toString() },
+                    "a refusal must not echo the private input",
+                )
+            }
         }
     }
 

@@ -99,8 +99,8 @@ summary: Current SF-6 release automation and QA surfaces.
 - Orchestrator SDK parity runs through `ci/sdk_sorafs_orchestrator.sh` so
   multi-source fetch, proof, and pin-registration client behavior stays tied
   to the release matrix.
-  Its mobile job builds a fresh ABI-23 host bridge and the Kotlin fixture
-  generator, runs the five canonical Kotlin/Java and Android managed/host-native
+  Its mobile job builds a fresh ABI-34 host bridge and the Kotlin fixture
+  generator, runs the six canonical Kotlin/Java and Android managed/host-native
   tasks without cached execution, and verifies the bridge before and after use.
   `scripts/check_sorafs_mobile_parity_reports.py` requires bounded, link-free
   JUnit evidence with actual test cases and no failures, errors or skips for

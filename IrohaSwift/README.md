@@ -2953,7 +2953,7 @@ the draft. Runtime upgrades use their own signed creator. Keep voter secrets loc
 and submit a wallet-produced ballot only through `AnonymousBallotClientV1`.
 The choice and tally are public. The network origin may be visible.
 
-`ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals, submit ballots, and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
+`ToriiClient` now wraps the governance REST endpoints so apps can draft contract deployment proposals and ballots and fetch referendum state without reimplementing the HTTP layer. The responses include Norito transaction skeletons (`tx_instructions`) that you can feed into the SDK transaction builders:
 
 ```swift
 let canonicalAuth = ToriiCanonicalRequestAuth(
@@ -2969,7 +2969,7 @@ let proposal = ToriiGovernanceDeployContractProposalRequest(proposalOperator: ca
                                                                 signer: "ed25519:…",
                                                                 signature: "ed25519:…"
                                                             ))
-let draft = try await torii.submitGovernanceDeployContractProposal(
+let draft = try await torii.draftGovernanceDeployContractProposal(
     proposal,
     canonicalAuth: canonicalAuth
 )
@@ -2997,7 +2997,7 @@ JSON.
 Both V1 ZK submission formats share `GovernanceZkBallotPublicInputs`, whose
 only fields are `root_hint`, `owner`, `amount`, `duration_blocks`, `direction`,
 and `nullifier`. The flat envelope and nested `BallotProof` routes are available
-through `submitGovernanceZkBallotV1` and `submitGovernanceZkBallotProofV1`.
+through `draftGovernanceZkBallotV1` and `draftGovernanceZkBallotProofV1`.
 Plain ballots accept a `UInt64` duration in Swift and encode it as the canonical
 decimal JSON string required by Torii. ZK backend tags are exact non-empty
 tokens: whitespace and control-character variants are rejected before an HTTP
@@ -3019,7 +3019,7 @@ rejects duplicate JSON keys and noncanonical integer tokens. Live network identi
 authorization, bootstrap authentication and committed state remain node checks.
 
 The same helpers are exposed on `IrohaSDK` via convenience methods (for example,
-`sdk.submitGovernancePlainBallot(...)`, `sdk.getGovernanceProposal(idHex:)`). Unlock statistics (`/v1/gov/locks/stats`) accept optional `height` and `referendum_id` filters.
+`sdk.draftGovernancePlainBallot(...)`, `sdk.getGovernanceProposal(idHex:)`). Unlock statistics (`/v1/gov/locks/stats`) accept optional `height` and `referendum_id` filters.
 
 ### Norito RPC helper
 
@@ -3352,8 +3352,9 @@ always requires the real exact-ABI NoritoBridge artifact.
 authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
-`fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, empty or all-zero signatures,
+`fixtures/validator_staking/norito_v1.tsv`, with generations and authorizations of
+BLS-normal and ML-DSA-65 committees; the consumer tests refuse its `refused_*` rows
+and also reject truncated records, malformed peer bindings, empty or all-zero signatures,
 invalid withdrawal hash widths or markers,
 retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
 and noncanonical quantity decimals. Monetary plans require a positive activation

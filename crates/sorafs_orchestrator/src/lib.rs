@@ -55,6 +55,7 @@ use tracing::{debug, info, warn};
 use url::Host;
 mod gateway_stream;
 pub use gateway_stream::fetch_via_gateway_to_writer;
+pub use iroha_service_model::soranet::TransportPolicy;
 pub mod appeals;
 pub mod compliance;
 pub mod incentives;
@@ -530,7 +531,7 @@ pub enum OrchestratorError {
     #[error("unsafe SoraFS fetch resource configuration: {0}")]
     UnsafeResourceConfig(&'static str),
 }
-use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy, WriteModeHint};
+use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase, WriteModeHint};
 /// Opt-in configuration for polling relay admin privacy feeds.
 ///
 /// Polling makes direct HTTPS requests to advertised feeds, exposing the
@@ -5275,7 +5276,10 @@ mod tests {
         SoranetPrivacyEventThrottleV1, SoranetPrivacyEventVerifiedBytesV1,
         SoranetPrivacyThrottleScopeV1,
     };
-    use iroha_logger::{telemetry::Channel, test_logger};
+    use iroha_logger::{
+        actor::LoggerHandle,
+        telemetry::{Channel, Event as TelemetryEvent},
+    };
     use iroha_telemetry::metrics::global_or_default;
     use iroha_telemetry::privacy::{MAX_PRIVACY_LINE_BYTES, MAX_PRIVACY_PAYLOAD_LINES};
     use norito::json::{self, Map, Value};
@@ -8417,21 +8421,63 @@ mod tests {
             "Stage C brownout should increment brownout counter"
         );
     }
+    /// The process-wide test logger. `iroha_logger::test_logger` starts its actor on the runtime
+    /// that first calls it, so create it on one that outlives every test.
+    fn test_logger() -> LoggerHandle {
+        static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+            std::sync::LazyLock::new(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("test logger runtime")
+            });
+        let _runtime = RUNTIME.enter();
+        iroha_logger::test_logger()
+    }
+    /// Collects one manifest's fetch events while the fetch runs, up to its success event. The
+    /// telemetry channel keeps 32 events for the whole process, so reading after the fetch can
+    /// miss them.
+    async fn collect_fetch_events(
+        manifest: String,
+    ) -> tokio::task::JoinHandle<Vec<(&'static str, Map)>> {
+        let mut receiver = tokio::time::timeout(
+            Duration::from_secs(30),
+            test_logger().subscribe_on_telemetry(Channel::Regular),
+        )
+        .await
+        .expect("telemetry subscription answers within 30s")
+        .expect("telemetry channel is available");
+        tokio::spawn(async move {
+            let mut events = Vec::new();
+            loop {
+                let TelemetryEvent { target, fields } = match receiver.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return events,
+                };
+                let Value::Object(fields) = Value::from(fields) else {
+                    continue;
+                };
+                if !target.starts_with("sorafs.fetch")
+                    || fields.get("manifest").and_then(Value::as_str) != Some(manifest.as_str())
+                {
+                    continue;
+                }
+                let finished = target == "sorafs.fetch.lifecycle"
+                    && fields.get("status").and_then(Value::as_str) == Some("success");
+                events.push((target, fields));
+                if finished {
+                    return events;
+                }
+            }
+        })
+    }
     #[tokio::test(flavor = "multi_thread")]
     async fn fetch_emits_telemetry_events() {
-        let handle = test_logger();
-        let mut receiver = match handle.subscribe_on_telemetry(Channel::Regular).await {
-            Ok(receiver) => receiver,
-            Err(err) => {
-                eprintln!(
-                    "skipping fetch telemetry assertion (telemetry channel unavailable): {err}"
-                );
-                return;
-            }
-        };
         let payload = vec![0x33; 2048];
         let plan = CarBuildPlan::single_file(&payload).expect("plan");
-        let manifest_id_hex_str = manifest_id_hex(&plan);
+        let events = collect_fetch_events(manifest_id_hex(&plan)).await;
         let adverts = vec![provider_metadata("primary")];
         let telemetry = TelemetrySnapshot::default();
         let config = OrchestratorConfig::default().with_telemetry_region("telemetry-test");
@@ -8473,32 +8519,17 @@ mod tests {
             .map(|chunk| chunk.len() as u64)
             .sum();
         assert_eq!(session.policy_report.status, PolicyStatus::Met);
+        let events = tokio::time::timeout(Duration::from_secs(30), events)
+            .await
+            .expect("the fetch must emit its success event")
+            .expect("telemetry collector");
         let mut saw_start = false;
         let mut saw_complete = false;
         let mut saw_retry = false;
         let mut saw_provider_failure = false;
         let mut saw_stall = false;
-        for _ in 0..128 {
-            let Ok(result) =
-                tokio::time::timeout(Duration::from_millis(200), receiver.recv()).await
-            else {
-                continue;
-            };
-            let Ok(event) = result else { continue };
-            if !event.target.starts_with("sorafs.fetch") {
-                continue;
-            }
-            let payload: Value = event.fields.clone().into();
-            let Some(fields) = payload.as_object() else {
-                continue;
-            };
-            let Some(manifest_field) = fields.get("manifest").and_then(Value::as_str) else {
-                continue;
-            };
-            if manifest_field != manifest_id_hex_str {
-                continue;
-            }
-            match event.target {
+        for (target, fields) in events {
+            match target {
                 "sorafs.fetch.lifecycle" => {
                     let status = fields
                         .get("status")
@@ -8585,18 +8616,12 @@ mod tests {
                 }
                 _ => {}
             }
-            if saw_start && saw_complete && saw_retry && saw_provider_failure {
-                break;
-            }
         }
-        if !(saw_start && saw_complete) {
-            eprintln!(
-                "skipping fetch telemetry assertions (start={saw_start}, complete={saw_complete})"
-            );
-            return;
-        }
-        // Retry/provider-failure events may be coalesced when telemetry subscribers lag;
-        // they remain informative but are not mandatory for this smoke test.
+        assert!(
+            saw_start && saw_complete && saw_retry && saw_provider_failure,
+            "missing fetch events: start={saw_start}, complete={saw_complete}, \
+             retry={saw_retry}, provider_failure={saw_provider_failure}"
+        );
         assert!(
             !saw_stall,
             "unexpected stall event emitted during basic fetch"
@@ -8621,24 +8646,7 @@ mod tests {
             .sorafs_orchestrator_stalls_total
             .with_label_values(&[manifest_label.as_str(), "slow"])
             .get();
-        let handle = test_logger();
-        // The shared test logger's actor runs on whichever test runtime first created it; bound
-        // the subscription so an unpolled actor fails this test instead of hanging the suite.
-        let mut receiver = match tokio::time::timeout(
-            Duration::from_secs(30),
-            handle.subscribe_on_telemetry(Channel::Regular),
-        )
-        .await
-        {
-            Ok(Ok(receiver)) => receiver,
-            Ok(Err(err)) => {
-                eprintln!(
-                    "skipping stall telemetry assertion (telemetry channel unavailable): {err}"
-                );
-                return;
-            }
-            Err(_) => panic!("telemetry subscription did not answer within 30s"),
-        };
+        let events = collect_fetch_events(manifest_label.clone()).await;
         let payload_arc = Arc::new(payload);
         let fetcher = {
             let payload = Arc::clone(&payload_arc);
@@ -8674,27 +8682,16 @@ mod tests {
         );
         let mut saw_stall_event = false;
         let mut success_stall_count: Option<u64> = None;
-        for _ in 0..128 {
-            let Ok(result) =
-                tokio::time::timeout(Duration::from_millis(200), receiver.recv()).await
-            else {
-                continue;
-            };
-            let Ok(event) = result else { continue };
-            if !event.target.starts_with("sorafs.fetch") {
-                continue;
-            }
-            let payload: Value = event.fields.clone().into();
-            let Some(fields) = payload.as_object() else {
-                continue;
-            };
-            if fields.get("manifest").and_then(Value::as_str) != Some(manifest_label.as_str()) {
-                continue;
-            }
-            if fields.get("region").and_then(Value::as_str) != Some("stall-test") {
-                continue;
-            }
-            match event.target {
+        let events = tokio::time::timeout(Duration::from_secs(30), events)
+            .await
+            .expect("the fetch must emit its success event")
+            .expect("telemetry collector");
+        for (target, fields) in events {
+            assert_eq!(
+                fields.get("region").and_then(Value::as_str),
+                Some("stall-test")
+            );
+            match target {
                 "sorafs.fetch.lifecycle" => {
                     if fields.get("status").and_then(Value::as_str) == Some("success") {
                         success_stall_count = fields.get("stall_count").and_then(Value::as_u64);
@@ -8710,18 +8707,13 @@ mod tests {
                 }
                 _ => {}
             }
-            if saw_stall_event && success_stall_count.is_some() {
-                break;
-            }
         }
-        // Stall metrics are validated above; telemetry events may be dropped under heavy load.
-        if saw_stall_event && let Some(count) = success_stall_count {
-            assert_eq!(
-                count,
-                plan.chunks.len() as u64,
-                "stall count must reflect the number of delayed chunks"
-            );
-        }
+        assert!(saw_stall_event, "a slow provider must emit a stall event");
+        assert_eq!(
+            success_stall_count,
+            Some(plan.chunks.len() as u64),
+            "stall count must reflect the number of delayed chunks"
+        );
     }
     #[test]
     fn config_json_roundtrip_preserves_fields() {

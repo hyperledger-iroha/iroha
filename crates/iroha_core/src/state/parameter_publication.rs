@@ -171,6 +171,45 @@ impl StateTransaction<'_, '_> {
         self.prepare_parameter_change_with_events(next, None, None, EventSequence::NativeFxPair)
     }
 
+    /// The escrow and the slash sink are registered and may receive the staking currency.
+    fn check_staking_custody_accounts(
+        &self,
+        policy: &iroha_data_model::block::consensus::PublicLaneStakingPolicy,
+    ) -> Result<(), ParameterChangeError> {
+        for account in [
+            &policy.stake_escrow_account_id,
+            &policy.slash_sink_account_id,
+        ] {
+            if self.world.accounts.get(account).is_none() {
+                return Err(ParameterChangeError::Invalid(
+                    "staking policy names an unregistered escrow or slash sink",
+                ));
+            }
+            super::asset_uid_enrollment::require_active_beneficial_with_owner(
+                &*self.world,
+                &iroha_data_model::asset::AssetId::new(
+                    policy.stake_asset_id.clone(),
+                    account.clone(),
+                ),
+                Some(&*self.world),
+            )
+            .map_err(|_| {
+                // A refused local read is no verdict on the policy. The transaction already
+                // retains the first refusal, so the reason given here does not replace it.
+                if self.is_execution_deferred() {
+                    ParameterChangeError::Deferred(
+                        ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
+                    )
+                } else {
+                    ParameterChangeError::Invalid(
+                        "staking policy names custody without an enabled enrollment",
+                    )
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     fn prepare_parameter_change_with_events(
         &self,
         next: &Parameter,
@@ -374,28 +413,7 @@ impl StateTransaction<'_, '_> {
                 // Signed genesis may set the policy before it registers these accounts. Later,
                 // a sink that cannot receive a due slash would stop every proposer.
                 if !crate::executor::is_initial_genesis_context(self) {
-                    for account in [
-                        &policy.stake_escrow_account_id,
-                        &policy.slash_sink_account_id,
-                    ] {
-                        if self.world.accounts.get(account).is_none() {
-                            return Err(ParameterChangeError::Invalid(
-                                "staking policy names an unregistered escrow or slash sink",
-                            ));
-                        }
-                        super::asset_uid_enrollment::require_active_beneficial(
-                            &*self.world,
-                            &iroha_data_model::asset::AssetId::new(
-                                policy.stake_asset_id.clone(),
-                                account.clone(),
-                            ),
-                        )
-                        .map_err(|_| {
-                            ParameterChangeError::Invalid(
-                                "staking policy names custody without an enabled enrollment",
-                            )
-                        })?;
-                    }
+                    self.check_staking_custody_accounts(policy)?;
                 }
             }
         }

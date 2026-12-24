@@ -3,18 +3,19 @@
 
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
+    ValidationFail,
     crypto_admission_policy::CryptoAdmissionPolicyV1,
     parameter::system::{SumeragiConsensusMode, SumeragiNposParameters, SumeragiParameter},
     runtime::lifecycle::{ChangeSetStatusV1, RuntimeNoticeV1},
     sumeragi_finality::pq_beacon_parameter_v1,
-    transaction::{FeePaymentIntent, TransactionBuilder},
+    transaction::{FeePaymentIntent, TransactionBuilder, error::TransactionRejectionReason},
 };
 
 use super::*;
 use crate::{
-    block::authenticate_genesis_block_intents,
+    block::{BlockValidationError, InvalidGenesisError, authenticate_genesis_block_intents},
     state::{World, WorldReadOnly},
-    sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    sumeragi::test_chain::{CertifiedTestChain, StartFailure, TestChainConfig, TestChainError},
 };
 
 fn key(seed: u8) -> KeyPair {
@@ -255,9 +256,35 @@ async fn signed_pq_beacon_genesis_requires_all_31_for_keyed_state() {
     );
 }
 
+/// The refusal that genesis execution recorded for its scheduling transaction.
+fn refusal(failure: &StartFailure) -> &str {
+    let TestChainError::OriginalGenesisExecution(error) = &failure.error else {
+        panic!("genesis failed before its execution: {:?}", failure.error);
+    };
+    let BlockValidationError::InvalidGenesis(InvalidGenesisError::RejectedOutput(rejection)) =
+        error.as_ref()
+    else {
+        panic!("genesis execution did not reject an output: {error:?}");
+    };
+    let Some(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(refusal))) =
+        rejection.reason.as_borrowed().baseline()
+    else {
+        panic!("a different rule rejected the genesis output: {rejection:?}");
+    };
+    refusal
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_founding_authority_or_notice_publishes_neither_schedule() {
-    for case in 0..5 {
+    const COMMITTEE: &str = "keyed State genesis requires independent ML-DSA validators and either four fixed seats or signed PQ NPoS";
+    let refusals = [
+        "keyed State requires its exact signed Global ML-DSA genesis input",
+        COMMITTEE,
+        COMMITTEE,
+        COMMITTEE,
+        "Iroha invariant violation: the change set takes effect before its notice of 3 blocks",
+    ];
+    for (case, expected) in refusals.into_iter().enumerate() {
         let mut config = config();
         match case {
             0 => config.genesis_key = KeyPair::from_seed(vec![0x51; 32], Algorithm::Ed25519),
@@ -278,6 +305,7 @@ async fn invalid_founding_authority_or_notice_publishes_neither_schedule() {
         else {
             panic!("invalid signed founding case {case} was accepted");
         };
+        assert_eq!(refusal(&failure), expected, "founding case {case}");
         let view = failure.state.view();
         assert!(view.world().runtime_change_sets().is_empty());
         assert_eq!(

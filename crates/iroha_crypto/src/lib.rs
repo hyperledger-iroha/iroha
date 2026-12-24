@@ -8,8 +8,10 @@ pub mod bfv_test_fixtures;
 mod bls_decode_cache;
 #[cfg(test)]
 mod captured_schema_tests;
+mod codec_refusal;
 mod confidential;
 mod consensus_signatures;
+pub use codec_refusal::LocalCodecRefusal;
 pub use consensus_signatures::{ConsensusContext, consensus_pop_prove, consensus_pop_verify};
 #[cfg(feature = "pqc")]
 pub use consensus_signatures::{consensus_sign_mldsa, consensus_verify_mldsa};

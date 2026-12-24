@@ -60,7 +60,35 @@ _TYPES = {
     "fee_reward_claim_plan": StakingRewardClaimPlanV1,
     "pq_validator_generation": StakingValidatorGenerationV1,
     "pq_epoch_authorization": StakingEpochAuthorizationV1,
+    "pq_retention_authorization": StakingEpochAuthorizationV1,
     "voting_upgrade_authorization": StakingEpochAuthorizationV1,
+}
+_VERSION = "invalid epoch authorization: version"
+_BEACON = "invalid epoch authorization: beacon"
+# Every row that Rust refuses, with this codec's text for the reason that the Rust generator
+# pins. The native module ends its message about a short BLS key with text of a third-party
+# library.
+_REFUSED = {
+    "validator_generation_mixed_suites": "validator generation requires one signing suite",
+    "validator_generation_ed25519_suite": "validator generation requires BLS-normal or ML-DSA-65 keys",
+    "validator_generation_short_bls_normal_key": "failed to parse public key: ",
+    "validator_generation_short_ml_dsa_key": (
+        "failed to parse public key: invalid ML-DSA public key length"
+    ),
+    "epoch_authorization_version_0": _VERSION,
+    "epoch_authorization_version_3": _VERSION,
+    "epoch_authorization_upgrade_before_epoch_3": _VERSION,
+    "epoch_authorization_upgrade_by_retention": _VERSION,
+    "epoch_authorization_upgrade_by_cancellation": _VERSION,
+    "epoch_authorization_upgrade_by_genesis": _VERSION,
+    "epoch_authorization_upgrade_with_pq_beacon": _VERSION,
+    "epoch_authorization_upgrade_with_bootstrap_beacon": _BEACON,
+    "epoch_authorization_retention_with_bootstrap_beacon": _BEACON,
+    # Rust names the genesis field here; both SDK codecs name the beacon.
+    "epoch_authorization_genesis_with_installed_beacon": _BEACON,
+    "epoch_authorization_pq_beacon_with_body": "unknown or noncanonical beacon binding",
+    "epoch_authorization_unknown_beacon": "unknown or noncanonical beacon binding",
+    "epoch_authorization_unknown_decision": "unknown or noncanonical epoch decision",
 }
 
 
@@ -105,6 +133,22 @@ def test_staking_shared_rust_rows_are_exact(name, model):
         model.from_norito(row[:-1])
     with pytest.raises((ValueError, TypeError, DecodeError)):
         model.from_norito(row + b"\0")
+
+
+@pytest.mark.parametrize("name,reason", _REFUSED.items())
+def test_staking_codecs_refuse_every_row_that_rust_refuses_for_the_same_reason(name, reason):
+    generation = name.startswith("validator_generation_")
+    model = StakingValidatorGenerationV1 if generation else StakingEpochAuthorizationV1
+    with pytest.raises(ValueError) as refusal:
+        model.from_norito(_row("refused_" + name))
+    assert type(refusal.value) is ValueError
+    assert str(refusal.value).startswith(reason)
+
+
+def test_every_row_that_rust_refuses_has_its_reason_here():
+    assert {name for name in _ROWS if name.startswith("refused_")} == {
+        "refused_" + name for name in _REFUSED
+    }
 
 
 def test_staking_preconditions_bind_real_xor_and_exact_tenure():
@@ -301,6 +345,9 @@ def test_pq_rows_carry_one_ml_dsa_suite_and_both_scheduled_authorizations():
 
     epoch = StakingEpochAuthorizationV1.from_norito(_row("pq_epoch_authorization"))
     assert (epoch.version, epoch.decision, epoch.beacon) == (1, "genesis", StakingPqBeaconV1())
+    retention = StakingEpochAuthorizationV1.from_norito(_row("pq_retention_authorization"))
+    assert (retention.version, retention.epoch, retention.decision) == (1, 1, "retain")
+    assert retention.beacon == StakingPqBeaconV1()
     upgrade = StakingEpochAuthorizationV1.from_norito(_row("voting_upgrade_authorization"))
     assert (upgrade.version, upgrade.epoch, upgrade.decision) == (2, 3, "activate")
     assert type(upgrade.beacon) is StakingInstalledBeaconV1

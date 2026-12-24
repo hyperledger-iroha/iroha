@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 from pathlib import Path
+import re
 import stat
 import subprocess
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +35,123 @@ def test_formal_lean_provisions_both_core_builds_before_cache_restore():
     assert reserve.index('test "$RUNNER_ENVIRONMENT" = github-hosted') < cleanup
     assert reserve.index('test "$RUNNER_OS" = Linux') < cleanup
     assert cleanup < reserve.index("python3 -I -S ci/provision_hosted_build_swap.py")
+
+
+@pytest.mark.parametrize("workflow,job,core_steps", [
+    ("sccp.yml", "rust-reference", 3), ("numeric_v1_sdk.yml", "rust-fixture-source", 1)])
+def test_core_test_jobs_reserve_capacity_and_limit_core_builds(workflow, job, core_steps):
+    """Without this, the hosted VM is lost while it compiles the Core tests."""
+    source = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
+    body = re.split(r"(?m)^  [a-z-]+:$", source.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+    steps = re.split(r"(?m)^      - ", body)[1:]
+    reserve = [i for i, step in enumerate(steps) if "ci/provision_hosted_build_swap.py" in step]
+    assert len(reserve) == 1 and "actions/checkout@" in steps[0]
+    assert reserve[0] < next(i for i, step in enumerate(steps) if "Swatinem/rust-cache@" in step)
+    guard = steps[reserve[0]]
+    assert guard.index('test "$RUNNER_ENVIRONMENT" = github-hosted') < guard.index("sudo rm -rf --")
+    core = [step for step in steps if re.search(r"cargo test .*-p (iroha_core|irohad_lib)\b", " ".join(step.split()))]
+    assert len(core) == core_steps
+    assert all('CARGO_BUILD_JOBS: "2"' in step for step in core)
+
+
+RUST_ITEM = re.compile(
+    r'(?m)^( *)(?:#\[path = "(?P<path>[^"]+)"\]|(?P<test>#\[(?:\w+::)*test\b)'
+    r'|include!\("(?P<include>[^"]+\.rs)"\)'
+    r"|(?:pub(?:\([^)]*\))? )?mod (?P<mod>\w+)(?P<body>;| \{)"
+    r"|(?:pub(?:\([^)]*\))? )?(?:const |async |unsafe )*fn (?P<fn>\w+))")
+
+
+@functools.cache
+def library_tests(crate: Path) -> frozenset[str]:
+    """Return the paths Cargo gives the tests of a formatted library.
+
+    Tests that a macro generates are not found.
+    """
+    manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
+    root = crate / manifest.get("lib", {}).get("path", "src/lib.rs")
+    tests = set()
+    pending = [(root, (), root.parent)]
+    while pending:
+        file, outer, folder = pending.pop()
+        inline: list[tuple[int, str]] = []
+        location, is_test = None, False
+        for item in RUST_ITEM.finditer(file.read_text(encoding="utf-8")):
+            while inline and inline[-1][0] >= len(item[1]):
+                inline.pop()
+            names = [name for _, name in inline]
+            if item["path"]:
+                location = item["path"]
+                continue
+            if item["test"]:
+                is_test = True
+                continue
+            if item["include"]:
+                pending.append((file.parent / item["include"], (*outer, *names), folder))
+            elif item["fn"] and is_test:
+                tests.add("::".join((*outer, *names, item["fn"])))
+            elif item["mod"] and item["body"] != ";":
+                inline.append((len(item[1]), item["mod"]))
+            elif item["mod"]:
+                name, base = item["mod"], folder.joinpath(*names)
+                if location:
+                    child = (base if names else file.parent) / location
+                    children = child.parent
+                else:
+                    child, children = base / f"{name}.rs", base / name
+                    if not child.is_file():
+                        child = children / "mod.rs"
+                if child.is_file():
+                    pending.append((child, (*outer, *names, name), children))
+            location, is_test = None, False
+    return frozenset(tests)
+
+
+def unmatched_library_filters(workflow: str) -> list[str]:
+    """List the filters of `cargo test --lib` commands that select no test."""
+    folders = {"irohad_lib": "irohad", "iroha_cli_lib": "iroha_cli"}
+    unmatched, checked = [], 0
+    for line in workflow.splitlines():
+        command = re.match(r"\s*cargo test --locked (?P<packages>(?:-p \S+ )+)--lib (?P<filters>.*?) 2>&1", line)
+        if command is None or command["filters"].startswith("--test"):
+            continue
+        for package in command["packages"].replace("-p", "").split():
+            tests = library_tests(ROOT / "crates" / folders.get(package, package))
+            for name in command["filters"].split():
+                if name.startswith("--"):
+                    continue
+                checked += 1
+                # Cargo selects each test whose full path contains the filter.
+                if not any(name in test for test in tests):
+                    unmatched.append(f"{package}: {name}")
+    assert checked
+    return unmatched
+
+
+def test_every_sccp_library_filter_selects_a_test():
+    """Cargo reports success for a filter that selects nothing, so a rename loses tests."""
+    workflow = (ROOT / ".github/workflows/sccp.yml").read_text(encoding="utf-8")
+    assert unmatched_library_filters(workflow) == []
+    # `asset_uid` exists, but not in a module named `world`.
+    moved = workflow.replace(" state::asset_uid ", " world::asset_uid ")
+    assert unmatched_library_filters(moved) == ["iroha_core: world::asset_uid"]
+
+
+def test_library_test_paths_follow_module_files(tmp_path):
+    for name, text in {
+        "Cargo.toml": '[lib]\npath = "src/root.rs"\n',
+        "src/root.rs": "mod state;\npub(crate) mod plain;\n",
+        "src/state.rs": '#[path = "state/asset_uid.rs"]\n#[cfg(test)]\nmod renamed;\nmod inner {\n    mod leaf;\n}\n',
+        "src/state/asset_uid.rs": "fn helper() {}\nmod tests {\n    #[test]\n    fn one() {}\n}\n#[tokio::test]\nasync fn two() {}\n",
+        "src/state/inner/leaf.rs": '#[test]\nfn three() {}\ninclude!("more.rs");\n',
+        "src/state/inner/more.rs": "#[test]\nfn four() {}\n",
+        "src/plain/mod.rs": "#[cfg(test)]\nfn not_a_test() {}\n",
+        "src/asset_uid.rs": "#[test]\nfn no_module_declares_this_file() {}\n",
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    assert library_tests(tmp_path) == {
+        "state::renamed::tests::one", "state::renamed::two",
+        "state::inner::leaf::three", "state::inner::leaf::four"}
 
 
 @pytest.fixture

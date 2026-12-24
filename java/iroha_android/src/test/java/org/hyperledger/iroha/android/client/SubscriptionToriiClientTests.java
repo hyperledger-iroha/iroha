@@ -17,16 +17,12 @@ import org.hyperledger.iroha.android.subscriptions.SubscriptionActionRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionActionResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionListParams;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionListResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionJsonParser;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanListParams;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanListResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionStatus;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionToriiException;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionUsageRequest;
+import org.hyperledger.iroha.sdk.subscriptions.SubscriptionRecord;
 
 public final class SubscriptionToriiClientTests {
 
@@ -48,19 +44,16 @@ public final class SubscriptionToriiClientTests {
   }
 
   public static void main(final String[] args) {
-    listPlansParsesResponse();
     responseNumbersRejectUnsignedAndOverflowValues();
     responseIdentifiersRejectNonStringValues();
     responseTransactionHashesRequireIrohaHashOfMarker();
     createPlanBuildsBody();
     createPlanRejectsInsecureTransportForPrivateKeyBody();
     planJsonBuilderParses();
-    listSubscriptionsParsesResponse();
     createSubscriptionBuildsBody();
     getSubscriptionHandlesNotFound();
     getSubscriptionParsesResponse();
     subscriptionActionsAndUsagePostBodies();
-    listParamsUseTypedStatus();
     usageRequestUsesCanonicalQuantityBoundary();
     propagatesNon2xxResponses();
     configBuildsSubscriptionToriiClient();
@@ -70,23 +63,7 @@ public final class SubscriptionToriiClientTests {
   }
 
   private static void responseNumbersRejectUnsignedAndOverflowValues() {
-    assert SubscriptionJsonParser.parsePlanList(
-                "{\"total\":null,\"items\":[]}".getBytes(StandardCharsets.UTF_8))
-            .total()
-        == 0L : "null bounded-count total must retain the item-count fallback";
     for (final String total : new String[] {"-1", "9223372036854775808"}) {
-      expectInvalidResponse(
-          () ->
-              SubscriptionJsonParser.parsePlanList(
-                  ("{\"total\":" + total + ",\"items\":[]}")
-                      .getBytes(StandardCharsets.UTF_8)),
-          "invalid plan-list total must be rejected");
-      expectInvalidResponse(
-          () ->
-              SubscriptionJsonParser.parseSubscriptionList(
-                  ("{\"total\":" + total + ",\"items\":[]}")
-                      .getBytes(StandardCharsets.UTF_8)),
-          "invalid subscription-list total must be rejected");
       expectInvalidResponse(
           () ->
               SubscriptionJsonParser.parseSubscriptionCreateResponse(
@@ -170,60 +147,6 @@ public final class SubscriptionToriiClientTests {
     throw new AssertionError(message);
   }
 
-  private static void listPlansParsesResponse() {
-    final String providerId =
-        "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8";
-    final RecordingExecutor executor = new RecordingExecutor();
-    executor.enqueue(
-        200,
-        """
-        {
-          "total": 1,
-          "items": [
-            {
-              "plan_id": "aws_compute#commerce",
-              "plan": {
-                "kind": "usage",
-                "price": "120",
-                "bill_for": { "kind": "previous_period", "value": null }
-              }
-            }
-          ]
-        }
-        """);
-    final SubscriptionToriiClient client =
-        SubscriptionToriiClient.builder()
-            .executor(executor)
-            .baseUri(URI.create("https://example.com"))
-            .addHeader("X-Test", "1")
-            .build();
-    final SubscriptionPlanListResponse response =
-        client
-            .listSubscriptionPlans(
-                SubscriptionPlanListParams.builder()
-                    .provider(providerId)
-                    .limit(10L)
-                    .offset(5L)
-                    .build())
-            .join();
-    assert response.total() == 1 : "plan total mismatch";
-    assert response.items().size() == 1 : "plan item count mismatch";
-    final Map<String, Object> plan = response.items().get(0).plan();
-    assert "usage".equals(plan.get("kind")) : "plan kind mismatch";
-    final Object billFor = plan.get("bill_for");
-    assert billFor instanceof Map : "bill_for is not a map";
-    @SuppressWarnings("unchecked")
-    final Map<String, Object> billForMap = (Map<String, Object>) billFor;
-    assert billForMap.containsKey("value") : "bill_for value missing";
-    assert billForMap.get("value") == null : "bill_for value should be null";
-    final String query = executor.lastRequest.uri().getRawQuery();
-    assert query.contains("provider=" + urlEncode(providerId)) : "provider query missing";
-    assert query.contains("limit=10") : "limit query missing";
-    assert query.contains("offset=5") : "offset query missing";
-    assert "application/json".equals(firstHeader(executor.lastRequest, "Accept"))
-        : "accept header mismatch";
-  }
-
   private static void createPlanBuildsBody() {
     final SubscriptionToriiClient client =
         SubscriptionToriiClient.builder()
@@ -284,65 +207,6 @@ public final class SubscriptionToriiClientTests {
     assert billFor.get("value") == null : "bill_for value should be null";
   }
 
-  private static void listSubscriptionsParsesResponse() {
-    final String ownedBy =
-        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
-    final String providerId =
-        "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8";
-    final RecordingExecutor executor = new RecordingExecutor();
-    executor.enqueue(
-        200,
-        """
-        {
-          "total": 1,
-          "items": [
-            {
-              "subscription_id": "sub-1$subscriptions",
-              "subscription": { "status": "active", "next_charge_ms": 1700000000000 },
-              "invoice": { "bill_for": { "kind": "previous_period", "value": null }, "amount": "120" },
-              "plan": { "kind": "fixed", "price": "120", "period": "month" }
-            }
-          ]
-        }
-        """);
-    final SubscriptionToriiClient client =
-        SubscriptionToriiClient.builder()
-            .executor(executor)
-            .baseUri(URI.create("https://example.com"))
-            .build();
-    final SubscriptionListResponse response =
-        client
-            .listSubscriptions(
-                SubscriptionListParams.builder()
-                    .ownedBy(ownedBy)
-                    .provider(providerId)
-                    .status(SubscriptionStatus.ACTIVE)
-                    .limit(10L)
-                    .offset(0L)
-                    .build())
-            .join();
-    assert response.total() == 1 : "subscription total mismatch";
-    final SubscriptionListResponse.SubscriptionRecord record = response.items().get(0);
-    assert "sub-1$subscriptions".equals(record.subscriptionId()) : "subscription id mismatch";
-    assert "active".equals(record.subscription().get("status")) : "status mismatch";
-    final Object invoice = record.invoice();
-    assert invoice instanceof Map : "invoice missing";
-    @SuppressWarnings("unchecked")
-    final Map<String, Object> invoiceMap = (Map<String, Object>) invoice;
-    final Object billFor = invoiceMap.get("bill_for");
-    assert billFor instanceof Map : "invoice bill_for missing";
-    @SuppressWarnings("unchecked")
-    final Map<String, Object> billForMap = (Map<String, Object>) billFor;
-    assert billForMap.containsKey("value") : "invoice bill_for value missing";
-    assert billForMap.get("value") == null : "invoice bill_for value should be null";
-    final String query = executor.lastRequest.uri().getRawQuery();
-    assert query.contains("owned_by=" + urlEncode(ownedBy)) : "owned_by query missing";
-    assert query.contains("provider=" + urlEncode(providerId)) : "provider query missing";
-    assert query.contains("status=active") : "status query missing";
-    assert query.contains("limit=10") : "limit query missing";
-    assert query.contains("offset=0") : "offset query missing";
-  }
-
   private static void createSubscriptionBuildsBody() {
     final SubscriptionToriiClient client =
         SubscriptionToriiClient.builder()
@@ -374,7 +238,7 @@ public final class SubscriptionToriiClientTests {
             .executor(executor)
             .baseUri(URI.create("https://example.com"))
             .build();
-    final SubscriptionListResponse.SubscriptionRecord record =
+    final SubscriptionRecord record =
         client.getSubscription("sub-1$subscriptions").join();
     assert record == null : "expected null for 404";
     assert "GET".equals(executor.lastRequest.method()) : "expected GET";
@@ -399,11 +263,11 @@ public final class SubscriptionToriiClientTests {
             .executor(executor)
             .baseUri(URI.create("https://example.com"))
             .build();
-    final SubscriptionListResponse.SubscriptionRecord record =
+    final SubscriptionRecord record =
         client.getSubscription("sub-1$subscriptions").join();
     assert record != null : "expected record";
-    assert "sub-1$subscriptions".equals(record.subscriptionId()) : "subscription id mismatch";
-    assert record.plan() != null : "plan missing";
+    assert "sub-1$subscriptions".equals(record.subscriptionId) : "subscription id mismatch";
+    assert record.getPlan() != null : "plan missing";
   }
 
   private static void subscriptionActionsAndUsagePostBodies() {
@@ -450,13 +314,6 @@ public final class SubscriptionToriiClientTests {
                         .usageTriggerId("sub-1$subscriptions#usage")
                         .build())
                 .join());
-  }
-
-  private static void listParamsUseTypedStatus() {
-    final SubscriptionListParams params =
-        SubscriptionListParams.builder().status(SubscriptionStatus.PAUSED).build();
-    assert params.status() == SubscriptionStatus.PAUSED;
-    assert "paused".equals(params.toQueryParameters().get("status"));
   }
 
   private static void usageRequestUsesCanonicalQuantityBoundary() {
@@ -517,7 +374,7 @@ public final class SubscriptionToriiClientTests {
             .addObserver(observer)
             .build();
     try {
-      client.listSubscriptionPlans(null).join();
+      client.getSubscription("sub-1$subscriptions").join();
     } catch (final java.util.concurrent.CompletionException ex) {
       assert ex.getCause() instanceof SubscriptionToriiException
           : "expected SubscriptionToriiException";
@@ -531,7 +388,9 @@ public final class SubscriptionToriiClientTests {
 
   private static void configBuildsSubscriptionToriiClient() {
     final RecordingExecutor executor = new RecordingExecutor();
-    executor.enqueue(200, "{\"total\":0,\"items\":[]}");
+    executor.enqueue(
+        200,
+        "{\"subscription_id\":\"sub-1$subscriptions\",\"subscription\":{},\"invoice\":null,\"plan\":null}");
     final RecordingObserver observer = new RecordingObserver();
     final ClientConfig config =
         ClientConfig.builder()
@@ -540,9 +399,9 @@ public final class SubscriptionToriiClientTests {
             .addObserver(observer)
             .build();
     final SubscriptionToriiClient client = config.toSubscriptionToriiClient(executor);
-    client.listSubscriptionPlans(null).join();
-    assert executor.lastRequest.uri().toString().endsWith("/v1/subscriptions/plans")
-        : "expected plans endpoint";
+    client.getSubscription("sub-1$subscriptions").join();
+    assert executor.lastRequest.uri().toString().endsWith("/v1/subscriptions/sub-1%24subscriptions")
+        : "expected subscription endpoint";
     assert "Bearer token".equals(firstHeader(executor.lastRequest, "Authorization"))
         : "config headers missing";
     assert observer.requestCount == 1 : "observer should see request";
@@ -552,13 +411,15 @@ public final class SubscriptionToriiClientTests {
 
   private static void transportBuildsSubscriptionToriiClient() {
     final RecordingExecutor executor = new RecordingExecutor();
-    executor.enqueue(200, "{\"total\":0,\"items\":[]}");
+    executor.enqueue(
+        200,
+        "{\"subscription_id\":\"sub-1$subscriptions\",\"subscription\":{},\"invoice\":null,\"plan\":null}");
     final ClientConfig config =
         ClientConfig.builder()
             .setBaseUri(URI.create("https://example.com"))
             .build();
     final HttpClientTransport transport = HttpClientTransport.withExecutor(executor, config);
-    transport.subscriptionToriiClient().listSubscriptionPlans(null).join();
+    transport.subscriptionToriiClient().getSubscription("sub-1$subscriptions").join();
     assert executor.lastRequest != null : "transport client should use executor";
   }
 
@@ -590,14 +451,6 @@ public final class SubscriptionToriiClientTests {
       }
     }
     return "";
-  }
-
-  private static String urlEncode(final String value) {
-    try {
-      return java.net.URLEncoder.encode(value, StandardCharsets.UTF_8.name());
-    } catch (final java.io.UnsupportedEncodingException ex) {
-      throw new IllegalStateException("UTF-8 not supported", ex);
-    }
   }
 
   private static String repeat(final String value, final int count) {

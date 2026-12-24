@@ -3140,10 +3140,11 @@ public sealed record class ToriiExplorerRwa
 public sealed record class ToriiExplorerBlock
 {
     private string hash = string.Empty;
-    private string createdAt = string.Empty;
+    private string? createdAt;
     private string? previousBlockHash;
     private string? transactionsHash;
 
+    /// <summary>The block hash as lowercase hex. Torii's JSON carries it as a checksummed hash literal.</summary>
     [JsonPropertyName("hash")]
     public string Hash
     {
@@ -3154,11 +3155,15 @@ public sealed record class ToriiExplorerBlock
     [JsonPropertyName("height")]
     public ulong Height { get; init; }
 
+    /// <summary>
+    /// The block time as RFC 3339 text in UTC. It is null when Torii does not know the time, because it
+    /// cannot read the block's body. The transaction counts are then unknown too, although they read zero.
+    /// </summary>
     [JsonPropertyName("created_at")]
-    public string CreatedAt
+    public string? CreatedAt
     {
         get => createdAt;
-        init => createdAt = ToriiExplorerDirectMetadata.RequireExactNonEmptyText(value, nameof(CreatedAt));
+        init => createdAt = ToriiExplorerDirectMetadata.RequireOptionalUtcTime(value, nameof(CreatedAt));
     }
 
     [JsonPropertyName("prev_block_hash")]
@@ -3589,6 +3594,16 @@ internal static class ToriiExplorerDirectMetadata
         if (!double.IsFinite(value) || value < 0 || value > 1)
         {
             throw new ArgumentOutOfRangeException(paramName, "Value must be a finite number from 0 to 1.");
+        }
+
+        return value;
+    }
+
+    internal static string? RequireOptionalUtcTime(string? value, string paramName)
+    {
+        if (value is not null && !ToriiExplorerJson.IsUtcTime(RequireExactNonEmptyText(value, paramName)))
+        {
+            throw new ArgumentException("Value must be an RFC 3339 UTC time.", paramName);
         }
 
         return value;

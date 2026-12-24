@@ -24,9 +24,9 @@ use crate::{
             cells::StageConfig,
             staged::{Incoming, StagedRelation},
             support::{
-                active_context, check_hard_own_receipt_slot, decided_selection, exact_context,
-                frame, internal_context, mode_words, object_digest, push_pallas, q_sigma_part,
-                trivial_vesta_claim, vesta_words,
+                active_context, check_hard_own_receipt_slot, decide_exported_selection,
+                decided_selection, exact_context, frame, internal_context, mode_words,
+                object_digest, push_pallas, q_sigma_part, trivial_vesta_claim, vesta_words,
             },
         },
     },
@@ -290,6 +290,7 @@ impl StagedRelation for Relation {
 }
 
 /// Decide every selected Status obligation and return the Pallas ones the terminal folds.
+/// The Vesta one leaves with the terminal instead, for Omega's selection and fold.
 /// The circuits must still authenticate the modes.
 fn selected_status(
     plan: &Plan,
@@ -315,7 +316,8 @@ fn selected_status(
             )
         })
         .collect::<Result<_, _>>()?;
-    decided_selection(
+    // The terminal exports the original Vesta claim with its mode and correction (`incoming`).
+    decide_exported_selection(
         &plan.vesta,
         &witness.vesta.as_input(),
         witness.modes[2],

@@ -101,7 +101,12 @@ function fixtureBuildProvenance(
 
 const delay = (milliseconds) => new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds));
 
-async function waitForFile(file, child, timeoutMs = 10_000) {
+// The child's marker or its exit ends this wait. The limit only catches a child that hangs: it is
+// longer than the publisher's own 60 s lock limit, so a stuck lock reports itself, and it leaves room
+// for a loaded host, where a child has needed more than 10 s to reach its phase.
+const CRASH_WORKER_LIMIT_MS = 180_000;
+
+async function waitForFile(file, child, timeoutMs = CRASH_WORKER_LIMIT_MS) {
   const started = Date.now();
   while (!existsSync(file)) {
     if (child.exitCode !== null || child.signalCode !== null) {
@@ -182,7 +187,12 @@ function waitForExit(child) {
 
 async function killPublisherAtPhase(layout, phase) {
   const { child, marker } = spawnCrashPublisher(layout, phase);
-  await waitForFile(marker, child);
+  try {
+    await waitForFile(marker, child);
+  } catch (error) {
+    child.kill("SIGKILL");
+    throw error;
+  }
   const exited = waitForExit(child);
   assert.equal(child.kill("SIGKILL"), true);
   const exit = await exited;

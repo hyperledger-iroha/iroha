@@ -1,3 +1,5 @@
+import { isStandardBase64Text } from "./strictLosslessJson.js";
+
 /** Decode strict standard base64 while preserving browser compatibility. */
 export function strictDecodeBase64(value) {
   const compact = value.replace(/\s+/gu, "");
@@ -27,14 +29,13 @@ export function strictDecodeBase64(value) {
   throw new Error("no base64 decoder available");
 }
 
-const BASE64_ALPHABET_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/u;
 const BASE64_DATA_PATTERN = /[A-Za-z0-9+/]/u;
 
 function validateBase64Alphabet(value) {
   if (!value) {
     throw new Error("payload is empty");
   }
-  if (!BASE64_ALPHABET_PATTERN.test(value) || !BASE64_DATA_PATTERN.test(value)) {
+  if (!isStandardBase64Text(value) || !BASE64_DATA_PATTERN.test(value)) {
     throw new Error("invalid base64 payload");
   }
 }
