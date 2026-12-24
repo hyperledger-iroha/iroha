@@ -12368,7 +12368,17 @@ def test_lane_shutdown_mutations_keep_independent_original_owners(identifier, ow
         assert body.index(guard) < body.index("self.request_shutdown();")
         assert "!thread.is_finished()" in body and "joiner.handoff" in body
     elif identifier == "HC394":
-        assert re.search(r'if cfg!\(all\(test, sumeragi_core_mutation = "HC394"\)\)\s*\{\s*self\s*\.\s*running\s*\.\s*lock\(\)\s*\.\s*contains_key\(&key\)\s*\}\s*else\s*\{\s*self\s*\.\s*running\s*\.\s*lock\(\)\s*\.\s*keys\(\)\s*\.\s*any\(\|\(lane, _\)\| \*lane == record\.lane\)\s*\}', code)
+        # The exact incarnation is always skipped first; only the refusal of every other
+        # incarnation of the same lane depends on the mutation, and both precede startup.
+        refusal = re.search(
+            r'continue;\s*\}\s*if !cfg!\(all\(test, sumeragi_core_mutation = "HC394"\)\)'
+            r'\s*&&\s*running\s*\.\s*keys\(\)\s*\.\s*any\(\|\(lane, _\)\| \*lane == record\.lane\)'
+            r'\s*\{\s*continue;\s*\}', code)
+        assert refusal
+        assert code.count("let mut running = self.running.lock();\n                if let Some(lane) = running.get_mut(&key) {") == 1
+        assert code.count("PendingLane::new(self, key)") == 1
+        exact = code.index("if let Some(lane) = running.get_mut(&key) {")
+        assert exact < refusal.start() < code.index("PendingLane::new(self, key)")
     controls = (ROOT / source).read_text()
     body = named_rust_function(controls, control.rsplit("::", 1)[-1])
     assert body.index("lifecycle.join()") < body.index("joined.unwrap();") < body.index(json.dumps(cause))

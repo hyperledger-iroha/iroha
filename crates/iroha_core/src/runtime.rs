@@ -53,8 +53,8 @@ use iroha_data_model::runtime::{
 };
 use mv::storage::Storage;
 
-pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
 pub use catalog::kaigi_sessions::kaigi_sessions_enabled;
+pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
 pub use catalog::{CatalogError, ReleaseCatalog, release_catalog};
 pub use retirement::source_ownership;
 

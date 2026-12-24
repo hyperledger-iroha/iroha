@@ -196,7 +196,7 @@ structure AuthoredIn where
   admission : Bool
   /-- The original owner requests a retry before reservation. -/
   deferReservation : Bool
-  /-- The local retry wake computed by `wait_for_work(req, false, false)`. -/
+  /-- Deferred authoring wakes at now plus the smaller of the build timeout and payload retry interval, saturating. -/
   retryWake : UInt64
   /-- The authored body. -/
   body : Nat
@@ -379,6 +379,10 @@ def stateWriters : List String := [
   "propose.rs::request_authoring | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
+  "propose.rs::on_payload_authored | drop(Core.fresh_build);",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.build = move _;",
   "propose.rs::propose_block | Core.build = move _;",
   "propose.rs::propose_block | drop(Core.fresh_build);",
   "propose.rs::propose_block | Core.fresh_build = move _;",

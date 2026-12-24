@@ -11448,7 +11448,7 @@ mod evidence_http_tests {
         for alias in cases {
             let _ = Client::build_sorafs_pin_register_instruction(SorafsPinRegisterArgs {
                 manifest_payload: &manifest_payload,
-            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
+                fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
                 alias: Some(alias),
                 successor_of: None,
             })

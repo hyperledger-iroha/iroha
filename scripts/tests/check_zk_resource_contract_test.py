@@ -618,7 +618,14 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
         encoding="utf-8")
     # The budget is the parent-committed value: one whole reservation and the copied
     # verifier-input bytes per ballot, and a ballot that does not fit charges nothing.
-    assert "let ballot = committed_ballot_parameters(parameters).map_err(|_| {" in budget
+    assert "let ballot = committed_ballot_parameters(parameters).map_err(|error| match &error {" in budget
+    # A committed value that does not decode is a verdict; a read that this node could not
+    # finish is local unavailability, never a verdict on the block.
+    selected = CHECKER["normalize"](budget)
+    assert 'PassError::Policy(_) => BallotBudgetErrorV1::Policy(' in selected
+    assert ("PassError::Execution(original) if let Some(refusal) = original.decode_refusal() => { "
+            "BallotBudgetErrorV1::Unavailable(AnonymousBallotCodecErrorV1::DecodeUnavailable(") in selected
+    assert "other => BallotBudgetErrorV1::Unavailable(" in selected
     assert ("            reservations: ballot.max_verification_reservations_per_block,\n"
             "            bytes: ballot.max_verifier_input_bytes_per_block,\n") in budget
     assert re.search(
@@ -654,7 +661,12 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
                    for record in CONTRACT["completeness"]["excluded"])
     queue_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in queue_source
-    assert "self.ballot_bounds.verifier_concurrency.get()" in queue_source
+    # Proof work shares one pool, which starts nothing above the configured concurrency.
+    assert ".verify(admitted, envelope, &self.ballot_bounds, now_ms)" in queue_source
+    pool_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs").read_text(encoding="utf-8")
+    assert "const ANONYMOUS_BALLOT" not in pool_source
+    assert "if self.active.len() >= bounds.verifier_concurrency.get()" in pool_source
+    assert "if !pool.reserve(bounds, priority, now) {" in pool_source
     relation_ids = {item["id"] for item in CONTRACT["relations"]}
     for item in CONTRACT["declared"]:
         assert item["status"] == "not_implemented"
@@ -3274,8 +3286,16 @@ def test_lane_route_statements_state_that_there_is_no_rescue_above_the_global_bu
     assert "global_rescue_carries_a_stalled_lane_transaction_only_within_the_global_budget" in {
         test["name"] for test in proposer["tests"]
     }
-    assert "if next > max_bytes {" in {site["contains"] for site in proposer["enforcement"]}
-    assert "let next = bytes.saturating_add(transaction.encoded_len());\n        if next > max_bytes {" in payload
+    fits = "wire_reserved.checked_add(cost).filter(|n| *n <= max_bytes)"
+    assert fits in {site["contains"] for site in proposer["enforcement"]}
+    selector = CHECKER["normalize"](payload)
+    # A ballot reserves its whole wire ceiling, every other input its exact length.
+    assert (
+        "ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 .max(transaction.encoded_len()) "
+        "} else { transaction.encoded_len() };"
+    ) in selector
+    assert f"let Some(next) = {fits} else {{ selection.byte_skips += 1; continue; }};" in selector
+    assert selector.count("wire_reserved = next;") == 1
 
 
 def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> None:

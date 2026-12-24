@@ -133,10 +133,11 @@ class _Log:
 def _signal_owned_group(process: subprocess.Popen, sig: int) -> None:
     """Signal our exact session, reaping an exited child before a bounded retry.
 
-    Some POSIX hosts report a permission refusal for a group whose only member
-    is an exited, unreaped child. Retry the same signal only after that exact
-    child has actually exited and been reaped. A live child or a remaining
-    group's permission refusal is never treated as successful cleanup.
+    Some POSIX hosts report a permission refusal for a group whose only members
+    have exited and are not reaped yet. Retry the same signal only after our exact
+    child has actually exited and been reaped, and for at most half a second while
+    the system reaps its exited descendants. A live child or a remaining group's
+    permission refusal is never treated as successful cleanup.
     """
     try:
         os.killpg(process.pid, sig)
@@ -147,10 +148,17 @@ def _signal_owned_group(process: subprocess.Popen, sig: int) -> None:
             process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
             raise denied
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            pass
+        deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                os.killpg(process.pid, sig)
+                return
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.01)
 
 
 def _stop_owned_process(process: subprocess.Popen) -> None:

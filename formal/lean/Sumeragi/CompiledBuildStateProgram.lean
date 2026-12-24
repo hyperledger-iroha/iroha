@@ -318,6 +318,10 @@ def writers : List String := [
   "propose.rs::request_authoring | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
+  "propose.rs::on_payload_authored | drop(Core.fresh_build);",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.build = move _;",
   "propose.rs::propose_block | Core.build = move _;",
   "propose.rs::propose_block | drop(Core.fresh_build);",
   "propose.rs::propose_block | Core.fresh_build = move _;",
@@ -368,7 +372,7 @@ def modelCalls : List (String × List String) := [
   ("commit_height", ["enter_height"]),
   ("enter_height", ["propose", "reset_view", "restore_round"]),
   ("on_control_witness_built", ["request_authoring"]),
-  ("on_payload_authored", ["propose_block", "wait_for_work"]),
+  ("on_payload_authored", ["propose_block"]),
   ("on_payload_built", ["wait_for_work"]),
   ("on_payload_ready", ["request_build"]),
   ("on_verified_tc", ["advance_to", "commit_height"]),
@@ -387,6 +391,6 @@ def inlined : List (String × List String) := [
   ("request_build", ["build_tick", "build_tick", "on_payload_ready", "propose", "wait_for_work"]),
   ("reset_view", ["advance_to", "enter_height"]),
   ("restore_round", ["enter_height"]),
-  ("wait_for_work", ["build_tick", "on_payload_authored", "on_payload_built", "on_payload_built"])]
+  ("wait_for_work", ["build_tick", "on_payload_built", "on_payload_built"])]
 
 end Sumeragi.CompiledBuildStateProgram

@@ -471,7 +471,7 @@ fn a_failed_launch_whose_end_is_unproven_keeps_the_host_fenced() -> Result<()> {
         booting(Duration::from_secs(600), || Ok(())),
     )?;
     set_end_is_provable(&mut worker, false);
-    manager
+    let _ = manager
         .register_launch(
             order.reporter.clone(),
             InrouLaunch {
@@ -1105,7 +1105,7 @@ fn an_interrupted_disk_copy_is_removed_before_the_next_one() -> Result<()> {
 
     // Nothing this runtime writes is a symbolic link, so one is not removed silently.
     symlink(path("rootfs.ext4"), path(&abandoned))?;
-    create_unique_inrou_disk_staging_file(&directory, "rootfs.ext4")
+    let _ = create_unique_inrou_disk_staging_file(&directory, "rootfs.ext4")
         .err()
         .expect("a substituted staging entry must fail closed");
     assert!(fs::symlink_metadata(path(&abandoned))?.is_symlink());
@@ -1141,7 +1141,7 @@ fn a_guest_that_cannot_be_proven_dead_fences_hosting_and_nothing_else() -> Resul
         .join("retained");
     fs::create_dir_all(&materialization)?;
 
-    manager
+    let _ = manager
         .reconcile_once()
         .expect_err("the pass that finds the unproven stop fails");
     for _ in 0..2 {

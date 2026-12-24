@@ -421,17 +421,7 @@ STAGES = (
         "taira_public_reset::host::maintenance::tests::maintenance_scope_rejects_unsupported_update_contracts",
         "taira_public_reset::host::maintenance::tests::maintenance_flock_requires_one_exact_live_updater_owner",
         "taira_public_reset::host::maintenance::tests::maintenance_process_identity_handles_names_and_rejects_dead_owner",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cohort_preflight_preserves_workers_until_every_slot_is_admitted",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_releases_only_empty_own_workers_and_replays",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_rejects_live_nested_forged_and_replaced_workers",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_keeps_barriers_when_process_absence_is_unproven",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_lock_rejects_replaced_or_shared_custody",
         "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_authority_requires_exact_config_slot",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_accepts_only_exact_crash_cuts",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_rejects_foreign_references_and_rule_drift",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_cleanup_is_exact_and_idempotent",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_stops_after_command_failure_or_snapshot_drift",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_read_only_never_mutates",
     )),
 )
 
@@ -1372,6 +1362,7 @@ HARNESS_TARGETS = {
     "mv-admitted-map": ("native admitted map custody", "admitted_map_custody", "test", ["-p", "mv", "--test", "admitted_map_custody"]),
     "concread": ("native admitted B+ tree ownership", "concread", "lib", ["-p", "concread", "--lib"]),
     "wallet": ("native wallet resource bounds", "iroha_wallet", "lib", ["-p", "iroha_wallet", "--lib"]),
+    "inrou-owner": ("native Inrou owner custody", "iroha_inrou_owner", "lib", ["-p", "iroha_inrou_owner", "--lib"]),
     "daemon": ("native offline genesis qualification", "irohad", "lib", ["-p", "irohad_lib", "--lib"]),
     "config-fixtures": ("native configuration loading fixtures", "iroha_config_integration", "test", ["-p", "iroha_config", "--test", "iroha_config_integration"]),
     "genesis": ("native signed genesis contracts", "iroha_genesis", "lib", ["-p", "iroha_genesis", "--lib"]),
@@ -2694,6 +2685,29 @@ WALLET_STAGES = (("bounded faucet proof-of-work deadline", (
     "faucet_pow::resource_tests::faucet_preparation_deadline_stops_cpu_work_before_dispatch",
 )),)
 
+INROU_OWNER_STAGES = (("dead and stopped Inrou owner custody", (
+    "reclaim::tests::firewall_opens_only_after_the_owner_is_vacant_twice",
+    "reclaim::tests::a_dead_owner_loses_its_empty_workers_before_its_last_process_is_judged",
+    "reclaim::tests::orphaned_worker_is_terminated_released_and_never_confused_with_a_sibling",
+    "slot::tests::slots_are_the_four_canonical_identities",
+    "slot::tests::worker_names_have_one_spelling_per_owner",
+    "slot::tests::lock_is_exclusive_until_its_holder_is_gone",
+    "slot::tests::lock_rejects_shared_linked_or_foreign_files",
+    "slot::tests::census_finds_the_identity_in_every_credential_field",
+    "workers::tests::kernel_tree_rejects_an_ordinary_root_owned_directory",
+    "workers::tests::release_removes_only_empty_workers_of_the_selected_slot",
+    "workers::tests::populated_worker_blocks_release_until_it_is_terminated",
+    "workers::tests::census_rejects_every_ambiguous_hierarchy",
+    "workers::tests::census_leaves_the_workers_of_another_slot_to_their_supervisor",
+    "workers::tests::worker_replaced_after_its_census_is_never_removed",
+    "firewall::tests::listing_accepts_only_states_that_a_crash_can_leave",
+    "firewall::tests::listing_rejects_foreign_references_and_changed_rules",
+    "firewall::tests::installation_is_attested_and_refuses_an_existing_chain",
+    "firewall::tests::interrupted_installation_is_reclaimed_from_every_step",
+    "firewall::tests::an_installation_that_ran_out_of_time_is_still_removed",
+    "firewall::tests::clearing_stops_when_a_command_fails_or_the_chain_drifts",
+)),)
+
 CLIENT_STAGES += (("canonical public faucet advertisement decoder", (
     "account_bootstrap::tests::faucet_discovery_requires_exact_canonical_v1_fields",
 )),)
@@ -2915,6 +2929,7 @@ def qualification_stages(qualification_scope: str = "basic") -> dict[str, tuple]
         "crypto": CRYPTO_STAGES, "p2p": P2P_STAGES, "core": CORE_STAGES, "core-zk": CORE_ZK_STAGES,
         "sumeragi": CURRENT_CONSENSUS_STAGES, "schema": SCHEMA_STAGES,
         "test-network": TEST_NETWORK_STAGES, "client": CLIENT_STAGES, "wallet": WALLET_STAGES,
+        "inrou-owner": INROU_OWNER_STAGES,
         "torii-unit": TORII_UNIT_STAGES, "torii": TORII_STAGES,
         "torii-shared": TORII_SHARED_STAGES, "torii-lifecycle": TORII_LIFECYCLE_STAGES,
         "daemon": DAEMON_STAGES, "network": NETWORK_STAGES, "cli": STAGES,

@@ -281,21 +281,13 @@ capture_world_table_once!(
     private_swap_pools,
     "world.private_swap_pools"
 );
-capture_world_table_once!(
-    capture_kaigi_calls_once,
-    kaigi_calls,
-    "world.kaigi_calls"
-);
+capture_world_table_once!(capture_kaigi_calls_once, kaigi_calls, "world.kaigi_calls");
 capture_world_table_once!(
     capture_kaigi_roster_pages_once,
     kaigi_roster_pages,
     "world.kaigi_roster_pages"
 );
-capture_world_table_once!(
-    capture_kaigi_seats_once,
-    kaigi_seats,
-    "world.kaigi_seats"
-);
+capture_world_table_once!(capture_kaigi_seats_once, kaigi_seats, "world.kaigi_seats");
 capture_world_table_once!(
     capture_kaigi_deposits_once,
     kaigi_deposits,

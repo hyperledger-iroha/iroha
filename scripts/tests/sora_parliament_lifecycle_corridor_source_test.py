@@ -1535,7 +1535,11 @@ def validate_native_beacon_admission_and_fixture_isolation(
     require(positions == sorted(positions), "native own-share custody must precede retention")
     for marker in (
         "self.ensure_source(state,&message.context,applied)?;",
-        "ifsender.as_bytes()!=active.roster[index].as_slice(){",
+        ".and_then(|index|current.committee.get(index)).ok_or(NativeBeaconError::Sender)?;",
+        'if!seat_matches(seat,sender)&&!cfg!(all(test,sumeragi_core_mutation="HC932")){',
+        "fnseat_matches(seat:&ValidatorCommitteeMemberV1,key:&PublicKey)->bool{"
+        "seat.validator.public_key().borrowed_parts().is_ok_and(|(algorithm,bytes)|{"
+        "algorithm==crate::sumeragi::crypto::validator_algorithm(key)&&bytes==key.as_bytes()})}",
         "letinserted=active.aggregator.accept_partial(partial)?;",
     ):
         require(marker in admission, f"native peer-share admission lost `{marker}`")
@@ -1579,7 +1583,10 @@ class SoraParliamentLifecycleCorridorSourceTests(unittest.TestCase):
             ".sign_partial(active.aggregator.session(), active.aggregator.payload())",
             "let encoded = control::encode_partial(&partial)?;",
             "active.own = Some(encoded);",
-            "if sender.as_bytes() != active.roster[index].as_slice() {",
+            ".and_then(|index| current.committee.get(index))",
+            'if !seat_matches(seat, sender) && !cfg!(all(test, sumeragi_core_mutation = "HC932")) {',
+            "algorithm == crate::sumeragi::crypto::validator_algorithm(key)",
+            "&& bytes == key.as_bytes()",
             "let inserted = active.aggregator.accept_partial(partial)?;",
         ):
             with self.subTest(marker=marker), self.assertRaises(ContractError):

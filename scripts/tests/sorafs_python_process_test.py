@@ -259,10 +259,31 @@ def test_permission_refusal_for_remaining_group_is_not_suppressed(monkeypatch, s
         events.append(('signal', pid, actual_signal))
         raise denied
     monkeypatch.setattr(owner.os, 'killpg', signal_group)
+    started = owner.time.monotonic()
     with pytest.raises(PermissionError) as error:
         owner._signal_owned_group(ExitedChild(), sig)
+    assert 0.5 <= owner.time.monotonic() - started < 5
     assert error.value is denied
-    assert events == [('signal', 1729, sig), ('wait', 0.5), ('signal', 1729, sig)]
+    assert events[:3] == [('signal', 1729, sig), ('wait', 0.5), ('signal', 1729, sig)]
+    assert set(events[3:]) == {('signal', 1729, sig)}
+
+
+@pytest.mark.parametrize('sig', (owner.signal.SIGTERM, owner.signal.SIGKILL))
+def test_group_of_exited_descendants_is_retried_until_the_system_reaps_it(monkeypatch, sig):
+    events = []
+    class ExitedChild:
+        pid = 1729
+        def wait(self, *, timeout):
+            events.append(('wait', timeout))
+            return 0
+    def signal_group(pid, actual_signal):
+        events.append(('signal', pid, actual_signal))
+        if len(events) < 5:
+            raise PermissionError(1, 'exited descendant is not reaped yet')
+        raise ProcessLookupError(3, 'group gone after the last reap')
+    monkeypatch.setattr(owner.os, 'killpg', signal_group)
+    owner._signal_owned_group(ExitedChild(), sig)
+    assert events == [('signal', 1729, sig), ('wait', 0.5), *[('signal', 1729, sig)] * 3]
 
 
 def test_overflow_from_exited_unreaped_child_keeps_byte_limit_error(runtime, monkeypatch):
