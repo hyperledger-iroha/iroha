@@ -80,7 +80,13 @@ impl TerminalInventory {
                         "full_inrou stage hash differs from the complete canary closure"
                     ));
                 }
-                validate_inrou(canary)
+                // Historical custody keeps the public name it was signed with.
+                let public_root = if canary.public_root == FOUNDING_PUBLIC_ROOT {
+                    FOUNDING_PUBLIC_ROOT
+                } else {
+                    PUBLIC_ROOT
+                };
+                validate_inrou(canary, public_root)
             }
             _ => Err(eyre!(
                 "core_testnet requires null Inrou fields; full_inrou requires the complete Inrou closure"
@@ -697,6 +703,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn terminal_custody_keeps_the_public_name_it_was_signed_with() {
+        let fixture = sample_inventory_fixture();
+        let named = |name: &str| {
+            let mut inventory = fixture.clone();
+            inventory.inrou_canary.as_mut().unwrap().public_root = name.to_owned();
+            canonical_inventory_bytes(&inventory).unwrap()
+        };
+        for name in [FOUNDING_PUBLIC_ROOT, PUBLIC_ROOT] {
+            let (inventory, _guard) = decode(&named(name), "historical").unwrap();
+            assert_eq!(inventory.inrou_canary.unwrap().public_root, name);
+        }
+        assert!(decode(&named("https://other.example.org"), "historical").is_err());
+        // Only history may carry the original network's name. Decoding a candidate
+        // leaves this rule to the scope check that every admission runs.
+        let admits = |name: &str| {
+            let (candidate, _guard) = decode_inventory(&named(name), "candidate").unwrap();
+            candidate.validate_inrou_scope().is_ok()
+        };
+        assert!(admits(PUBLIC_ROOT));
+        assert!(!admits(FOUNDING_PUBLIC_ROOT));
     }
 
     #[test]

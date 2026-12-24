@@ -74,7 +74,6 @@ class ResetTests(unittest.TestCase):
         put(Path(self.genesis["faucet_policy"]), {"amount": "25"})
         for name in ("known_hosts", "owner-signing-key", "id_ed25519"):
             put(self.custody / name, b"private-test-placeholder")
-        put(self.custody / "taira.conf", b"provisioned public include", 0o640)
         trusted = put(self.custody / "trusted-public-key.json", {"public_key": "operator"})
         guest = dict(endpoint={"user": "root"}, custody_root=str(reset.GUARDS),
                      dispatcher_path="/usr/local/libexec/iroha-taira-public-reset-v1",
@@ -100,6 +99,7 @@ class ResetTests(unittest.TestCase):
             captured_hosts=dict(provider="ovh", validator_guest=guest, native_edge=edge),
             incumbent=dict(claims=dict(next_genesis_hash="prior-genesis", release={"commit": "old"},
                 owned_publication=dict(publication=dict(file={"path": "/edge/include.conf"}))))))
+        self.route()
         self.commands = []
         self.failure = None
         self.reloads = 0
@@ -205,12 +205,29 @@ class ResetTests(unittest.TestCase):
         return reset.deploy_reset(self.output, self.bins, self.commit, self.genesis,
                                   self.manifest, self.custody, apply=apply, deployment=self.deployment)
 
+    def route(self, live=None, *, custody=None, captured=None):
+        """Publish the live include, its captured digest and the custody copy."""
+        if live is None:
+            live = b"".join(b"upstream taira_peer_%d_upstream {\n  server 127.0.0.1:%d;\n  keepalive 16;\n}\n"
+                            b"server {\n  listen unix:/run/peer%d.sock;\n  server_name taira.sora.org;\n}\n"
+                            % (i, port, i) for i, port in enumerate(reset.guest.ORIGINAL_PORTS))
+        path = reset.RUNTIME / "edge/taira.conf"
+        digest = put(path, live, 0o644)
+        put(self.custody / "taira.conf", live if custody is None else custody, 0o640)
+        cap = self.custody / "native-edge-capability.json"
+        capability = json.loads(cap.read_text())
+        capability["incumbent"]["claims"].update(owner_uid=os.geteuid(), owned_publication=dict(
+            publication=dict(file={"path": str(path)}, sha256=captured or digest)))
+        put(cap, capability)
+        return live
+
     def occupied(self, *, updated=False, version="v2"):
         """Materialize the observed and routine-update predecessor layouts."""
         cap = self.custody / "native-edge-capability.json"
         capability = json.loads(cap.read_text())
         capability["incumbent"]["claims"]["next_genesis_hash"] = GENESIS_HASH
         put(cap, capability)
+        self.route()
         config = "1" * 40
         commit = "2" * 40 if updated else config
         attempt = "update-" + "3" * 32
@@ -409,6 +426,36 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(self.reloads, 0)
         self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
         self.assertEqual(self.probe.call_count, 8)
+
+    def test_no_deployment_can_take_the_main_public_name(self):
+        self.occupied()
+        self.enterContext(patch.object(reset.guest, "REPLACEABLE_TAIRA", NETWORK_ID))
+        live = self.route()
+        new = live
+        for port, own in zip(reset.guest.ORIGINAL_PORTS, self.deployment["ports"], strict=True):
+            new = new.replace(b":%d;" % port, b":%d;" % own)
+        serve, same = "must serve the original network", "must republish the live public route unchanged"
+        occupied = self.deployment
+        for name, arguments, message in (
+            ("live route still serves the reset network", dict(live=new), serve),
+            ("one seat serves the reset network", dict(live=live.replace(b":18883;", b":8083;")), serve),
+            ("one original seat is missing", dict(live=live.replace(b"  server 127.0.0.1:18883;\n", b"")), serve),
+            ("an extra upstream", dict(live=live + b"upstream other {\n  server 127.0.0.1:9000;\n}\n"), serve),
+            ("a direct pass to a reset seat", dict(live=live + b"location / { proxy_pass http://[::1]:8081; }\n"), serve),
+            ("custody would move the name", dict(live=live, custody=new), same),
+            ("custody differs in one byte", dict(live=live, custody=live + b"\n"), same),
+            ("the capture is stale", dict(live=live, captured="0" * 64), "digest differs"),
+        ):
+            for seats, self.deployment in (("occupied", occupied), ("vacant", None)):
+                with self.subTest(name, seats=seats), self.assertRaisesRegex(RuntimeError, message):
+                    self.route(**arguments)
+                    self.deploy()
+        self.deployment = occupied
+        self.assertEqual(self.commands, [])
+        self.assertFalse((self.output / "assembly").exists())
+        self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
+        self.route(live)
+        self.assertTrue(self.deploy()["completed"])
 
     def test_owner_exception_stops_on_drift_or_preflight_without_touching_units(self):
         self.occupied()

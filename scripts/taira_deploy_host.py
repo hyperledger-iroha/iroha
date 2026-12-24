@@ -29,11 +29,8 @@ CATALOG_SEATS = (2, 4, 3, 1)
 PROC = Path("/proc")
 CATALOG_UNITS = tuple(f"taira-public-catalog8-validator-{index}.service" for index in range(1, 5))
 JOURNALS = ("storage/blocks/canonical/blocks.hashes", "storage/kura/blocks/canonical/blocks.hashes")
-ORIGIN = "https://taira.sora.org"
-# OVH routes these public listeners to peer0 through peer3 in this order.
 # Other applications already occupy ports 8081 through 8083 on this host.
 OVH_BASE_PORT = 28880
-OVH_PUBLIC_ORIGINS = tuple(f"{ORIGIN}:{port}/" for port in (9442, 9444, 9443, 9441))
 
 
 def api_ports(base_port):
@@ -189,7 +186,7 @@ def retained_catalog8():
     saved = {name: getattr(guest, name, None) for name in names}
     try:
         guest.ROLES = tuple(f"peer{i}" for i in range(4))
-        guest.PORTS, guest.NETWORK = tuple(api_ports(18880)), guest.ORIGINAL_TAIRA
+        guest.PORTS, guest.NETWORK = guest.ORIGINAL_PORTS, guest.ORIGINAL_TAIRA
         guest.KURA_HASH_JOURNAL = "blocks/canonical/blocks.hashes"
         rows = [catalog8_peer(i, name) for i, name in enumerate(CATALOG_UNITS)]
     finally:
@@ -411,7 +408,8 @@ def installation(network_id, ports, renderer_sha256):
         evidence["commissioning"] = proof
         network_id = proof["network_id"]
     base = dict(provider="ovh", runtime_root=str(RUNTIME), config_root=str(CONFIG), state_root=str(STATE),
-                roles=list(ROLES), config_release=config_release, network_id=network_id, public_origin=ORIGIN)
+                roles=list(ROLES), config_release=config_release, network_id=network_id,
+                public_origin=guest.public_origin(network_id))
     if op is not None:
         guest.need(plan["network_id"] == done["network_id"] == network_id
                    and all(plan["deployment"].get(k) == v for k, v in base.items())
@@ -495,7 +493,8 @@ def validate_replacement(plan, decision, commit, result_sha, digests):
     guest.validate_update_plan_shape(plan)
     guest.validate_incompatible_decision(decision, plan)
     deployment = plan["deployment"]
-    guest.need(deployment["provider"] == "ovh" and deployment["public_origin"] == ORIGIN
+    guest.need(deployment["provider"] == "ovh"
+               and deployment["public_origin"] == guest.public_origin(plan["network_id"])
                and deployment["roles"] == list(ROLES) and deployment["runtime_root"] == str(RUNTIME)
                and deployment["config_root"] == str(CONFIG) and deployment["state_root"] == str(STATE)
                and plan["network_id"] == deployment["network_id"] and "failed_start" not in plan
@@ -576,7 +575,7 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
                and re.fullmatch("ed0120[0-9A-F]{64}", replacement["sccp_operator"]),
                "invalid approved Taira replacement")
     ports = api_ports(base_port)
-    origins = OVH_PUBLIC_ORIGINS if base_port == OVH_BASE_PORT else None
+    origins = guest.RESET_VALIDATOR_ORIGINS if base_port == OVH_BASE_PORT else None
     guest.need(re.fullmatch("[0-9a-f]{40}", commit) and re.fullmatch("[0-9a-f]{64}", result_sha)
                and re.fullmatch("cutover-[0-9a-f]{32}", operation), "invalid fresh deployment identity")
     imported = RUNTIME / f"release-import-{commit}-{result_sha}"
@@ -604,7 +603,7 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
     deployment = None
     if replacement is None:
         vacant()
-        check_vacant(custody)
+        check_vacant(custody, ports)
     else:
         from taira_deploy_history import capture, verify_archive
         renderer = hashlib.sha256((source / "scripts/taira_validator_unit.py").read_bytes()).hexdigest()
