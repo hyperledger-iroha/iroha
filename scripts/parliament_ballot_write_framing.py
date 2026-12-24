@@ -17,10 +17,10 @@ CIRCUIT = "scripts/parliament_ballot_oracle_log_circuit.py"
 ACCOUNTING = "docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope/ideal_sampler_accounting/report.json"
 RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope/oracle_log_circuit/receipt.json"
 PINS = {
-    CIRCUIT: "5b4b7006279e74979c17522a0139f44700139b251c334a2bbb38bc66980c2df0",
-    ACCOUNTING: "4ae6f67723a479a0faf81871afcce6ad09639faf8fcdb280cfb401356b599672",
-    RECEIPT: "2938e5710d71f22041b00afac7ea7cad11827cd3f69be4383a006ac9209c84f0",
-    "docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope/oracle_log_circuit/report.json": "308bc9dfa69665168d1b0bf149fcebc88ea17b1a4988ada508cf3051dd419b19",
+    CIRCUIT: "d2db0c20c94f54256f69ae483ffce861de9c98a2692f750ff59fa665fd3c2fe6",
+    ACCOUNTING: "727290cdb519e7c7de9bebbffba5ad9435f802955c0c96ff17d92a9ba2bf2b7f",
+    RECEIPT: "6be795c0cf3581091203b9841a060b03e21f49763ce37c34431b935948122ea9",
+    "docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope/oracle_log_circuit/report.json": "72ee6e6edf9f6189b644c6f70c325852b24114c7455b41ef20abb97790cbf442",
     "specs/parliament_ballot_b6_oracle_log_circuit.md": "de33b603bfc281238b348f082a2316a645f1d236894e7837ee95078ddbc1d673",
 }
 PREFIX = b"PARL/FAEST/v1"

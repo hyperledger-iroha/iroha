@@ -19,7 +19,7 @@ fn isolated_readback_cannot_clear_execution_refusals() {
 }
 
 #[test]
-fn split_read_requires_a_keyed_projection_and_only_the_five_custody_refusals() {
+fn split_read_requires_a_keyed_projection_and_only_the_four_custody_refusals() {
     let mut report = Refusals::default();
     let mut fields = Status::new();
     let expected = [
@@ -27,7 +27,6 @@ fn split_read_requires_a_keyed_projection_and_only_the_five_custody_refusals() {
         ("world.contract_manifests", 1198),
         ("world.contract_code", 1198),
         ("world.smart_contract_state", 1287),
-        ("state.sccp", 654),
     ];
     for (field, code) in expected {
         assert!(!report.split_read_matches(true));
@@ -43,10 +42,20 @@ fn split_read_requires_a_keyed_projection_and_only_the_five_custody_refusals() {
     report.reject(&mut fields, "state.world".to_owned(), 290);
     assert!(!report.split_read_matches(true));
     report.fields.remove("state.world");
-    report.reject(&mut fields, "state.sccp".to_owned(), 204);
+    assert!(report.split_read_matches(true));
+    // The bridge transfers convert and verify. Neither a failed sender check
+    // nor a Core SCCP refusal is part of the expected custody result.
+    for code in [654, 204] {
+        report.reject(&mut fields, "state.sccp".to_owned(), code);
+        assert!(!report.split_read_matches(true), "{code}");
+        assert_eq!(fields["state.sccp"], "rejected");
+        report.fields.remove("state.sccp");
+        assert!(report.split_read_matches(true));
+    }
+    // A second refusal on an expected field is a failed read.
+    report.reject(&mut fields, "world.contract_code".to_owned(), 1199);
+    assert_eq!(report.fields["world.contract_code"], [1198, 1199]);
     assert!(!report.split_read_matches(true));
-    assert_eq!(report.fields["state.sccp"], [654, 204]);
-    assert_eq!(fields["state.sccp"], "rejected");
 }
 
 #[test]

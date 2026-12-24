@@ -3,6 +3,7 @@
 //! Each leaf includes its own salt. Restore P_0 from D when possible,
 //! then M(x) from T(x) at each source. Hash the complete leaves.
 
+use super::paths::Paths;
 use super::*;
 use plonky2::{fri::oracle::SALT_SIZE, util::reverse_bits};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,8 +20,24 @@ pub(super) fn component_words(rho: &[E]) -> usize {
     CHUNK_WORDS + 2 * usize::from(rho.first() == Some(&E::ZERO))
 }
 
-type Paths = BTreeMap<usize, Vec<Digest>>;
-type Leaves = BTreeMap<usize, Digest>;
+/// Only a circuit witness needs the full rows and expanded sibling lists.
+/// The native measurement retains only the leaf hashes during verification.
+#[derive(Default)]
+pub(super) struct Tree {
+    hashes: BTreeMap<usize, Digest>,
+    #[cfg(test)]
+    pub words: BTreeMap<usize, Vec<F>>,
+    #[cfg(test)]
+    pub paths: Paths,
+}
+
+impl Tree {
+    fn insert(&mut self, index: usize, row: &[F]) {
+        self.hashes.insert(index, H::hash_leaf(row));
+        #[cfg(test)]
+        self.words.insert(index, row.to_vec());
+    }
+}
 
 pub(super) fn draws(sponge: &mut Sponge, reveal: &[E]) -> Vec<usize> {
     for value in reveal {
@@ -118,7 +135,7 @@ pub(super) fn check(
     correction: &[E],
     weights: &projection::Weights,
     rho: &[E],
-) -> Result<()> {
+) -> Result<[Tree; 4]> {
     validate_indices(indices)?;
     ensure!(reveal.len() == K, "wrong chunk disclosure length");
     ensure!(rho.len() == R + 1, "wrong projection weight count");
@@ -126,7 +143,7 @@ pub(super) fn check(
     let (mut source, mut input) = input
         .split_at_checked(SOURCE_WORDS * indices.len())
         .context("truncated source rows")?;
-    let mut trees = [const { Leaves::new() }; 4];
+    let mut trees: [Tree; 4] = Default::default();
     let omega = F::primitive_root_of_unity(DEPTH);
     let mut previous = None;
     let mut points = [E::ZERO; R];
@@ -141,7 +158,7 @@ pub(super) fn check(
             let mut full = [F::ZERO; 2 * R + SALT_SIZE];
             full[..2].copy_from_slice(&FieldExtension::<2>::to_basefield_array(&points[0]));
             full[2..].copy_from_slice(&row[row.len() - CHUNK_WORDS..]);
-            trees[3].insert(index, H::hash_leaf(&full));
+            trees[3].insert(index, &full);
         }
         let mut values = [F::ZERO; COLUMNS];
         let mut offset = 0;
@@ -149,7 +166,7 @@ pub(super) fn check(
             let row = take(&mut source, width + SALT_SIZE)?;
             values[offset..offset + width].copy_from_slice(&row[..width]);
             offset += width;
-            let hash = if j == 2 {
+            if j == 2 {
                 // The source equation has unit coefficient on M(x).
                 let t = chunks::evaluate(&points, x);
                 let mask = t - weights.target(x, &values, E::ZERO, correction)?;
@@ -158,19 +175,23 @@ pub(super) fn check(
                 full[width..width + 2]
                     .copy_from_slice(&FieldExtension::<2>::to_basefield_array(&mask));
                 full[width + 2..].copy_from_slice(&row[width..]);
-                H::hash_leaf(&full)
+                trees[j].insert(i, &full);
             } else {
-                H::hash_leaf(row)
-            };
-            trees[j].insert(i, hash);
+                trees[j].insert(i, row);
+            }
         }
     }
     ensure!(source.is_empty(), "trailing source data");
-    for ((tree, &root), depth) in trees.into_iter().zip(roots).zip(DEPTHS) {
-        paths::verify(tree, depth, root, &mut input)?;
+    for ((tree, &root), depth) in trees.iter_mut().zip(roots).zip(DEPTHS) {
+        let hashes = std::mem::take(&mut tree.hashes);
+        let _paths = paths::verify(hashes, depth, root, &mut input)?;
+        #[cfg(test)]
+        {
+            tree.paths = _paths;
+        }
     }
     ensure!(input.is_empty(), "trailing opening data");
-    Ok(())
+    Ok(trees)
 }
 
 #[cfg(test)]
@@ -284,7 +305,33 @@ mod tests {
                     weights_rho,
                 )
             };
-            verify(&input, &reveal, &rho)?;
+            let recovered = verify(&input, &reveal, &rho)?;
+            assert_eq!(recovered[3].words.len(), 1);
+            assert_eq!(recovered[3].words[&0], chunk);
+            for (i, x) in [F::coset_shift(), -F::coset_shift()]
+                .into_iter()
+                .enumerate()
+            {
+                let mask = p0 + E::from(x) * p1;
+                assert_eq!(
+                    recovered[2].words[&i][WIDTHS[2]..WIDTHS[2] + 2],
+                    FieldExtension::<2>::to_basefield_array(&mask)
+                );
+            }
+            for (j, tree) in recovered.iter().enumerate() {
+                for (&i, row) in &tree.words {
+                    let mut digest = H::hash_leaf(row);
+                    assert_eq!(tree.paths[&i].len(), DEPTHS[j]);
+                    for (level, &sibling) in tree.paths[&i].iter().enumerate() {
+                        digest = if i >> level & 1 == 0 {
+                            H::two_to_one(digest, sibling)
+                        } else {
+                            H::two_to_one(sibling, digest)
+                        };
+                    }
+                    assert_eq!(digest, roots[j]);
+                }
+            }
             assert!(verify(&input, &reveal, &rho[1..]).is_err());
             reveal[0] += E::ONE;
             assert!(verify(&input, &reveal, &rho).is_err());

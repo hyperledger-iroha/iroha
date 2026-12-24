@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import tomllib
 
 if __package__:
-    from . import parliament_ballot_workspace_accounting as workspace
+    from . import (check_parliament_ballot_resource_accounting as model,
+                   parliament_ballot_frontend_accounting as front,
+                   parliament_ballot_workspace_accounting as workspace)
 else:
+    import check_parliament_ballot_resource_accounting as model
+    import parliament_ballot_frontend_accounting as front
     import parliament_ballot_workspace_accounting as workspace
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,24 +60,12 @@ DEPENDENCIES = (
 )
 # Bind the shared calculations independently of the driver's output formatting.
 SHARED = {
-    "ROWS", "ROLES", "REVIEWED_RUST_SOURCE_SHA256", "reviewed_source_inventory",
+    "ROWS", "ROLES", "REVIEWED_RUST_SOURCE_SHA256", "SOURCE_DIRECTORIES", "SOURCE_MANIFESTS",
+    "LOCKED_ROOTS", "locked_dependency_closure", "source_inventory", "reviewed_source_inventory",
     "sponge_permutations", "parse_rust_array", "matrix_weight", "table_inventory",
     "relation_operations", "backend_schedule", "proof_layout",
 }
-REVIEWED = "96c89a3f105764d0d266293736d952f4b82c9d95157c59a3ecc0a24fa41e4337"
-
-
-def _module(relative: str):
-    """Load the driver's sibling modules, never code from a supplied input tree."""
-    path = ROOT / relative
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-model = _module(MODEL)
-front = _module(FRONT)
+REVIEWED = "dca4ee161d369f498019066a61c45800a0c0ff89b0f6eb3ff07f5f2952f568ae"
 
 
 def _provider_inputs(repo: Path) -> dict:

@@ -237,8 +237,8 @@ pub(super) fn inspect_metadata(
     key: ContractArtifactId,
     abi: Hash,
     addresses: &Addresses,
-) -> Checked<(String, bool)> {
-    let (old, body, bytes, _) = original_row(raw, key)?;
+) -> Checked<(String, bool, Vec<u8>, iroha_crypto::PublicKey)> {
+    let (old, body, bytes, original) = original_row(raw, key)?;
     if old.abi_hash != Some(abi) {
         return Err(1274);
     }
@@ -257,7 +257,7 @@ pub(super) fn inspect_metadata(
         {
             return Err(1275);
         }
-        return Ok((raw.to_owned(), false));
+        return Ok((raw.to_owned(), false, bytes, original.signer));
     }
     if callbacks != 1 || projected.pop() != Some('}') {
         return Err(1276);
@@ -271,7 +271,7 @@ pub(super) fn inspect_metadata(
     {
         return Err(1276);
     }
-    Ok((projected, true))
+    Ok((projected, true, bytes, original.signer))
 }
 
 fn verify(
@@ -498,8 +498,11 @@ mod tests {
             inspect_metadata(&single, artifact, abi, &Addresses::new()),
             Err(916)
         );
-        let (metadata, detached) = inspect_metadata(&single, artifact, abi, &addresses).unwrap();
+        let (metadata, detached, frame, signer) =
+            inspect_metadata(&single, artifact, abi, &addresses).unwrap();
         assert!(detached);
+        assert_eq!(frame, original_row(&single, artifact).unwrap().2);
+        assert_eq!(signer, original.signer);
         let typed: ContractManifest = canonical(&metadata, 912).unwrap();
         assert!(typed.provenance.is_none());
         assert_eq!(

@@ -1,6 +1,7 @@
 //! Read historical policy cells from an authenticated donor. Retain the original
-//! version and both cuts. Only exact release-defined labels and account fields
-//! can change. Core must still restore the complete candidate against history.
+//! version and both cuts. Ordinary conversion changes only exact release-defined
+//! labels and accounts. Custody review can separately recover the staking terms
+//! authenticated by genesis. Core must still restore the complete candidate.
 
 use super::TAIRA_DISCRIMINANT;
 use iroha_data_model::account::address::ChainDiscriminantGuard;
@@ -11,6 +12,8 @@ use std::{collections::BTreeMap, ops::Range};
 mod nexus;
 #[path = "policy/parameters.rs"]
 mod parameters;
+#[path = "policy/staking.rs"]
+mod staking;
 
 type Checked<T> = Result<T, u32>;
 type Addresses = BTreeMap<String, String>;
@@ -119,6 +122,40 @@ pub(super) fn convert(name: &str, raw: &str, addresses: &Addresses) -> Checked<S
         "parameters" => cell(raw, |source| parameters::project(source, addresses)),
         _ => Err(1018),
     }
+}
+
+/// Exercise the original staking rule on both versions of an already
+/// converted parameter cell. The input is retained and no policy is published.
+pub(super) fn review_staking(raw: &str, escrow: &super::AssetId) -> Checked<String> {
+    if raw.is_empty() || raw.len() > LIMIT {
+        return Err(1302);
+    }
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let original = staking::recover()?;
+    cell(raw, |source| {
+        parameters::review_staking(source, escrow, &original)
+    })
+}
+
+/// Commissioning cannot infer the original monetary rule from a cold read.
+/// Check the two full parameter cells against genesis independently of the
+/// recovery path. An explicit undo image must pass the same check.
+pub(super) fn verify_staking_transition(source: &str, target: &str) -> Checked<()> {
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let original = staking::recover()?;
+    for (raw, native) in [(source, false), (target, true)] {
+        if raw.is_empty() || raw.len() > LIMIT {
+            return Err(1302);
+        }
+        let checked = cell(raw, |text| {
+            parameters::verify_staking_image(text, &original, native)?;
+            Ok(text.to_owned())
+        })?;
+        if checked != raw {
+            return Err(1319);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

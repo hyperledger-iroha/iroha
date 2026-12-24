@@ -15,28 +15,25 @@ import hashlib
 import json
 from pathlib import Path
 
+if __package__:
+    from . import check_parliament_ballot_resource_accounting as model
+else:
+    import check_parliament_ballot_resource_accounting as model
+
 ROOT = Path(__file__).resolve().parents[1]
-REVIEWED_SOURCE_SHA256 = "00d55ce82d4cc2389017c6dc2700284f02b3276747ebcb51e4c78f648569a4f0"
+REVIEWED_SOURCE_SHA256 = "a1d8cbdbd08dcf952c7c6d7652288127dd88b89b6d517913b6a796ac74a6c4dd"
 ROWS = {"candidate": (33, 10538), "comparator": (22, 10463)}
 PROOF_BYTES = {("candidate", "registration"): 160148, ("candidate", "vote"): 233012,
                ("comparator", "registration"): 109498, ("comparator", "vote"): 158074}
 
 
 def source_inventory(repo: Path) -> dict:
-    """Refuse drift in the same 92 source/build files as the reviewed model."""
-    paths = [p.relative_to(repo).as_posix()
-             for directory in ("crates/iroha_zkp_vole/src", "crates/iroha_parliament_ballot_proof/src", "vendor/aes/src")
-             for p in (repo / directory).rglob("*.rs")]
-    paths += ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "vendor/aes/Cargo.toml",
-              "crates/iroha_zkp_vole/Cargo.toml", "crates/iroha_parliament_ballot_proof/Cargo.toml"]
-    try:
-        hashes = {p: hashlib.sha256((repo / p).read_bytes()).hexdigest() for p in sorted(paths)}
-    except OSError as error:
-        raise ValueError("reviewed front-end source missing") from error
-    aggregate = hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    if aggregate != REVIEWED_SOURCE_SHA256:
+    """Refuse drift in the reviewed model's source set, under this worksheet's own pin."""
+    inventory = model.source_inventory(repo)
+    if inventory["aggregate_sha256"] != REVIEWED_SOURCE_SHA256:
         raise ValueError("front-end sources changed; review charges before updating the pin")
-    return {"aggregate_sha256": aggregate, "files": hashes}
+    del inventory["files"]["Cargo.lock"]  # Bound by its resolved packages, not by its bytes.
+    return inventory
 
 
 def frame_charge(tag: bytes, fields: tuple[int, ...], sink: str) -> dict:

@@ -23,6 +23,8 @@ use std::collections::BTreeMap;
 type Checked<T> = Result<T, u32>;
 const LIMIT: usize = 64 << 20;
 
+#[path = "runtime/boundary.rs"]
+pub(super) mod boundary;
 #[path = "runtime/historical.rs"]
 pub(super) mod historical;
 

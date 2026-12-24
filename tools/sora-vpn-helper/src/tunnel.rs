@@ -472,6 +472,7 @@ impl<R: AsyncRead + Unpin> CellReader<R> {
             .read_exact(frame.as_mut())
             .await
             .map_err(CircuitError::Stream)?;
+        // The cell borrows the caller's frame, not this function's reference to it.
         let frame: &'a VpnPaddedCellV1 = frame;
         let cell = VpnCellViewV1::parse(frame.as_ref(), VpnFlowLabelV1::MAX_BITS)?;
         if cell.header.circuit_id != self.identity.session_id
@@ -516,7 +517,8 @@ mod tests {
                 .serve(&mut payer, device, addresses(), status, &mut stopped)
                 .await
         };
-        tokio::join!(client, relay(relay_side, stop))
+        // A script that ends must not stop the session, so one sender outlives it.
+        tokio::join!(client, relay(relay_side, stop.clone()))
     }
 
     #[tokio::test]

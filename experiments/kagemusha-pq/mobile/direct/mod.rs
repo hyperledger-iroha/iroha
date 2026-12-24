@@ -1,8 +1,8 @@
 //! In-memory control, exclusive to mobile.py --direct-study.
 //!
 //! The batched terminal proof uses no FRI rounds. Its two *input* proofs still use
-//! the pinned cyclic circuit. No direct frame leaves this module and no
-//! feedback from this verifier can authorize a wallet transition.
+//! the pinned cyclic circuit. Only tests export signed study records
+//! for fresh-process checks. No verdict can authorize a wallet transition.
 //! TODO: establish proximity, hiding and recursive verification before any
 //! protocol use. The query count is a measurement parameter only.
 
@@ -47,6 +47,8 @@ mod prefix;
 mod projection;
 mod rows;
 mod source;
+#[cfg(test)]
+mod tensor;
 
 type Batch = PolynomialBatch<F, Config, 2>;
 type Sponge = Challenger<F, H>;
@@ -129,11 +131,7 @@ fn combine(sponge: &mut Sponge, correction: &[E], root: Digest) -> Result<Vec<E>
     Ok(chunks::draw(sponge))
 }
 
-fn open(
-    v: &Verifier,
-    head: DirectHead<F, Config, 2>,
-    #[cfg(test)] prove_parent: bool,
-) -> Result<CompactProofV1> {
+fn open(v: &Verifier, head: DirectHead<F, Config, 2>) -> Result<CompactProofV1> {
     let roots = head.batches.each_ref().map(|b| b.merkle_tree.cap.0[0]);
     let o = head.openings;
     ensure!(
@@ -160,6 +158,8 @@ fn open(
         z == head.zeta && restored == claims,
         "PLONK transcript fork"
     );
+    #[cfg(test)]
+    tensor::audit(v, &head.batches, inputs, &claims, &fixed, sponge.clone(), z)?;
     let weights = projection::Weights::draw(&mut sponge, z, &claims)?.with_public(
         &mut sponge,
         v.public_oracle()?,
@@ -188,30 +188,17 @@ fn open(
         }
     }
     ensure!(header.len() == HEADER);
-    let wire = CompactProofV1::project(header, inputs, bytes(&words))?;
-    #[cfg(test)]
-    if prove_parent {
-        let canonical = decode(&norito::encode_canonical(&wire)?)?;
-        ensure!(verify(v, &canonical)?.0 == positions && canonical.statement()? == inputs);
-        linked::Parent {
-            inputs,
-            claims: &claims,
-            fixed: &fixed,
-            correction: &correction,
-            disclosure: &projection,
-            draws: &draws,
-            batches: &head.batches,
-            components: &components,
-        }
-        .prove(v)?;
-    }
-    Ok(wire)
+    CompactProofV1::project(header, inputs, bytes(&words))
 }
 
-fn verify(
-    v: &Verifier,
-    wire: &CompactProofV1,
-) -> Result<(std::collections::BTreeSet<usize>, usize)> {
+struct Verified {
+    positions: std::collections::BTreeSet<usize>,
+    component_words: usize,
+    #[cfg(test)]
+    parent: linked::Parent,
+}
+
+fn verify(v: &Verifier, wire: &CompactProofV1) -> Result<Verified> {
     ensure!(
         wire.version == 1
             && wire.transcript.len() == HEADER + STATEMENT_BYTES
@@ -240,8 +227,9 @@ fn verify(
     let rho = combine(&mut sponge, &correction, roots[3])?;
     let (coeffs, rows) = words.split_at_checked(2 * K).context("short response")?;
     let response = extension(coeffs)?;
-    let positions = rows::draws(&mut sponge, &response).into_iter().collect();
-    rows::check(
+    let draws = rows::draws(&mut sponge, &response);
+    let positions = draws.iter().copied().collect();
+    let _trees = rows::check(
         rows,
         &roots,
         &positions,
@@ -250,7 +238,21 @@ fn verify(
         &weights,
         &rho,
     )?;
-    Ok((positions, rows::component_words(&rho)))
+    Ok(Verified {
+        positions,
+        component_words: rows::component_words(&rho),
+        #[cfg(test)]
+        parent: linked::Parent {
+            inputs,
+            roots,
+            claims,
+            fixed,
+            correction,
+            disclosure: response,
+            draws,
+            trees: _trees,
+        },
+    })
 }
 
 fn decode(proof: &[u8]) -> Result<CompactProofV1> {
@@ -337,13 +339,40 @@ fn reject_changes(
     Ok(total + 2)
 }
 
+#[cfg(test)]
+impl Verifier {
+    pub(crate) fn test_batched_statement(&self, proof: &[u8]) -> Result<Statement> {
+        let parent = verify(self, &decode(proof)?)?.parent;
+        Statement::parse(&parent.inputs)
+    }
+
+    pub(crate) fn test_prove_batched_parent(&self, proof: &[u8]) -> Result<Statement> {
+        let mut wire = decode(proof)?;
+        let Verified {
+            positions,
+            component_words,
+            parent,
+        } = verify(self, &wire)?;
+        let state = Statement::parse(&parent.inputs)?;
+        let rejected = reject_changes(self, &mut wire, &positions, component_words)?;
+        println!(
+            "parent_source=wire compact_bytes={} distinct={} chunks={} rejected={rejected}",
+            proof.len(),
+            positions.len(),
+            rows::chunk_count(&positions),
+        );
+        parent.prove(self)?;
+        Ok(state)
+    }
+}
+
 impl Engine {
     #[cfg(test)]
-    pub(crate) fn test_payment_parent(
+    pub(crate) fn test_batched_parent(
         &self,
         pw: PartialWitness<F>,
         expected: &Statement,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         let head = direct_head(
             &self.data.prover_only,
             &self.data.common,
@@ -352,9 +381,11 @@ impl Engine {
             source::commit,
         )?;
         ensure!(&Statement::parse(&head.public_inputs)? == expected);
-        let wire = open(self, head, true)?;
+        let wire = open(self, head)?;
         ensure!(&Statement::parse(&wire.statement()?)? == expected);
-        Ok(())
+        let proof = norito::encode_canonical(&wire)?;
+        ensure!(&self.test_batched_statement(&proof)? == expected);
+        Ok(proof)
     }
 
     pub(crate) fn measure_direct(
@@ -387,12 +418,7 @@ impl Engine {
         let probe = Instant::now();
         descent::measure(&head)?;
         let descent_us = probe.elapsed().as_micros();
-        let wire = open(
-            self,
-            head,
-            #[cfg(test)]
-            false,
-        )?;
+        let wire = open(self, head)?;
         let open_us = start.elapsed().as_micros() - plonk_us - descent_us;
         let proof = norito::encode_canonical(&wire)?;
         let digest = Sha384::digest(parent);
@@ -412,7 +438,11 @@ impl Engine {
         ];
         Approvals::authenticate(&public, domain, &fields)?;
         let mut received = decode(&fields[1])?;
-        let (positions, component_words) = verify(self, &received)?;
+        let Verified {
+            positions,
+            component_words,
+            ..
+        } = verify(self, &received)?;
         let distinct = positions.len();
         let chunks = rows::chunk_count(&positions);
         let verify_us = start.elapsed().as_micros();

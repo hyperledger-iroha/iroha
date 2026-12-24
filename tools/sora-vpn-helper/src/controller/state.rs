@@ -463,7 +463,9 @@ pub(crate) mod tests {
         let message = blocked.message.clone();
         blocked.refresh(NOW_MS, |_| Ok(false)).expect("refresh");
         assert_eq!(blocked.message, message, "the first reason is kept");
-        assert!(blocked.refresh(NOW_MS, |_| refused("unknown")).is_err());
+        // The refresh above forgot the last process, so this needs a state that still has one.
+        let mut watched = states()[6].clone();
+        assert!(watched.refresh(NOW_MS, |_| refused("unknown")).is_err());
     }
 
     #[test]

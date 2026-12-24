@@ -1,6 +1,13 @@
 //! Fixtures of the unit tests, and a scripted relay and tunnel interface in memory.
 
-use std::{collections::VecDeque, future::Future, io, net::Ipv4Addr, pin::Pin, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    pin::Pin,
+    sync::Mutex,
+};
 
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::prelude::{Numeric, Quantity};
@@ -101,8 +108,8 @@ pub(crate) fn wire(name: &str) -> Vec<u8> {
 pub(crate) fn addresses() -> VpnClientAddressesV1 {
     let ticket = ticket(OPENED_MS);
     VpnClientAddressesV1 {
-        ipv4: ticket.client_ipv4_address.into(),
-        ipv6: ticket.client_ipv6_address.into(),
+        ipv4: Ipv4Addr::from(ticket.client_ipv4_address),
+        ipv6: Ipv6Addr::from(ticket.client_ipv6_address),
     }
 }
 

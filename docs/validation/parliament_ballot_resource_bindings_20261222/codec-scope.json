@@ -14,11 +14,30 @@
   "compiled_correspondence": false,
   "complete_workspace_certificate": false,
   "independent_review": false,
-  "logical_accounting_sha256": "172511335a8475259d3b90f54099102b2e6dc61f2b42dc6933c55bcaaf0c05ae",
+  "lockfile": {
+    "locked_packages": {
+      "packages": 201,
+      "roots": [
+        "iroha_parliament_ballot_proof",
+        "iroha_zkp_vole"
+      ],
+      "sha256": "5d60bf5bdae404b7348657a0f130491a3251069c0a222fdbb78e53451a810a20"
+    },
+    "measured_packages": {
+      "packages": 200,
+      "roots": [
+        "iroha_parliament_ballot_proof",
+        "iroha_zkp_vole"
+      ],
+      "sha256": "a5cc95957704503e0c056078be12ba30208b2cc42a93dd3c3f0fc0f62e5c2ba0"
+    },
+    "measured_sha256": "ec4437754a071bf2c9b841dc0fbf35bcdb018cc42729922a1da1faddae7a1ef9",
+    "retained_copy": "Cargo.lock.template"
+  },
+  "logical_accounting_sha256": "d227d037b001eb37cc5a567c9f5ca5403a15315e41a20b692f87662abe5d0059",
   "previous_update_sha256": "b3ad049f0cdb6f4e29395cc2123dc3e5f1a64b8182f61c0b9d51f143038a299e",
   "production_qualified": false,
   "updated_sha256": {
-    "Cargo.lock": "c6697373a1ffece117a9e77dbb72db2702bf1f23a1e1ed16dad634ed7db2939e",
     "Cargo.toml": "a8a476cfe08e91de62bd5ac917998f6c5d45296ecdeace1bacc4f9ef1a130afd",
     "crates/iroha_core/src/gas.rs": "10c0a2bb212ad1cb55ee99719713e25852f10c7e327df2aca254c12e22ee0093",
     "crates/iroha_crypto/src/lib.rs": "6e5c4971d23122b22077c1075936d1bb16d42ef9c4c665c872d7ecd92483d872",
@@ -29,11 +48,11 @@
     "crates/norito/src/lib.rs": "5d807ae8e96075aed9fbbb0ceaff320e3205e82788381f4d97a6399dd25dbb9c",
     "crates/norito_derive/src/binary_decode.rs": "b4fd57881cddfe5788308beb3a9f54c9fa9634661a3847fb026516b125e8da43",
     "crates/norito_derive/src/lib.rs": "c68014ed0faf3443b48e6e4c372ddc731a252232600ca68582c4c13f51f20835",
-    "scripts/check_parliament_ballot_resource_accounting.py": "7197d2ee70edba2f8d5aa2726eb38db048efbc14a6ce246c17a3d515b35a9b0c",
+    "scripts/check_parliament_ballot_resource_accounting.py": "0a3933387e6feea4ddc76c762ec05dbf84cde91ca373d6f597c24f1dde14b48a",
     "scripts/parliament_ballot_envelope_accounting.py": "2ccc33726b75398f64d0f9f8ac211d8ac3e6da694102947e527efdd4a40410af",
-    "scripts/parliament_ballot_frontend_accounting.py": "3d45661411d8090efff911338328e88459c99c35677a1e5ccca2ed8a3aa3de8a",
+    "scripts/parliament_ballot_frontend_accounting.py": "6b0a104a3a56da090a17b26697e884a5647d7b72e2758f24f2a6f7fcd68bf628",
     "scripts/parliament_ballot_registration_accounting.py": "f828c7b0361e6fc16cbd510c3cf24052a73e37cfd28511fbad8c5a2909ad1fe8",
-    "scripts/parliament_ballot_verifier_schedule.py": "3a03530882ee78e8a61db961981fde4389293afe5bba94ba71d67e059adf7098",
+    "scripts/parliament_ballot_verifier_schedule.py": "11a59463138d7d2f59e10e8fea06509ad8c0d591871f08ed13ff1f54a3902589",
     "scripts/parliament_ballot_workspace_accounting.py": "8b331f5412fde938703b8af761bda2644340824ddf9fd710d6ae96fcd4e1b701"
   }
 }

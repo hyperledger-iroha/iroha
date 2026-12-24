@@ -17,33 +17,41 @@ PACKAGE = "qp-plonky2-1.6.0"
 SHA256 = "deab078ff1652d1197e95795445eb4a95f418bd36af90a7faa66f950321130d4"
 
 
+GOLDILOCKS = "p3-goldilocks-0.8.0"
+GOLDILOCKS_SHA256 = "325a854e1232dd1ce270245d9c978b71897c286f072d2fa31740956a800e70c5"
+
+
 def registry():
     home = os.environ.get("CARGO_HOME") or "~/.cargo"
     return (Path(home).expanduser() / "registry").resolve()
 
 
-def archive_bytes(archive):
+def archive_bytes(archive, *, package=None, checksum=None):
+    package = PACKAGE if package is None else package
+    checksum = SHA256 if checksum is None else checksum
     if archive is None:
-        candidates = sorted((registry() / "cache").glob(f"*/{PACKAGE}.crate"))
+        candidates = sorted((registry() / "cache").glob(f"*/{package}.crate"))
         if len(candidates) != 1:
-            raise ValueError("Expected one cached crate. Select it explicitly with --archive")
+            hint = " Select it explicitly with --archive" if package == PACKAGE else ""
+            raise ValueError(f"Expected one cached crate for {package}.{hint}")
         archive = candidates[0]
     if not archive.is_file():
         raise ValueError("Expected a local .crate file")
     # Hash the exact buffer that will be unpacked, without reopening the archive.
     data = archive.read_bytes()
-    if hashlib.sha256(data).hexdigest() != SHA256:
-        raise ValueError(f"Wrong SHA-256 for {PACKAGE}")
+    if hashlib.sha256(data).hexdigest() != checksum:
+        raise ValueError(f"Wrong SHA-256 for {package}")
     return data
 
 
-def unpack(data, backend):
+def unpack(data, backend, package=None):
     """The pinned crate contains only ordinary files, all below its package root."""
+    package = PACKAGE if package is None else package
     backend.mkdir(mode=0o700)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         for member in archive:
             parts = member.name.split("/")
-            if (len(parts) < 2 or parts[0] != PACKAGE
+            if (len(parts) < 2 or parts[0] != package
                     or any(p in ("", ".", "..") or p.lower() == ".git"
                            or "\\" in p or ":" in p for p in parts)
                     or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
@@ -138,11 +146,44 @@ def install_opening_study(wallet, backend):
         write_new(target / relative, body.replace(b"use plonky2::", b"use crate::"))
 
 
+def install_hiding_study(wallet, backend, env):
+    """Add the standalone WHIR measurement to the private tensor stage."""
+    src = EXPERIMENT / "mobile/hiding"
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError("Expected a regular hiding overlay directory")
+    gold = wallet.parent / GOLDILOCKS
+    unpack(archive_bytes(None, package=GOLDILOCKS, checksum=GOLDILOCKS_SHA256), gold, GOLDILOCKS)
+    for target, name in ((backend, "backend"), (wallet, "wallet"), (gold, "goldilocks")):
+        subprocess.run(
+            ["git", "apply", "--no-index", "--whitespace=error", "-"],
+            cwd=target, env=env, check=True, input=source(src / f"{name}.patch"),
+        )
+        if any(path.is_symlink() for path in target.rglob("*")):
+            raise ValueError("Invalid hiding overlay")
+    write_new(backend / "src/plonk/hiding.rs", source(src / "hiding.rs"))
+    adapter = wallet / "hiding"
+    adapter.mkdir(mode=0o700)
+    copy_sources(src / "src", adapter / "src")
+    norito = (EXPERIMENT / "../../crates/norito").resolve(strict=True)
+    template = source(src / "Cargo.toml.in").decode()
+    if template.count("@NORITO@") != 1:
+        raise ValueError("Unexpected hiding manifest")
+    write_new(adapter / "Cargo.toml", template.replace("@NORITO@", json.dumps(str(norito))).encode())
+    with (backend / "Cargo.toml").open("a") as out:
+        out.write('\n[dependencies.whir-adapter]\npath = "../wallet/hiding"\n')
+
+
 def stage(output, archive=None, *, opening_study=False, path_study=False,
-          direct_study=False):
-    if sum((path_study, opening_study, direct_study)) > 1:
+          direct_study=False, tensor_study=False, hiding_study=False):
+    if sum((path_study, opening_study, direct_study, tensor_study, hiding_study)) > 1:
         raise ValueError("Select only one isolated study")
     manifest, lock = wallet_cargo()
+    if hiding_study:
+        tensor_study = True
+        if manifest.count(b"[workspace]\n") != 1:
+            raise ValueError("Unexpected standalone workspace")
+        manifest = manifest.replace(b"[workspace]\n", b'[workspace]\nmembers = ["hiding"]\n')
+        manifest += f'p3-goldilocks = {{ path = "../{GOLDILOCKS}" }}\n'.encode()
     data = archive_bytes(archive)
     overlay = EXPERIMENT / "mobile"
     patch = overlay / "backend.patch"
@@ -193,9 +234,10 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
             ["git", "apply", "--no-index", "--whitespace=error", str(prover)],
             cwd=wallet, env=env, check=True, stdin=subprocess.DEVNULL,
         )
-        if direct_study:
+        if direct_study or tensor_study:
             # These patches target the already staged compact prover and wallet.
-            for target, name in ((backend, "direct-backend"), (wallet, "direct-wallet")):
+            study = "tensor" if tensor_study else "direct"
+            for target, name in ((backend, study + "-backend"), (wallet, study + "-wallet")):
                 body = source(overlay / (name + ".patch"))
                 subprocess.run(
                     ["git", "apply", "--no-index", "--whitespace=error", "-"],
@@ -203,7 +245,20 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
                 )
                 if any(path.is_symlink() for path in target.rglob("*")):
                     raise ValueError("The study overlay introduced a symbolic link")
-            copy_sources(overlay / "direct", wallet / "src/recursive/direct")
+            if direct_study:
+                copy_sources(overlay / "direct", wallet / "src/recursive/direct")
+            else:
+                tensor = overlay / "tensor"
+                if tensor.is_symlink() or not tensor.is_dir():
+                    raise ValueError("Expected a regular tensor overlay directory")
+                plonk = backend / "src/plonk"
+                (plonk / "tensor").mkdir()
+                for name in ("mod.rs", "circuit.rs"):
+                    write_new(plonk / "tensor" / name, source(tensor / name))
+                write_new(plonk / "dot.rs", source(tensor / "dot.rs"))
+                (wallet / "src/multiproof/initial").mkdir()
+                write_new(wallet / "src/multiproof/initial/check.rs", source(tensor / "check.rs"))
+                write_new(wallet / "tests/tensor_dot.rs", source(tensor / "dot_test.rs"))
         if any(path.is_symlink() for path in wallet.rglob("*")):
             raise ValueError("The prover overlay introduced a symbolic link")
         write_new(wallet / "tests/stripes.rs", stripes_test)
@@ -214,6 +269,8 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
             write_new(wallet / "tests/paths.rs", source(overlay / "paths_test.rs"))
         write_new(wallet / "Cargo.toml", manifest)
         write_new(wallet / "Cargo.lock", lock)
+        if hiding_study:
+            install_hiding_study(wallet, backend, env)
         return wallet
     except BaseException:
         # Only this invocation's successfully created directory can reach here.
@@ -232,13 +289,20 @@ def main(argv=None):
                         help="Measure an extra in-memory FRI proof, unsuitable for baseline timings")
     study.add_argument("--direct-study", action="store_true",
                        help="Test a separate in-memory, non-FRI terminal opening on transfers")
+    study.add_argument("--tensor-study", action="store_true",
+                       help="Build a separately pinned two-parent tensor opening experiment")
+    study.add_argument("--hiding-study", action="store_true",
+                       help="Check separate public hiding WHIR records on the first tensor Send")
     args = parser.parse_args(argv)
     try:
         wallet = stage(args.new_dir, args.archive, opening_study=args.opening_study,
-                       path_study=args.path_study, direct_study=args.direct_study)
+                       path_study=args.path_study, direct_study=args.direct_study,
+                       tensor_study=args.tensor_study, hiding_study=args.hiding_study)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")
+    if args.hiding_study:
+        print(f"Verified {GOLDILOCKS} sha256={GOLDILOCKS_SHA256}")
     print(f"Staged wallet at {wallet}")
 
 

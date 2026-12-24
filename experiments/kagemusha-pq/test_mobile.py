@@ -39,7 +39,8 @@ class MobileTests(unittest.TestCase):
         self.archive = self.home / "registry/cache/local-index" / f"{mobile.PACKAGE}.crate"
         self.archive.parent.mkdir(parents=True)
         self.member = f"{mobile.PACKAGE}/src/fri/mod.rs"
-        self.blob = crate([(self.member, tarfile.REGTYPE)])
+        self.blob = crate([(self.member, tarfile.REGTYPE),
+                           (f"{mobile.PACKAGE}/Cargo.toml", tarfile.REGTYPE)])
         self.archive.write_bytes(self.blob)
         digest = hashlib.sha256(self.blob).hexdigest()
 
@@ -186,6 +187,94 @@ class MobileTests(unittest.TestCase):
         self.assertFalse((ordinary / "src/recursive/direct").exists())
         self.assertFalse((ordinary / "src/control.rs").exists())
         self.assertFalse((ordinary.parent / mobile.PACKAGE / "src/control.rs").exists())
+
+    def test_tensor_is_a_separately_staged_cyclic_wallet(self):
+        for option in ("opening_study", "path_study", "direct_study", "hiding_study"):
+            with self.assertRaisesRegex(ValueError, "only one"):
+                mobile.stage(self.out, tensor_study=True, **{option: True})
+        overlay = self.exp / "mobile/tensor"
+        overlay.mkdir()
+        for name, target in (("backend", "plonk/mod"), ("wallet", "recursive")):
+            (self.exp / f"mobile/tensor-{name}.patch").write_text(
+                f"--- /dev/null\n+++ b/src/{target}.rs\n@@ -0,0 +1 @@\n+// Tensor\n"
+            )
+        for file in ("mod.rs", "circuit.rs", "dot.rs", "dot_test.rs"):
+            (overlay / file).write_text(f"// {file}\n")
+        with self.assertRaisesRegex(ValueError, "check.rs"):
+            mobile.stage(self.out, tensor_study=True)
+        self.assertFalse(self.out.exists())
+        (overlay / "check.rs").write_text("// check.rs\n")
+        moved = overlay.rename(self.base / "moved-tensor")
+        overlay.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular tensor"):
+            mobile.stage(self.out, tensor_study=True)
+        self.assertFalse(self.out.exists())
+        overlay.unlink()
+        moved.rename(overlay)
+        wallet = mobile.stage(self.out, tensor_study=True)
+        plonk = self.out / mobile.PACKAGE / "src/plonk"
+        for target, file in (
+            (wallet / "tests/tensor_dot.rs", "dot_test.rs"),
+            (wallet / "src/multiproof/initial/check.rs", "check.rs"),
+            (plonk / "dot.rs", "dot.rs"),
+            (plonk / "tensor/mod.rs", "mod.rs"),
+            (plonk / "tensor/circuit.rs", "circuit.rs"),
+        ):
+            self.assertEqual(target.read_text(), f"// {file}\n")
+        self.assertEqual((wallet / "src/recursive.rs").read_text(), "// Tensor\n")
+        ordinary = mobile.stage(self.base / "ordinary")
+        self.assertFalse((ordinary.parent / mobile.PACKAGE / "src/plonk/tensor").exists())
+        self.assertFalse((ordinary / "tests/tensor_dot.rs").exists())
+
+    def test_hiding_adds_only_verified_crate_to_an_isolated_tensor_stage(self):
+        for option in ("opening_study", "path_study", "direct_study", "tensor_study"):
+            with self.assertRaisesRegex(ValueError, "only one"):
+                mobile.stage(self.out, hiding_study=True, **{option: True})
+        tensor = self.exp / "mobile/tensor"
+        tensor.mkdir()
+        for file in ("mod.rs", "circuit.rs", "dot.rs", "dot_test.rs", "check.rs"):
+            (tensor / file).write_text(f"// {file}\n")
+        overlay = self.exp / "mobile/hiding"
+        (overlay / "src").mkdir(parents=True)
+        (overlay / "src/lib.rs").write_text("// Adapter\n")
+        (overlay / "hiding.rs").write_text("// Measure\n")
+        (overlay / "Cargo.toml.in").write_text("path = @NORITO@\n")
+        for kind, name in (("tensor-backend", "plonk/mod"), ("tensor-wallet", "recursive"),
+                           ("hiding/backend", "backend"), ("hiding/wallet", "wallet"),
+                           ("hiding/goldilocks", "field")):
+            (self.exp / f"mobile/{kind}.patch").write_text(
+                f"--- /dev/null\n+++ b/src/{name}.rs\n@@ -0,0 +1 @@\n+// {name}\n"
+            )
+        gold = self.archive.with_name(f"{mobile.GOLDILOCKS}.crate")
+        data = crate([(f"{mobile.GOLDILOCKS}/src/extension.rs", tarfile.REGTYPE)])
+        with patch.object(mobile, "GOLDILOCKS_SHA256", hashlib.sha256(data).hexdigest()):
+            with self.assertRaisesRegex(ValueError, mobile.GOLDILOCKS):
+                mobile.stage(self.out, hiding_study=True)
+            self.assertFalse(self.out.exists())
+            gold.write_bytes(data + b"extra")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                mobile.stage(self.out, hiding_study=True)
+            self.assertFalse(self.out.exists())
+            gold.write_bytes(data)
+            moved = overlay.rename(self.base / "moved-hiding")
+            overlay.symlink_to(moved, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "regular hiding"):
+                mobile.stage(self.out, hiding_study=True)
+            self.assertFalse(self.out.exists())
+            overlay.unlink()
+            moved.rename(overlay)
+            wallet = mobile.stage(self.out, hiding_study=True)
+        self.assertEqual((self.out / mobile.GOLDILOCKS / "src/field.rs").read_text(), "// field\n")
+        self.assertEqual((wallet / "hiding/src/lib.rs").read_text(), "// Adapter\n")
+        self.assertIn(str(self.norito), (wallet / "hiding/Cargo.toml").read_text())
+        self.assertIn('members = ["hiding"]', (wallet / "Cargo.toml").read_text())
+        backend = self.out / mobile.PACKAGE
+        self.assertEqual((backend / "src/plonk/hiding.rs").read_text(), "// Measure\n")
+        self.assertTrue((backend / "src/plonk/tensor/mod.rs").is_file())
+        plain = mobile.stage(self.base / "tensor", tensor_study=True)
+        self.assertFalse((plain / "hiding").exists())
+        self.assertFalse((plain.parent / mobile.GOLDILOCKS).exists())
+        self.assertNotIn("whir-adapter", (plain.parent / mobile.PACKAGE / "Cargo.toml").read_text())
 
     def test_missing_overlay_test_does_not_create_partial_stage(self):
         (self.exp / "mobile/stripes_test.rs").unlink()

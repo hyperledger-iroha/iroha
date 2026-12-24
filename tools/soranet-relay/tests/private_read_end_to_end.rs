@@ -185,6 +185,10 @@ impl Site {
             &json!({
                 "mode": "Middle",
                 "listen": "127.0.0.1:0",
+                "tls": {
+                    "certificate_path": (self.path(&format!("{name}.crt"))),
+                    "private_key_path": (self.path(&format!("{name}.key")))
+                },
                 "handshake": {
                     "descriptor_manifest_path": (self.path(&format!("{name}.json"))),
                     "descriptor_commit_hex": (public["descriptor_commit_hex"].clone())
