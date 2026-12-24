@@ -25,9 +25,9 @@ pub mod explorer_transaction_proof;
 mod kaigi_session_views;
 #[cfg(feature = "app_api")]
 mod public_lane_rewards;
-use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
 #[cfg(feature = "app_api")]
 use iroha_data_model::kaigi::session::{KaigiDepositV1, KaigiTariffV1};
+use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
 #[cfg(feature = "app_api")]
 use kaigi_session_views::{KaigiCallFacts, KaigiSignalRoster, StoredKaigiCall};
 #[cfg(feature = "app_api")]

@@ -233,6 +233,15 @@ The extra records are independently verifiable. Their roots lie outside the
 signed recursive transcript. The masked terminal vectors alone exceed the
 entire monetary proof budget for this representation.
 
+Two additional isolated profiles reduce the ten projections to a single
+22-variable evaluation. The [joint WHIR profile](mobile/joint/README.md)
+binds a fresh commitment before zeta and the complete evaluation statement
+in both parents. Each recipient checks an additional signed WHIR opening
+natively. The [rotated FRI profile](mobile/fold/README.md) checks the
+terminal in both parent circuits through the original commitments and two
+linear expressions. Even its most favorable query layout exceeds 5,120
+bytes. Neither profile is qualified for deployment.
+
 ## Authorization inside recursion
 
 The four issuers' ordered public keys determine the authority digest.
