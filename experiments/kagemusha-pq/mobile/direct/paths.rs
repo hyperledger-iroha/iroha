@@ -14,23 +14,25 @@ use plonky2::{
 
 use crate::{F, suite::H};
 
+pub(super) type Paths = BTreeMap<usize, Vec<HashOut<F>>>;
+
 // Both directions visit parents from left to right, one level at a time.
 // Exactly one external digest is needed for each parent with a single child.
 fn ascend<T>(
     mut nodes: BTreeMap<usize, T>,
     depth: usize,
-    mut parent: impl FnMut(usize, T, Option<T>) -> Result<T>,
+    mut parent: impl FnMut(usize, usize, T, Option<T>) -> Result<T>,
 ) -> Result<T> {
     let (&last, _) = nodes.last_key_value().context("empty Merkle opening")?;
     ensure!(
         depth < usize::BITS as usize && last < 1usize << depth,
         "invalid Merkle depth or position"
     );
-    for _ in 0..depth {
+    for level in 0..depth {
         let mut next = BTreeMap::new();
         while let Some((index, node)) = nodes.pop_first() {
             let sibling = nodes.remove(&(index ^ 1));
-            next.insert(index >> 1, parent(index, node, sibling)?);
+            next.insert(index >> 1, parent(level, index, node, sibling)?);
         }
         nodes = next;
     }
@@ -38,7 +40,7 @@ fn ascend<T>(
 }
 
 /// Emit only the siblings outside the subtree spanned by the queried leaves.
-pub(super) fn pack(paths: &BTreeMap<usize, Vec<HashOut<F>>>, depth: usize) -> Result<Vec<F>> {
+pub(super) fn pack(paths: &Paths, depth: usize) -> Result<Vec<F>> {
     ensure!(
         paths.values().all(|path| path.len() == depth),
         "incorrect Merkle path length"
@@ -48,7 +50,7 @@ pub(super) fn pack(paths: &BTreeMap<usize, Vec<HashOut<F>>>, depth: usize) -> Re
         .iter()
         .map(|(&i, path)| (i, path.as_slice()))
         .collect::<BTreeMap<_, _>>();
-    ascend(nodes, depth, |_, path, sibling| {
+    ascend(nodes, depth, |_, _, path, sibling| {
         let (hash, rest) = path.split_first().context("short Merkle path")?;
         if let Some(other) = sibling {
             ensure!(rest == &other[1..], "inconsistent shared Merkle path");
@@ -61,14 +63,19 @@ pub(super) fn pack(paths: &BTreeMap<usize, Vec<HashOut<F>>>, depth: usize) -> Re
 }
 
 /// Authenticate prehashed leaves and advance the input only on success.
+/// Only the verifier-circuit tests retain the reconstructed paths.
 pub(super) fn verify(
     leaves: BTreeMap<usize, HashOut<F>>,
     depth: usize,
     root: HashOut<F>,
     words: &mut &[F],
-) -> Result<()> {
+) -> Result<Paths> {
     let mut input = *words;
-    let actual = ascend(leaves, depth, |index, node, sibling| {
+    let mut paths = Paths::new();
+    if cfg!(test) {
+        paths.extend(leaves.keys().map(|&i| (i, Vec::new())));
+    }
+    let actual = ascend(leaves, depth, |level, index, node, sibling| {
         let sibling = if let Some(hash) = sibling {
             hash
         } else {
@@ -80,6 +87,16 @@ pub(super) fn verify(
                 elements: *elements,
             }
         };
+        if cfg!(test) {
+            // Every queried descendant of one child needs the other
+            // child's digest, whether received or computed from leaves.
+            for (child, digest) in [(index, sibling), (index ^ 1, node)] {
+                let range = (child << level)..((child + 1) << level);
+                for (_, path) in paths.range_mut(range) {
+                    path.push(digest);
+                }
+            }
+        }
         Ok(if index & 1 == 0 {
             H::two_to_one(node, sibling)
         } else {
@@ -88,7 +105,7 @@ pub(super) fn verify(
     })?;
     ensure!(actual == root, "Merkle root mismatch");
     *words = input;
-    Ok(())
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -125,7 +142,8 @@ mod tests {
             let expected: Vec<_> = frontier.values().flat_map(|h| h.elements).collect();
             assert_eq!(packed, expected);
             let mut input = packed.as_slice();
-            verify(leaves, 3, tree.cap.0[0], &mut input).unwrap();
+            let recovered = verify(leaves, 3, tree.cap.0[0], &mut input).unwrap();
+            assert_eq!(recovered, paths);
             assert!(input.is_empty());
         }
     }

@@ -1074,7 +1074,7 @@ pass. None names a tenant.
 | `soracloud_local_replicas_without_egress` | Running replicas that can send no response: they wait for their next committed egress checkpoint, or their local counter cannot be written |
 | `soracloud_local_lease_remaining_blocks` | Blocks until the first lease of a service with a replica here ends, or 0 without one |
 | `soracloud_service_leases{status}` | All services on the ledger with an `active`, `exhausted` or `expired` lease |
-| `soracloud_service_egress_remaining_percent` | Smallest share of its egress allowance that an active service has left, or 100 without one |
+| `soracloud_service_egress_remaining_percent` | Lowest whole percentage of lifetime egress bytes left across active services, or 100 without one. Each allowance reserves full-term fixed costs and includes traffic from earlier reporting epochs. |
 | `soracloud_guest_starts_total{result}` | Guest starts, counted when the guest first serves or fails |
 | `soracloud_guest_replacements_total{reason}` | Running guests replaced after an `exit`, a lost `bridge` or failed `probes` |
 

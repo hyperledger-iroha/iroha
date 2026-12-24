@@ -260,6 +260,11 @@ pub(super) fn recheck(directory: &PrivateDirectory, approved: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Compare support with the exact runtime profile of the reviewed validator.
+pub(super) fn runtime_digest(approved: &[u8]) -> Result<[u8; 32]> {
+    Ok(decode::<Release>(approved)?.runtime_release)
+}
+
 /// Bind the published selection and definitions to the actual candidate.
 /// Execute this after the native cold decoder has verified canonical storage.
 pub(super) fn check_target(approved: &[u8], selection: &str, definitions: &str) -> Result<()> {

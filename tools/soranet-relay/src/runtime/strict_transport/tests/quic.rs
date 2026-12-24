@@ -234,6 +234,8 @@ async fn a_late_sender_skips_slots_and_gives_up_at_the_silence_deadline() {
         let epoch = session.epoch;
         let relay = &mut session.relay;
         relay.send(0, epoch);
+        // Quinn sends the first cell only while this task waits.
+        session.client.read(0).await;
         // Slots 1 to 149 passed. One cell leaves, never a burst.
         relay.send(1, epoch + TICK * 150);
         assert_eq!(relay.metrics.snapshot().constant_rate_late_slots, 149);
@@ -244,7 +246,6 @@ async fn a_late_sender_skips_slots_and_gives_up_at_the_silence_deadline() {
             .send_slot(&relay.connection, &relay.metrics, late)
             .unwrap_err();
         assert_eq!(error.reason(), "send_stalled");
-        session.client.read(0).await;
         session.client.read(1).await;
         relay.check_wire(2, 0);
         session.finish().await;

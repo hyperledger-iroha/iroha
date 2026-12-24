@@ -110,6 +110,7 @@ def test_current_row_scopes_and_references_match_the_compiled_source():
         "both roles": ("pub enum Role", "Registration,", "Vote,"),
         "row geometry and compiled row sets": ("pub const ALL: [Self; 1]", "FAEST_256F", "FAEST_256S"),
         "role-independent extended context geometry": ("pub fn context", "self.row.vole()"),
+        "VOLE delegates opening to BAVC": ("pub fn open", "self.tree.open(hidden)"),
     }.items():
         reference = references[meaning]
         lines = (check.ROOT / reference["path"]).read_text().splitlines()

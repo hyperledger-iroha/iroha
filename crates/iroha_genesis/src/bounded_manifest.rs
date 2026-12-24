@@ -26,31 +26,6 @@ const SIGNED_GENESIS_MAX_SEQUENCE_ELEMENTS_V1: usize = 1_048_576;
 const SIGNED_GENESIS_MAX_TOTAL_ELEMENTS_V1: usize = 4_194_304;
 const SIGNED_GENESIS_MAX_ALLOCATED_BYTES_V1: usize = 2 * SIGNED_GENESIS_MAX_BYTES_V1;
 const SIGNED_GENESIS_MAX_NESTING_DEPTH_V1: usize = 64;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const GENESIS_O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const GENESIS_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-compile_error!("genesis artifact loading requires a defined no-follow open flag on this target");
 #[cfg(windows)]
 const GENESIS_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 #[cfg(windows)]
@@ -285,7 +260,7 @@ fn open_genesis_artifact_file(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(GENESIS_O_NOFOLLOW_FLAG);
+        options.custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags());
     }
     #[cfg(windows)]
     {
@@ -605,6 +580,19 @@ mod tests {
         let error = read_bounded_regular_file(&link, 32, "test genesis artifact")
             .expect_err("genesis artifact symlink must fail closed");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    // Without the metadata checks of the bounded reader, only the open flag refuses the link.
+    #[cfg(unix)]
+    #[test]
+    fn genesis_artifact_open_itself_refuses_final_component_symlink() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().expect("create genesis-artifact test directory");
+        let target = directory.path().join("target.bin");
+        let link = directory.path().join("link.bin");
+        fs::write(&target, b"bounded").expect("write symlink target");
+        symlink(&target, &link).expect("create genesis-artifact symlink");
+        open_genesis_artifact_file(&target).expect("open direct genesis artifact");
+        open_genesis_artifact_file(&link).expect_err("open must not follow the symlink");
     }
     #[cfg(windows)]
     #[test]

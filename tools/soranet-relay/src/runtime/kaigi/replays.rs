@@ -135,15 +135,12 @@ mod tests {
         session: u8,
         open_before_ms: u64,
     ) -> KaigiRouteTicketV1 {
-        // An issuer names every session once, whatever its channel.
-        let mut session_id = [session; 32];
-        session_id[0] = grant.channel_id[0];
         KaigiRouteTicketV1 {
             body: KaigiRouteTicketBodyV1 {
                 channel_id: grant.channel_id,
                 relay_id: RELAY,
                 route_id: [0x44; 32],
-                session_id,
+                session_id: [session; 32],
                 renews: None,
                 holder_public_key: [4; 32],
                 generation: 0,
@@ -188,9 +185,10 @@ mod tests {
         assert_eq!(reason(refused), REPLAYED);
 
         // Another channel, and another issuer that reuses the channel identifier, have their own.
-        for other in [grant(2, 9), grant(3, 1)] {
+        // An issuer uses a session identifier once, whatever the channel.
+        for (other, session) in [(grant(2, 9), 21), (grant(3, 1), 1)] {
             replays
-                .spend(&other, &ticket(&other, 1, NOW + WINDOW), NOW)
+                .spend(&other, &ticket(&other, session, NOW + WINDOW), NOW)
                 .expect("a share of its own");
         }
     }
@@ -234,12 +232,12 @@ mod tests {
         let directory = secure_test_tempdir();
         let [first, second, third] = [grant(2, 1), grant(2, 2), grant(2, 3)];
         let mut replays = open(directory.path(), 2);
-        for grant in [&first, &second] {
+        for (grant, session) in [(&first, 1), (&second, 2)] {
             replays
-                .spend(grant, &ticket(grant, 1, NOW + WINDOW), NOW)
+                .spend(grant, &ticket(grant, session, NOW + WINDOW), NOW)
                 .expect("room in the ledger");
         }
-        let late = ticket(&third, 1, NOW + WINDOW);
+        let late = ticket(&third, 3, NOW + WINDOW);
         assert_eq!(reason(replays.spend(&third, &late, NOW)), FULL_LEDGER);
         drop(replays);
 

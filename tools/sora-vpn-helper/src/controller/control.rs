@@ -23,6 +23,7 @@ use crate::controller::{
     command,
     command_group::CommandGroup,
     error::{ControllerError, explain, refused},
+    hex_text::parse_session_id,
     input::{INPUT_TIMEOUT, read_payload, write_until},
     issuer::{ISSUER_KEY_PATH, IssuerKey},
     network::{REQUIRED_PROGRAMS, clean_up},

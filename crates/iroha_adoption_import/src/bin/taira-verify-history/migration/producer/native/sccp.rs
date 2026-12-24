@@ -481,6 +481,63 @@ pub(super) fn project_profiles(raw: &str) -> Checked<String> {
     Ok(output)
 }
 
+// Commissioning reopens the signed source with its own account derivation.
+// The candidate, including its status and undo image, must equal the full
+// converted source. The transition block cannot also settle or void a claim.
+// No pending burn can be reinterpreted with a new recipient codec.
+pub(super) fn verify_transfers(original: &str, projected: &str) -> Checked<()> {
+    use iroha_data_model::sccp::inbound::SccpInboundRecordV1;
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_DISCRIMINANT);
+    let old = spans(original)?;
+    let new = spans(projected)?;
+    let source = |name: &str| old.get(name).map(|r| &original[r.clone()]).ok_or(654u32);
+    let target = |name: &str| new.get(name).map(|r| &projected[r.clone()]).ok_or(654u32);
+    let expected = table::<[u8; 32], RetiredOutbound, _>(source(OUTBOX)?, |id, row| {
+        let key = row.sender.single_signatory().ok_or(655u32)?;
+        let owner = AccountId::new(key.clone());
+        let old =
+            retired_literal(&literal(&row.sender)?, TAIRA_DISCRIMINANT).map_err(|_| 655u32)?;
+        let ids = BTreeMap::from([(old, owner.to_string())]);
+        let mapped = outbound(&ids, id, row)?;
+        if mapped.sender != owner
+            || mapped.network != SccpNetworkV1::TonTestnet
+            || (
+                mapped.height,
+                mapped.commitment_index,
+                mapped.revision,
+                mapped.nonce,
+            ) != (21_679, 0, 1, 0)
+        {
+            return Err(655);
+        }
+        Ok(mapped)
+    })?;
+    if expected.blocks.len() != 1 || !expected.revert.is_empty() || expected.text != target(OUTBOX)?
+    {
+        return Err(656);
+    }
+    for name in [
+        "sccp_outbound_by_nonce",
+        "sccp_block_leaves",
+        "sccp_inbound_messages",
+    ] {
+        if source(name)? != target(name)? {
+            return Err(657);
+        }
+    }
+    let burns = source("sccp_inbound_messages")?;
+    let history = table::<[u8; 32], SccpInboundRecordV1, _>(burns, |_, row| {
+        if row.status.is_pending() {
+            return Err(658);
+        }
+        Ok(row)
+    })?;
+    if history.text != burns || !history.revert.is_empty() {
+        return Err(659);
+    }
+    Ok(())
+}
+
 /// Convert precisely the three stores containing direct historical account
 /// references. The caller authenticates the donor and performs cold restore.
 pub(super) fn convert(raw: &str, addresses: &BTreeMap<String, String>) -> Checked<String> {

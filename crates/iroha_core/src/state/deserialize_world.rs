@@ -10417,7 +10417,10 @@ fn parse_world_for_chain(
             message,
         }
     })?;
-    crate::smartcontracts::isi::multisig::validate_persisted_proposals(&world.view(), None)
+    crate::smartcontracts::isi::multisig::validate_reservation_history(&mut world)
+        .and_then(|()| {
+            crate::smartcontracts::isi::multisig::validate_persisted_proposals(&world.view(), None)
+        })
         .map_err(|error| match error {
             crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
                 StateRestoreError::Serialization(json::Error::InvalidField {

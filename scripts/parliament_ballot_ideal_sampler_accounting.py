@@ -17,8 +17,8 @@ import types
 MODEL = "scripts/check_parliament_ballot_resource_accounting.py"
 # Reviewed current logical source scope. The retained earlier report remains
 # historical; this pin does not import its allocator or compiled-image claims.
-INPUT_DIGEST = "8c34211183cb503100a939b29c61be9620103d20cc5c0aa133b08aee995f4581"
-MODEL_DIGEST = "7197d2ee70edba2f8d5aa2726eb38db048efbc14a6ce246c17a3d515b35a9b0c"
+INPUT_DIGEST = "735fd539db239cbf217cd43a0967b68c789d12ad529598c4473bcc2cc2b8b569"
+MODEL_DIGEST = "0a3933387e6feea4ddc76c762ec05dbf84cde91ca373d6f597c24f1dde14b48a"
 MAX_TRIALS = 1 << 20
 MAX_REQUESTS = 1 << 64
 ROWS = {"candidate": (33, 8, 229, 704), "comparator": (22, 6, 225, 696)}

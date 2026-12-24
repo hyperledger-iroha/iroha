@@ -3,11 +3,21 @@
 This is an offline overlay for the [experimental wallet](../README.md) only.
 It targets exactly qp-plonky2 1.6.0 and the wallet's fixed proof profile.
 It changes prover storage, evaluation and the joint sampling of leaf salts.
-The backend verifier, circuit, hash functions, signatures, witness blinding,
+In the default build the verifier, circuit, hash functions, signatures, blinding,
 query count and expanded proof layout stay the same. Both wallets use the same
 compact decoder. The stock prover samples independent salts. The mobile prover
 uses one secret per opened index across the three private trees. The stock
 verifier can authenticate the result but cannot establish its hiding properties.
+
+The optional [tensor build](tensor/README.md) changes the verifier,
+gate set, transcript and circuit pin in an isolated copy. It is mutually
+exclusive with the other studies. Its two parents can be verified again
+at the same geometry. It retains FRI and exceeds the payment budget.
+
+The separate [hiding study](hiding/README.md) stages that same circuit
+with an additional host measurement of Plonky3 hiding WHIR. The four
+external openings cover only the first Send. They play no role in payment
+acceptance or the Android comparison.
 
 The mobile Poseidon2 permutation uses the gate implementation's deferred
 Goldilocks reductions for the linear layers. It combines seven sets of
@@ -132,9 +142,11 @@ path and record the dense peak even when it exceeds the mobile budget.
   of multipliers incorporates the shift for every column in the stripe.
   Each worker reads rows and salts in leaf order and reuses a row buffer.
   Process stripes in bit-reversed residue order so a cap subtree can span
-  several stripes. For stripes of at least four leaves and cap
-  subtrees of at least eight, combine each consecutive group of four leaves
-  into one root. Build the upper tree from these roots in leaf order, across
+  several stripes. For blinded commitments with at least 64 leaves
+  per stripe and 128 per cap subtree, hash consecutive groups of 64
+  leaves into subtree roots. Otherwise use groups of four when the stripe
+  and subtree have at least four and eight leaves respectively, and one
+  leaf for smaller geometries. Build the upper tree in leaf order across
   stripe boundaries. No wallet witness file is written.
 * **Leaf salts.** [The private prover](leaf.patch) shares a fresh OS-seeded
   ChaCha20 source across the wire, product and quotient commitments of
@@ -169,11 +181,12 @@ path and record the dense peak even when it exceeds the mobile budget.
   vanishing constraints still use the original evaluation indices.
 * **Queries.** After transcript sampling, evaluate the requested rows from
   coefficients, regenerate the salts, and recover paths from retained
-  digests. Four independent Horner chains in `x^4` evaluate the coefficient
-  classes modulo four. The four points of the group share this fourth power.
-  Recombine at each point to regenerate the leaf and the three neighbors,
-  restoring the two omitted path levels. Rayon uses indexed collection to
-  preserve ordering.
+  digests. For a group of 64, evaluate the 64 coefficient classes
+  modulo 64 by Horner's method at the shared point `x^64`. A shifted
+  64-point FFT restores the bit-reversed values. Hash the same rows and
+  salts to recover the six omitted sibling levels. The four-leaf case
+  uses four Horner chains in `x^4` and restores two levels. Indexed
+  parallel collection preserves ordering.
 * **Public columns.** Both builds omit the unsalted constant and permutation
   rows, paths and openings at ζ from the transport. A standalone verifier
   rebuilds the public commitment or loads independently approved columns.
@@ -182,11 +195,13 @@ path and record the dense peak even when it exceeds the mobile budget.
   evaluations before deriving FRI queries and check the same signed histories.
 
 The fixed profile has `n = 32768`, `R = 64`, cap height 0 and equal public
-and trace degrees. The root covers all 64 stripes. Retaining the
-upper tree removes 96 MiB of digests per full commitment. Generating one
-stripe of salts at a time avoids retaining a 64 MiB salt table for each
-blinded commitment. The verifier's public column cache uses the same
-grouping without salts. The overlay assumes the std, parallel, chacha and
+and trace degrees. The root covers all 64 stripes. At 2²¹ leaves the retained digest
+array has `2 × (2²¹ / group_size − 1)` entries of 32 bytes. The private
+array uses 2,097,088 bytes, 30 MiB less per tree than grouping by four.
+The unsalted public column cache keeps groups of four. These counts
+exclude scratch buffers, roots and allocator costs. Generating one stripe
+of salts at a time avoids keeping a 64 MiB salt table per blinded
+commitment. The overlay assumes the std, parallel, chacha and
 randomness features selected here.
 It changes an internal FRI call signature. A compact batch does not support
 dense leaf access or serialization of prover tables. Public verifier export
@@ -245,6 +260,7 @@ largest request, payment or credit across both directions and all rounds.
 The production envelope cap is 10,034 B. The private payment target is
 strictly smaller. The envelope gate also requires every signed payment
 to be at most 10,033 bytes in both directions, even if the median fits.
+Check the complete canonical monetary proof against 5,120 bytes separately.
 The report lists prover preparation
 and each fresh verifier's setup, optional cache installation and full audit
 times separately from the first exchange. Report-only mode can exit
@@ -372,8 +388,8 @@ rounds. It is incompatible with the two other studies. The regular payment
 and credit still use FRI. Each direct measurement starts from the same
 assigned monetary inputs and parent proofs, reruns the random generators,
 and commits again under a separate challenge domain. Both parent verifiers
-in the existing circuit still use FRI. A direct proof cannot be forwarded
-as a parent or used to move funds.
+in the existing circuit still use FRI. The cyclic wallet rejects study
+proofs as parents. They cannot move funds.
 
 ```sh
 python3 -B mobile.py "$OUT/direct" --direct-study
@@ -423,7 +439,7 @@ M = L + X^N V,      length(L) = N − 1,    length(V) = t − 1.
 L and V are independent random quadratic-extension polynomials. The
 coefficient at N − 1 of M is zero. Pad to 2N for the FFT. All three
 salted commitments use the same shifted domain of size 2^21. The
-[striped prover](striped.rs) stores one subtree root per quartet and
+[striped prover](striped.rs) uses groups of 64 for the private trees and
 recomputes bottom siblings when opening rows.
 
 Absorb the three roots in their PLONK phases. At the resulting extension
@@ -514,23 +530,95 @@ constraints. The [linked circuit](direct/linked.rs) constrains canonical
 query bits, domain points, both opening equations and authentication paths
 on every draw. Its standalone test starts at the private opening.
 
-The [payment test](direct/payment.rs) issues a disposable grant, proves
-two bootstraps and a load, and authorizes a payment to a signed request.
-It checks the encoded batched proof natively and populates a separate
-verifier circuit from the original commitments. The [PLONK prefix](direct/prefix.rs)
-binds the public statement and the eight constant key words, replays
-the challenges and checks both quotient identities. Each draw also
-authenticates the fixed row against the pinned constants and permutation
-root. Public rows and paths cost circuit gates and no payment bytes.
-The outer FRI proof exposes only the 147 statement words.
+### Signed parent and Receive tests
 
-Run the following in the staged direct wallet for the single-parent test.
+The [payment test](direct/payment.rs) issues a disposable grant, proves
+two bootstraps and a load, then signs one batched Send with the enrolled
+owner's key. A fresh process gets a bounded canonical Norito bundle on
+stdin. A separate test pin binds all four authority keys and the public
+setup and column cache digests. The harness fixes the wallet circuit ID,
+scope and reserve. This provisioning establishes trust only for the test.
+
+The child verifies the grant, request, owner signature and parent binding.
+It reconstructs the parent witness from the decoded rows and sparse
+frontiers, expanding repeated draws in transcript order. The pipe carries the
+disclosed correction and response coefficients and public column cache.
+It excludes private polynomial tables, prover trees, salt generators and
+wallet secrets. The [PLONK
+prefix](direct/prefix.rs) binds the statement and eight constant key words,
+replays the challenges and checks both quotient identities. The native
+reader evaluates the public columns locally. The circuit batches their
+claimed evaluations with the private claims and authenticates each sampled
+fixed row against the pinned constants and permutation root. The fixed
+rows cost gates and no payment bytes. A separate FRI proof exposes only
+the 147 statement words.
+
+The [Receive test](direct/payment/receive.rs) uses the signed Send and a
+freshly blinded batched proof of the recipient's exact prior Bootstrap
+intent. That retry uses the same authorized Lamport message. The
+[Receive circuit](direct/linked/receive.rs) takes both statements as
+private inputs to the wallet relation, requires both parent selectors and
+checks the event authorization. Native code checks ML-DSA-65 signatures.
+The child rebuilds the outer verifier without a proof template or an
+incoming key, checks the signed Credit against the payment and quote, and
+verifies the outer proof. The cyclic reader must reject these records.
+The test makes no durable debit, credit or settlement.
+
+Run the following in the staged direct wallet. The optional export
+directory must be private and fresh. Bundles include plaintext test terms
+and provisioning data, so their sizes are separate from signed transfer
+sizes. Leave the variable unset for pipe-only tests.
 
 ```sh
-cargo test --release --locked --lib -- prove_batched_payment_parent_in_circuit --ignored --nocapture
+set -eu
+umask 077
+cd "$OUT/direct/wallet"
+export CARGO_TARGET_DIR="$OUT/direct-target" RUST_MIN_STACK=16777216
+export KAGEMUSHA_TEST_PUBLIC_DIR="$(mktemp -d)"
+dir="$KAGEMUSHA_TEST_PUBLIC_DIR"
+cargo test --release --locked --lib -- prove_batched_payment_parent_in_circuit --ignored --nocapture >"$dir/payment.log"
+grep 'recipient_parent_verified=true' "$dir/payment.log"
+cargo test --release --locked --lib -- prove_batched_receive_in_circuit --ignored --nocapture >"$dir/pair.log"
+grep 'recipient_credit_verified=true' "$dir/pair.log"
 ```
 
-This test has no two-parent cycle or signed transfer authorization in
-the outer verifier. TODO: establish binding, proximity, adaptive hiding
-and post-quantum soundness and fit both complete parent verifications
-alongside the monetary relation before considering protocol use.
+The two runs create different authority keys. Use each trusted harness
+log's own provisioning pin. Replaying the payment builds a single-parent
+proof. Replaying the pair verifies the terminal Credit.
+
+```sh
+for record in payment pair; do
+  pin=$(sed -n "s/^test_bundle=$record .*provision_sha384=//p" "$dir/$record.log")
+  test "${#pin}" = 96
+  export KAGEMUSHA_TEST_PARENT_PUBLIC_SHA384="$pin"
+  cargo test --release --locked --lib -- --exact wallet::payment::verify_batched_records_from_stdin --ignored --nocapture <"$dir/$record.norito" >"$dir/$record.replay"
+  grep 'test result: ok. 1 passed' "$dir/$record.replay"
+done
+```
+
+### Multilinear evaluation check
+
+The [test-only conversion](direct/tensor.rs) runs locally on the actual
+committed batches, forking the challenger after the PLONK claims. For
+`a = z` or `a = gz`, set `u_i = a^(2^i) / (1 + a^(2^i))` and
+`S = ∏ᵢ (1 + a^(2^i))` for the 15 low row bits. Reject subgroup points.
+The multilinear equality weight at index j is `a^j / S`. This selects
+the first N coefficients, equivalent to setting the extra high row bit
+of a padded column to zero. The two separate pad polynomials are excluded.
+Unused column positions are zero. For the shifted product evaluations
+only the low column bit varies, selecting the first two product columns.
+
+For two sets of column challenges, a direct coefficient dot product
+agrees with folding the claimed evaluations and dividing by S. The
+circuit checks the same arithmetic and challenge derivation. This gives
+ten evaluation targets over four tables at two row points. The arithmetic
+test supplies the expected values locally. It does **not** bind a table
+or its padding to a commitment. It sends no new messages, grants no
+authority and leaves the full rectangular opening in every batched proof.
+
+TODO: supply a succinct hiding terminal commitment with causal roots,
+show binding, degree enforcement, proximity where applicable, adaptive
+hiding and post-quantum knowledge soundness under composition. Both full
+parent checks and the monetary step must fit one common circuit and key.
+The current Receive uses 72,004 rows before padding to 131,072, compared
+with the wallet's 32,768. Its terminal FRI proof cannot be spent again.

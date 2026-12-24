@@ -42,8 +42,8 @@ theorem get_mem {κ α : Type} [DecidableEq κ] {t : Table κ α} {k : κ} {v : 
 
 theorem unit_pos : 0 < unit := by unfold unit; exact Nat.pow_pos (by decide)
 
-theorem units_of_covered {e : Env P} {l : Ledger} {t : Route} (h : covered e l t)
-    (hb : backing t ≤ u128Max) : units e l t = some (backing t) := by
+theorem units_of_covered {e : Env P} {l : Ledger} {n : Nat} {t : Route} (h : covered e l n t)
+    (hb : backing t ≤ u128Max) : units e l n t = some (backing t) := by
   unfold covered at h
   unfold units
   simp only [h, Nat.mul_mod_left, Nat.mul_div_cancel _ unit_pos, hb, and_self, if_true]
@@ -88,7 +88,7 @@ theorem guarded_capped {e : Env P} {body : Prog (State P) Unit} {w w' : World (S
 
 /-- The sum of the liabilities of one route is covered by its escrow alone. -/
 theorem liability_le_escrow {e : Env P} {w : World (State P)} (hs : Solvent e w) {n : Nat} {t : Route}
-    (ht : w.fam.routes.get n = some t) : liabilities t * unit ≤ w.ledger.amount (escrowKey e t) := by
+    (ht : w.fam.routes.get n = some t) : liabilities t * unit ≤ w.ledger.amount (escrowKey e n t) := by
   rw [hs n t ht]
   exact Nat.mul_le_mul_right _ (Nat.le_add_right _ _)
 

@@ -501,6 +501,13 @@ Full source replay produced the same pre-execution NPoS bytes for
 controller change for that height changed the selection identifier
 and retained the seven publication bodies.
 
+The signed checkpoint at 22,481 retains the original genesis and extends
+the receipt inventory to 24,649. Each of the 22 new decisions has three
+of four NPoS votes. The prior receipt positions and replay indexes match.
+The retained stake and validator tables agree across both checkpoints.
+The seven proposed publications are unchanged at the 22,482 review
+height. Recompute all height-dependent inputs at the actual transition.
+
 ##### Check custody of the three rejected stores
 
 Use `--rehearse-custody` in place of `--rehearse-runtime` on the pinned
@@ -607,21 +614,61 @@ height. Refuse any undo entry. Keep the original signed image, project
 only V2 into the activation table and reinsert V1 to prove byte-exact
 recovery. No network genesis or committee parameter changes.
 
-Codes 644–653 reject an inconsistent projection. Code 654 keeps the
-bridge blocked after this conversion. In particular, the single transfer
-at 21,679 has a permanent message ID and a signed predecessor address.
-The nonce index and the slot-zero transfer leaf refer to the original
-message. A replacement account cannot change these bytes. The current
-restore check compares the payload sender directly to the account ID.
-An authorized transition must bind the original controller, the mapped
-owner and the unchanged refund rights for that message. This rehearsal
-does not change sender validation or confer transfer authority.
+Codes 644–653 reject an inconsistent profile projection. For the single
+TON testnet transfer at 21,679, the original sender is part of the
+permanent message ID. The current refund account has a different
+encoding. Never rewrite the payload or issue a replacement message.
 
-Two fresh reads at 22,436 passed the profile conversion and advanced
-past code 289. Both recorded 654 and then Core's SCCP validation error
-204. Code 204 covers multiple invariants. The sender mismatch was
-reproduced separately against the original message and indexes at
-22,436 and 22,459. Neither read produced an executable snapshot.
+During custody review and again before commissioning, derive the owner
+from the original signed controller. Require an exact match with the
+mapped account, unchanged transfer status, no undo, identical leaf and
+nonce indexes, and unchanged inbound records without pending claims.
+Codes 654–659 report an absent table, wrong owner or position, changed
+outbox, changed index or burn record, pending burn or noncanonical
+inbound history. The four complete transfer tables agree at 22,436,
+22,459 and 22,481. A later donor needs a fresh check.
+
+Core verifies the original beneficiary through a single SHA-256
+commitment. Concatenate the domain `iroha:taira:outbound-owner:v1`
+and one zero byte, network ID, block hash at 22,436, big-endian height
+(u64) and position (u32), message ID, transfer leaf, SHA-256 of the
+original payload and SHA-256 of the native account ID bytes. The
+transfer must occupy slot zero of 21,679 and nonce zero of revision
+one in both images. Core recomputes the message ID and leaf, checks
+both nonce indexes and applies the ordinary status transition rules.
+Any later outbound still requires the exact current sender bytes.
+
+Cold review has no usable State. During restart only the installed
+Taira archive can select this check. Recovery requires the exact
+original prefix, the signed migration, both certified publications
+and keyed State authentication. A snapshot alone grants no authority.
+Code 282 now also covers nested outbound reconciliation failures.
+Unclassified SCCP validation errors remain blocking under 204.
+
+At 22,436 the next refusal was 261. The source and its undo lack a
+`public_lane_staking_v1` custom parameter. The original genesis instead
+commits the terms in its Nexus/AMX preimage. During the isolated custody
+check authenticate genesis, read its handshake and compare the complete
+preimage to the signed hash. Require the pre-policy layout and decode
+exactly eleven staking fields. Check both validator modes and the
+validator bound separately. Recover the monetary policy, requiring an
+exact conversion from nanoseconds to milliseconds. The historical
+unbonding delay is 1,814,400,000 ms.
+
+Derive the original non-signing escrow and the native protocol account
+from the same genesis authority. Match the original escrow and slash
+sink to that derivation. Check the mapped accounts and currency against
+the root fee record and the independently reconstructed escrow holding.
+Keep the full holding even when it exceeds the bonded principal. Refuse
+a changed context, an existing staking parameter in either version, or
+any failure to reproduce the complete typed parameter cell. Run Core's
+unchanged resource checks on both versions. This recovery grants no
+authority to activate a runtime or change the NPoS schedule.
+
+At commissioning, authenticate the same context independently and
+require the original pre-policy form on the source. The target must
+contain the exact native staking parameter in both current and undo
+images. Reject even a valid replacement with a changed monetary term.
 
 The custody rehearsal now tests a **separate archive** alongside the
 disposable World. Verify the six multisig commitments by replaying
@@ -637,8 +684,20 @@ the registrations and reverse membership indexes for the mapped
 controllers, preserving policy, home domain and lifetime. Compare their
 canonical bytes against the current executor. Never mark an expired
 proposal executed or transfer approvals to a changed account, instruction
-or occurrence. Code 1287 records that this separate historical archive
-lacks a governed publication and non-reuse rule.
+or occurrence. Code 1287 records that the historical archive and its
+reservations still need a certified publication. In the isolated
+reader, join each approval outcome to its terminal record and execution
+receipt. Derive all 87 original occurrence IDs and the corresponding
+87 IDs under the mapped accounts, including the expired proposal.
+Check their instruction commitments, disjointness, owner membership
+and the ordered inventory digest before and after the cold read.
+The immutable source holds the original evidence. The native candidate
+keeps 174 reservations and 109 mapped registry entries in contract state.
+The executor checks reservations when resolving a proposal and its fees.
+Snapshot validation rejects a partial reservation table or a conflicting live
+occurrence. Commissioning also rejects removal of the entire table or a
+touched multisig undo entry. These checks take effect on the network only
+when an authorized successor is installed.
 
 The temporary reader combines the closed journal with mapped metadata
 and discards the view after inspection. The `custody` report binds the
@@ -646,13 +705,20 @@ historical index, native journal, multisig and contract evidence by
 separate digests. The `split_storage_read` flag can be set only after
 Core accepts the keyed disposable projection and the retained multisig bytes
 are checked again. The only permitted refusals for this diagnostic are the
-closed runtime journal (1239), code and manifests (1198 each), the separate
-multisig archive (1287) and the pending SCCP sender binding (654). A second
-SCCP error such as 204 prevents a successful split read. Both `storage_read`
-and `executable` stay false.
+closed runtime journal (1239), code and manifests (1198 each) and the separate
+multisig archive (1287). Any SCCP refusal, such as 654 or 204, prevents a
+successful split read. Both `storage_read` and `executable` stay false.
 The reader cannot authorize a runtime, admit the
 old bytecode or sign replacement manifests. Never use its output as a
 successor or a signing request.
+
+Two isolated runs against the signed 22,436 donor reported
+`split_storage_read=true`. Each converted 47 fields, retained 184,
+added one, verified one and rejected four. The remaining refusals were
+contract code and manifests (1198), runtime changes (1239) and smart
+contract state (1287). The ordinary reader still rejected controllers,
+contract code, manifests and runtime changes. Repeat both runs from the
+actual final predecessor before relying on any of these comparisons.
 
 At commissioning, derive the retained journal again from the independently
 hashed source. This narrow profile requires the same four seats and the
@@ -683,6 +749,19 @@ code. Obtain matching sources, verify each rebuilt artifact under the target
 profile and reconcile the scopes, deployed instances, state, triggers and
 outstanding work before proposing any replacements. Matching the ABI alone
 does not establish artifact validity or authorize a replacement.
+
+The isolated conversion checks all 13 originals and 13 instance bindings
+against the original signed interfaces. It derives 12 distinct host images.
+One detached and one bound artifact converge on byte-identical code, the
+same unsigned manifest and the same limit. Retain both origins and require
+each endorsement. Reject collisions between two active artifacts. Ten
+originals, including eight bound images, carry an ordinary cycle bound that the current
+host does not enforce in ordinary execution. Gas alone cannot reproduce
+the original prefetch trap. Check the old limit, gas accounting, side
+effects and fault ordering through every invocation path, including
+callbacks and nested calls. Verify the 298 durable declarations and
+their mapped state before requesting approval. Admission of a draft
+does not establish execution equivalence.
 
 Code 919 means the historical signature verified but the mapped callback
 requires a different signing body. Run the same command with
@@ -760,8 +839,8 @@ target exports from actual candidate storage. The following inputs are required.
 
 ##### Prepare a release and its detached authorizations
 
-The `native-successor` build can prepare the two reviewed manifests. All
-three commands below repeat the authenticated archive walk. Give each
+The `native-successor` build can prepare the two reviewed manifests. Each
+commissioning command repeats the authenticated archive walk. Give each
 command a fresh destination under a private parent. Use the donor payload
 SHA-256 obtained independently from the four verified snapshot attestations.
 
@@ -775,8 +854,8 @@ supplied snapshot digest and the committee that actually finalized A. It
 cannot establish possession of the donor or independently verify snapshot
 signatures. Never use it as a release or execution approval.
 
-After the governed changes are authorized, assemble the reviewed package
-in a separate private directory. The four files below are in review order.
+Assemble the package for review in a separate private directory.
+The four files below are in review order.
 
 | File | Required content |
 |---|---|
@@ -791,8 +870,80 @@ filename above, terminated by LF. Verify the actual release and its provenance
 before approving these digests. An executable header, embedded version or
 matching inventory alone cannot establish what the binary will execute.
 
-Populate the local evidence directory as above, leaving the two manifests
-to be generated. Check the source and target roots independently against
+##### Review the proposed one-time runtime and contract authorizations
+
+The following offline workflow is specific to the original Taira cut at
+22,483. It requires ratification before use. A new tip, different committee
+or different release invalidates this review. Both the original and projected
+electorates must match in order. Verify the original signed source and place
+the exact `source.snapshot` and `pre-execution-npos.norito` under `$LOCAL`.
+Keep private artifacts on an isolated host.
+
+For an isolated check before collecting approvals, pass the lowercase hex
+of the public `source-review.norito` and a read-only view of the retained
+payload. The command takes no history prefix and writes only aggregate JSON.
+
+```sh
+taira-verify-history --migration native-boundary-review "$LOCAL/source.snapshot" "$SOURCE_REVIEW_HEX"
+```
+
+The reader checks the exact replayed source, payload digest and original
+clock. It verifies the retained journal, projected change, both multisig
+identities for every historical occurrence, contract images, manifests,
+instance bindings and unsigned signing frames. Repeat in a fresh process
+and compare the reported digests independently. This narrow test cannot
+restore a complete executable snapshot or authorize publication.
+
+Two independent processes reading the retained 22,483 payload reproduced
+the five closed decisions, the 174 reservations and all 13 unsigned author
+requests. Their 22,484 proposal matched the independent full-catalog
+projection. The broader storage rehearsal at 22,436 remains a separate
+result. Neither run installed the runtime or changed the validator set.
+
+Use `taira-review-runtime INVENTORY_DIR 22484 NEW_DIR DONOR_DIR --full-catalog`
+to prepare the unqualified selection, change and all 1,248 definitions. The
+seven additions alone cannot populate the reviewed package. Have the release
+reviewers independently verify the selection and full catalog. Place the
+exact evidence for that review and execution qualification at
+`$LOCAL/runtime-qualification.evidence`. The tool binds its digest. Reviewing
+the contents remains each ratifier's responsibility.
+
+```sh
+verify_taira_cut commission-runtime-request "$DONOR_SHA256" "$LOCAL" "$PACKAGE" "$STAGING/runtime-request"
+verify_taira_cut commission-runtime-assemble "$DONOR_SHA256" "$LOCAL" "$PACKAGE" "$RUNTIME_SIGNATURES" "$STAGING/runtime-receipt"
+```
+
+Each original seat must authorize the entire domain-separated
+`runtime-signing.bin` in its own right. Use the same raw signature file
+convention as below in a separate directory. Retain the resulting canonical
+`runtime-certificate.norito` under `runtime/taira_migration/certificate` with
+an explicit absent predecessor. The original five closed decisions stay
+unchanged. The special receipt covers the one reviewed edge only. It cannot
+supply an ordinary scheduled change, notice, support, or a Parliament vote.
+Ordinary governance continues to apply to later changes.
+
+```sh
+verify_taira_cut commission-author-request "$DONOR_SHA256" "$LOCAL" "$STAGING/author-request"
+verify_taira_cut commission-author-verify "$DONOR_SHA256" "$LOCAL" "$LOCAL/author-approvals.json" "$STAGING/author-review"
+```
+
+Keep `author-requests.json` private. Review all original signatures, scopes,
+callbacks, retained execution limits and signing preimages. For each original
+row digest the corresponding author must sign the decoded bytes of both
+`manifest_payload_hex` and `origin_payload_hex`. The canonical Norito JSON
+response maps every original row digest to `manifest` (the new
+`ManifestProvenance`) and `origin` (the separate signature). The second
+signature binds the original signing body, instance list, projected artifact,
+cycle limit and new signing body. Reusing an endorsement across origins fails.
+A verification receipt grants no installation authority.
+
+##### Review the complete transition
+
+After independent qualification and authorization, populate the local
+evidence directory as above, leaving the two manifests to be generated.
+Keep the qualification evidence and contract approvals there. The verifier
+recomputes all three target contract stores and verifies the exact stored
+runtime certificate against the reviewed package. Check the source and target roots independently against
 the execution and publication evidence. The request checks the target
 snapshot, installed controller store, keyed State, runtime closure and
 implementation support. It includes the reconciled history, monetary and

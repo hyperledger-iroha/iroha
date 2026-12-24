@@ -114,7 +114,7 @@ const ROW_COUNTS = Object.freeze({
   "control.steps": 42,
   "control.certificates": 11,
   "control.spec_examples": 4,
-  "control.controls": 48,
+  "control.controls": 60,
   "control.controls of an EVM target": 24,
   "control.rejected": 9,
   "control.rejected with a destination outcome": 8,
@@ -724,7 +724,7 @@ describe("SCCP v1 fixtures: the JavaScript model reproduces the reference", () =
   it("rebuilds every control leaf with its 199-byte preimage, and the constraint verdict of every rejected one", () => {
     for (const row of [...CONTROL.spec_examples, ...CONTROL.controls]) {
       const what = `${row.target} r${row.route_revision} n${row.control_nonce} t${row.track}`;
-      const profile = row.target === "ton-mainnet" || row.target === "ton-testnet" ? null : m.profileOf(row.target);
+      const profile = row.target.startsWith("ton-") ? null : m.profileOf(row.target);
       assert.equal(row.destination_word, CONTROL.destination_words[row.target], what);
       const fields = {
         laneBytes: row.lane_bytes,

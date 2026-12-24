@@ -22,6 +22,30 @@ fn taira_cold_bounds_and_refusals_never_echo_input() {
 }
 
 #[test]
+fn taira_cold_nested_transfer_errors_keep_only_the_public_category() {
+    use crate::state::sccp_snapshot_state::SccpRestoreError;
+    for (name, expected) in [
+        ("state.sccp.sccp_outbound_messages", 282),
+        ("sccp_outbound_by_nonce", 282),
+        ("state.sccp.sccp_light_client_profiles", 289),
+        ("state.sccp.sccp_outbound_messages.private", 204),
+        ("state.service_state", 204),
+        ("unknown.private", 204),
+    ] {
+        let fault = ColdError::phase(
+            StateRestoreError::Sccp(SccpRestoreError::Json(json::Error::InvalidField {
+                field: name.into(),
+                message: "private".into(),
+            })),
+            270,
+        );
+        assert_eq!(fault.code(), expected);
+        assert_eq!(fault.field(), "sccp");
+        assert!(!fault.to_string().contains("private"));
+    }
+}
+
+#[test]
 fn taira_cold_derived_rejections_retain_only_the_check_and_phase() {
     let classify = |field: &str, fallback| {
         ColdError::phase(

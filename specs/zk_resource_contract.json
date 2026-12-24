@@ -21058,8 +21058,25 @@
         ]
       },
       {
-        "reason": "The Soracloud product: identifier, replica, lease and guest-resource bounds of its service and Inrou schemas, ciphertext, nonce and result bounds of its FHE jobs, the BFV refresh-transcript shape and the byte ceilings of its FHE proof envelopes (native STARK/FRI envelope, wrapper and OpenVerify envelope for input admission, public-key, bootstrap-key and full-bootstrap proofs), with the training, model-weight and agent bounds of its instruction handler. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. The FHE proof envelopes are admitted by size up to 8 MiB (plus 16 to 64 KiB of wrapper), while the native STARK/FRI verifier that checks them refuses every envelope above proof.stark_fri_max_envelope_bytes (1 MiB): an envelope between the two passes the size check of the handler and cannot verify. The ciphertext ceiling of a secret envelope (32 MiB) is above the transaction cap and cannot be reached through a transaction. C.3 to C.9 own the FHE workload and both mismatches; the product proof ceilings are named in the declared item proof.product_proof_ceilings.",
+        "reason": "The Soracloud product: identifier, replica, lease and guest-resource bounds of its service and Inrou schemas, ciphertext, nonce and result bounds of its FHE jobs, the BFV refresh-transcript shape and the byte ceilings of its FHE proof envelopes (native STARK/FRI envelope, wrapper and OpenVerify envelope for input admission, public-key, bootstrap-key and full-bootstrap proofs), with the training, model-weight and agent bounds of its instruction handler. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. The FHE proof envelopes are admitted by size up to 8 MiB (plus 16 to 64 KiB of wrapper), while the native STARK/FRI verifier that checks them refuses every envelope above proof.stark_fri_max_envelope_bytes (1 MiB): an envelope between the two passes the size check of the handler and cannot verify. The ciphertext ceiling of a secret envelope (32 MiB) is above the transaction cap and cannot be reached through a transaction. C.3 to C.9 own the FHE workload and both mismatches; the product proof ceilings are named in the declared item proof.product_proof_ceilings. The path, material-name and segment ceilings of a service revision, which each hosting node applies again, and the longest lifetime of an Inrou host advert (one hour) are bounds of the same records.",
         "files": [
+          {
+            "path": "crates/iroha_data_model/src/soracloud/admission_rules.rs",
+            "symbols": [
+              "SORA_ARTIFACT_PATH_MAX_BYTES_V1",
+              "SORA_HTTP_PATH_MAX_BYTES_V1",
+              "SORA_SERVICE_MATERIAL_NAME_MAX_BYTES_V1",
+              "SORA_SERVICE_MATERIAL_NAME_MAX_SEGMENTS_V1",
+              "SORA_SERVICE_MATERIAL_NAME_SEGMENT_MAX_BYTES_V1"
+            ],
+            "exprs": {
+              "SORA_ARTIFACT_PATH_MAX_BYTES_V1": "4 * 1024",
+              "SORA_HTTP_PATH_MAX_BYTES_V1": "512",
+              "SORA_SERVICE_MATERIAL_NAME_MAX_BYTES_V1": "256",
+              "SORA_SERVICE_MATERIAL_NAME_MAX_SEGMENTS_V1": "4",
+              "SORA_SERVICE_MATERIAL_NAME_SEGMENT_MAX_BYTES_V1": "128"
+            }
+          },
           {
             "path": "crates/iroha_data_model/src/soracloud/fhe.rs",
             "symbols": [
@@ -21133,7 +21150,8 @@
               "SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_OPEN_VERIFY_BYTES",
               "SORA_UPLOADED_MODEL_IDENTIFIER_MAX_BYTES_V1",
               "SORA_HF_REPO_ID_MAX_BYTES_V1",
-              "SORA_INROU_HOSTED_REPLICA_CAPACITY_V1"
+              "SORA_INROU_HOSTED_REPLICA_CAPACITY_V1",
+              "SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1"
             ],
             "exprs": {
               "SORA_INROU_PORTABLE_PATH_MAX_COMPONENTS_V1": "64",
@@ -21155,7 +21173,8 @@
               "SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_OPEN_VERIFY_BYTES": "SORACLOUD_FHE_FULL_BOOTSTRAP_EXECUTION_PROOF_MAX_STARK_WRAPPER_BYTES + 64 * 1024",
               "SORA_UPLOADED_MODEL_IDENTIFIER_MAX_BYTES_V1": "128",
               "SORA_HF_REPO_ID_MAX_BYTES_V1": "96",
-              "SORA_INROU_HOSTED_REPLICA_CAPACITY_V1": "1"
+              "SORA_INROU_HOSTED_REPLICA_CAPACITY_V1": "1",
+              "SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1": "60 * 60 * 1_000"
             }
           },
           {
@@ -23169,6 +23188,16 @@
         ]
       },
       {
+        "path": "crates/iroha_data_model/src/soranet/vpn_session.rs",
+        "reason": "The first handshake frame of a paid VPN circuit, which the client helper sends to the relay. The relay refuses a longer frame before it decodes it. The frame passes only between these two: no transaction, block or proof carries it.",
+        "symbols": [
+          "VPN_SESSION_OPEN_MAX_BYTES"
+        ],
+        "exprs": {
+          "VPN_SESSION_OPEN_MAX_BYTES": "1_200"
+        }
+      },
+      {
         "reason": "Snapshots and streaming of the node: digest, signature, manifest and Merkle overhead sizes and the generation count of a State snapshot on disk, and the entry, plaintext, ciphertext, key and decode bounds of a streaming session snapshot. Local files a node writes and reads back. Runtime-checkpoint transfer reads a peer's response in bounded chunks with a bounded transfer marker, independent of the length the response claims, and at most two checkpoint images (one visible awaiting promotion, one new original) are staged at once; they bound local reads and staging, not a transaction, block or proof.",
         "files": [
           {
@@ -23598,7 +23627,7 @@
         ]
       },
       {
-        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind.",
+        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind. The largest piece of a buffered tenant response handed to the HTTP writer at once splits a body and refuses nothing.",
         "files": [
           {
             "path": "crates/iroha_torii/src/app_api.rs",
@@ -24357,6 +24386,15 @@
             "exprs": {
               "MAX_PRIVATE_KEY_PEM_BYTES": "64 * 1024"
             }
+          },
+          {
+            "path": "crates/iroha_torii/src/tenant_lane.rs",
+            "symbols": [
+              "HELD_BODY_CHUNK_BYTES"
+            ],
+            "exprs": {
+              "HELD_BODY_CHUNK_BYTES": "64 * 1024"
+            }
           }
         ]
       },
@@ -24710,6 +24748,24 @@
             ],
             "exprs": {
               "max_payload_len": "VPN_CELL_LEN - VPN_HEADER_LEN"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/soranet/vpn_packet.rs",
+            "symbols": [
+              "IPV4_HEADER_BYTES",
+              "IPV6_HEADER_BYTES",
+              "MIN_PACKET_LEN"
+            ],
+            "exprs": {
+              "IPV4_HEADER_BYTES": "20",
+              "IPV6_HEADER_BYTES": "40",
+              "MIN_PACKET_LEN": "IPV4_HEADER_BYTES"
+            },
+            "term_of": {
+              "IPV4_HEADER_BYTES": [
+                "crates/iroha_data_model/src/soranet/vpn_packet.rs: MIN_PACKET_LEN"
+              ]
             }
           },
           {
@@ -30206,6 +30262,53 @@
             }
           }
         ]
+      },
+      {
+        "reason": "Fixed facts of the one commissioned Taira migration. Heights 22,483 (the last block of the old runtime), 22,484 (the first of the new one) and 22,436 (the anchor of the SCCP transfer history), the committed timestamp of archived block 10,471 and the 87 pairs of old and new multisig proposal identifiers each match exactly one pinned archive, and a digest pins the same content again. LIMIT and HISTORY_LIMIT cap the stored migration receipt (8 KiB) and the re-encoded five-row runtime journal (4 MiB) before those digests are compared. Only the Taira network reads them, and none is a ceiling of a live transaction, block or proof.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/runtime/taira_migration.rs",
+            "symbols": [
+              "LAST",
+              "FIRST",
+              "LIMIT",
+              "HISTORY_LIMIT"
+            ],
+            "exprs": {
+              "LAST": "22_483",
+              "FIRST": "LAST + 1",
+              "LIMIT": "8192",
+              "HISTORY_LIMIT": "4 << 20"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/runtime/taira_migration/repair.rs",
+            "symbols": [
+              "AT_MS"
+            ],
+            "exprs": {
+              "AT_MS": "1_794_054_860_464"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+            "symbols": [
+              "PAIRS"
+            ],
+            "exprs": {
+              "PAIRS": "87"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+            "symbols": [
+              "ANCHOR"
+            ],
+            "exprs": {
+              "ANCHOR": "22_436"
+            }
+          }
+        ]
       }
     ],
     "literals": {
@@ -31110,6 +31213,12 @@
               }
             },
             {
+              "path": "crates/iroha_data_model/src/soranet/vpn_packet.rs",
+              "sites": {
+                "packet.len().saturating_sub(offset) < 2": 2
+              }
+            },
+            {
               "path": "crates/iroha_torii/src/kagemusha_enrollment/worker/process.rs",
               "sites": {
                 "packet.len() < 5": 1
@@ -31729,14 +31838,6 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/sorafs/gateway/feed_transport.rs",
-              "sites": {
-                "(18..=19).contains(&b)": 1,
-                "(64..=127).contains(&b)": 1,
-                "a >= 240": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/sorafs/site.rs",
               "sites": {
                 "bits >= 5": 1,
@@ -31750,21 +31851,10 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/telemetry/peers/monitor.rs",
-              "sites": {
-                "(18..=19).contains(&octets[1])": 1,
-                "(64..=127).contains(&octets[1])": 1,
-                "octets[0] >= 240": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/utils.rs",
               "sites": {
                 "(0x23..=0x7e).contains(byte)": 1,
-                "(18..=19).contains(&b)": 1,
-                "(64..=127).contains(&b)": 1,
                 "*byte >= 0x80": 1,
-                "a >= 240": 1,
                 "value.len() <= max_characters.saturating_mul(4)": 1
               }
             },
@@ -31773,9 +31863,7 @@
               "sites": {
                 "(100..200).contains(&status)": 1,
                 "(100..600).contains(&code)": 1,
-                "(200..300).contains(&code)": 1,
-                "(64..=127).contains(&b)": 1,
-                "a >= 240": 1
+                "(200..300).contains(&code)": 1
               }
             },
             {
@@ -31976,9 +32064,7 @@
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs",
               "sites": {
-                "amount.scale().max(9)": 1,
-                "join_fee.scale().max(9)": 1,
-                "window_fee.scale().max(9)": 1
+                "base_fee.scale().max(9)": 1
               }
             },
             {
@@ -32525,8 +32611,8 @@
               "path": "crates/iroha_data_model/src/soracloud/deployment.rs",
               "sites": {
                 "component.len() > 255": 1,
-                "value.len() > 256": 2,
-                "value.len() > 512": 2
+                "value.len() > 256": 1,
+                "value.len() > 512": 1
               }
             },
             {
@@ -33241,12 +33327,6 @@
                 "nonce.len() > 64": 1,
                 "nonce_bytes.len() > 32": 1,
                 "type_names.len() > 64": 1
-              }
-            },
-            {
-              "path": "crates/iroha_torii/src/soracloud.rs",
-              "sites": {
-                "value.len() > 256": 1
               }
             },
             {
@@ -35134,12 +35214,12 @@
           ]
         },
         {
-          "reason": "The offline Taira restoration maps the name of a rejected World field to a diagnostic category. This comparison selects the store label printed with that category. The refusal is already decided, and the label bounds no size, count or work.",
+          "reason": "The offline Taira restoration maps the name of a rejected World field to a diagnostic category. These comparisons decide whether that category replaces the general one and select the store label printed with it. The refusal is already decided, and they bound no size, count or work.",
           "files": [
             {
               "path": "crates/iroha_core/src/state/taira_successor/cold.rs",
               "sites": {
-                "category >= 279": 1
+                "category >= 279": 2
               }
             }
           ]
@@ -35163,6 +35243,17 @@
               "sites": {
                 ".min( std::num::NonZeroUsize::new(self.capacity.saturating_mul(4)) .unwrap_or(std::num::NonZeroUsize::MIN), )": 1,
                 "self.capacity < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The restored Taira multisig reservations are exactly two rows for each of the 87 pinned pairs. This comparison stops the walk at the first surplus row; the exact count and the pinned digest decide afterwards.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+              "sites": {
+                "count > 2 * PAIRS": 1
               }
             }
           ]

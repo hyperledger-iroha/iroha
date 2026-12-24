@@ -1,5 +1,8 @@
 //! Governed lifecycle upgrades and committed activation provenance.
 
+#[path = "taira_migration.rs"]
+pub mod taira_migration;
+
 use super::{
     catalog::{GlobalFoundation, names_global_foundation},
     *,
@@ -324,10 +327,28 @@ pub fn committed_policy(
     let selected = world.runtime_selection();
     let selection = selected.id().map_err(|error| error.to_string())?;
     let active = trigger_lifecycle_enabled(selected).map_err(|error| error.to_string())?;
+    let migration = taira_migration::read(world, network, height, catalog)?;
+    if migration.is_some()
+        && (foundation.root != RootScopeV1::Universal
+            || foundation.selection != catalog.baseline_id
+            || !matches!(
+                crate::sumeragi::lanes::routing::read_routing_root_scope(world),
+                Ok(Some(
+                    iroha_data_model::block::consensus::SumeragiRootScope::Global
+                ))
+            ))
+    {
+        return Err("Taira migration requires the original universal root".into());
+    }
+    let terminal = migration
+        .as_ref()
+        .map_or(foundation.selection, |edge| edge.foundation);
+    let mut crossed_repair = false;
+    let mut crossed_migration = false;
     let mut cursor = selection;
     let mut visited = std::collections::BTreeSet::new();
     let mut lineage = Vec::new();
-    while cursor != foundation.selection {
+    while cursor != terminal {
         if !visited.insert(cursor) {
             return Err("cyclic committed runtime activation lineage".into());
         }
@@ -335,7 +356,35 @@ pub fn committed_policy(
             matches!(record.status, ChangeSetStatusV1::Activated(_))
                 && record.change_set.successor == cursor
         });
+        if taira_migration::target(network, cursor) {
+            let edge = migration
+                .as_ref()
+                .ok_or("missing Taira runtime migration receipt")?;
+            if foundation.root != RootScopeV1::Universal || candidates.next().is_some() {
+                return Err("conflicting Taira runtime migration provenance".into());
+            }
+            // A separately commissioned edge preserves the original lifecycle
+            // interval. It cannot manufacture an ordinary activation or support.
+            crossed_migration = true;
+            cursor = edge.predecessor;
+            continue;
+        }
+        if let Some(edge) = &migration
+            && cursor == edge.repaired
+        {
+            if !crossed_migration || candidates.next().is_some() {
+                return Err("conflicting Taira repair provenance".into());
+            }
+            // The separate migration reader has authenticated the exact
+            // original signed repair and its immutable predecessor.
+            crossed_repair = true;
+            cursor = edge.foundation;
+            continue;
+        }
         let Some((id, record)) = candidates.next() else {
+            if migration.is_some() {
+                return Err("incomplete Taira migration lineage".into());
+            }
             if foundation.root != RootScopeV1::Universal {
                 return Err("selected child runtime lacks committed activation provenance".into());
             }
@@ -369,7 +418,11 @@ pub fn committed_policy(
         lineage.push((*id, activated_height, &record.change_set));
         cursor = record.change_set.predecessor;
     }
-    let mut enabled = foundation.lifecycle_enabled;
+    if migration.is_some() != crossed_migration || crossed_repair != crossed_migration {
+        return Err("unrelated Taira migration receipt".into());
+    }
+    // The reviewed original universal foundation predates lifecycle output.
+    let mut enabled = migration.is_none() && foundation.lifecycle_enabled;
     let mut activation = None;
     let mut previous_order = None;
     for (id, activated_height, change) in lineage.into_iter().rev() {
@@ -382,16 +435,19 @@ pub fn committed_policy(
         previous_order = Some(order);
         for transition in &change.transitions {
             if let SelectionTransitionV1::SetServicesProfile(profile) = transition {
-                let next = catalog
-                    .service_enabled(
-                        *profile,
-                        "trigger_lifecycle",
-                        iroha_crypto::Hash::new(
-                            iroha_data_model::runtime::TRIGGER_LIFECYCLE_SERVICE_CLOSURE,
+                let next = migration
+                    .as_ref()
+                    .is_some_and(|edge| edge.original_trigger(id, activated_height, *profile))
+                    || catalog
+                        .service_enabled(
+                            *profile,
+                            "trigger_lifecycle",
+                            iroha_crypto::Hash::new(
+                                iroha_data_model::runtime::TRIGGER_LIFECYCLE_SERVICE_CLOSURE,
+                            )
+                            .into(),
                         )
-                        .into(),
-                    )
-                    .map_err(|error| error.to_string())?;
+                        .map_err(|error| error.to_string())?;
                 if next && !enabled {
                     activation = Some((
                         id,

@@ -22,7 +22,7 @@ use iroha_model_base::domain::DomainId;
 use norito::{json, json::Value};
 use quinn::{Connection, ConnectionError, Endpoint, crypto::rustls::QuicClientConfig};
 use sorafs_orchestrator::{
-    OrchestratorConfig, TransportPolicy,
+    bindings::config_from_json,
     soranet::{
         DirectoryArchive, DirectoryEvidence, DirectoryHead, PrivateReader,
         circuit::{
@@ -184,6 +184,10 @@ impl Site {
             &json!({
                 "mode": "Middle",
                 "listen": "127.0.0.1:0",
+                "tls": {
+                    "certificate_path": (self.path(&format!("{name}.crt"))),
+                    "private_key_path": (self.path(&format!("{name}.key")))
+                },
                 "handshake": {
                     "descriptor_manifest_path": (self.path(&format!("{name}.json"))),
                     "descriptor_commit_hex": (public["descriptor_commit_hex"].clone())
@@ -444,8 +448,7 @@ impl Reader {
         let plan = single_file_plan(&object.manifest, &object.plan).unwrap();
         let (connector, guards, dialed) = (&self.connector, &self.guards, &dialed);
         guards.lock().unwrap().clear();
-        let config =
-            OrchestratorConfig::default().with_transport_policy(TransportPolicy::SoranetStrict);
+        let config = config_from_json(&json!({ "transport_policy": "soranet-strict" })).unwrap();
         let content = self
             .state
             .read(&config, &plan, object.id, |target| async move {

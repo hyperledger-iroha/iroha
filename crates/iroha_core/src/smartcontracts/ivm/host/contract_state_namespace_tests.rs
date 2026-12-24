@@ -724,6 +724,7 @@ fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
         "runtime/taira_keyed_state/profile_cutover/certificate",
         "runtime/taira_read_scope/certificate",
         "runtime/taira_parliament_bootstrap/certificate",
+        crate::runtime::lifecycle_activation::taira_migration::CERTIFICATE_PATH,
         "runtime/parliament_candidate_activation/grant",
         "runtime/parliament_candidate_activation/certificate",
         "sorafs/repair/certificate",

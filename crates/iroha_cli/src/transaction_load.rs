@@ -711,11 +711,29 @@ impl Backend for SdkBackend {
     }
 }
 
+/// Keep formatting out of the interval between the offer and transport checks.
+struct Offer {
+    index: usize,
+    hash: TransactionHash,
+    offset_ns: i64,
+}
+impl Offer {
+    fn value(&self) -> Value {
+        norito::json!({
+            "event": "offer", "index": (self.index),
+            "hash": (self.hash.to_string()), "offset_ns": (self.offset_ns)
+        })
+    }
+}
 trait Recorder: Send + Sync + 'static {
     fn record(&self, event: Value) -> Result<()>;
+    fn record_offer(&self, offer: Offer) -> Result<()> {
+        self.record(offer.value())
+    }
 }
 enum JournalCommand {
     Record(Value),
+    Offer(Offer),
     Barrier(mpsc::SyncSender<()>),
     // Box only the large request owner to keep every queue slot compact;
     // channel capacity and the canonical frame bound still limit retention.
@@ -746,6 +764,11 @@ impl Recorder for JournalSender {
     fn record(&self, event: Value) -> Result<()> {
         self.0
             .try_send(JournalCommand::Record(event))
+            .map_err(|_| eyre!("bounded diagnostic writer is saturated or unavailable"))
+    }
+    fn record_offer(&self, offer: Offer) -> Result<()> {
+        self.0
+            .try_send(JournalCommand::Offer(offer))
             .map_err(|_| eyre!("bounded diagnostic writer is saturated or unavailable"))
     }
 }
@@ -815,6 +838,7 @@ impl Journal {
             for command in receiver {
                 let event = match command {
                     JournalCommand::Record(event) => event,
+                    JournalCommand::Offer(offer) => offer.value(),
                     JournalCommand::RetainSignedRequest(request, acknowledgment) => {
                         if acknowledgment.is_closed() || !retained_requests.insert(request.index())
                         {
@@ -1299,10 +1323,11 @@ async fn collect_phase<B: Backend, C: Clock, R: Recorder>(
                     let offset = clock.now();
                     let plan = &records[index].plan;
                     let start = schedule.offer(plan, offset).and_then(|()| {
-                        recorder.record(norito::json!({
-                            "event": "offer", "index": index,
-                            "hash": (payload.hash.to_string()), "offset_ns": offset
-                        }))?;
+                        recorder.record_offer(Offer {
+                            index,
+                            hash: payload.hash,
+                            offset_ns: offset,
+                        })?;
                         // A delayed journal must not authorize a late send.
                         schedule.offer(plan, clock.now())
                     });

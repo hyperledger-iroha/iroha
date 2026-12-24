@@ -4484,6 +4484,7 @@
    "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
    "attribution": "path_rule",
    "sites": [
+    ["crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_crypto/src/ram_lfe.rs", "unavailable", "local_resource", 4],
     ["crates/iroha_crypto/src/ram_lfe/canonical.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_crypto/src/ram_lfe/phone_control.rs", "unavailable", "local_resource", 2]
@@ -4824,7 +4825,7 @@
    "note": "Publishing an HttpService on Inrou requires the local durable preseed receipt or signed rolling receipts from the target hosts. The optional devnet rehearsal is separate. Operators can inspect pin approval, revision readiness and rollback progress. Inrou slot status reports host eligibility, lease egress, process and configuration generation, guest health and reachability. HostUnavailable means the host lost eligibility. Unavailable reports guest health. These observations can differ across nodes and do not determine FHE proof validity.",
    "sites": [
     ["crates/iroha_cli/src/soracloud.rs", "qualification", "qualification", 53],
-    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 49],
+    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 47],
     ["crates/iroha_cli/src/soracloud/availability.rs", "qualification", "qualification", 1],
     ["crates/iroha_cli/src/soracloud/readiness.rs", "qualification", "readiness", 8],
     ["crates/iroha_cli/src/soracloud/revision.rs", "qualification", "readiness", 2],
@@ -4895,7 +4896,7 @@
     ["crates/iroha_data_model/src/sorafs/proof_ledger.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sorafs/reserve/proof.rs", "activation", "activation", 2],
     ["crates/iroha_torii/src/sorafs/api.rs", "activation", "activation", 1],
-    ["crates/irohad/src/soracloud_runtime.rs", "activation", "lifecycle", 16]
+    ["crates/irohad/src/soracloud_runtime.rs", "activation", "lifecycle", 40]
    ]
   },
   {
@@ -5101,7 +5102,7 @@
    "sites": [
     ["crates/iroha_core/src/smartcontracts/isi/sorafs_proof_outcome.rs", "unavailable", "local_resource", 2],
     ["crates/iroha_data_model/src/sorafs/proof_ledger.rs", "unavailable", "local_resource", 1],
-    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "local_resource", 5]
+    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "local_resource", 8]
    ]
   },
   {
@@ -7871,7 +7872,7 @@
  },
  "summary": {
   "entries": 254,
-  "sites": 1677,
+  "sites": 1678,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 39, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

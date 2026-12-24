@@ -97,7 +97,8 @@ async fn cells_lost_on_the_wire_are_repaired_without_extra_packets() {
                 session.client.state.receive(&cell, now);
             }
         }
-        assert_eq!(session.relay.state.repairs, [16, 17, 18, 24]);
+        // The client cannot report the lost slot 16, so the repair of slot 10 waits for slot 17.
+        assert_eq!(session.relay.state.repairs, [16, 17, 19, 24]);
         assert!(session.client.state.repairs.is_empty());
         session.client.state.check_complete(2);
         session.relay.state.check_complete(1);

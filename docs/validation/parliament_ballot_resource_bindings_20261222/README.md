@@ -238,7 +238,9 @@ pass counts in the logical model. They do not transfer the compiled
 measurements to a new executable.
 
 The [next source delta](codec-scope.json) binds 195 paths after the
-Norito derive split. It adds both derive manifests and eight sources
+Norito derive split. `Cargo.lock` is one of them and is compared
+[by its resolved packages](#lockfile-identity). The delta adds both derive
+manifests and eight sources
 covering field destinations, validation, slice decoding and attribute
 syntax. The fixed scalar widths, field order, enum tags, authorization
 checks and accepted sizes remain the same. The new Kaigi dispatch entries
@@ -251,8 +253,9 @@ adds a network helper export. Neither changes the ballot wire format.
 
 Of the 92 standalone verifier inputs, only the workspace manifest and
 lockfile changed. The provider dependencies and schedule are unchanged.
-The tests reconstruct the original 92 digests from the measured manifest
-and check both versions of the two affected analysis tools. Every
+The tests reconstruct the original 92 digests from the measured manifest.
+They match the two affected analysis tools to this delta and their measured
+versions to the frozen records. Every
 numerical term in the combined logical report is unchanged. The
 [dependent](codec-scope/ideal_sampler_accounting/receipt.json)
 [reports](codec-scope/oracle_log_circuit/receipt.json) retain their
@@ -312,6 +315,129 @@ conditional visits per path. The analysis assumes successful 32-byte
 construction, the recorded platform path, ordinary ABI behavior,
 relocation, disjoint locals and no unmodeled transfers. It cannot
 establish how often those paths run or the CPU path a host selects.
+
+## Lockfile identity
+
+The model used to pin all of `Cargo.lock`. A merge on 22 December 2026 added
+two dependencies to `iroha_adoption_import`, which the ballot crates do not
+use, and every check that shares the pin refused. The
+[checker](../../../scripts/check_parliament_ballot_resource_accounting.py) now
+pins the 91 source and manifest files by content, together with the locked
+packages that `iroha_zkp_vole` and `iroha_parliament_ballot_proof` can reach.
+
+They are now 201 packages. Most arrive through Norito, a development
+dependency of the proof crate. The lockfile does not mark such dependencies,
+so they are included. A changed version, source,
+checksum or dependency in any of them fails the check, as does a missing or
+ambiguous dependency. Edits elsewhere in the lockfile do not. Cargo features
+are set by the manifests and are not part of the lockfile.
+
+The [measured lockfile](Cargo.lock.template) has the digest listed in the
+timed source list and resolves 200 packages. The derive split added
+`norito_derive_syntax`, a workspace crate used by `norito_derive` and
+`iroha_schema_derive`. Every other package and dependency is the same. The
+[accounting test](../../../scripts/tests/check_parliament_ballot_resource_accounting_test.py)
+checks this. Of the other 91 files only the workspace manifest differs from
+the timed build, which registers new workspace crates. The test also rebuilds
+the whole-file identity
+`ed6e4ba1cef4ff51f98f95a7fb3c5c7928f22e964118758b64c0436ec68b718d`
+recorded by the compiled receipts.
+
+The accounting report, the sampler report and the oracle report were
+regenerated with their own tools after this change and the derive split.
+Only source identities and one sentence about the pin differ. All counts
+and bounds are the same. The two receipts name the
+[earlier](ideal_sampler_accounting/receipt.json)
+[receipts](oracle_log_circuit/receipt.json) they follow.
+
+The [request](../../../scripts/check_parliament_ballot_request_accounting.py) and
+[prover](../../../scripts/parliament_ballot_prover_accounting.py) checks also pin the
+checker's bytes. With the earlier checker digest their inventories still give
+the earlier pins, so no other input has changed. Their pins were then updated,
+and their results are the same.
+
+## Not measured again
+
+No worker was built or run for the lockfile change. The following records
+are unchanged and describe the images built with the measured lockfile, not
+a binary built from the current checkout.
+
+- The timings in [cold.json](cold.json), [cpu-diagnostic.json](cpu-diagnostic.json)
+  and [load-study.json](load-study.json). The failed 250 ms check stands.
+- The heap peaks in [charged-peaks.json](charged-peaks.json).
+- The image analyses in [worker-provider.json](worker-provider.json) and
+  [worker-expansion.json](worker-expansion.json). They need the four retained
+  images, which were not available on the machine that made this change.
+  Both name the earlier versions of the accounting checker and the verifier
+  schedule, which the frozen timing receipt and source delta also list. The
+  tests recompose both sets of totals from the retained observations with the
+  current schedule and get the same numbers.
+- The image analyses in [worker-tls.json](worker-tls.json),
+  [worker-exceptions.json](worker-exceptions.json) and
+  [worker-routing.json](worker-routing.json). Their tools did not change.
+- The [recheck](recheck/timing.json) series and its image analyses.
+
+The provider audit compares the whole lockfile with the build receipt. To
+repeat it on the retained images, use a separate clone of this checkout with
+`Cargo.lock.template` copied over `Cargo.lock`. New images need a new
+measurement campaign.
+
+## Integrated worker replay
+
+The [measured calls](integrated/timing.json) use
+`537c5673430e77cdbccb7ef0d034a08c53e85a61` on the shared Apple M1 Ultra
+with normal OS caches. The same 124 proof identities and retries were
+checked for each standalone series. The six canonical cases retain their
+public stamps. Both modes passed 55 canonical controls each and the
+[charged campaign](integrated/charged-peaks.json) matched 60 pairs.
+
+| Accelerated measurement | Calls | Maximum (ms) | At least 250 ms |
+|---|---:|---:|---:|
+| Canonical cold verification in fresh processes | 186 | 105.058 | 0 |
+| Standalone charged process including launch | 248 | 230.363 | 0 |
+| Standalone release, fresh inputs | 248 | 312.411 | 3 |
+| Deploy series 1 | 248 | 134.289 | 0 |
+| Deploy series 2 | 248 | 125.536 | 0 |
+| Deploy series 3 | 248 | 250.863 | 1 |
+
+**The strict check failed on four of 1,426 calls.** The maximum at the
+14 original deploy positions was 106.973 ms. Release missed on two valid
+1,000-seat votes and one late-invalid 1,000-seat vote. The third deploy
+series missed on valid registration. Including launch for the same 186
+canonical observations gives one additional latency over the threshold
+at 267.410 ms. This is a second clock on the same observation. No retry,
+host-load correction or CPU-time substitution removes a miss.
+
+The [compiled comparison](integrated/worker-replay.json) covers four
+fresh images. To reproduce it with the original binary and stack captures,
+run `python3 scripts/parliament_ballot_worker_replay.py --root CAPTURE --output NEW_FILE`.
+It recomputes the five component reports, verifies their exact hashes,
+then checks the provider transfers, release guards and runtime paths.
+Exit 1 preserves the comparison with the missed deadline. Exit 2 indicates
+the comparison could not be made. The original captures are required.
+Rebuilding can move code and TLS again.
+
+Both canonical images moved the observer from offset `0x50` to `0x88`.
+The template still occupies 6,488 bytes. The two wait targets, destructor
+callback, native registration and both vector growth destinations were
+checked again. The four observer calls still share one guard and at most
+one 64-byte list request on the assumed fresh thread. Fourteen of sixteen
+native release sites test the arena range. The two remaining sites are
+slow drops for initialized and uninitialized thread objects. The checked
+constructor requests 16 header bytes and 40 payload bytes at alignment 8.
+The object free requires a prior weak count of one and a non-sentinel
+pointer. These per-entry facts do not bound entries, other native
+allocations or stack depth.
+
+The [diagnostic string model](../../../scripts/parliament_ballot_diagnostic_accounting.py)
+counts both strings during malformed envelope rejection and rounds old
+and replacement buffers separately. The longest of six header messages
+has 94 bytes and occupies at most 384 buddy bytes during growth. The
+separate layout configuration refusal has 105 bytes. Across nine fixed
+and nine numeric Norito alternatives the largest bound is 640 live and
+1,152 cumulative buddy bytes. The model distinguishes decoding a context,
+rejecting an envelope and retaining a typed local refusal. Dynamic
+messages, other owners and formatter internals are excluded.
 
 ## Evidence boundary
 

@@ -2,10 +2,13 @@
 #[path = "multisig_fee_proposal.rs"]
 mod fee_proposal;
 mod parliament_rekey;
+mod reservations;
 pub(crate) use fee_proposal::{
     fee_proposal_key_is_unused, read_pending_fee_proposal, read_registered_account_state,
     read_settled_fee_proposal,
 };
+pub(crate) use reservations::validate_reservation_history;
+pub use reservations::{taira_reservation_rows, verify_taira_reservations};
 
 #[cfg(test)]
 pub(crate) use fee_proposal::install_executed_fee_proposal_fixture;
@@ -2849,6 +2852,7 @@ fn store_multisig_proposal_state(
     state_transaction: &mut StateTransaction<'_, '_>,
     proposal_state: &MultisigProposalState,
 ) -> Result<(), ValidationFail> {
+    reservations::ensure_unused(&state_transaction.world, &proposal_state.proposal_id)?;
     let key = multisig_proposal_state_key(
         &proposal_state.multisig_account_id,
         &proposal_state.proposal_id,
@@ -2874,6 +2878,7 @@ fn store_multisig_proposal_terminal_state(
     state_transaction: &mut StateTransaction<'_, '_>,
     terminal_state: &MultisigProposalTerminalState,
 ) -> Result<(), ValidationFail> {
+    reservations::ensure_unused(&state_transaction.world, &terminal_state.proposal_id)?;
     validate_terminal_occurrence(terminal_state)
         .map_err(|error| retain_multisig_read_attempt(state_transaction, error))?;
     let bytes =
@@ -2901,6 +2906,7 @@ fn store_multisig_proposal_terminal_execution_state(
     terminal_state: &MultisigProposalTerminalState,
     entrypoint_account: &AccountId,
 ) -> Result<(), ValidationFail> {
+    reservations::ensure_unused(&state_transaction.world, &terminal_state.proposal_id)?;
     let Some(terminal_entrypoint_hash) = state_transaction
         .tx_call_hash
         .as_ref()
@@ -2949,6 +2955,7 @@ fn store_multisig_approval_outcome(
     instructions_hash: &HashOf<Vec<InstructionBox>>,
     status: MultisigApprovalOutcomeStatusV1,
 ) -> Result<(), ValidationFail> {
+    reservations::ensure_unused(&state_transaction.world, proposal_id)?;
     let Some(entrypoint_hash) = state_transaction
         .tx_call_hash
         .as_ref()
@@ -3050,6 +3057,7 @@ pub(crate) fn read_sized_proposal_state<W: WorldReadOnly>(
     account: &AccountId,
     proposal_id: &MultisigProposalId,
 ) -> Result<Option<(MultisigProposalState, usize)>, Attempt<ValidationFail>> {
+    reservations::ensure_unused(world, proposal_id)?;
     let key = multisig_proposal_state_key(account, proposal_id);
     let Some(bytes) = world.smart_contract_state().get(&key) else {
         return Ok(None);

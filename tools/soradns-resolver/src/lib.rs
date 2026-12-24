@@ -66,10 +66,10 @@ use tokio::{
     signal,
     sync::{OwnedSemaphorePermit, RwLock, Semaphore},
     task::{JoinHandle, JoinSet},
-    time::{Instant, MissedTickBehavior, interval_at, timeout},
+    time::{Instant, MissedTickBehavior, interval_at, sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 const DNS_CONTENT_TYPE: &str = "application/dns-message";
 const MAX_DNS_MESSAGE_BYTES_V1: usize = u16::MAX as usize;
 const MAX_DOH_GET_ENCODED_BYTES_V1: usize = MAX_DNS_MESSAGE_BYTES_V1.div_ceil(3) * 4;
@@ -77,6 +77,9 @@ const MAX_DOT_CONCURRENT_SESSIONS_V1: usize = 256;
 const OPERATIONS_AUTH_TOKEN_FILE_MAX_BYTES_V1: usize = 258;
 const DOT_TLS_HANDSHAKE_TIMEOUT_V1: Duration = Duration::from_secs(5);
 const DOT_IO_TIMEOUT_V1: Duration = Duration::from_secs(15);
+/// First pause after a failed accept. Each further failure doubles it.
+const ACCEPT_FIRST_PAUSE_V1: Duration = Duration::from_millis(10);
+const ACCEPT_LONGEST_PAUSE_V1: Duration = Duration::from_secs(1);
 const HTTP_CONNECT_TIMEOUT_V1: Duration = Duration::from_secs(5);
 const HTTP_REQUEST_TIMEOUT_V1: Duration = Duration::from_secs(15);
 const HTTP_REDIRECT_LIMIT_V1: usize = 5;
@@ -303,9 +306,12 @@ impl ResolverDaemon {
         Arc::clone(&self.state)
     }
     /// Performs a single synchronization pass and returns the number of tracked zones.
+    ///
+    /// The last sync time advances only when every source was read, so that its age shows an
+    /// operator a source that keeps failing.
     pub async fn sync_once(&self) -> Result<usize> {
-        let loaded = self.fetch_proof_bundles().await?;
-        let adverts = self.fetch_rad_entries().await?;
+        let (loaded, all_bundles) = self.fetch_proof_bundles().await?;
+        let (adverts, all_adverts) = self.fetch_rad_entries().await?;
         let mut state = self.state.write().await;
         let bundle_diff = state.update_bundles(loaded)?;
         self.events.emit_bundle_diff(&bundle_diff);
@@ -323,10 +329,14 @@ impl ResolverDaemon {
             expired_resolvers = expirations.expired_resolvers.len(),
             "resolver sync pass completed"
         );
-        self.metrics.update_last_sync(now);
+        if all_bundles && all_adverts {
+            self.metrics.update_last_sync(now);
+        }
         Ok(state.zone_count())
     }
-    async fn fetch_proof_bundles(&self) -> Result<HashMap<String, ProofBundleV1>> {
+    /// Returns the valid bundles and whether every source was read.
+    async fn fetch_proof_bundles(&self) -> Result<(HashMap<String, ProofBundleV1>, bool)> {
+        let mut complete = true;
         let mut loaded: HashMap<String, ProofBundleV1> = HashMap::new();
         let mut retained_bytes = 0usize;
         for source in self.config.bundle_sources() {
@@ -383,15 +393,22 @@ impl ResolverDaemon {
                         retained_bytes = next_retained;
                     }
                 }
-                Err(error) => warn!(
-                    ?error,
-                    "failed to fetch proof bundles from configured source"
-                ),
+                Err(error) => {
+                    complete = false;
+                    warn!(
+                        ?error,
+                        "failed to fetch proof bundles from configured source"
+                    );
+                }
             }
         }
-        Ok(loaded)
+        Ok((loaded, complete))
     }
-    async fn fetch_rad_entries(&self) -> Result<HashMap<String, ResolverAttestationDocumentV1>> {
+    /// Returns the valid entries and whether every source was read.
+    async fn fetch_rad_entries(
+        &self,
+    ) -> Result<(HashMap<String, ResolverAttestationDocumentV1>, bool)> {
+        let mut complete = true;
         let mut adverts: HashMap<String, ResolverAttestationDocumentV1> = HashMap::new();
         let mut retained_bytes = 0usize;
         for source in self.config.rad_sources() {
@@ -456,17 +473,23 @@ impl ResolverDaemon {
                         retained_bytes = next_retained;
                     }
                 }
-                Err(error) => warn!(
-                    ?error,
-                    "failed to fetch resolver adverts from configured source"
-                ),
+                Err(error) => {
+                    complete = false;
+                    warn!(
+                        ?error,
+                        "failed to fetch resolver adverts from configured source"
+                    );
+                }
             }
         }
-        Ok(adverts)
+        Ok((adverts, complete))
     }
     /// Run the daemon, spawning DNS transports and the event stream endpoint.
     pub async fn run(&self) -> Result<()> {
         let _ = self.sync_once().await?;
+        let doh_listeners = bind_listeners("DoH", self.config.doh_listen()).await?;
+        let dot_listeners = bind_listeners("DoT", self.config.dot_listen()).await?;
+        let event_listeners = bind_listeners("event stream", self.event_addr.as_slice()).await?;
         let mut tasks: Vec<JoinHandle<()>> = Vec::new();
         let sync_interval = self.config.sync_interval();
         if !sync_interval.is_zero() {
@@ -483,33 +506,33 @@ impl ResolverDaemon {
             });
             tasks.push(handle);
         }
-        for &addr in self.config.doh_listen() {
+        for listener in doh_listeners {
             tasks.push(tokio::spawn(start_doh_server(
-                addr,
+                listener,
                 self.state.clone(),
                 self.metrics.clone(),
                 sync_interval,
             )));
         }
-        for &addr in self.config.dot_listen() {
-            if let Some(tls) = &self.tls {
-                tasks.push(tokio::spawn(start_dot_server(
-                    addr,
-                    Arc::clone(&tls.rustls),
-                    self.state.clone(),
-                )));
-            } else {
-                warn!(%addr, "DoT listener requested without TLS configuration; skipping");
-            }
+        for listener in dot_listeners {
+            let tls = self
+                .tls
+                .as_ref()
+                .expect("validated DoT listener has TLS material");
+            tasks.push(tokio::spawn(start_dot_server(
+                listener,
+                Arc::clone(&tls.rustls),
+                self.state.clone(),
+            )));
         }
-        if let Some(addr) = self.event_addr {
+        for listener in event_listeners {
             let authorization = Arc::clone(
                 self.operations_authorization
                     .as_ref()
                     .expect("validated operational listener has bearer authentication"),
             );
             tasks.push(tokio::spawn(start_event_server(
-                addr,
+                listener,
                 self.events.clone(),
                 AppContext::new(self.state.clone(), self.metrics.clone(), sync_interval),
                 authorization,
@@ -529,68 +552,83 @@ impl ResolverDaemon {
         Ok(())
     }
 }
+/// Bind every address or fail. A daemon that runs without a configured listener looks healthy to its
+/// operator.
+async fn bind_listeners(label: &str, addresses: &[SocketAddr]) -> Result<Vec<TcpListener>> {
+    let mut listeners = Vec::with_capacity(addresses.len());
+    for addr in addresses {
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|error| eyre::eyre!("failed to bind {label} listener {addr}: {error}"))?;
+        info!(%addr, "{label} listener bound");
+        listeners.push(listener);
+    }
+    Ok(listeners)
+}
 async fn start_doh_server(
-    addr: SocketAddr,
+    listener: TcpListener,
     state: SharedState,
     metrics: MetricsRegistry,
     sync_interval: Duration,
 ) {
-    match TcpListener::bind(addr).await {
-        Ok(listener) => {
-            info!(%addr, "DoH listener bound");
-            let ctx = AppContext::new(state, metrics, sync_interval);
-            let router = Router::new()
-                .route("/dns-query", get(doh_get))
-                .route("/dns-query", post(doh_post))
-                .layer(DefaultBodyLimit::max(MAX_DNS_MESSAGE_BYTES_V1))
-                .with_state(ctx);
-            if let Err(error) = axum::serve(listener, router.into_make_service()).await {
-                warn!(%addr, ?error, "DoH server exited with error");
-            }
-        }
-        Err(error) => error!(%addr, ?error, "failed to bind DoH listener"),
+    let ctx = AppContext::new(state, metrics, sync_interval);
+    let router = Router::new()
+        .route("/dns-query", get(doh_get))
+        .route("/dns-query", post(doh_post))
+        .layer(DefaultBodyLimit::max(MAX_DNS_MESSAGE_BYTES_V1))
+        .with_state(ctx);
+    if let Err(error) = axum::serve(listener, router.into_make_service()).await {
+        warn!(?error, "DoH server exited with error");
     }
 }
-async fn start_dot_server(addr: SocketAddr, tls_config: Arc<ServerConfig>, state: SharedState) {
-    match TcpListener::bind(addr).await {
-        Ok(listener) => {
-            info!(%addr, "DoT listener bound");
-            let acceptor = TlsAcceptor::from(tls_config);
-            let session_permits = Arc::new(Semaphore::new(MAX_DOT_CONCURRENT_SESSIONS_V1));
-            let mut sessions = JoinSet::new();
-            loop {
-                tokio::select! {
-                    Some(result) = sessions.join_next(), if !sessions.is_empty() => {
-                        if let Err(error) = result {
-                            warn!(?error, "DoT session task failed");
-                        }
-                    }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((stream, _peer)) => {
-                                let Some(permit) = try_dot_session_permit(&session_permits) else {
-                                    warn!("DoT session capacity reached; rejecting connection");
-                                    continue;
-                                };
-                                let acceptor = acceptor.clone();
-                                let state = state.clone();
-                                sessions.spawn(async move {
-                                    let _permit = permit;
-                                    if let Err(error) = handle_dot_stream(stream, acceptor, state).await {
-                                        warn!(?error, "DoT session failed");
-                                    }
-                                });
-                            }
-                            Err(error) => {
-                                warn!(%addr, ?error, "DoT accept failed");
-                                break;
-                            }
-                        }
-                    }
-                }
+/// Wait for the next connection. No accept error ends the wait: most come from one connection that
+/// is already gone or from exhausted file descriptors, and both pass.
+async fn next_connection<T, F>(mut accept: impl FnMut() -> F) -> T
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    let mut pause = ACCEPT_FIRST_PAUSE_V1;
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                warn!(?error, "DoT accept failed; retrying");
+                sleep(pause).await;
+                pause = (2 * pause).min(ACCEPT_LONGEST_PAUSE_V1);
             }
         }
-        Err(error) => error!(%addr, ?error, "failed to bind DoT listener"),
+    }
+}
+async fn start_dot_server(
+    listener: TcpListener,
+    tls_config: Arc<ServerConfig>,
+    state: SharedState,
+) {
+    let acceptor = TlsAcceptor::from(tls_config);
+    let session_permits = Arc::new(Semaphore::new(MAX_DOT_CONCURRENT_SESSIONS_V1));
+    let mut sessions = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(result) = sessions.join_next(), if !sessions.is_empty() => {
+                if let Err(error) = result {
+                    warn!(?error, "DoT session task failed");
+                }
+            }
+            (stream, _peer) = next_connection(|| listener.accept()) => {
+                let Some(permit) = try_dot_session_permit(&session_permits) else {
+                    warn!("DoT session capacity reached; rejecting connection");
+                    continue;
+                };
+                let acceptor = acceptor.clone();
+                let state = state.clone();
+                sessions.spawn(async move {
+                    let _permit = permit;
+                    if let Err(error) = handle_dot_stream(stream, acceptor, state).await {
+                        warn!(?error, "DoT session failed");
+                    }
+                });
+            }
+        }
     }
 }
 fn request_bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -643,33 +681,26 @@ async fn authorize_operational_request(
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 async fn start_event_server(
-    addr: SocketAddr,
+    listener: TcpListener,
     emitter: EventEmitter,
     app_context: AppContext,
     authorization: Arc<OperationsAuthorization>,
 ) {
-    match TcpListener::bind(addr).await {
-        Ok(listener) => {
-            info!(%addr, "event stream listener bound");
-            let event_router = Router::new()
-                .route("/events", get(sse_handler))
-                .with_state(emitter);
-            let telemetry_router = Router::new()
-                .route("/metrics", get(metrics_handler))
-                .route("/healthz", get(health_handler))
-                .with_state(app_context);
-            let router =
-                event_router
-                    .merge(telemetry_router)
-                    .layer(middleware::from_fn_with_state(
-                        authorization,
-                        authorize_operational_request,
-                    ));
-            if let Err(error) = axum::serve(listener, router.into_make_service()).await {
-                warn!(%addr, ?error, "event stream server exited with error");
-            }
-        }
-        Err(error) => error!(%addr, ?error, "failed to bind event listener"),
+    let event_router = Router::new()
+        .route("/events", get(sse_handler))
+        .with_state(emitter);
+    let telemetry_router = Router::new()
+        .route("/metrics", get(metrics_handler))
+        .route("/healthz", get(health_handler))
+        .with_state(app_context);
+    let router = event_router
+        .merge(telemetry_router)
+        .layer(middleware::from_fn_with_state(
+            authorization,
+            authorize_operational_request,
+        ));
+    if let Err(error) = axum::serve(listener, router.into_make_service()).await {
+        warn!(?error, "event stream server exited with error");
     }
 }
 async fn handle_dot_stream(
@@ -1046,7 +1077,6 @@ mod tests {
         header::{ACCEPT, CONTENT_TYPE},
     };
     use std::{io::ErrorKind, net::Ipv4Addr, sync::Arc};
-    use tokio::time::{Duration, sleep};
     const TEST_OPERATIONS_TOKEN: &str = "soradns-operations-token-00000001";
     fn test_operations_authorization() -> Arc<OperationsAuthorization> {
         Arc::new(OperationsAuthorization {
@@ -1192,17 +1222,77 @@ mod tests {
         let error = load_key(&link).expect_err("private-key symlink must fail closed");
         assert!(error.to_string().contains("direct regular file"));
     }
-    #[tokio::test(flavor = "multi_thread")]
-    async fn doh_get_and_post_resolve_static_record() -> Result<()> {
-        let addr = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => {
-                let addr = listener.local_addr()?;
-                drop(listener);
-                addr
-            }
+    #[tokio::test]
+    async fn accept_errors_do_not_end_the_dot_listener() {
+        let mut script = [
+            Err(ErrorKind::ConnectionAborted.into()),
+            Err(std::io::Error::from_raw_os_error(24)),
+            Err(ErrorKind::Other.into()),
+            Ok(7),
+        ]
+        .into_iter();
+        let begin = Instant::now();
+        let accepted =
+            next_connection(|| std::future::ready(script.next().expect("one accept too many")));
+        assert_eq!(accepted.await, 7);
+        assert!(begin.elapsed() >= Duration::from_millis(10 + 20 + 40));
+    }
+    #[tokio::test]
+    async fn a_listener_that_cannot_be_bound_is_an_error() -> Result<()> {
+        let taken = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
             Err(err) if err.kind() == ErrorKind::PermissionDenied => return Ok(()),
             Err(err) => return Err(err.into()),
         };
+        let addr = taken.local_addr()?;
+        let error = bind_listeners("DoH", &[addr])
+            .await
+            .expect_err("an address in use must stop the daemon");
+        assert!(error.to_string().contains(&addr.to_string()), "{error}");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn the_last_sync_time_advances_only_when_every_source_was_read() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (bundle, rad) = (
+            directory.path().join("bundle"),
+            directory.path().join("rad"),
+        );
+        let bundle_bytes = norito::to_bytes(&crate::bundle::tests::sample_bundle())?;
+        let rad_bytes = norito::to_bytes(&Vec::<ResolverAttestationDocumentV1>::new())?;
+        std::fs::write(&bundle, &bundle_bytes)?;
+        let source = |path: &Path, bytes: &[u8]| {
+            format!(
+                r#"[{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"{}"}}}}]"#,
+                path.display(),
+                blake3::hash(bytes).to_hex()
+            )
+        };
+        let config = directory.path().join("config.json");
+        std::fs::write(
+            &config,
+            format!(
+                r#"{{"resolver_id":"resolver","region":"global","bundle_sources":{},"rad_sources":{}}}"#,
+                source(&bundle, &bundle_bytes),
+                source(&rad, &rad_bytes)
+            ),
+        )?;
+        let daemon = ResolverDaemon::new(ResolverConfig::load_from_path(&config)?)?;
+        daemon.sync_once().await?;
+        assert_eq!(daemon.metrics.last_sync(), 0, "the RAD source is missing");
+        std::fs::write(&rad, &rad_bytes)?;
+        daemon.sync_once().await?;
+        assert!(daemon.metrics.last_sync() > 0);
+        Ok(())
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn doh_get_and_post_resolve_static_record() -> Result<()> {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let addr = listener.local_addr()?;
         let state = Arc::new(RwLock::new(ResolverState::new(
             "resolver".into(),
             "global".into(),
@@ -1221,12 +1311,11 @@ mod tests {
         let server_state = state.clone();
         let metrics = MetricsRegistry::new();
         let doh_task = tokio::spawn(start_doh_server(
-            addr,
+            listener,
             server_state,
             metrics,
             Duration::from_secs(30),
         ));
-        sleep(Duration::from_millis(50)).await;
         let mut query = Message::new(0xCAFE, MessageType::Query, OpCode::Query);
         let name = Name::from_ascii("example.test.").unwrap();
         query.add_query(Query::query(name.clone(), RecordType::A));
@@ -1292,15 +1381,12 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn operational_metrics_endpoint_requires_auth_and_reports_counts() -> Result<()> {
-        let addr = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => {
-                let addr = listener.local_addr()?;
-                drop(listener);
-                addr
-            }
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
             Err(err) if err.kind() == ErrorKind::PermissionDenied => return Ok(()),
             Err(err) => return Err(err.into()),
         };
+        let addr = listener.local_addr()?;
         let state = Arc::new(RwLock::new(ResolverState::new(
             "resolver".into(),
             "global".into(),
@@ -1308,12 +1394,11 @@ mod tests {
         let metrics = MetricsRegistry::new();
         metrics.update_last_sync(1234);
         let operational_task = tokio::spawn(start_event_server(
-            addr,
+            listener,
             EventEmitter::new("resolver".to_owned(), None)?,
             AppContext::new(state, metrics.clone(), Duration::from_secs(30)),
             test_operations_authorization(),
         ));
-        sleep(Duration::from_millis(50)).await;
         let client = HttpClient::builder()
             .timeout(Duration::from_secs(2))
             .build()
@@ -1405,15 +1490,12 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn operational_health_endpoint_requires_auth_and_reports_status() -> Result<()> {
-        let addr = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => {
-                let addr = listener.local_addr()?;
-                drop(listener);
-                addr
-            }
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
             Err(err) if err.kind() == ErrorKind::PermissionDenied => return Ok(()),
             Err(err) => return Err(err.into()),
         };
+        let addr = listener.local_addr()?;
         let state = Arc::new(RwLock::new(ResolverState::new(
             "resolver".into(),
             "global".into(),
@@ -1421,12 +1503,11 @@ mod tests {
         let metrics = MetricsRegistry::new();
         metrics.update_last_sync(5678);
         let operational_task = tokio::spawn(start_event_server(
-            addr,
+            listener,
             EventEmitter::new("resolver".to_owned(), None)?,
             AppContext::new(state, metrics, Duration::from_secs(30)),
             test_operations_authorization(),
         ));
-        sleep(Duration::from_millis(50)).await;
         let client = HttpClient::builder()
             .timeout(Duration::from_secs(2))
             .build()

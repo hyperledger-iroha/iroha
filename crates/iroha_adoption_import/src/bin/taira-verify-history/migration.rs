@@ -208,7 +208,12 @@ const USAGE: &str = "usage: taira-verify-history --migration ARCHIVE A A_BLOCK A
     ACTION CURRENT_DIR A1_BLOCK A1_RESULT A2_BLOCK A2_RESULT LOCAL_EVIDENCE LOCAL_EVIDENCE_SHA256 TARGET_HISTORY TAIL)\n\
     ACTION and TAIL: prepare-handoff NEW_SIGNING_BYTES | assemble-handoff SIG1 SIG2 SIG3 SIG4 NEW_CERTIFICATE | verify-handoff CERTIFICATE\n\
     With native-successor, commissioning actions also accept the following arguments.\n\
+    native-boundary-review SNAPSHOT SOURCE_REVIEW_HEX | \
     commission-source SNAPSHOT_SHA256 NEW_DIR | \
+    commission-runtime-request SNAPSHOT_SHA256 LOCAL PACKAGE NEW_DIR | \
+    commission-runtime-assemble SNAPSHOT_SHA256 LOCAL PACKAGE SIGNATURES NEW_DIR | \
+    commission-author-request SNAPSHOT_SHA256 LOCAL NEW_DIR | \
+    commission-author-verify SNAPSHOT_SHA256 LOCAL APPROVALS NEW_DIR | \
     commission-request SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT NEW_DIR | \
     commission-approve SNAPSHOT_SHA256 LOCAL PACKAGE NEXT_BLOCK NEXT_RESULT SIGNATURES NEW_DIR";
 
@@ -673,6 +678,15 @@ fn signatures(dir: &Path) -> Result<[Signature; 4]> {
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
+    #[cfg(feature = "native-successor")]
+    if let [flag, donor, review] = args
+        && flag == "native-boundary-review"
+    {
+        let report = commission::review_boundary(Path::new(donor), review)
+            .map_err(|code| format!("boundary_refused={code}"))?;
+        println!("{report}");
+        return Ok(());
+    }
     #[cfg(feature = "native-successor")]
     if let [flag, rest @ ..] = args
         && matches!(flag.as_str(), "native-components" | "native-state")

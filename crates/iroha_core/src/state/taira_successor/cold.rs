@@ -105,11 +105,15 @@ impl ColdError {
         // These envelopes are checked while DecodedStorage is assembled,
         // before DecodedServices. Their labels do not name top-level stores.
         // Classify only fixed labels, never include a rejected key or value.
+        use crate::state::sccp_snapshot_state::SccpRestoreError;
         if fallback == 270
-            && let StateRestoreError::Serialization(json::Error::InvalidField { field, message }) =
-                &error
+            && let StateRestoreError::Serialization(json::Error::InvalidField { field, message })
+            | StateRestoreError::Sccp(SccpRestoreError::Json(json::Error::InvalidField {
+                field,
+                message,
+            })) = &error
         {
-            let category = match field.as_str() {
+            let category = match field.strip_prefix("state.sccp.").unwrap_or(field.as_str()) {
                 "validation_fee_rewards.rights.blocks" => 272,
                 "validation_fee_rewards.rights.revert" => 273,
                 "validation_fee_rewards.service_height.blocks" => 274,
@@ -140,7 +144,9 @@ impl ColdError {
                 | "sccp_light_client_profiles" => 289,
                 _ => 0,
             };
-            if category != 0 {
+            if category != 0
+                && (category >= 279 || matches!(&error, StateRestoreError::Serialization(_)))
+            {
                 return Self::new(category, if category >= 279 { "sccp" } else { "world" });
             }
         }

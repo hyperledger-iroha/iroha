@@ -3,7 +3,12 @@
 //! The tunnel interface stays up while no circuit exists, so nothing leaves the host outside the
 //! tunnel. The host's packets are discarded meanwhile: they would be stale after a reconnect.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
 
 use iroha_data_model::soranet::{vpn_packet::VpnClientAddressesV1, vpn_session::VpnCircuitEndV1};
 use rand::RngExt as _;
@@ -86,8 +91,8 @@ impl<C: Connector, N: Fn() -> u64> Session<C, N> {
         let ticket = payer.ticket();
         let identity = CellIdentity::new(ticket.session_id, padding_budget_ms);
         let addresses = VpnClientAddressesV1 {
-            ipv4: ticket.client_ipv4_address.into(),
-            ipv6: ticket.client_ipv6_address.into(),
+            ipv4: Ipv4Addr::from(ticket.client_ipv4_address),
+            ipv6: Ipv6Addr::from(ticket.client_ipv6_address),
         };
         // A step of the wall clock must not extend the session.
         let lifetime = Duration::from_millis(ticket.expires_at_ms.saturating_sub(now_ms()));
@@ -197,7 +202,10 @@ async fn discard<D: PacketDevice>(device: &D) -> CircuitError {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicU32, Ordering},
+    };
 
     use tokio::sync::mpsc;
 
@@ -211,18 +219,18 @@ mod tests {
     struct TestConnector {
         relays: mpsc::UnboundedSender<RelaySide>,
         failures: VecDeque<CircuitError>,
-        attempts: u32,
+        attempts: Arc<AtomicU32>,
     }
 
-    impl Connector for &mut TestConnector {
+    impl Connector for TestConnector {
         type Reader = RelayReader;
         type Writer = RelayWriter;
         type Ended = RelayEnded;
 
         async fn connect(&mut self, _payer: &mut Payer) -> Result<ConnectedIo<Self>, CircuitError> {
-            self.attempts += 1;
+            let earlier = self.attempts.fetch_add(1, Ordering::Relaxed);
             // Leave out the first attempt, which is never retried.
-            if self.attempts > 1
+            if earlier > 0
                 && let Some(error) = self.failures.pop_front()
             {
                 return Err(error);
@@ -244,16 +252,17 @@ mod tests {
         ),
     ) -> (SessionEnd, u32) {
         let (relays, mut accepted) = mpsc::unbounded_channel();
-        let mut connector = TestConnector {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let connector = TestConnector {
             relays,
             failures: failures.into_iter().collect(),
-            attempts: 0,
+            attempts: Arc::clone(&attempts),
         };
         let (stop, stopped) = watch::channel(false);
         let started = Instant::now();
         let now_ms = || OPENED_MS + started.elapsed().as_millis() as u64;
         let (session, first) = tokio::join!(
-            Session::open(&mut connector, payer(OPENED_MS), 10, now_ms),
+            Session::open(connector, payer(OPENED_MS), 10, now_ms),
             async {
                 let mut relay = accepted.recv().await.expect("first circuit");
                 relay.expect_attach_and_send(&terms()).await;
@@ -263,7 +272,8 @@ mod tests {
         let session = session.expect("session");
         let status = session.status();
         assert!(!status.connected());
-        // Hand the first circuit to the script like the later ones.
+        // Hand the first circuit to the script like the later ones. The session drops its connector
+        // when it ends, and that tells the script that no further circuit follows.
         let (circuits, script) = mpsc::unbounded_channel();
         circuits.send(first).expect("script");
         let forward = async move {
@@ -273,15 +283,13 @@ mod tests {
                 }
             }
         };
-        // The end of the session drops `forward`, so the script then sees the end of its circuits.
-        let session = async {
-            tokio::select! {
-                end = session.run(device, stopped) => end,
-                () = forward => panic!("the connector lives as long as the session"),
-            }
-        };
-        let (end, ()) = tokio::join!(session, relay(script, stop, status));
-        (end, connector.attempts)
+        // A script that ends must not stop the session, so one sender outlives it.
+        let (end, (), ()) = tokio::join!(
+            session.run(device, stopped),
+            relay(script, stop.clone(), status),
+            forward
+        );
+        (end, attempts.load(Ordering::Relaxed))
     }
 
     fn lost() -> CircuitError {
@@ -375,7 +383,6 @@ mod tests {
             relays.recv().await.expect("circuit").end(None);
             sleep(Duration::from_secs(1)).await;
             device.fail();
-            // Keep `_stop` until the session has ended, because its loss would stop the session.
             assert!(relays.recv().await.is_none(), "no further circuit");
         })
         .await;

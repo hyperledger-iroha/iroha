@@ -17,6 +17,7 @@ The daemon loads a Norito JSON document. A minimal example looks like:
   "rad_sources": [{"kind": "file", "value": {"path": "rad/snapshot.norito", "expected_blake3_hex": "<independently-provisioned 32-byte digest>"}}],
   "doh_listen": ["127.0.0.1:8443"],
   "dot_listen": ["127.0.0.1:853"],
+  "dot_tls": {"cert_path": "tls/dot.der", "key_path": "/run/secrets/soradns-dot.key"},
   "event_listen": "127.0.0.1:9100",
   "operations_auth_token_path": "/run/secrets/soradns-operations-token",
   "sync_interval_secs": 30
@@ -30,6 +31,11 @@ The daemon loads a Norito JSON document. A minimal example looks like:
 - `sync_interval_secs` controls how often the daemon re-fetches bundles and RAD
   snapshots once it has started. If omitted it defaults to 30 seconds; values
   below 1 second are rejected.
+- `dot_listen` requires `dot_tls`: one DER certificate and its PKCS#8 DER key.
+- The daemon stops at start if it cannot bind a configured listener.
+- `last_sync_unix` in `/healthz` and `soradns_resolver_last_sync_unix_seconds`
+  give the last pass that read every source. Alert on their age: a failing source
+  does not stop the daemon.
 - `doq_listen` is rejected in the first release; no raw UDP or unauthenticated
   QUIC-compatible listener is compiled into the daemon.
 - `doh_listen` and `event_listen` must be loopback addresses because they serve

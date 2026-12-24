@@ -39,7 +39,7 @@ fn route_with_gap() -> SccpRouteV1 {
     route
 }
 
-fn transfer(bounce: bool, status: Outbound) -> ([u8; 32], SccpOutboundMessageRecordV1) {
+pub(super) fn transfer(bounce: bool, status: Outbound) -> ([u8; 32], SccpOutboundMessageRecordV1) {
     let route = route();
     let sender = if bounce { route.escrow } else { authority(1) };
     let bytes = AccountAddress::from_account_id(&sender)
@@ -107,7 +107,7 @@ fn put_transfer(block: &mut WorldBlock<'_>, bounce: bool, status: Outbound) -> [
 fn check(world: &mut WorldData, height: u64) -> Result<(), SccpRestoreError> {
     check_burn_changes(&mut world.sccp_inbound_messages)?;
     validate_revision_obligations(&mut world.sccp_routes, &mut world.sccp_pending_counts, None)?;
-    validate(world, &DEFAULT_TEST_NETWORK_ID, height)
+    validate(world, &DEFAULT_TEST_NETWORK_ID, height, None)
 }
 
 #[test]
@@ -140,6 +140,7 @@ fn a_dense_nonce_index_must_follow_commitment_order() {
                 network_id: &DEFAULT_TEST_NETWORK_ID,
                 height: 3,
             },
+            None,
             &world.sccp_routes.history(),
             &world.sccp_outbound_messages.history(),
             &world.sccp_outbound_by_nonce.history(),

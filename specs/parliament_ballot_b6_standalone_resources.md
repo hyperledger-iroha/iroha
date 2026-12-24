@@ -1,8 +1,10 @@
 # Standalone ballot resource model
 
 The [checker](../scripts/check_parliament_ballot_resource_accounting.py) binds
-these formulas to [86 Rust source files and six build inputs](../docs/validation/parliament_ballot_resource_bindings_20261221/README.md).
-It fails if that reviewed source set changes. This is a conditional requested
+these formulas to 86 Rust source files, five build inputs and the
+[locked packages](../docs/validation/parliament_ballot_resource_bindings_20261222/README.md#lockfile-identity)
+that the two ballot crates can reach.
+It fails if any of them changes. This is a conditional requested
 allocation ceiling and a separated arithmetic/hash/loop inventory for the
 standalone implementation. It is **not complete verifier work, a production
 allocation certificate, a cycle/deadline bound, or profile qualification**.
@@ -149,7 +151,7 @@ The separate [front-end charge worksheet](../scripts/parliament_ballot_frontend_
 and [receipt](../docs/validation/parliament_ballot_b6/frontend_accounting.json)
 add named logical bytes and checks for test-record parsing, bounded field/list
 copies, frame writes, profile CRT serialization and explicit public-buffer
-initialization. The current worksheet and model share the 92-file source pin.
+initialization. The current worksheet and model share one source inventory.
 The linked receipt is historical. The focused tests use
 independent frame bytes, fixture CRT digests and decoder traces, including
 oversized fields and a declared-size mismatch after list allocation. A per-`S`
@@ -176,7 +178,9 @@ The [provenance and frozen lock](../docs/validation/parliament_ballot_b6/post-qu
 preserve the reviewed source. The [isolated reconstruction](../docs/validation/parliament_ballot_b6/frozen-accounting-recheck.json)
 reproduces all three accounting reports byte for byte and passes 38 tests plus
 six subtests; it does not qualify the changed current tree. The live lock and
-reviewed pin were not rewritten to make that check pass.
+reviewed pin were not rewritten to make that check pass. The model now pins
+the resolved packages, so an edit elsewhere in the lockfile no longer
+invalidates it.
 
 The later [resource proposal](parliament_ballot_resource_contract.md) now fixes
 a standalone whole-call/actual-byte reservation, cold-input entry point and

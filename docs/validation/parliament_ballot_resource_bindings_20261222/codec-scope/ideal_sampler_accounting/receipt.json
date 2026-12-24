@@ -1,13 +1,13 @@
 {
-  "capture_utc": "2026-12-23T08:34:55.676875+00:00",
+  "capture_utc": "2026-12-23T11:50:43.268995+00:00",
   "component": "parliament_ballot_ideal_sampler_accounting",
-  "current_helper_sha256": "ab5671cc6d566b441b73d09548474c6e5cbad77292ae717a99a5d51a55b4ab2c",
+  "current_helper_sha256": "3d8d824cd5bf4a4513a44819f7d9afd73d8acd962a4d4ad21c114f8bd231a88b",
   "numerical_report_identical_to_predecessor": true,
   "predecessor_receipt_sha256": "6c61243c9f93d8e011b2b6a9d2adaf9c3a2b6fb54e8b890579fe892a198caf1e",
   "profile_qualified": false,
   "refusal_exit": 2,
   "refusal_stdout_equals_report": true,
-  "report_sha256": "4ae6f67723a479a0faf81871afcce6ad09639faf8fcdb280cfb401356b599672",
+  "report_sha256": "727290cdb519e7c7de9bebbffba5ad9435f802955c0c96ff17d92a9ba2bf2b7f",
   "schema": "parliament-ballot-logical-source-review-20261223-v1",
   "scope": "Engineering comparison of 62 logical inputs. Compiler, device, security and independent review remain open.",
   "source_sha256_after": {
@@ -69,7 +69,7 @@
     "crates/iroha_zkp_vole/src/vole/bits.rs": "4e41952eb31574505fcf97d02a4f9074035818660958ff3dbf9cf2650749d079",
     "crates/iroha_zkp_vole/src/vole/convert.rs": "a4bf90265a0bd38d77dd7cf8448a4b8e915cc5cae8d83484aeb3235b0a53a65b",
     "docs/validation/parliament_ballot_ideal_public_sampler/receipt.json": "b00078bf7c1ece87889c203e2070c578ce5408b970c996a70230bd8a6594c88f",
-    "scripts/check_parliament_ballot_resource_accounting.py": "7197d2ee70edba2f8d5aa2726eb38db048efbc14a6ce246c17a3d515b35a9b0c",
+    "scripts/check_parliament_ballot_resource_accounting.py": "0a3933387e6feea4ddc76c762ec05dbf84cde91ca373d6f597c24f1dde14b48a",
     "specs/parliament_ballot_b6_hidden_assignment_deletion.md": "1a522853ba2aff3d3d7c77e11e5674ec41144ab93cad8e54f0e3b4c937ecb58b",
     "specs/parliament_ballot_b6_hybrid_driver.md": "a95739b192f2a431cbf2a95c6964817137a6c5e0856121b20d4465a036f5835a",
     "specs/parliament_ballot_b6_ideal_public_sampler.md": "eeea377a3686fcd31c1c77b8ea576d6f72895789389ed4c2d99d9107a5f0ab74"
@@ -133,7 +133,7 @@
     "crates/iroha_zkp_vole/src/vole/bits.rs": "4e41952eb31574505fcf97d02a4f9074035818660958ff3dbf9cf2650749d079",
     "crates/iroha_zkp_vole/src/vole/convert.rs": "a4bf90265a0bd38d77dd7cf8448a4b8e915cc5cae8d83484aeb3235b0a53a65b",
     "docs/validation/parliament_ballot_ideal_public_sampler/receipt.json": "b00078bf7c1ece87889c203e2070c578ce5408b970c996a70230bd8a6594c88f",
-    "scripts/check_parliament_ballot_resource_accounting.py": "7197d2ee70edba2f8d5aa2726eb38db048efbc14a6ce246c17a3d515b35a9b0c",
+    "scripts/check_parliament_ballot_resource_accounting.py": "0a3933387e6feea4ddc76c762ec05dbf84cde91ca373d6f597c24f1dde14b48a",
     "specs/parliament_ballot_b6_hidden_assignment_deletion.md": "1a522853ba2aff3d3d7c77e11e5674ec41144ab93cad8e54f0e3b4c937ecb58b",
     "specs/parliament_ballot_b6_hybrid_driver.md": "a95739b192f2a431cbf2a95c6964817137a6c5e0856121b20d4465a036f5835a",
     "specs/parliament_ballot_b6_ideal_public_sampler.md": "eeea377a3686fcd31c1c77b8ea576d6f72895789389ed4c2d99d9107a5f0ab74"
@@ -197,14 +197,14 @@
     "crates/iroha_zkp_vole/src/vole/bits.rs": "4e41952eb31574505fcf97d02a4f9074035818660958ff3dbf9cf2650749d079",
     "crates/iroha_zkp_vole/src/vole/convert.rs": "a4bf90265a0bd38d77dd7cf8448a4b8e915cc5cae8d83484aeb3235b0a53a65b",
     "docs/validation/parliament_ballot_ideal_public_sampler/receipt.json": "b00078bf7c1ece87889c203e2070c578ce5408b970c996a70230bd8a6594c88f",
-    "scripts/check_parliament_ballot_resource_accounting.py": "7197d2ee70edba2f8d5aa2726eb38db048efbc14a6ce246c17a3d515b35a9b0c",
+    "scripts/check_parliament_ballot_resource_accounting.py": "0a3933387e6feea4ddc76c762ec05dbf84cde91ca373d6f597c24f1dde14b48a",
     "specs/parliament_ballot_b6_hidden_assignment_deletion.md": "1a522853ba2aff3d3d7c77e11e5674ec41144ab93cad8e54f0e3b4c937ecb58b",
     "specs/parliament_ballot_b6_hybrid_driver.md": "a95739b192f2a431cbf2a95c6964817137a6c5e0856121b20d4465a036f5835a",
     "specs/parliament_ballot_b6_ideal_public_sampler.md": "eeea377a3686fcd31c1c77b8ea576d6f72895789389ed4c2d99d9107a5f0ab74"
   },
   "targeted_tests": {
     "exit": 0,
-    "sha256": "aafdcd9ed12a3a9a5b650809225784bbd5b364817244ac5d73e691770234db05",
-    "summary": "31 passed, 20 subtests passed in 4.18s"
+    "sha256": "60d9ad8d13e2c4cd6caa52beb3c1597ca518dabc1e6e953f792338efde1b0047",
+    "summary": "31 passed, 20 subtests passed in 41.33s"
   }
 }

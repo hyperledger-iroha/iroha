@@ -1804,6 +1804,13 @@ impl KuraSeed {
         allow_durable_recovery: bool,
         replay_nexus: Option<&iroha_config::parameters::actual::Nexus>,
     ) -> Result<Box<State>, StateRestoreError> {
+        // Only an installed archive can name a migration. Snapshot fields
+        // never select the historical transfer rule. The verified walk
+        // below must authenticate this very prefix and both publications.
+        let archived = self
+            .kura
+            .taira_encoding_boundary()
+            .map(|pins| pins.last_archived);
         let (
             DecodedStorage {
                 keyed_state,
@@ -1816,7 +1823,7 @@ impl KuraSeed {
                 canonical_runtime,
             },
             mut map,
-        ) = DecodedStorage::decode(map, &self.execution_budget)?;
+        ) = DecodedStorage::decode(map, &self.execution_budget, archived)?;
         // Committee progress of this World and of its predecessor is checked against the
         // same certified walk as the native tip. Revert the original World rather than
         // reconstructing H-1 from the current lane policy. A no-op Cell legitimately has no
@@ -1876,6 +1883,17 @@ impl KuraSeed {
                 },
             )
             .map_err(StateRestoreError::from)?;
+        if archived.is_some_and(|h| h >= sccp_snapshot_state::transfers::taira::ANCHOR)
+            && (self.kura.published_taira_source_snapshot().is_none()
+                || certified_state_root.is_none()
+                || !keyed_state)
+        {
+            return Err(json::Error::InvalidField {
+                field: "native_execution_tip".into(),
+                message: "Taira transfer history requires both certified publications".into(),
+            }
+            .into());
+        }
         // A closing record past retirement is valid only while a registered private-settlement
         // bundle of the same World cut holds its incarnation.
         validate_restored_sumeragi_lane_cut(
@@ -2025,6 +2043,7 @@ impl DecodedStorage {
     fn decode<'a>(
         mut map: SnapshotJsonMap<'a>,
         budget: &iroha_allocation::AllocationBudget,
+        archived: Option<u64>,
     ) -> Result<(Self, SnapshotJsonMap<'a>), StateRestoreError> {
         map.require_source_order(STATE_SNAPSHOT_FIELDS, "state")?;
         let world_value = map
@@ -2112,7 +2131,31 @@ impl DecodedStorage {
             soradns_history_len: take_required(&mut map, "soradns_history_len")?,
         }
         .restore(&mut world)?;
-        let network_id = restore_sccp_at_height(&mut map, &mut world, budget, committed_height)?;
+        let taira_anchor = match archived {
+            Some(h) if h >= sccp_snapshot_state::transfers::taira::ANCHOR => {
+                if h > committed_height
+                    || !keyed_state
+                    || chain_id.as_str()
+                        != iroha_data_model::sumeragi_finality::pq::TAIRA_CHAIN_ID_V1
+                {
+                    return Err(json::Error::InvalidField {
+                        field: "state.block_hashes".into(),
+                        message: "invalid Taira migration prefix".into(),
+                    }
+                    .into());
+                }
+                let index = sccp_snapshot_state::transfers::taira::ANCHOR as usize - 1;
+                Some(
+                    block_hashes
+                        .get(index)
+                        .ok_or_else(|| json::Error::missing_field("block_hashes"))?
+                        .as_ref(),
+                )
+            }
+            _ => None,
+        };
+        let network_id =
+            restore_sccp_at_height(&mut map, &mut world, budget, committed_height, taira_anchor)?;
         let canonical_runtime: Cell<SnapshotNexusRuntime> =
             take_required(&mut map, "nexus_runtime")?;
         Ok((
@@ -2650,6 +2693,7 @@ fn restore_sccp_at_height(
     world: &mut World,
     budget: &iroha_allocation::AllocationBudget,
     height: u64,
+    taira_anchor: Option<&[u8; 32]>,
 ) -> Result<NetworkId, StateRestoreError> {
     let network_id: NetworkId = take_required(map, "network_id")?;
     take_required_scoped::<sccp_snapshot_state::SnapshotSccpState>(
@@ -2657,7 +2701,7 @@ fn restore_sccp_at_height(
         sccp_snapshot_state::SCCP_SNAPSHOT_MEMBER,
     )?
     .restore(world, budget, &network_id)?;
-    sccp_snapshot_state::transfers::validate(world, &network_id, height)?;
+    sccp_snapshot_state::transfers::validate(world, &network_id, height, taira_anchor)?;
     sccp_snapshot_state::history::validate(world, height)?;
     Ok(network_id)
 }
@@ -2685,7 +2729,7 @@ pub(crate) fn decode_sccp_projection_for_testing(
     };
     let chain_id: ChainId = take_required(&mut map, "chain_id")?;
     let mut world = parse_world_for_chain(budget, fields, &seed, Some(&chain_id))?;
-    restore_sccp_at_height(&mut map, &mut world, budget, height)?;
+    restore_sccp_at_height(&mut map, &mut world, budget, height, None)?;
     validate_sccp_policy_versions(&world, budget)?;
     Ok(world)
 }

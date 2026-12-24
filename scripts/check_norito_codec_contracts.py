@@ -533,7 +533,7 @@ def validate_codegen(sources: dict[str, str]) -> None:
     require(
         "write_json_field_value(#value,#out)" in helper.code
         and "named_field_writer(&attrs,&key,quote!(&self.#name))" in struct_writer.code
-        and "named_field_writer(&attrs,&string_literal(&key),quote!(#binding),)" in enum_writer.code
+        and "named_field_writer(&attrs,&key,quote!(#binding))" in enum_writer.code
         and "write_json_named_field(out,&mut__norito_first,#key,#value)" in named_writer.code
         and "write_json_field_prefix(output,first,key)?;write_json_field_value(value,output)" in named.code
         and "output.unbounded_output()" in field.code
