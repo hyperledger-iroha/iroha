@@ -74,7 +74,7 @@ Approved decision (2026-10-26):
 |---|---|
 | Run a local network | [`kagami localnet up`](../README.md#run-a-local-network) retains the ledger. `scripts/deploy_localnet.sh --release --smoke-transfer` creates a disposable network. |
 | Prepare Docker Compose | [`bash scripts/check_docker_compose.sh --prepare DIR IMAGE`](../README.md#run-a-local-network) generates a private project from a local image. |
-| Build and deploy Taira | [`make deploy-taira`](../docs/source/taira_release.md#deploy-taira) discovers the installation and deploys all nine programs. It preserves compatible history and generates signed genesis on vacant seats or confirmed incompatibility. The old signed history stays archived for BPNG recovery. |
+| Build and deploy Taira | [`make deploy-taira`](../docs/source/taira_release.md#deploy-taira) discovers the installation and deploys all nine programs. It preserves compatible history and generates signed genesis only on four verified vacant seats. The one exception is the [approved replacement](../docs/source/taira_release.md#replace-the-one-approved-network) of a single named network. On confirmed incompatibility it stops and leaves the validators running. Retain all four stores and the controller's `network.json`. A new genesis for any other occupied network needs the separately authorized [full-State cutover](account_id_commitment.md#92-owner-decision-and-taira), which this command cannot perform. |
 | Prepare only or inspect an update | [`scripts/taira_release.py prepare`](../docs/source/taira_release.md#local-taira-release-preparation) captures the binaries. [`scripts/taira_update.py`](../docs/source/taira_release.md#updating-an-initialized-testnet) supports separate planning, staging and recovery. |
 
 ### Proposed deployment engine
@@ -1436,8 +1436,9 @@ It also has:
 ### 11.4 What "restricted" honestly means
 
 - Lanes are FullReplica. Every Taira validator, every owner node and every observer executes and stores restricted-lane data. Certified-body serving checks neither membership nor visibility (`serve` in `crates/iroha_core/src/sumeragi/driver/serve.rs`).
-- "Restricted" means Torii read filtering, the restricted gossip plane and admin-managed committees. It does not mean confidentiality from Taira operators or observers.
+- "Restricted" means filtering of Torii's Explorer, event and query reads, the restricted gossip plane and admin-managed committees. It does not mean confidentiality from Taira operators or observers.
 - The plan output and the docs say this plainly.
+- "Restricted" does not mean confidentiality from the public either. The finality routes of a Global root return complete blocks, restricted entries included, to callers without an account (`specs/bridge_finality.md`, "What these reads disclose"). Data that must not be public belongs on an independent private root.
 - S2b adds narrower guarantees: the owner's 2f+1 certify every lane height, and the lane's authoritative Torii endpoints are the owner's own.
 
 ### 11.5 Tests

@@ -126,6 +126,9 @@ structure State (R : Type) where
   assets : AssetDefId → Option Asset
   /-- `validate_network_xor_asset`. -/
   xorAsset : AssetDefId → Bool
+  /-- `staking_authority_lane(lane).is_some()` at the executing height: a stake-elected committee
+  owns staking for the lane's data space. -/
+  stakingLane : Nat → Bool
   /-- `none` when the stored registry is malformed or invalid. -/
   fees : Option (Option FeeRegistry)
   /-- Runtime lifecycle tables. -/

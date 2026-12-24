@@ -5,6 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import * as production from "../src/nativePayment.js";
+import { followAbortSignal, followAbortSignals } from "../src/pipelineTransactionStatus.js";
 
 // Only the isolated test copy imports this mock loader. Production always resolves
 // the verified addon. No caller-supplied binding can issue a receipt capability.
@@ -26,6 +27,7 @@ const {
   NativePaymentReturnVerificationError, PaymentInbox,
 } = await import(moduleURL(source
   .replace('"./nativeRuntime.js"', JSON.stringify(loader))
+  .replace('"./pipelineTransactionStatus.js"', JSON.stringify(new URL("../src/pipelineTransactionStatus.js", import.meta.url).href))
   .replace('"./boundedByteSnapshot.js"', JSON.stringify(new URL("../src/boundedByteSnapshot.js", import.meta.url).href))));
 
 const OPTIONS = {
@@ -224,6 +226,65 @@ test("another consumer cannot suppress cancellation of a native observation", as
   controller.abort();
   assert.equal(f.calls.filter(({ action }) => action === "cancel").length, 1);
   await cancelled;
+});
+
+test("shadowed state and a propagation stop together cannot hide a payment cancellation", async () => {
+  const f = fixture({ pending: true });
+  const operation = f.session().payment("{}", "{}");
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", event => event.stopImmediatePropagation());
+  Object.defineProperties(controller.signal, {
+    aborted: { value: false },
+    reason: { value: undefined },
+    addEventListener: { value() {} },
+    removeEventListener: { value() {} },
+  });
+  const cancelled = assert.rejects(operation.resume({ signal: controller.signal }), /native observation cancelled/);
+  controller.abort();
+  assert.equal(f.calls.filter(({ action }) => action === "cancel").length, 1);
+  await cancelled;
+  await assert.rejects(operation.submit({ signal: controller.signal }), { name: "AbortError" });
+  assert.equal(f.calls.some(({ action }) => action === "submit"), false);
+});
+
+test("an abort listener cannot start a payment before the cancellation is forwarded", async () => {
+  const f = fixture();
+  const operation = f.session().payment("{}", "{}");
+  const controller = new AbortController();
+  const reason = new Error("cancelled");
+  let started;
+  controller.signal.addEventListener("abort", () => { started = operation.submit({ signal: controller.signal }); });
+  await operation.recover({ signal: controller.signal });
+  controller.abort(reason);
+  await assert.rejects(started, error => error === reason);
+  assert.equal(f.calls.some(({ action }) => action === "submit"), false);
+});
+
+test("signal followers stay private from the signals and followers a caller can change", () => {
+  const caller = new AbortController();
+  const deadline = new AbortController();
+  const exposed = followAbortSignal(caller.signal);
+  const combined = followAbortSignals([caller.signal, deadline.signal]);
+  for (const signal of [caller.signal, exposed, combined]) {
+    Object.defineProperty(signal, "aborted", { get() { throw new Error("unexpected signal accessor"); } });
+  }
+  const aborted = signal => Reflect.apply(
+    Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted").get, signal, [],
+  );
+  const first = followAbortSignal(exposed);
+  const second = followAbortSignal(combined);
+  assert.deepEqual([first, second].map(aborted), [false, false]);
+  deadline.abort();
+  assert.deepEqual([first, second].map(aborted), [false, true]);
+  const reason = new Error("caller");
+  caller.abort(reason);
+  assert.equal(first.reason, reason);
+  assert.equal(followAbortSignal(exposed).reason, reason);
+  assert.equal(followAbortSignal(null), null);
+  assert.equal(followAbortSignal(undefined), undefined);
+  for (const invalid of [{}, { aborted: false }, Object.create(AbortSignal.prototype)]) {
+    assert.throws(() => followAbortSignal(invalid), TypeError);
+  }
 });
 
 test("payment observation ignores signal accessors and detaches after receipt recovery", async () => {

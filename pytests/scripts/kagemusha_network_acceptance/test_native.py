@@ -261,7 +261,7 @@ class NativeMigrationTests(unittest.TestCase):
             with self.assertRaises(ValueError): check(value | {key: wrong})
         old = value.copy(); del old['native_bls_finality']; old['genuine_load_proof'] = True
         with self.assertRaises(ValueError): check(old)
-        finality.write_bytes(b'x' * 262145)
+        finality.write_bytes(b'x' * 1064961)
         with self.assertRaisesRegex(ValueError, 'shape/size'): check(value)
 
     def test_selector_and_named_result_refuse_zero_wrong_duplicate_or_ignored(self):

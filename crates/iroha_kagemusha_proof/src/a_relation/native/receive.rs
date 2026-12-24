@@ -28,8 +28,8 @@ use super::{
     cells::StageConfig,
     staged::{self, Incoming, StagedRelation},
     support::{
-        active_context, check_hard_own_receipt_slot, decided_selection, exact_context, frame,
-        mode_words, object_digest, push_pallas, q_sigma_part, vesta_words,
+        active_context, check_hard_own_receipt_slot, decide_exported_selection, decided_selection,
+        exact_context, frame, mode_words, object_digest, push_pallas, q_sigma_part, vesta_words,
     },
 };
 use crate::{
@@ -315,7 +315,7 @@ impl StagedRelation for Relation {
             .collect::<Result<_, _>>()?;
         // The terminal exports original V and its mode, while native preparation
         // separately decides the exact selected replacement before any proof work.
-        decided_selection(
+        decide_exported_selection(
             &plan.vesta,
             &incoming.vesta.as_input(),
             incoming.modes[2],

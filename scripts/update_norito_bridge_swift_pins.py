@@ -455,6 +455,8 @@ def main() -> int:
             "norito_bridge_source_seal_for_pin_lock",
         )
         try:
+            if not (arguments.allow_dirty_source or arguments.local_integration):
+                source_seal.refuse_demo_source_drift("Swift bridge pin selection")
             selected_lock = source_seal.selected_lockfile_path(root, arguments.lockfile_path)
             lock_identity = source_seal.lockfile_identity(selected_lock)
         except RuntimeError as error:

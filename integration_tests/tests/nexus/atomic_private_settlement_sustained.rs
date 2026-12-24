@@ -1341,18 +1341,19 @@ fn the_receipt_board_returns_exact_ordered_prefixes() -> Result<()> {
     // Structural rows only. The network case publishes verified receipts.
     let (manifest, _) = component_fixture_v1(18)?;
     let board = Board::default();
-    let receipt = |finalized_height: u64, id: u8| PrivateSettlementReceiptV1 {
-        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
-        manifest: AtomicPrivateSettlementV1 {
-            bundle_id: hash(id),
-            ..manifest.clone()
-        },
-        authority_catalog: PrivateSettlementAuthorityCatalogV1 {
-            rosters: Vec::new(),
-            leg_roster_indices: Vec::new(),
-        },
-        legs: Vec::new(),
-        finalized_height,
+    let receipt = |finalized_height: u64, id: u8| {
+        let mut manifest = manifest.clone();
+        manifest.bundle_id = hash(id);
+        PrivateSettlementReceiptV1 {
+            version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+            manifest,
+            authority_catalog: PrivateSettlementAuthorityCatalogV1 {
+                rosters: Vec::new(),
+                leg_roster_indices: Vec::new(),
+            },
+            legs: Vec::new(),
+            finalized_height,
+        }
     };
     let soon = || Instant::now() + Duration::from_millis(20);
     board.publish(9, 1, receipt(9, 3))?;

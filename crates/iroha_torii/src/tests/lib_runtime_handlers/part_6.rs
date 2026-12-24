@@ -218,6 +218,194 @@ async fn finality_proof_routes_require_heavy_query_admission() {
         );
     }
 }
+/// Drive one handler that builds whole finality proofs the way its mounted route does,
+/// past the listener's account authentication. It must refuse exactly as the bridge
+/// bundle route does when the heavy-query gate is closed or the caller's budget is spent.
+async fn assert_shares_finality_admission(
+    mut app: SharedAppState,
+    path: &'static str,
+    handler: axum::routing::MethodRouter<SharedAppState>,
+    request: impl Fn() -> axum::http::Request<Body>,
+) {
+    use tower::ServiceExt as _;
+    const CALLER: &str = "127.0.0.1";
+    const BURST: u32 = 1_000;
+    async fn send(
+        app: &SharedAppState,
+        path: &str,
+        handler: axum::routing::MethodRouter<SharedAppState>,
+        request: axum::http::Request<Body>,
+    ) -> (StatusCode, axum::body::Bytes) {
+        let response = axum::Router::new()
+            .route(path, handler)
+            .layer(Extension(crate::loopback_connect_info()))
+            .with_state(app.clone())
+            .oneshot(request)
+            .await
+            .expect("infallible route service");
+        let status = response.status();
+        (status, torii_body_bytes(response, "refusal body").await)
+    }
+    let bundle = |app: &SharedAppState| {
+        let request = axum::http::Request::builder()
+            .uri("/v1/bridge/finality/bundle/1")
+            .body(Body::empty())
+            .unwrap();
+        let path = route_catalog::sumeragi::BRIDGE_FINALITY_BUNDLE.path();
+        let handler = axum::routing::get(handler_bridge_finality_bundle);
+        let app = app.clone();
+        async move { send(&app, path, handler, request).await }
+    };
+
+    // The gate is closed: the caller has paid the finality cost and waits for no permit.
+    let unique = Arc::get_mut(&mut app).expect("unique Torii app fixture");
+    unique.rate_limiter = limits::RateLimiter::new(Some(1), Some(BURST));
+    unique.query_queue_timeout = Duration::ZERO;
+    let gate = std::mem::replace(
+        &mut unique.query_heavy_inflight,
+        Arc::new(tokio::sync::Semaphore::new(0)),
+    );
+    let refused = send(&app, path, handler.clone(), request()).await;
+    assert_eq!(
+        refused.0,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{path} must take a heavy-query permit before it builds a proof"
+    );
+    // The bucket refills one token per second, so this probe leaves several seconds of slack.
+    assert!(
+        !app.rate_limiter
+            .allow_cost(CALLER, u64::from(BURST) - 1)
+            .await,
+        "{path} must charge the weighted finality cost"
+    );
+    assert_eq!(refused, bundle(&app).await, "one refusal for one policy");
+
+    // The budget is spent: the caller is refused although a permit is free.
+    let permits = gate.available_permits();
+    let unique = Arc::get_mut(&mut app).expect("unique Torii app fixture");
+    unique.query_heavy_inflight = gate;
+    unique.rate_limiter = limits::RateLimiter::new(Some(1), Some(8));
+    assert!(
+        app.rate_limiter
+            .allow_cost(CALLER, FINALITY_HEAVY_QUERY_RATE_COST)
+            .await
+    );
+    let refused = send(&app, path, handler, request()).await;
+    assert_eq!(
+        refused.0,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{path} must refuse a caller whose finality budget is spent"
+    );
+    assert_eq!(refused, bundle(&app).await, "one refusal for one policy");
+    assert_eq!(app.query_heavy_inflight.available_permits(), permits);
+}
+#[tokio::test]
+async fn ledger_state_root_shares_the_finality_admission() {
+    let (app, _) = native_ledger_state_app(iroha_core::sumeragi::test_chain::Signers::Quorum);
+    assert_shares_finality_admission(
+        app,
+        route_catalog::core::LEDGER_STATE_ROOT.path(),
+        axum::routing::get(handler_ledger_state_root),
+        || {
+            axum::http::Request::builder()
+                .uri("/v1/ledger/state/2")
+                .body(Body::empty())
+                .unwrap()
+        },
+    )
+    .await;
+}
+#[tokio::test]
+async fn ledger_state_proof_shares_the_finality_admission() {
+    let (app, _) = native_ledger_state_app(iroha_core::sumeragi::test_chain::Signers::Quorum);
+    assert_shares_finality_admission(
+        app,
+        route_catalog::core::LEDGER_STATE_PROOF.path(),
+        axum::routing::get(handler_ledger_state_proof),
+        || {
+            axum::http::Request::builder()
+                .uri("/v1/ledger/state-proof/2")
+                .body(Body::empty())
+                .unwrap()
+        },
+    )
+    .await;
+}
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn validation_fee_policy_proof_shares_the_finality_admission() {
+    use iroha_torii_shared::validation_fee_api::{
+        VALIDATION_FEE_POLICY_PROOF_VERSION_V1, ValidationFeeCurrentPolicyProofRequestV1,
+    };
+    let body = norito::to_bytes(&ValidationFeeCurrentPolicyProofRequestV1 {
+        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+        trusted_checkpoint_height: 1,
+    })
+    .expect("canonical policy-proof request");
+    assert_shares_finality_admission(
+        mk_native_app_state_for_tests(),
+        route_catalog::runtime_governance::VALIDATION_FEE_CURRENT_POLICY_PROOF.path(),
+        axum::routing::post(crate::validation_fee_api::handler_current_policy_proof),
+        move || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(route_catalog::runtime_governance::VALIDATION_FEE_CURRENT_POLICY_PROOF.path())
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    crate::utils::NORITO_MIME_TYPE,
+                )
+                .body(Body::from(body.clone()))
+                .unwrap()
+        },
+    )
+    .await;
+}
+/// Assert the shared admission of one retail proof read for the authenticated wallet itself.
+#[cfg(feature = "app_api")]
+async fn assert_retail_proof_shares_finality_admission(
+    route: route_catalog::RouteDescriptor,
+    handler: axum::routing::MethodRouter<SharedAppState>,
+) {
+    let signer = iroha_test_samples::ALICE_KEYPAIR.public_key().clone();
+    let account = iroha_test_samples::ALICE_ID.clone();
+    let uri = route.path().replace("{account_id}", &account.to_string());
+    let handler = handler.layer(Extension(crate::app_auth::VerifiedCanonicalRequest {
+        account,
+        signer: signer.clone(),
+        verified_signers: vec![signer],
+        offchain_signing_key: false,
+    }));
+    assert_shares_finality_admission(
+        mk_native_app_state_for_tests(),
+        route.path(),
+        handler,
+        move || {
+            axum::http::Request::builder()
+                .uri(uri.as_str())
+                .body(Body::empty())
+                .unwrap()
+        },
+    )
+    .await;
+}
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn retail_fee_receipts_share_the_finality_admission() {
+    assert_retail_proof_shares_finality_admission(
+        route_catalog::runtime_governance::VALIDATION_FEE_RETAIL_RECEIPTS,
+        axum::routing::get(crate::validation_fee_api::handler_retail_receipts),
+    )
+    .await;
+}
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn retail_fee_statement_head_shares_the_finality_admission() {
+    assert_retail_proof_shares_finality_admission(
+        route_catalog::runtime_governance::VALIDATION_FEE_RETAIL_STATEMENT_HEAD,
+        axum::routing::get(crate::validation_fee_api::handler_retail_statement_head),
+    )
+    .await;
+}
 #[tokio::test]
 async fn zk_tree_queries_require_heavy_admission_before_state_integrity_work() {
     let mut app = mk_native_app_state_for_tests();

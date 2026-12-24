@@ -2,8 +2,12 @@
 
 The first release uses one commitment layout across account classes. The
 implementation and its generated artifacts require joint qualification before
-use on a network. Taira retains compatible history and replaces
-an incompatible testnet with fresh signed genesis (section 9.2). Minamoto
+use on a network. Taira retains its ledger. Confirmed incompatibility
+stops its deployment, and only a separately authorized genesis that preserves
+the complete current State may start a new network. The owner approved one
+exception, which
+[replaces a single named network](../docs/source/taira_release.md#replace-the-one-approved-network)
+without its State (section 9.2). Minamoto
 requires a one-time adoption import (section 9.3). Section 11 records the
 remaining decisions and the rulings used for this candidate.
 
@@ -2851,7 +2855,50 @@ Per [`first_release_history_cutover.md`](first_release_history_cutover.md):
 | `genesis` | `fresh_genesis` | Signed genesis manifests and profile literals name accounts by I105 |
 | `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and of permissionless multisig registration, the removal of `MultisigRegister`'s foreign-anchor rekey, and the `Register<Account>` refusal order (section 7.3); the stream-token gateway Check's refusal of two accounts that share a key, moved from the stateless check (`Invalid`) to `roles()` (`BindingMismatch`) (section 6.2, gateway Check rule) |
 | `abi` | `contract_redeployment`, under Taira's governed transition and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
-| `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change |
+| `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change; the verifier and engine manifest digests of the IVM private note (IPS1), Orchard and Ironwood profiles change, while their parameters and statement schemas stay; the statement schema, verifier and engine manifest digests of the ZK-ACE, ZK-AMS and zk-X.509 profiles change, while their parameters stay; the transaction intent digest that every privacy proof binds covers the authority's `AccountId` |
+
+The digests of six compiled privacy profiles bind a schema that contains
+`AccountId` (`crates/iroha_core_privacy/src/privacy_profiles.rs`), so they
+change with it:
+
+| Profile | Schema that names an account | Digests that change | Engine in this build |
+| --- | --- | --- | --- |
+| IVM private note (IPS1), Orchard, Ironwood | Pool bootstrap, `reserve_account` | Verifier, engine manifest | Available |
+| ZK-ACE | Statement, `source` and `destination` | Statement schema, verifier, engine manifest | Unavailable (`ZK_ACE_FULL_ENGINE_AVAILABLE_V1` is `false`) |
+| ZK-AMS | Statement, `account_id` of the provisioning action | Statement schema, verifier, engine manifest | Unavailable (`zk_ams_mkhe_readiness_v1` is not ready) |
+| zk-X.509 | Statement, `wallet_account` | Statement schema, verifier, engine manifest | Unavailable (`JointSecurityReductionIncomplete`) |
+
+`account_bootstrap_schemas_bind_the_reserve_commitment` pins the three
+bootstrap schema digests. No digest of the anonymous PGC, `VeRange`, Jindo,
+Bootle Lantern, FCMP++ or PQ-MASP profile binds such a schema, and Vega has no
+compiled profile.
+
+Verification compares every digest in an envelope with the compiled profile
+(`validate_privacy_profile_identity_v1`), so a proof prepared with the
+predecessor's digests and not yet submitted is refused. While an engine is
+unavailable, this build refuses every proof of its profile, whichever digests
+the proof carries.
+
+Equal profile digests do not save a prepared proof. Every privacy proof binds a
+digest of the transaction that carries it. That digest covers the encoded
+payload, including the authority's `AccountId`
+(`TransactionPayload::privacy_transaction_intent_digest_v1`; for zk-X.509,
+`ordered_intent_digest_v1` through the signed action statement). Admission
+derives the digest again. An unsubmitted proof of any privacy profile that was
+prepared for a payload in the predecessor's encoding must therefore be prepared
+again.
+So must a Parliament credential registration for an anonymous ballot: its proof
+binds the hash of the encoded `AccountId`
+(`crates/iroha_data_model/src/governance/anonymous_ballot/digests.rs`
+`authority_binding_v1`), which verification derives again from the registering
+account.
+
+Accepted proofs in Taira's archived blocks are not verified again. Up to the
+archive boundary, Strict startup verifies each block's finality certificate
+against the contiguous chain and compares its proposal, recorded execution,
+result and availability with the original journal frame
+(`iroha_core/src/kura/taira_history.rs`). It neither decodes nor executes the
+archived transactions.
 
 Regenerate in phase 4 (section 9.4), except the carriers of the ABI hash,
 which regenerate in series step 5: `fixtures/account/address_vectors.json` (format
@@ -3863,8 +3910,8 @@ history leaves behind the signed history root and in the assignment IDs, roster
 root and credential authorization. Their original signatures remain historical
 evidence.
 
-The deployment decisions cover Taira replacement and BPNG transaction
-retention (section 9.2) and Minamoto's
+The deployment decisions cover the preservation of Taira's ledger and of its
+original signed history, including BPNG transactions (section 9.2), and Minamoto's
 XOR holdings and claimability (section 9.3, 2026-12-13). Everything in
 the "Decided during implementation" lists below was ruled by the coordinator, a
 lane or this record's spec lane, is applied provisionally, and awaits the
@@ -5035,10 +5082,9 @@ Decisions and open items in detail
       there, then the same command with `--check --output-root <repository
       root>`;
     - `prepared_transaction_signature_v1.json`:
-      `IROHA_PRINT_PREPARED_TRANSACTION_SIGNATURE_FIXTURE=1 cargo test -p
-      iroha_torii --lib --
+      `cargo test -p iroha_torii --lib --
       routing::prepared_transaction_signature_fixture_tests::print_prepared_transaction_signature_fixture
-      --exact --nocapture`, which prints the file's JSON; its Rust readers
+      --ignored --exact --nocapture`, which prints the file's JSON; its Rust readers
       embed the file at compile time and must be rebuilt
       (`fixtures/prepared_transactions/README.md`).
 13. The SORA 2 claim application (`https://minamoto.sora.org/claim`): its

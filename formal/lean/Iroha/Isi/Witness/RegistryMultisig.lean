@@ -51,6 +51,19 @@ theorem multisig_invalidate_succeeds :
     (Multisig.invalidate msProposalCodec msAccount msAccount).succeeds msLiveWorld = true := by
   decide +kernel
 
+/-- The four successful calls above are refused once the checkpoint has reserved occurrence 77. -/
+theorem multisig_reserved_refused :
+    let held := fun (b : Multisig.State) => {b with reserved := fun i => i == "77"}
+    (MultisigPropose.exec msCodec alice proposeArgs).succeeds
+      {msWorld with fam := {msState with base := held msBase}} = false ∧
+    (MultisigApprove.exec identityRunner msCodec approvalInputs noFeeCodec alice msAccount 77 99).succeeds
+      {execWorld with fam := {execState with
+        approval := {execState.approval with proposals := {msState with base := held msLiveFresh}}}} = false ∧
+    (Multisig.Cancel.exec msProposalCodec (fun _ => .other) msAccount msAccount 77 99).succeeds
+      {msLiveWorld with fam := held msBaseLive} = false ∧
+    (Multisig.invalidate msProposalCodec msAccount msAccount).succeeds
+      {msLiveWorld with fam := held msBaseLive} = false := by decide +kernel
+
 witness "iroha.custom" / "Propose" := multisig_propose_succeeds
 witness "iroha.custom" / "Approve" := multisig_approve_succeeds
 witness "iroha.custom" / "Cancel" := multisig_cancel_succeeds

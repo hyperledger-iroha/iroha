@@ -1010,37 +1010,86 @@ fn da_get_help_is_accessible() {
     );
 }
 #[test]
-fn gov_protected_set_produces_instruction_skeleton() {
+fn gov_protected_set_prints_the_exact_policy_instruction_only_when_asked() {
+    assert_protected_command_prints(
+        &["set", "--namespaces", "universal,dataspace:7"],
+        r#"["universal","dataspace:7"]"#,
+    );
+}
+#[test]
+fn gov_protected_clear_prints_the_empty_policy_instruction_only_when_asked() {
+    assert_protected_command_prints(&["clear"], "[]");
+}
+/// Run `iroha --emit-instructions app gov protected <arguments>` and check the one instruction.
+fn assert_protected_command_prints(arguments: &[&str], expected_payload: &str) {
     use torii_mock_support::{TempDir, write_client_config};
-    let temp_dir = TempDir::new("gov_protected_set").expect("temp dir");
+    let temp_dir = TempDir::new(&format!("gov_protected_{}", arguments[0])).expect("temp dir");
     let config_path = temp_dir.path().join("client.toml");
     write_client_config(&config_path, "http://localhost").expect("write config");
     let output = command()
         .arg("--config")
         .arg(&config_path)
-        .args(["app", "gov", "protected", "set", "--namespaces", "apps"])
+        .arg("--emit-instructions")
+        .args(["app", "gov", "protected"])
+        .args(arguments)
         .output()
-        .expect("failed to execute iroha app gov protected set");
+        .expect("failed to execute iroha app gov protected");
     assert!(
         output.status.success(),
-        "protected set failed: {}",
+        "protected {arguments:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let instructions = parse_instruction_stdout(&String::from_utf8_lossy(&output.stdout));
+    let [instruction] = instructions.as_slice() else {
+        panic!("expected one instruction, got {instructions:?}");
+    };
+    let set = instruction
+        .as_any()
+        .downcast_ref::<iroha::data_model::isi::SetParameter>()
+        .expect("SetParameter instruction");
+    let iroha::data_model::parameter::Parameter::Custom(custom) = set.inner() else {
+        panic!("expected a custom parameter, got {:?}", set.inner());
+    };
+    assert_eq!(custom.id().to_string(), "gov_protected_namespaces");
+    assert_eq!(custom.payload().get(), expected_payload);
+}
+#[test]
+fn gov_protected_set_fails_when_the_transaction_cannot_be_submitted() {
+    use torii_mock_support::{TempDir, write_client_config};
+    let temp_dir = TempDir::new("gov_protected_set_offline").expect("temp dir");
+    let config_path = temp_dir.path().join("client.toml");
+    let closed_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("reserve and release a local port");
+    write_client_config(&config_path, &format!("http://{closed_port}")).expect("write config");
+    let output = command()
+        .arg("--config")
+        .arg(&config_path)
+        .args(["--output-format", "text", "--fee-payer", "authority"])
+        .args([
+            "app",
+            "gov",
+            "protected",
+            "set",
+            "--namespaces",
+            "apps,system",
+        ])
+        .output()
+        .expect("failed to execute iroha app gov protected set");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let value: norito::json::Value =
-        norito::json::from_str(stdout.trim()).expect("parse protected set output");
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(|v| v.as_array())
-        .expect("tx_instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "an unsubmitted change must fail: stdout={stdout} stderr={stderr}"
     );
-    let entry = &instructions[0];
-    assert!(entry.get("wire_id").is_some(), "wire_id missing");
-    assert!(entry.get("payload_hex").is_some(), "payload_hex missing");
+    assert!(
+        stdout.trim().is_empty(),
+        "an unsubmitted change must not report a result: {stdout}"
+    );
+    assert!(
+        !stderr.contains("--fee-payer"),
+        "the command must reach the node before failing: {stderr}"
+    );
 }
 #[test]
 fn gov_deploy_meta_outputs_metadata_stub() {
@@ -1119,140 +1168,65 @@ fn gov_deploy_meta_accepts_manifest_approvers() {
     assert_eq!(collected, vec![validator.as_str(), bob.as_str()]);
 }
 #[test]
-fn gov_propose_deploy_against_mock() {
+fn gov_propose_deploy_prints_the_exact_instruction_only_when_asked() {
     use iroha_data_model::{
-        governance::types::{
-            AbiVersion, ContractAbiHash, ContractCodeHash, DeployContractProposal, ProposalKind,
-        },
+        governance::types::{AbiVersion, ContractAbiHash, ContractCodeHash},
         isi::governance::ProposeDeployContract,
     };
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
+    use torii_mock_support::{TempDir, write_client_config};
+    const CONTRACT: &str = "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw";
+    let temp_dir = TempDir::new("gov_propose_deploy").expect("temp dir");
+    let config_path = temp_dir.path().join("client.toml");
+    let closed_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("reserve and release a local port");
+    write_client_config(&config_path, &format!("http://{closed_port}")).expect("write config");
+    let run = |global: &[&str]| {
+        command()
+            .arg("--config")
+            .arg(&config_path)
+            .args(global)
+            .args(["app", "gov", "deploy", "propose"])
+            .args(["--contract-address", CONTRACT])
+            .args(["--code-hash", "00".repeat(32).as_str()])
+            .args(["--abi-hash", "11".repeat(32).as_str()])
+            .output()
+            .expect("invoke iroha app gov deploy propose")
     };
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_propose_deploy_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
-    };
-    let code_hash_bytes = [0x00; 32];
-    let abi_hash_bytes = [0x11; 32];
-    let contract_address: iroha_data_model::smart_contract::ContractAddress =
-        "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
-            .parse()
-            .expect("contract address");
-    let proposal = ProposalKind::DeployContract(DeployContractProposal {
-        proposal_operator: parse_account_literal(alice_account_literal()),
-        contract_address: contract_address.clone(),
-        code_hash: ContractCodeHash::new(code_hash_bytes),
-        abi_hash: ContractAbiHash::new(abi_hash_bytes),
-        abi_version: AbiVersion::new(1),
-        manifest_provenance: None,
-    });
-    let proposal_id = hex::encode(proposal.fingerprint());
-    let instruction: iroha_data_model::isi::InstructionBox = ProposeDeployContract {
-        contract_address: contract_address.clone(),
-        code_hash: ContractCodeHash::new(code_hash_bytes),
-        abi_hash: ContractAbiHash::new(abi_hash_bytes),
+
+    let printed = run(&["--emit-instructions"]);
+    assert!(
+        printed.status.success(),
+        "printing the instruction needs no node: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    let expected: InstructionBox = ProposeDeployContract {
+        contract_address: CONTRACT.parse().expect("contract address"),
+        code_hash: ContractCodeHash::new([0x00; 32]),
+        abi_hash: ContractAbiHash::new([0x11; 32]),
         abi_version: AbiVersion::new(1),
         manifest_provenance: None,
     }
     .into();
-    let (wire_id, framed) = iroha_data_model::isi::framed_instruction_payload(&instruction)
-        .expect("frame deploy proposal instruction");
-    let wire_id = wire_id.to_owned();
-    let payload_hex = hex::encode(framed);
-    let mut config_payload_map = json::Map::new();
-    config_payload_map.insert("referenda".to_string(), json::Value::Array(Vec::new()));
-    let mut response_map = json::Map::new();
-    response_map.insert(
-        "proposal_id".to_string(),
-        json::Value::String(proposal_id.clone()),
-    );
-    response_map.insert(
-        "tx_instructions".to_string(),
-        norito::json!([{
-            "wire_id": wire_id,
-            "payload_hex": payload_hex,
-        }]),
-    );
-    config_payload_map.insert(
-        "propose_deploy_response".to_string(),
-        json::Value::Object(response_map),
-    );
-    let config_payload = json::Value::Object(config_payload_map);
-    configure_governance(mock.base_url(), &config_payload).expect("configure governance");
-    let temp_dir = TempDir::new("gov_propose_deploy").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
-    let code_hash = hex::encode(code_hash_bytes);
-    let abi_hash = hex::encode(abi_hash_bytes);
-    let contract_address = contract_address.to_string();
-    let summary = command()
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--output-format")
-        .arg("text")
-        .args([
-            "app",
-            "gov",
-            "deploy",
-            "propose",
-            "--contract-address",
-            contract_address.as_str(),
-            "--code-hash",
-            code_hash.as_str(),
-            "--abi-hash",
-            abi_hash.as_str(),
-        ])
-        .output()
-        .expect("invoke iroha app gov deploy propose --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected deploy propose summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
-    let summary_out = String::from_utf8_lossy(&summary.stdout);
     assert_eq!(
-        summary_out.trim_end(),
-        format!("deploy propose: proposal_id={proposal_id}")
+        parse_instruction_stdout(&String::from_utf8_lossy(&printed.stdout)),
+        vec![expected]
     );
-    let json_output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "deploy",
-            "propose",
-            "--contract-address",
-            contract_address.as_str(),
-            "--code-hash",
-            code_hash.as_str(),
-            "--abi-hash",
-            abi_hash.as_str(),
-        ])
-        .output()
-        .expect("invoke iroha app gov deploy propose");
+
+    let unsubmitted = run(&["--output-format", "text", "--fee-payer", "authority"]);
+    let stdout = String::from_utf8_lossy(&unsubmitted.stdout);
+    let stderr = String::from_utf8_lossy(&unsubmitted.stderr);
     assert!(
-        json_output.status.success(),
-        "expected deploy propose JSON to succeed, stderr: {}",
-        String::from_utf8_lossy(&json_output.stderr)
+        !unsubmitted.status.success() && stdout.trim().is_empty(),
+        "an unsubmitted proposal must fail without a result: stdout={stdout} stderr={stderr}"
     );
-    let value: norito::json::Value =
-        norito::json::from_slice(&json_output.stdout).expect("parse deploy propose JSON");
-    assert!(value.get("ok").is_none());
-    assert_eq!(
-        value
-            .get("proposal_id")
-            .and_then(norito::json::Value::as_str),
-        Some(proposal_id.as_str())
+    assert!(
+        !stderr.contains("--fee-payer"),
+        "the command must reach the node before failing: {stderr}"
     );
 }
 #[test]
-fn gov_protected_namespaces_flow_against_mock() {
+fn gov_protected_get_reads_the_committed_list_from_mock() {
     use torii_mock_support::{
         SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
     };
@@ -1260,7 +1234,7 @@ fn gov_protected_namespaces_flow_against_mock() {
         Ok(proc) => proc,
         Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
             eprintln!(
-                "skipping gov_protected_namespaces_flow_against_mock: mock server unavailable"
+                "skipping gov_protected_get_reads_the_committed_list_from_mock: mock server unavailable"
             );
             return;
         }
@@ -1273,7 +1247,7 @@ fn gov_protected_namespaces_flow_against_mock() {
         }
     });
     configure_governance(mock.base_url(), &config_payload).expect("configure governance");
-    let temp_dir = TempDir::new("gov_protected_flow").expect("temp dir");
+    let temp_dir = TempDir::new("gov_protected_get").expect("temp dir");
     let config_path = temp_dir.path().join("client.toml");
     write_client_config(&config_path, mock.base_url()).expect("write config");
     let initial = command()
@@ -1296,55 +1270,13 @@ fn gov_protected_namespaces_flow_against_mock() {
             .map(Vec::len),
         Some(1)
     );
-    let apply = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "protected",
-            "apply",
-            "--namespaces",
-            "apps,system",
-        ])
-        .output()
-        .expect("invoke iroha app gov protected apply");
-    assert!(
-        apply.status.success(),
-        "expected protected apply to succeed, stderr: {}",
-        String::from_utf8_lossy(&apply.stderr)
-    );
-    let apply_value: norito::json::Value =
-        norito::json::from_slice(&apply.stdout).expect("parse protected apply JSON");
     assert_eq!(
-        apply_value
-            .get("applied")
-            .and_then(norito::json::Value::as_u64),
-        Some(2)
+        initial_value
+            .get("namespaces")
+            .and_then(|namespaces| namespaces.get(0))
+            .and_then(norito::json::Value::as_str),
+        Some("apps")
     );
-    let after = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args(["app", "gov", "protected", "get"])
-        .output()
-        .expect("invoke iroha app gov protected get after apply");
-    assert!(
-        after.status.success(),
-        "expected protected get after apply to succeed, stderr: {}",
-        String::from_utf8_lossy(&after.stderr)
-    );
-    let after_value: norito::json::Value =
-        norito::json::from_slice(&after.stdout).expect("parse protected get JSON");
-    let namespaces = after_value
-        .get("namespaces")
-        .and_then(norito::json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let collected: Vec<_> = namespaces
-        .iter()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
-    assert_eq!(collected, vec!["apps", "system"]);
 }
 #[test]
 fn retired_server_contract_deployment_commands_are_absent() {
@@ -1551,279 +1483,113 @@ fn gov_governance_queries_against_mock() {
         Some(100)
     );
 }
-#[test]
-#[allow(clippy::too_many_lines)]
-fn gov_vote_plain_against_mock() {
-    use iroha::data_model::isi::{InstructionBox, governance::CastPlainBallot};
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_vote_plain_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
-    };
-    let owner = parse_account_literal(alice_account_literal());
-    let owner_str = owner.to_string();
-    let instruction = InstructionBox::from(CastPlainBallot {
-        referendum_id: "ref-plain".to_owned(),
-        owner: owner.clone(),
-        amount: 500_u64.into(),
-        duration_blocks: 128,
-        direction: 0,
-    });
-    let payload_hex = hex::encode(norito::to_bytes(&instruction).expect("encode ballot"));
-    let config_payload = norito::json!({
-        "referenda": [{
-            "id": "ref-plain",
-            "referendum": {
-                "id": "ref-plain",
-                "mode": "Plain",
-                "status": "Open"
-            },
-            "ballot_plain_request": {
-                "authority": owner_str,
-                "network_id": MOCK_NETWORK_ID,
-                "referendum_id": "ref-plain",
-                "owner": owner_str,
-                "amount": "500",
-                "duration_blocks": 128,
-                "direction": "Aye"
-            },
-            "ballot_plain_response": {
-                "ok": true,
-                "accepted": true,
-                "reason": "",
-                "tx_instructions": [{
-                    "wire_id": "CastPlainBallot",
-                    "payload_hex": payload_hex,
-                }]
-            }
-        }]
-    });
-    configure_governance(mock.base_url(), &config_payload)
-        .expect("configure governance responses in mock");
-    let temp_dir = TempDir::new("gov_vote_plain").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
-    let output = command()
+/// `iroha app gov vote` for the configured Alice account.
+fn gov_vote_command(config_path: &Path, global: &[&str], extra: &[&str]) -> Output {
+    let owner = parse_account_literal(alice_account_literal()).to_string();
+    command()
         .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-plain",
-            "--mode",
-            "plain",
-            "--owner",
-            &owner_str,
-            "--amount",
-            "500",
-            "--duration-blocks",
-            "128",
-            "--direction",
-            "Aye",
-        ])
+        .arg(config_path)
+        .args(global)
+        .args(["app", "gov", "vote", "--referendum-id", "ref-1"])
+        .args(["--owner", owner.as_str(), "--amount", "500"])
+        .args(["--duration-blocks", "128", "--direction", "Nay"])
+        .args(extra)
         .output()
-        .expect("failed to execute iroha app gov vote (plain)");
+        .expect("invoke iroha app gov vote")
+}
+#[test]
+fn gov_vote_prints_the_exact_ballot_only_when_asked() {
+    use iroha::data_model::isi::governance::CastPlainBallot;
+    use torii_mock_support::{TempDir, write_client_config};
+    let temp_dir = TempDir::new("gov_vote_print").expect("temp dir");
+    let config_path = temp_dir.path().join("client.toml");
+    let closed_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("reserve and release a local port");
+    write_client_config(&config_path, &format!("http://{closed_port}")).expect("write config");
+
+    let printed = gov_vote_command(&config_path, &["--emit-instructions"], &[]);
     assert!(
-        output.status.success(),
-        "expected gov vote plain to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: norito::json::Value =
-        norito::json::from_slice(&output.stdout).expect("vote plain output JSON");
-    assert_eq!(
-        value.get("ok").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
-    let entry = instructions[0]
-        .as_object()
-        .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
+        printed.status.success(),
+        "printing the ballot needs no node: {}",
+        String::from_utf8_lossy(&printed.stderr)
     );
     assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some("Aye")
+        parse_instruction_stdout(&String::from_utf8_lossy(&printed.stdout)),
+        vec![InstructionBox::from(CastPlainBallot {
+            referendum_id: "ref-1".to_owned(),
+            owner: parse_account_literal(alice_account_literal()),
+            amount: 500_u64.into(),
+            duration_blocks: 128,
+            direction: 1,
+        })]
     );
+
+    let unsubmitted = gov_vote_command(
+        &config_path,
+        &["--output-format", "text", "--fee-payer", "authority"],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&unsubmitted.stdout);
     assert!(
-        entry.contains_key("payload_fingerprint_hex"),
-        "payload fingerprint annotation missing"
+        !unsubmitted.status.success() && stdout.trim().is_empty(),
+        "an unsubmitted ballot must fail without a result: {stdout}"
     );
 }
 #[test]
-#[allow(clippy::too_many_lines)]
-fn gov_vote_plain_emits_summary_and_json() {
-    use iroha::data_model::isi::{InstructionBox, governance::CastPlainBallot};
+fn gov_vote_refuses_a_zk_referendum_before_signing() {
     use torii_mock_support::{
         SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
     };
     let mock = match ToriiMockProcess::spawn() {
         Ok(proc) => proc,
         Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_vote_plain_emits_summary_and_json: mock server unavailable");
+            eprintln!(
+                "skipping gov_vote_refuses_a_zk_referendum_before_signing: mock server unavailable"
+            );
             return;
         }
         Err(err) => panic!("failed to start Torii mock: {err}"),
     };
-    let owner = parse_account_literal(alice_account_literal());
-    let owner_str = owner.to_string();
-    let instruction = InstructionBox::from(CastPlainBallot {
-        referendum_id: "ref-plain".to_owned(),
-        owner: owner.clone(),
-        amount: 500_u64.into(),
-        duration_blocks: 128,
-        direction: 0,
-    });
-    let payload_bytes = norito::to_bytes(&instruction).expect("encode ballot");
-    let payload_hex = hex::encode(&payload_bytes);
-    let fingerprint = CryptoHash::new(&payload_bytes).to_string();
-    let config_payload = norito::json!({
-        "referenda": [{
-            "id": "ref-plain",
-            "referendum": {
-                "id": "ref-plain",
-                "mode": "Plain",
-                "status": "Open"
-            },
-            "ballot_plain_request": {
-                "authority": owner_str,
-                "network_id": MOCK_NETWORK_ID,
-                "referendum_id": "ref-plain",
-                "owner": owner_str,
-                "amount": "500",
-                "duration_blocks": 128,
-                "direction": "Aye"
-            },
-            "ballot_plain_response": {
-                "ok": true,
-                "accepted": true,
-                "reason": "",
-                "tx_instructions": [{
-                    "wire_id": "CastPlainBallot",
-                    "payload_hex": payload_hex,
-                }]
-            }
-        }]
-    });
-    configure_governance(mock.base_url(), &config_payload)
-        .expect("configure governance responses in mock");
-    let temp_dir = TempDir::new("gov_vote_plain_summary").expect("temp dir");
+    configure_governance(
+        mock.base_url(),
+        &norito::json!({
+            "referenda": [{
+                "id": "ref-1",
+                "referendum": { "id": "ref-1", "mode": "Zk", "status": "Open" }
+            }]
+        }),
+    )
+    .expect("configure governance");
+    let temp_dir = TempDir::new("gov_vote_zk").expect("temp dir");
     let config_path = temp_dir.path().join("client.toml");
     write_client_config(&config_path, mock.base_url()).expect("write config");
-    let summary = command()
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--output-format")
-        .arg("text")
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-plain",
-            "--mode",
-            "plain",
-            "--owner",
-            &owner_str,
-            "--amount",
-            "500",
-            "--duration-blocks",
-            "128",
-            "--direction",
-            "Aye",
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote --output-format text");
+    let output = gov_vote_command(&config_path, &["--fee-payer", "authority"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && output.stdout.is_empty());
     assert!(
-        summary.status.success(),
-        "expected gov vote plain summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
+        stderr.contains("standalone ZK ballots are not supported"),
+        "unexpected refusal: {stderr}"
     );
-    let summary_text = String::from_utf8_lossy(&summary.stdout);
-    let expected_summary = format!(
-        "vote plain: referendum_id=ref-plain ok=true accepted=true instrs=1 fingerprint={fingerprint} owner={owner_str} amount=500 duration_blocks=128 direction=Aye"
-    );
-    assert_eq!(summary_text.trim_end(), expected_summary);
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-plain",
-            "--mode",
-            "plain",
-            "--owner",
-            &owner_str,
-            "--amount",
-            "500",
-            "--duration-blocks",
-            "128",
-            "--direction",
-            "Aye",
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote");
-    assert!(
-        output.status.success(),
-        "expected gov vote plain to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: norito::json::Value =
-        norito::json::from_slice(&output.stdout).expect("vote plain output JSON");
-    assert_eq!(
-        value.get("ok").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
-    let entry = instructions[0]
-        .as_object()
-        .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("wire_id").and_then(norito::json::Value::as_str),
-        Some("CastPlainBallot")
-    );
-    assert_eq!(
-        entry
-            .get("payload_fingerprint_hex")
-            .and_then(norito::json::Value::as_str),
-        Some(fingerprint.as_str())
-    );
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
-    assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some("Aye")
-    );
+}
+#[test]
+fn gov_vote_has_no_mode_or_zk_options() {
+    for option in [
+        "--mode",
+        "--backend",
+        "--envelope-b64",
+        "--public",
+        "--nullifier",
+    ] {
+        let output = gov_vote_command(Path::new("unused.toml"), &[], &[option, "zk"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && stderr.contains("unexpected argument")
+                && stderr.contains(option),
+            "{option} must be absent: {stderr}"
+        );
+    }
 }
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -2182,346 +1948,17 @@ fn sorafs_incentives_service_cli_process_and_shadow_run() {
     }
 }
 #[test]
-#[allow(clippy::too_many_lines)]
-fn gov_vote_zk_against_mock() {
-    use iroha::data_model::isi::{InstructionBox, governance::CastZkBallot};
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_vote_zk_against_mock: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
-    };
-    let owner = parse_account_literal(alice_account_literal());
-    let owner_str = owner.to_string();
-    let nullifier = "11".repeat(32);
-    let hint_payload = norito::json!({
-        "owner": owner_str,
-        "amount": "700",
-        "duration_blocks": 256,
-        "direction": "Nay",
-        "nullifier": nullifier,
-    });
-    let public_inputs_json =
-        String::from_utf8(norito::json::to_vec(&hint_payload).expect("serialize hints to JSON"))
-            .expect("hints JSON is utf8");
-    let instruction = InstructionBox::from(CastZkBallot {
-        election_id: "ref-zk".to_owned(),
-        proof_b64: "AAA=".to_owned(),
-        public_inputs_json,
-    });
-    let payload_hex = hex::encode(norito::to_bytes(&instruction).expect("encode zk ballot"));
-    let config_payload = norito::json!({
-        "referenda": [{
-            "id": "ref-zk",
-            "referendum": {
-                "id": "ref-zk",
-                "mode": "Zk",
-                "status": "Open"
-            },
-            "ballot_zk_request": {
-                "authority": owner_str,
-                "network_id": MOCK_NETWORK_ID,
-                "election_id": "ref-zk",
-                "backend": "halo2/ipa",
-                "envelope_b64": "AAA=",
-                "owner": owner_str,
-                "amount": "700",
-                "duration_blocks": 256,
-                "direction": "Nay",
-                "nullifier": nullifier
-            },
-            "ballot_zk_response": {
-                "ok": true,
-                "accepted": false,
-                "reason": "staged",
-                "tx_instructions": [{
-                    "wire_id": "CastZkBallot",
-                    "payload_hex": payload_hex,
-                }]
-            }
-        }]
-    });
-    configure_governance(mock.base_url(), &config_payload)
-        .expect("configure governance responses in mock");
-    let temp_dir = TempDir::new("gov_vote_zk").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-zk",
-            "--mode",
-            "zk",
-            "--backend",
-            "halo2/ipa",
-            "--envelope-b64",
-            "AAA=",
-            "--owner",
-            &owner_str,
-            "--amount",
-            "700",
-            "--duration-blocks",
-            "256",
-            "--direction",
-            "Nay",
-            "--nullifier",
-            &nullifier,
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote (zk)");
-    assert!(
-        output.status.success(),
-        "expected gov vote zk to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: norito::json::Value =
-        norito::json::from_slice(&output.stdout).expect("vote zk output JSON");
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
-    let entry = instructions[0]
-        .as_object()
-        .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
-    assert_eq!(
-        entry
-            .get("duration_blocks")
-            .and_then(norito::json::Value::as_str),
-        Some("256")
-    );
-    assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some("Nay")
-    );
-    assert_eq!(
-        entry.get("nullifier").and_then(norito::json::Value::as_str),
-        Some(nullifier.as_str())
-    );
-    assert!(
-        entry.contains_key("payload_fingerprint_hex"),
-        "payload fingerprint annotation missing"
-    );
-}
-#[test]
-#[allow(clippy::too_many_lines)]
-fn gov_vote_zk_emits_summary_and_json() {
-    use iroha::data_model::isi::{InstructionBox, governance::CastZkBallot};
-    use torii_mock_support::{
-        SpawnError, TempDir, ToriiMockProcess, configure_governance, write_client_config,
-    };
-    let mock = match ToriiMockProcess::spawn() {
-        Ok(proc) => proc,
-        Err(SpawnError::PythonUnavailable | SpawnError::PermissionDenied) => {
-            eprintln!("skipping gov_vote_zk_emits_summary_and_json: mock server unavailable");
-            return;
-        }
-        Err(err) => panic!("failed to start Torii mock: {err}"),
-    };
-    let owner = parse_account_literal(alice_account_literal());
-    let owner_str = owner.to_string();
-    let amount = "900";
-    let duration_blocks = 512u64;
-    let duration_blocks_str = duration_blocks.to_string();
-    let direction = "Nay";
-    let nullifier = "22".repeat(32);
-    let hint_payload = norito::json!({
-        "owner": owner_str,
-        "amount": amount,
-        "duration_blocks": duration_blocks,
-        "direction": direction,
-        "nullifier": nullifier,
-    });
-    let public_inputs_json =
-        String::from_utf8(norito::json::to_vec(&hint_payload).expect("serialize hints to JSON"))
-            .expect("hints JSON is utf8");
-    let instruction = InstructionBox::from(CastZkBallot {
-        election_id: "ref-zk".to_owned(),
-        proof_b64: "BBA=".to_owned(),
-        public_inputs_json,
-    });
-    let payload_bytes = norito::to_bytes(&instruction).expect("encode zk ballot");
-    let payload_hex = hex::encode(&payload_bytes);
-    let fingerprint = CryptoHash::new(&payload_bytes).to_string();
-    let config_payload = norito::json!({
-        "referenda": [{
-            "id": "ref-zk",
-            "referendum": {
-                "id": "ref-zk",
-                "mode": "Zk",
-                "status": "Open"
-            },
-            "ballot_zk_request": {
-                "authority": owner_str,
-                "network_id": MOCK_NETWORK_ID,
-                "election_id": "ref-zk",
-                "backend": "halo2/ipa",
-                "envelope_b64": "BBA=",
-                "owner": owner_str,
-                "amount": amount,
-                "duration_blocks": duration_blocks,
-                "direction": direction,
-                "nullifier": nullifier
-            },
-            "ballot_zk_response": {
-                "ok": true,
-                "accepted": true,
-                "reason": "",
-                "tx_instructions": [{
-                    "wire_id": "CastZkBallot",
-                    "payload_hex": payload_hex,
-                }]
-            }
-        }]
-    });
-    configure_governance(mock.base_url(), &config_payload)
-        .expect("configure governance responses in mock");
-    let temp_dir = TempDir::new("gov_vote_zk_summary").expect("temp dir");
-    let config_path = temp_dir.path().join("client.toml");
-    write_client_config(&config_path, mock.base_url()).expect("write config");
-    let summary = command()
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--output-format")
-        .arg("text")
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-zk",
-            "--mode",
-            "zk",
-            "--backend",
-            "halo2/ipa",
-            "--envelope-b64",
-            "BBA=",
-            "--owner",
-            &owner_str,
-            "--amount",
-            amount,
-            "--duration-blocks",
-            &duration_blocks_str,
-            "--direction",
-            direction,
-            "--nullifier",
-            &nullifier,
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote --output-format text");
-    assert!(
-        summary.status.success(),
-        "expected gov vote zk summary to succeed, stderr: {}",
-        String::from_utf8_lossy(&summary.stderr)
-    );
-    let summary_text = String::from_utf8_lossy(&summary.stdout);
-    let expected_summary = format!(
-        "vote zk: election_id=ref-zk ok=true accepted=true instrs=1 fingerprint={fingerprint} owner={owner_str} amount={amount} duration_blocks={duration_blocks} direction={direction} nullifier={nullifier}"
-    );
-    assert_eq!(summary_text.trim_end(), expected_summary);
-    let output = command()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "app",
-            "gov",
-            "vote",
-            "--referendum-id",
-            "ref-zk",
-            "--mode",
-            "zk",
-            "--backend",
-            "halo2/ipa",
-            "--envelope-b64",
-            "BBA=",
-            "--owner",
-            &owner_str,
-            "--amount",
-            amount,
-            "--duration-blocks",
-            &duration_blocks_str,
-            "--direction",
-            direction,
-            "--nullifier",
-            &nullifier,
-        ])
-        .output()
-        .expect("failed to execute iroha app gov vote");
-    assert!(
-        output.status.success(),
-        "expected gov vote zk to succeed, stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: norito::json::Value =
-        norito::json::from_slice(&output.stdout).expect("vote zk output JSON");
-    assert_eq!(
-        value.get("ok").and_then(norito::json::Value::as_bool),
-        Some(true)
-    );
-    let instructions = value
-        .get("tx_instructions")
-        .and_then(norito::json::Value::as_array)
-        .expect("instructions array");
-    assert_eq!(
-        instructions.len(),
-        1,
-        "expected single instruction skeleton"
-    );
-    let entry = instructions[0]
-        .as_object()
-        .expect("instruction should be an object");
-    assert_eq!(
-        entry.get("wire_id").and_then(norito::json::Value::as_str),
-        Some("CastZkBallot")
-    );
-    assert_eq!(
-        entry
-            .get("payload_fingerprint_hex")
-            .and_then(norito::json::Value::as_str),
-        Some(fingerprint.as_str())
-    );
-    assert_eq!(
-        entry.get("owner").and_then(norito::json::Value::as_str),
-        Some(owner_str.as_str())
-    );
-    assert_eq!(
-        entry
-            .get("duration_blocks")
-            .and_then(norito::json::Value::as_str),
-        Some(duration_blocks_str.as_str())
-    );
-    assert_eq!(
-        entry.get("direction").and_then(norito::json::Value::as_str),
-        Some(direction)
-    );
-    assert_eq!(
-        entry.get("nullifier").and_then(norito::json::Value::as_str),
-        Some(nullifier.as_str())
-    );
-}
-#[test]
 fn gov_rejects_retired_governance_commands() {
-    for command_name in ["finalize", "enact", "council"] {
+    for (parent, command_name) in [
+        (None, "finalize"),
+        (None, "enact"),
+        (None, "council"),
+        (Some("protected"), "apply"),
+    ] {
         let output = command()
-            .args(["app", "gov", command_name])
+            .args(["app", "gov"])
+            .args(parent)
+            .arg(command_name)
             .output()
             .expect("run CLI with a retired governance command");
         assert!(!output.status.success(), "{command_name} must be absent");

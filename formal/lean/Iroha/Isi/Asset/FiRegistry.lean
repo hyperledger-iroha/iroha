@@ -20,6 +20,13 @@ def memberChecks (s : State) (k : OwnerKey) : Checks :=
 def writeFi (v : Eligibility) (s : State) : State :=
   {s with fi := update s.fi v.key (some (writeRow s.fiSize v))}
 
+/-- `ensure_staking_custody_stays_enabled`, which runs only for a row that disables its FI. A
+malformed enrollment row refuses before the custody comparison. -/
+def disableChecks (v : Eligibility) (s : State) : Checks :=
+  let e := s.enrollment v.asset
+  [(v.enabled || validRow e (enrollmentValid v.asset), .policy),
+   (v.enabled || e.isNone || !(s.staking.accounts v.asset).contains v.fi, .policy)]
+
 def fiChecks (a : AccountId) (v : Eligibility) (w : World State) : Checks :=
   let s := w.fam
   let old := s.fi v.key
@@ -30,8 +37,8 @@ def fiChecks (a : AccountId) (v : Eligibility) (w : World State) : Checks :=
    (!s.systemOccupied v.key, .policy),
    (!s.escrows.any (fun e => e.custody == v.fi), .policy),
    (validRow old (fiValid v.key), .policy),
-   (nextRevision ((value old).map Eligibility.rev) v.rev, .policy),
-   ((s.fiSize v).isSome, .policy)]
+   (nextRevision ((value old).map Eligibility.rev) v.rev, .policy)] ++ disableChecks v s ++
+  [((s.fiSize v).isSome, .policy)]
 
 def setFi (a : AccountId) (v : Eligibility) := install (fiChecks a v) (writeFi v)
 
@@ -51,6 +58,18 @@ theorem setFi_revision {a v w w'} (h : (setFi a v).run w = .ok ((),w')) :
   obtain ⟨g,rfl⟩ := (setFi_ok _ _ _ _).1 h
   simp [passed, fiChecks, nextRevision] at g
   exact ⟨g.2.2.2.2.2.2.2.1.1, by simp [writeFi,update,value,writeRow]⟩
+
+/-- While enrollment governs the currency, no FI that a due slash debits or credits is disabled. -/
+theorem setFi_staking {a v w w'} (h : (setFi a v).run w = .ok ((),w')) (off : v.enabled = false)
+    (governed : (w.fam.enrollment v.asset).isSome) : v.fi ∉ w.fam.staking.accounts v.asset := by
+  have g := ((setFi_ok _ _ _ _).1 h).1
+  simp only [passed, fiChecks, List.all_append, Bool.and_eq_true] at g
+  have d := g.1.2
+  simp only [disableChecks, off, List.all_cons, List.all_nil, Bool.false_or, Bool.and_true,
+    Bool.and_eq_true, Bool.or_eq_true] at d
+  obtain ⟨_, n | n⟩ := d
+  · rw [Option.isNone_iff_eq_none.1 n] at governed; cases governed
+  · simpa using n
 
 def writeAtt (v : Attestation) (s : State) : State :=
   {s with att := update s.att v.key (some (writeRow s.attSize v))}
@@ -130,20 +149,24 @@ theorem setLink_revision {a v n w w'} (h : (setLink a v n).run w = .ok ((),w')) 
 isi "iroha.asset.fi.set.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::impl Execute for SetAssetFiV1",
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::fn next_revision(",
-    "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
+    "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn binding_with_owner(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::fn system_with_owner(",
+    "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::pub(crate) fn ensure_staking_custody_stays_enabled(",
+    "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::fn staking_custody<",
+    "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn enrollment_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn encode<"]
   model := setFi
   characterization := [setFi_ok]
   effects := [setFi_within]
   authority := [setFi_authority]
-  invariant := [setFi_revision]
+  invariant := [setFi_revision, setFi_staking]
 
 isi "iroha.asset.fi.link.attestation.set.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::impl Execute for SetAssetFiLinkAttestationV1",
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::fn next_revision(",
-    "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
+    "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn attestation(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn encode<"]
   model := setAtt
@@ -157,10 +180,11 @@ isi "iroha.asset.fi.link.set.v1" where
     "crates/iroha_core/src/smartcontracts/isi/asset_fi.rs::fn next_revision(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn validate_link_shape(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn link(",
-    "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
+    "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn attestation(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn member_policy(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn binding_with_owner(",
     "crates/iroha_core/src/state/asset_uid.rs::fn validate_binding(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn policy(",
     "crates/iroha_data_model/src/asset/uid.rs::fn validate_uid_shape(",

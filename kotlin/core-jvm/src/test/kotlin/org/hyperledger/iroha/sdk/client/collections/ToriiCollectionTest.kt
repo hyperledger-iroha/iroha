@@ -332,6 +332,7 @@ class ToriiCollectionTest {
             """{"items":[{"id":7}],"next_cursor":null}""",
             """{"items":[],"next_cursor":7}""",
             """{"items":[],"next_cursor":null,"total":-1}""",
+            """{"items":[],"next_cursor":null,"total":9223372036854775808}""",
         )
         for (body in cases) {
             val executor = ScriptedExecutor()

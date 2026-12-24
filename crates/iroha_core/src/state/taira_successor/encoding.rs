@@ -138,7 +138,7 @@ fn capacity_row(
     if entry.value != old || source.metadata.get(&key) != Some(&Json::new(old.to_owned())) {
         return Err(1161);
     }
-    entry.value = new.to_owned();
+    new.clone_into(&mut entry.value);
     let mut target = source.clone();
     target.declaration = norito::encode_canonical(&payload).map_err(|_| 1162u32)?;
     target.metadata.insert(key, Json::new(new.to_owned()));

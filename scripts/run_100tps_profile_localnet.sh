@@ -9,7 +9,8 @@ Spin up a 7-peer localnet (permissioned and/or NPoS), drive ~100 TPS of ping
 transactions, and capture a peer0 CPU profile via /debug/pprof/profile.
 
 This wrapper applies conservative queue limits to avoid unbounded RAM growth
-during perf/profiling runs.
+during perf/profiling runs. The script fails when a load run failed or timed out, or
+when no profile was captured; a failed mode stops the script before the next one.
 
 Options:
   --mode <MODE>              permissioned, npos, or both (default: both)
@@ -373,8 +374,8 @@ wait_for_pid_with_timeout() {
     fi
     sleep 1
   done
-  wait "$pid" || true
-  return 0
+  # The process has ended: its exit status is the result.
+  wait "$pid"
 }
 
 run_mode() (
@@ -472,17 +473,22 @@ run_mode() (
 
   sleep 10
 
+  local failed=0
   local pprof_out="${artifact_dir}/pprof_peer0.pb.gz"
   echo "Capturing CPU profile (${PPROF_SECONDS}s) ..."
-  if curl -fsS -m "$((PPROF_SECONDS + 60))" "$pprof_url" >"$pprof_out"; then
+  if curl -fsS -m "$((PPROF_SECONDS + 60))" "$pprof_url" >"$pprof_out" && [[ -s "$pprof_out" ]]; then
     echo "Saved profile: ${pprof_out}"
   else
-    echo "Warning: failed to capture pprof profile from ${pprof_url}" >&2
+    echo "Error: no pprof profile was captured from ${pprof_url}" >&2
     rm -f "$pprof_out"
+    failed=1
   fi
 
-  if ! wait_for_pid_with_timeout "$load_pid" "$load_timeout" "tx_load (${label})"; then
-    echo "Warning: tx_load did not finish cleanly for ${label}; see ${tx_log}" >&2
+  local load_status=0
+  wait_for_pid_with_timeout "$load_pid" "$load_timeout" "tx_load (${label})" || load_status=$?
+  if [[ "$load_status" -ne 0 ]]; then
+    echo "Error: tx_load failed for ${label} (status ${load_status}); see ${tx_log}" >&2
+    failed=1
   fi
 
   # Copy the first peer log for quick inspection (others can be huge).
@@ -490,6 +496,7 @@ run_mode() (
     cp "${out_dir}/peer0.log" "${artifact_dir}/peer0.log"
   fi
 
+  exit "$failed"
 )
 
 if [[ "$MODE" == "permissioned" || "$MODE" == "both" ]]; then

@@ -11936,7 +11936,9 @@ mod parliament_anonymous_restore_tests {
         let mut rows = world.parliament_anonymous_runtime_enactments.block();
         rows.insert(receipt.governance_attempt_id, receipt);
         rows.commit();
-        let bytes = std::mem::size_of_val(&&receipt);
+        let bytes = std::mem::size_of::<
+            &iroha_data_model::governance::anonymous_ballot::RuntimeEnactmentReceiptV1,
+        >();
         let budget = AllocationBudget::new(bytes);
         let held = budget.try_reserve_bytes(bytes).unwrap();
         let Err(MergeLedgerCommitError::ExecutionDeferred(owner)) =
@@ -12642,9 +12644,6 @@ fn default_governance() -> iroha_config::parameters::actual::Governance {
         parliament_timed_ovn: iroha_config::parameters::actual::ParliamentTimedOvn::default(),
         parliament_tle_key_lifecycle:
             iroha_config::parameters::actual::ParliamentTleKeyLifecycle::default(),
-        parliament_tle_partial_release_signer_provider_handle: None,
-        parliament_tle_partial_release_signer_provider_revision: None,
-        parliament_tle_partial_release_signer_provider_policy_digest: None,
         rules_committee_size:
             iroha_config::parameters::defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
         agenda_council_size:

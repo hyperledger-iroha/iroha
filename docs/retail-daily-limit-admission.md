@@ -73,13 +73,14 @@ read. Substituted coordinates, entries and carriers are refused.
 
 The portable proof embeds the complete executed block wire, so the verifier
 needs no separate block read. `GET /v1/ledger/block/{height}` requires a
-canonical signed read and `CanReadAllLedgerData`, but the `/v1/bridge/finality`
-proof, bundle and attestation routes currently serve the same complete wire,
-including merged restricted-dataspace entries, without that grant.
-TODO(retail-finality-disclosure): reconcile the finality routes with the
-ledger privacy boundary (enforce the full-ledger grant or serve a reviewed
-selective carrier) before an application relies on them for restricted activation
-blocks.
+canonical signed read and `CanReadAllLedgerData`, but on a Global root the
+`/v1/bridge/finality` routes and every other read that embeds a full proof serve
+the same complete wire, including merged entries of restricted data spaces,
+without that grant. [Bridge finality proofs](../specs/bridge_finality.md) lists
+them.
+TODO(retail-finality-disclosure): resolve `TODO(finality-disclosure)` in that
+specification before an application relies on these routes for restricted
+activation blocks.
 
 This is evidence of the historical activation event at that height. It does
 not authenticate a later read of the `retail_day_policy_v1` and
@@ -150,9 +151,9 @@ additions, predecessor repair, and self-consistent replacement through the
 actual commit-preparation owner. They do not establish those induction premises
 for Taira or for a process restart.
 
-Focused source verification on 2026-09-25:
-`cargo iroha-fast --target-slot retail-fees -- test -p iroha_core --lib retail_policy_commit_`
-passed all three tests, including the coherent cap-and-digest replacement case.
+Focused source verification on 2026-09-25 passed all three tests, including the
+coherent cap-and-digest replacement case. Repeat it with
+`scripts/cargo_fast.sh --target-slot retail-fees -- test -p iroha_core --lib retail_policy_commit_`.
 
 ### Restart and retained-lineage boundary
 
@@ -165,17 +166,19 @@ or repaired half-pair therefore cannot conceal an invalid predecessor in an
 otherwise well-shaped snapshot. This does not establish where the snapshot
 or its internally consistent predecessor originated.
 
-Focused source verification on 2026-09-25:
-`cargo iroha-fast --target-slot retail-fees -- test -p iroha_core --lib state::retail_daily_limit_state::tests`
-passed all three tests: coherent replacement/deletion rejection, atomic-birth
-and exact-history preservation, and current activation-marker validation.
+Focused source verification on 2026-09-25 passed the three snapshot tests:
+coherent replacement/deletion rejection, atomic-birth and exact-history
+preservation, and current activation-marker validation. Repeat them with
+`scripts/cargo_fast.sh --target-slot retail-fees -- test -p iroha_core --lib state::retail_daily_limit_state::tests::snapshot_`.
 
 The existing snapshot/checkpoint machinery has these distinct guarantees:
 
 | Source path | Guarantee and remaining dependency |
 | --- | --- |
 | `snapshot.rs::try_read_snapshot_bundle` | The ordinary signed-bundle path verifies the configured snapshot signing key, exact payload digest, Merkle bytes, canonical WSV hash and signed fast manifest, with exact network and snapshot binding. The local snapshot signature authenticates cache bytes under that separately trusted key, not execution of the snapshot's World. |
-| `snapshot.rs::verify_snapshot_restore_preflight` | Refuses to restore any snapshot above height zero (`NativeExecutionReplayRequired`), as does the emergency Fast manifest path. Strict startup then re-executes the signed genesis and every certified Kura block and requires the World state accumulator to equal a cold capture (`specs/sumeragi.md` Appendix E, E56); emergency Fast startup cannot opt into that replay. Accelerated recovery against the certified parent World state root is `TODO(S9)` in that function. |
+| `snapshot.rs::verify_snapshot_restore_preflight` | Checks the chain and network identity and that the payload carries its block hashes. It refuses no height and authenticates no State. |
+| `state/deserialize_core.rs` and `state/keyed_state/recovery.rs::authenticate_restored_keyed_state` | Under the keyed State profile, a snapshot at height `H >= 2` below the Kura tip decodes as a claim. Node preparation rebuilds the complete selected State and requires the parent State root certified by block `H + 1` before it replays the later blocks (`specs/sumeragi.md` Appendix E, E56). A positive-height World-only snapshot is refused (`NativeExecutionReplayRequired`), because its root leaves State-level fields unauthenticated. |
+| Startup without a restorable snapshot | Strict startup re-executes the signed genesis and every certified Kura block and requires the selected State commitment to equal a cold capture. The emergency Fast manifest path refuses every positive height (`NativeExecutionReplayRequired`) and cannot opt into that replay. |
 
 The execution-policy digest in
 `state.rs::execution_policy_digest_with_runtime_policies_v1` binds configured
@@ -184,12 +187,13 @@ membership-provable commitment to them.
 
 Complete deterministic replay from an independently trusted origin, with the
 original result-bearing activation block and every required successor body,
-can reconstruct the pair and check admitted execution commitments. Strict
-restart performs that replay from the signed genesis over the node's own
-certified Kura blocks, so a restarted node holds the pair only through
-re-executed certified history. That is local evidence: retained header and
-hash lineage alone cannot upgrade the historical activation receipt to an
-independently authenticated current policy for a remote reader. An immutable
+can reconstruct the pair and check admitted execution commitments. A Strict
+restart on a World-only commitment performs that replay from the signed genesis
+over the node's own certified Kura blocks. A Strict restart on the keyed profile
+can instead restore the pair with the complete State that a certified successor
+authenticates, and replay only the later blocks. Both are local evidence:
+retained header and hash lineage alone cannot upgrade the historical activation
+receipt to an independently authenticated current policy for a remote reader. An immutable
 proof path must additionally authenticate the exact current pair and the
 qualified implementation's continuity over the activation-to-checkpoint
 interval; a local World root, local signing key or caller-supplied expectation

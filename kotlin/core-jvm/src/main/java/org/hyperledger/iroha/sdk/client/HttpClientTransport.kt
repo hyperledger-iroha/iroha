@@ -997,7 +997,8 @@ class HttpClientTransport private constructor(
     ): CompletableFuture<ByteArray> {
         requireCurrentOwner.run()
         config.requireLocalSigningContext()
-        val request = buildKagemushaWalletLedgerOriginalRequestV1(selection.path + "/finality", 256 * 1024, canonicalAuth)
+        val request = buildKagemushaWalletLedgerOriginalRequestV1(
+            selection.path + "/finality", ToriiKagemushaWalletLoadSelectionV1.FINALITY_MAXIMUM_BYTES, canonicalAuth)
         return readKagemushaWalletLedgerOriginalV1(request, requireCurrentOwner, httpFailure)
     }
 

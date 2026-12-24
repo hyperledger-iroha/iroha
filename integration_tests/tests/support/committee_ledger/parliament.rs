@@ -336,11 +336,11 @@ async fn install_release_key(ledger: &Ledger<'_>) -> Result<ReleaseKey> {
         network_id,
         &committee,
         &ledger.committee_keys(&committee)?,
-        ledger.active_release_key.get(),
+        *ledger.active_release_key(),
         effective_height,
     )?;
     ledger.submit(&ledger.admin, [install]).await?;
-    ledger.active_release_key.set(Some(key.id()));
+    *ledger.active_release_key() = Some(key.id());
     Ok(key)
 }
 

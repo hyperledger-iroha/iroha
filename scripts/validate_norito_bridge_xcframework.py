@@ -856,6 +856,9 @@ def validate(
     root = root.resolve(strict=True)
     source_seal = _load_swift_pin_owner(root)
     try:
+        # Dirty-source and local-integration artifacts are never release evidence.
+        if verify_repository_provenance and not (allow_dirty_source or local_integration):
+            source_seal.refuse_demo_source_drift("release artifact validation")
         lockfile = source_seal.selected_lockfile_path(root, lockfile_path)
         lock_identity = source_seal.lockfile_identity(lockfile)
     except RuntimeError as error:

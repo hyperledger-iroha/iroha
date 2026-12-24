@@ -3424,6 +3424,100 @@ fn validate_sccp_route_governance_draft_response(
     }
     Ok(())
 }
+/// Unsigned draft of the transaction that replaces the protected contract namespaces.
+///
+/// Drafting changes nothing on the chain. The policy changes only when an account holding
+/// `CanSetParameters` signs a transaction with this instruction and the transaction commits.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+pub struct ProtectedNamespacesDraftV1 {
+    /// Whether the node built the draft.
+    pub ok: bool,
+    /// Number of namespaces in the drafted policy.
+    pub namespace_count: u64,
+    /// Whether the node submitted a transaction. Always `false`.
+    pub submitted: bool,
+    /// The one `SetParameter` instruction to sign.
+    pub tx_instructions: Vec<GovernanceProposalInstructionDraftV1>,
+    /// Canonical unsigned transaction payload in padded base64, when the request named an authority.
+    #[norito(required)]
+    pub signable_transaction_b64: Option<String>,
+}
+
+/// Require a protected-namespace draft to carry exactly the requested change.
+///
+/// The instruction must be the one this client builds from the list. In the signable payload the
+/// network, authority, instructions, fee terms, metadata, and attachments must also be exactly the
+/// requested ones. Its creation time, time to live, and nonce are not checked.
+fn validate_protected_namespaces_draft(
+    draft: &ProtectedNamespacesDraftV1,
+    namespaces: &[String],
+    authority: Option<&AccountId>,
+    network_id: &NetworkId,
+) -> Result<()> {
+    use iroha_data_model::{
+        isi::SetParameter,
+        parameter::{CustomParameterId, Parameter, custom::CustomParameter},
+        transaction::{Executable, FeePaymentIntent, TransactionBuilder, TransactionDomain},
+    };
+
+    if !draft.ok || draft.submitted || usize::try_from(draft.namespace_count)? != namespaces.len() {
+        return Err(eyre!(
+            "protected-namespaces response is not an unsubmitted draft of the requested list"
+        ));
+    }
+    let [instruction] = draft.tx_instructions.as_slice() else {
+        return Err(eyre!(
+            "protected-namespaces draft must contain exactly one instruction, got {}",
+            draft.tx_instructions.len()
+        ));
+    };
+    let instruction =
+        decode_governance_proposal_instruction_draft(instruction, "protected-namespaces")?;
+    let expected: InstructionBox = SetParameter::new(Parameter::Custom(CustomParameter::new(
+        CustomParameterId::new("gov_protected_namespaces".parse()?),
+        iroha_primitives::json::Json::from(norito::json::to_value(namespaces)?),
+    )))
+    .into();
+    if instruction != expected {
+        return Err(eyre!(
+            "protected-namespaces draft instruction does not match the requested list"
+        ));
+    }
+    let (authority, payload) = match (authority, draft.signable_transaction_b64.as_deref()) {
+        (None, None) => return Ok(()),
+        (Some(authority), Some(payload)) => (authority, payload),
+        _ => {
+            return Err(eyre!(
+                "protected-namespaces draft must carry a signable transaction exactly when an authority is requested"
+            ));
+        }
+    };
+    let payload = decode_canonical_base64(
+        payload,
+        "protected-namespaces signable transaction",
+        GOVERNANCE_PROPOSAL_JSON_RESPONSE_MAX_BYTES,
+    )?;
+    let payload = TransactionBuilder::decode_payload(&payload)
+        .wrap_err("failed to decode the protected-namespaces signable transaction")?
+        .into_payload()?;
+    let instructions_match = matches!(
+        &payload.instructions,
+        Executable::Instructions(instructions) if instructions.as_ref() == std::slice::from_ref(&expected)
+    );
+    if payload.domain != TransactionDomain::Network(*network_id)
+        || &payload.authority != authority
+        || !instructions_match
+        || payload.fee_payment != FeePaymentIntent::authority(Vec::new(), None)
+        || payload.metadata != Metadata::default()
+        || payload.attachments.is_some()
+    {
+        return Err(eyre!(
+            "protected-namespaces signable transaction does not match the request in its network, authority, instructions, fee terms, metadata, or attachments"
+        ));
+    }
+    Ok(())
+}
 fn decode_canonical_base64(encoded: &str, field: &str, maximum: usize) -> Result<Vec<u8>> {
     if encoded.is_empty() || encoded.len() > maximum {
         return Err(eyre!(
@@ -20153,26 +20247,6 @@ impl Client {
         )?;
         Self::decode_json_ok(resp, "Failed to draft plain ballot")
     }
-    /// POST `/v1/gov/protected-namespaces` with a JSON body `{ namespaces: [..] }` to apply directly.
-    /// # Errors
-    /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
-    pub fn post_gov_protected_set_json(
-        &self,
-        namespaces: &[String],
-    ) -> Result<norito::json::Value> {
-        let url = join_torii_url(&self.torii_url, "v1/gov/protected-namespaces");
-        let mut payload = norito::json::Map::new();
-        let ns = namespaces.to_owned();
-        payload.insert("namespaces".into(), norito::json::to_value(&ns)?);
-        let body = norito::json::to_vec(&norito::json::Value::from(payload))?;
-        let resp = self
-            .default_request(HttpMethod::POST, url)
-            .header("Content-Type", APPLICATION_JSON)
-            .body(body)
-            .build()?
-            .send_blocking()?;
-        Self::decode_json_ok(resp, "Failed to apply protected namespaces")
-    }
     /// GET `/v1/gov/proposals/{id}`
     /// # Errors
     /// Returns an error if the HTTP request fails, the response is non-OK, or response JSON deserialization fails.
@@ -21628,6 +21702,50 @@ impl OperatorClient {
             StatusCode::OK,
             "Failed to fetch proof retention status with HTTP status",
         )
+    }
+
+    /// Draft the transaction that replaces the protected contract namespaces.
+    ///
+    /// `namespaces` is the complete new list. `POST /v1/gov/protected-namespaces` never changes
+    /// chain state: sign and submit the returned instruction, or the returned payload when
+    /// `authority` is given, with an account that holds `CanSetParameters`. The draft is checked
+    /// against the request before it is returned.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTP request fails, the response is non-OK or not the exact draft
+    /// shape, or the draft differs from the request.
+    pub async fn draft_protected_namespaces(
+        &self,
+        namespaces: &[String],
+        authority: Option<&AccountId>,
+    ) -> Result<ProtectedNamespacesDraftV1> {
+        let client = &self.context;
+        let url = join_torii_url(
+            &client.torii_url,
+            torii_routes::runtime_governance::GOV_PROTECTED_POST.path(),
+        );
+        let mut request = norito::json::Map::new();
+        request.insert("namespaces".into(), norito::json::to_value(namespaces)?);
+        if let Some(authority) = authority {
+            request.insert(
+                "authority".into(),
+                authority
+                    .to_i105_for_discriminant(client.account_chain_discriminant)?
+                    .into(),
+            );
+        }
+        let body = norito::json::to_vec(&norito::json::Value::from(request))?;
+        let request = client
+            .identity_signed_request(&self.operator_key_pair, HttpMethod::POST, url, body)?
+            .header("Content-Type", APPLICATION_JSON)
+            .header("Accept", APPLICATION_JSON)
+            .max_response_bytes(GOVERNANCE_PROPOSAL_JSON_RESPONSE_MAX_BYTES)
+            .build()?;
+        let response = client.dispatch_request(request).await?;
+        let draft: ProtectedNamespacesDraftV1 =
+            Client::decode_json_ok(response, "Failed to draft protected namespaces")?;
+        validate_protected_namespaces_draft(&draft, namespaces, authority, &client.network_id)?;
+        Ok(draft)
     }
 }
 

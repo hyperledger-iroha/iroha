@@ -113,29 +113,76 @@ def call_sites(mir):
     return out
 
 
+def _opening(text, end):
+    """Index of the parenthesis that text[end - 1] == ')' closes."""
+    depth = 0
+    for i in range(end - 1, -1, -1):
+        depth += {")": 1, "(": -1}.get(text[i], 0)
+        if depth == 0:
+            return i
+    raise Unsupported(f"learn MIR: unbalanced projection in {text}")
+
+
+def access(row, start):
+    """The outermost place around the projection that opens at row[start], and its use.
+
+    The use is `read`, `write`, `borrow` (mutable) or `drop`. A statement that uses the
+    place in any other way is unsupported."""
+    end = common._balanced(row, start)
+    while True:
+        if row[:start].endswith("(*") and row.startswith(")", end):
+            start, end = start - 2, end + 1
+        elif row[:start].endswith("(") and re.match(r"\.\d+: | as (?:variant#)?\w+\)", row[end:]):
+            start -= 1
+            end = common._balanced(row, start)
+        elif index := re.match(r"\[[^\]]*\]", row[end:]):
+            end += index.end()
+        else:
+            break
+    before, after = row[:start], row[end:]
+    if not before and after.startswith(" = "):
+        use = "write"
+    elif re.search(r"&(?:raw )?mut $", before):
+        use = "borrow"
+    elif before == "drop(" and after.startswith(")"):
+        use = "drop"
+    elif re.search(r"(?:&|\b(?:copy|move) | = discriminant\()$", before):
+        use = "read"
+    else:
+        raise Unsupported(f"learn MIR: unknown use of a protected field: {row}")
+    return row[start:end], use
+
+
 WRITTEN = {"56": "Core.high_pqc", "57": "Core.high_tc", "34": "Core.proposal"}
 
 
 def writers(mir):
-    """Every statement that assigns or mutably borrows the lock, the high TC or the held proposal."""
+    """Every statement that assigns or mutably borrows the lock, the high TC or the held proposal.
+
+    A read may go through any projection. A write must name the field itself through one
+    reference to its owner: a write inside the field, or through a longer path to the
+    owner, is unsupported."""
     layout = common.layout(mir, "Core")
     require(layout["high_pqc"] == 56 and layout["high_tc"] == 57 and layout["proposal"] == 34,
             "Core layout of high_pqc/high_tc/proposal")
-    pattern = re.compile(r"\(\(\*_\d+\)\.(56|57|34): std::option::Option<[\w:]+>\)")
+    field = re.compile(r"\.(56|57|34): std::option::Option<[\w:]+>\)")
+    direct = re.compile(r"\(\(\*_\d+\)\.(56|57|34): std::option::Option<[\w:]+>\)")
     out = []
     for full, ps, ret, body in common.functions(mir):
         for line in body.splitlines():
             row = line.strip()
-            if not pattern.search(row) or row.startswith(("let ", "debug ", "scope ")):
+            if row.startswith(("let ", "debug ", "scope ")):
                 continue
-            written = re.match(r"\(\(\*_\d+\)\.(56|57|34): [^)]*\) = ", row)
-            borrowed = re.search(r"&mut \(\(\*_\d+\)\.(56|57|34): ", row)
-            dropped = re.match(r"drop\(\(\(\*_\d+\)\.(56|57|34): ", row)
-            if written or borrowed or dropped:
-                row = pattern.sub(lambda m: WRITTEN[m[1]], row)
-                row = re.sub(r"_\d+", "_", row)
-                row = re.sub(r" -> \[return: bb\d+, unwind(?: continue|: bb\d+)\];", ";", row)
-                out.append(f"{_short(full)} | {row}")
+            places = [access(row, _opening(row, m.end())) for m in field.finditer(row)]
+            changed = [place for place, use in places if use != "read"]
+            if not changed:
+                continue
+            require(all(direct.fullmatch(place) for place in changed),
+                    f"write through a nested projection in {_short(full)}: {row}")
+            row = direct.sub(lambda m: WRITTEN[m[1]], row)
+            row = re.sub(r"_\d+", "_", row)
+            row = re.sub(r" -> \[return: bb\d+, unwind(?: continue|: bb\d+)\];", ";", row)
+            out.append(f"{_short(full)} | {row}")
     return out
 
 

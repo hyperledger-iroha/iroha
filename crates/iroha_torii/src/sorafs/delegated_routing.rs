@@ -291,7 +291,7 @@ fn resolve_grants(
             if found.refused_pins > 0 {
                 debug!(
                     pins = found.refused_pins,
-                    "SoraFS routing skipped pins with inconsistent ledger records"
+                    "SoraFS routing skipped pins with inconsistent or oversized ledger records"
                 );
             }
             found.providers

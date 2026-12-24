@@ -58,7 +58,7 @@ mod tests {
             .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
             .env(CHILD_ROOT, &root);
         configure_temporary_directories(&mut command, &root);
-        let output = command.output().unwrap();
+        let output = crate::unit_test_support::test_child_output(&mut command).unwrap();
         assert!(
             output.status.success(),
             "{}\n{}",

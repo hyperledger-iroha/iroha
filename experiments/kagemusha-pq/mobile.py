@@ -146,24 +146,53 @@ def install_opening_study(wallet, backend):
         write_new(target / relative, body.replace(b"use plonky2::", b"use crate::"))
 
 
-def install_hiding_study(wallet, backend, env):
-    """Add the standalone WHIR measurement to the private tensor stage."""
+def apply_study_patch(target, patch, env):
+    """Apply a regular, local patch inside the new private stage."""
+    subprocess.run(
+        ["git", "apply", "--no-index", "--whitespace=error", "-"],
+        cwd=target, env=env, check=True, input=source(patch),
+    )
+    if any(path.is_symlink() for path in target.rglob("*")):
+        raise ValueError("The study overlay introduced a symbolic link")
+
+
+def install_fold_study(wallet, backend, env):
+    """Check the joint evaluation through the original two FRI denominators."""
+    src = EXPERIMENT / "mobile/fold"
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError("Expected a regular fold overlay directory")
+    apply_study_patch(backend, src / "backend.patch", env)
+    apply_study_patch(wallet, src / "wallet.patch", env)
+    plonk = backend / "src/plonk"
+    write_new(plonk / "paired.rs", source(src / "paired.rs"))
+    write_new(plonk / "tensor/rotated.rs", source(src / "rotated.rs"))
+    write_new(plonk / "tensor/circuit/joint.rs", source(src / "circuit.rs"))
+    write_new(wallet / "src/paired_gate_cases.rs", source(src / "gate_tests.rs"))
+
+
+def install_hiding_study(wallet, backend, env, *, joint=False):
+    """Build one of the isolated WHIR studies on the private tensor stage."""
     src = EXPERIMENT / "mobile/hiding"
     if src.is_symlink() or not src.is_dir():
         raise ValueError("Expected a regular hiding overlay directory")
+    study = EXPERIMENT / "mobile/joint" if joint else src
+    if study.is_symlink() or not study.is_dir():
+        raise ValueError("Expected a regular joint overlay directory")
     gold = wallet.parent / GOLDILOCKS
     unpack(archive_bytes(None, package=GOLDILOCKS, checksum=GOLDILOCKS_SHA256), gold, GOLDILOCKS)
-    for target, name in ((backend, "backend"), (wallet, "wallet"), (gold, "goldilocks")):
-        subprocess.run(
-            ["git", "apply", "--no-index", "--whitespace=error", "-"],
-            cwd=target, env=env, check=True, input=source(src / f"{name}.patch"),
-        )
-        if any(path.is_symlink() for path in target.rglob("*")):
-            raise ValueError("Invalid hiding overlay")
-    write_new(backend / "src/plonk/hiding.rs", source(src / "hiding.rs"))
+    overlays = [(backend, study / "backend.patch"), (wallet, study / "wallet.patch"),
+                (gold, src / "goldilocks.patch")]
+    for target, patch in overlays:
+        apply_study_patch(target, patch, env)
+    write_new(backend / "src/plonk/hiding.rs", source(study / "hiding.rs"))
     adapter = wallet / "hiding"
     adapter.mkdir(mode=0o700)
     copy_sources(src / "src", adapter / "src")
+    if joint:
+        circuit = backend / "src/plonk/tensor/circuit"
+        write_new(circuit / "joint.rs", source(study / "circuit.rs"))
+        write_new(wallet / "src/recursive/compact/joint.rs", source(study / "joint.rs"))
+        apply_study_patch(adapter, study / "adapter.patch", env)
     norito = (EXPERIMENT / "../../crates/norito").resolve(strict=True)
     template = source(src / "Cargo.toml.in").decode()
     if template.count("@NORITO@") != 1:
@@ -174,12 +203,14 @@ def install_hiding_study(wallet, backend, env):
 
 
 def stage(output, archive=None, *, opening_study=False, path_study=False,
-          direct_study=False, tensor_study=False, hiding_study=False):
-    if sum((path_study, opening_study, direct_study, tensor_study, hiding_study)) > 1:
+          direct_study=False, tensor_study=False, hiding_study=False, joint_study=False,
+          fold_study=False):
+    if sum((path_study, opening_study, direct_study, tensor_study,
+            hiding_study, joint_study, fold_study)) > 1:
         raise ValueError("Select only one isolated study")
     manifest, lock = wallet_cargo()
-    if hiding_study:
-        tensor_study = True
+    tensor_study = tensor_study or hiding_study or joint_study or fold_study
+    if hiding_study or joint_study:
         if manifest.count(b"[workspace]\n") != 1:
             raise ValueError("Unexpected standalone workspace")
         manifest = manifest.replace(b"[workspace]\n", b'[workspace]\nmembers = ["hiding"]\n')
@@ -238,13 +269,7 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
             # These patches target the already staged compact prover and wallet.
             study = "tensor" if tensor_study else "direct"
             for target, name in ((backend, study + "-backend"), (wallet, study + "-wallet")):
-                body = source(overlay / (name + ".patch"))
-                subprocess.run(
-                    ["git", "apply", "--no-index", "--whitespace=error", "-"],
-                    cwd=target, env=env, check=True, input=body,
-                )
-                if any(path.is_symlink() for path in target.rglob("*")):
-                    raise ValueError("The study overlay introduced a symbolic link")
+                apply_study_patch(target, overlay / (name + ".patch"), env)
             if direct_study:
                 copy_sources(overlay / "direct", wallet / "src/recursive/direct")
             else:
@@ -269,8 +294,13 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
             write_new(wallet / "tests/paths.rs", source(overlay / "paths_test.rs"))
         write_new(wallet / "Cargo.toml", manifest)
         write_new(wallet / "Cargo.lock", lock)
-        if hiding_study:
-            install_hiding_study(wallet, backend, env)
+        if joint_study or fold_study:
+            apply_study_patch(backend, overlay / "root-pairs.patch", env)
+            (backend / "src/plonk/tensor/circuit").mkdir(mode=0o700)
+        if fold_study:
+            install_fold_study(wallet, backend, env)
+        if hiding_study or joint_study:
+            install_hiding_study(wallet, backend, env, joint=joint_study)
         return wallet
     except BaseException:
         # Only this invocation's successfully created directory can reach here.
@@ -293,15 +323,20 @@ def main(argv=None):
                        help="Build a separately pinned two-parent tensor opening experiment")
     study.add_argument("--hiding-study", action="store_true",
                        help="Check separate public hiding WHIR records on the first tensor Send")
+    study.add_argument("--joint-study", action="store_true",
+                       help="Bind the WHIR statement in both parents and verify one opening in each Payment")
+    study.add_argument("--fold-study", action="store_true",
+                       help="Check the joint evaluation in both parents using the existing FRI commitments")
     args = parser.parse_args(argv)
     try:
         wallet = stage(args.new_dir, args.archive, opening_study=args.opening_study,
                        path_study=args.path_study, direct_study=args.direct_study,
-                       tensor_study=args.tensor_study, hiding_study=args.hiding_study)
+                       tensor_study=args.tensor_study, hiding_study=args.hiding_study,
+                       joint_study=args.joint_study, fold_study=args.fold_study)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")
-    if args.hiding_study:
+    if args.hiding_study or args.joint_study:
         print(f"Verified {GOLDILOCKS} sha256={GOLDILOCKS_SHA256}")
     print(f"Staged wallet at {wallet}")
 

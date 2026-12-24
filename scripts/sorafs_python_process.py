@@ -22,6 +22,7 @@ from release_manifest_signing import _open_release_output_parent
 
 MAX_OUTPUT_BYTES = 128 * 1024 * 1024
 MAX_TIMEOUT_SECONDS = 1200
+ORPHAN_REAP_SECONDS = 5
 READ_BYTES = 64 * 1024
 
 
@@ -130,48 +131,69 @@ class _Log:
         self.descriptors = ()
 
 
-def _signal_owned_group(process: subprocess.Popen, sig: int) -> None:
-    """Signal our exact session, reaping an exited child before a bounded retry.
+def _signal_owned_group(process: subprocess.Popen, sig: int) -> PermissionError | None:
+    """Signal our exact session once and return the refusal, if the system refused.
 
-    Some POSIX hosts report a permission refusal for a group whose only members
-    have exited and are not reaped yet. Retry the same signal only after our exact
-    child has actually exited and been reaped, and for at most half a second while
-    the system reaps its exited descendants. A live child or a remaining group's
-    permission refusal is never treated as successful cleanup.
+    Call this only before the direct child is reaped. Until then its process id,
+    which is also the id of its group, cannot pass to another process.
     """
     try:
         os.killpg(process.pid, sig)
     except ProcessLookupError:
-        return
+        return None
     except PermissionError as denied:
-        try:
-            process.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            raise denied
-        deadline = time.monotonic() + 0.5
-        while True:
-            try:
-                os.killpg(process.pid, sig)
-                return
-            except ProcessLookupError:
-                return
-            except PermissionError:
-                if time.monotonic() >= deadline:
-                    raise
-            time.sleep(0.01)
+        return denied
+    return None
+
+
+def _group_has_live_member(process: subprocess.Popen) -> bool:
+    """Whether the system would deliver a signal; exited, unreaped members may count as live."""
+    try:
+        os.killpg(process.pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
 
 
 def _stop_owned_process(process: subprocess.Popen) -> None:
-    """Terminate only the new session created for this producer's Python command."""
+    """Terminate only the new session created for this producer's Python command.
+
+    An already-exited direct child can leave its own Python descendants holding
+    pipe descriptors. SIGTERM and then SIGKILL go to the whole group before the
+    direct child is reaped, and SIGKILL goes out even when SIGTERM was refused.
+
+    Some POSIX hosts refuse to signal a group whose only members are exited,
+    unreaped processes. After a refused SIGKILL the group therefore has to
+    disappear: the direct child is reaped here and exited descendants wait up to
+    ORPHAN_REAP_SECONDS for the system to reap them. That wait only asks whether
+    the group exists and signals nothing, because the group id is free for reuse
+    once the group is gone. A live child or a group that remains is never
+    treated as successful cleanup.
+    """
     _signal_owned_group(process, signal.SIGTERM)
+    give_up = time.monotonic() + 0.5
+    while _group_has_live_member(process) and time.monotonic() < give_up:
+        time.sleep(0.01)
+    denied = _signal_owned_group(process, signal.SIGKILL)
+    if denied is None:
+        process.wait(timeout=5)
+        return
     try:
         process.wait(timeout=0.5)
     except subprocess.TimeoutExpired:
-        pass
-    # An already-exited direct child can leave its own Python descendants holding
-    # pipe descriptors. The private session remains ours until collection ends.
-    _signal_owned_group(process, signal.SIGKILL)
-    process.wait(timeout=5)
+        raise denied
+    give_up = time.monotonic() + ORPHAN_REAP_SECONDS
+    while True:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        if time.monotonic() >= give_up:
+            raise denied
+        time.sleep(0.01)
+
 
 def run_python_process(command: tuple[str, ...], *, cwd: Path, stdout_path: Path,
                        stderr_path: Path, home: Path, temporary: Path, stdout_limit: int,
@@ -224,7 +246,9 @@ def run_python_process(command: tuple[str, ...], *, cwd: Path, stdout_path: Path
         result = ProcessResult(process.wait(timeout=0), logs[0].finish(), logs[1].finish())
         return result
     except BaseException as error:
-        if process is not None and (process.poll() is None or selector.get_map()):
+        # Ask about the pipes first: poll() reaps an exited child, and its group
+        # may be signalled only while the child is unreaped.
+        if process is not None and (selector.get_map() or process.poll() is None):
             try:
                 _stop_owned_process(process)
             except BaseException as cleanup:

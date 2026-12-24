@@ -61,8 +61,9 @@ not prove, stamp or decode ballots.
 authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
-`fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, empty or all-zero signatures,
+`fixtures/validator_staking/norito_v1.tsv`, with generations and authorizations of
+BLS-normal and ML-DSA-65 committees; the consumer tests refuse its `refused_*` rows
+and also reject truncated records, malformed peer bindings, empty or all-zero signatures,
 invalid withdrawal hash widths or markers,
 retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
 and noncanonical quantity decimals. Monetary plans require a positive activation
@@ -459,8 +460,11 @@ The wallet module has separate managed platform, payment-key and backup-rule tes
 and `:kagemusha-wallet-android:testDebugHostNative`, using the same explicit host
 library requirement. Its native checks cover malformed intake, closed handles,
 exact failure results and refusal to open without authenticated proof artifacts.
-They do not establish a working monetary provider, successful wallet operation,
-Android native artifact or physical-device qualification.
+They also verify ML-DSA-65 exchanges end to end: genuine issuer authorizations,
+requests and payments are accepted for the enrolled role, and a wrong signer,
+policy, role, length or preceding request is refused. They do not establish a
+working monetary provider, successful wallet operation, Android native artifact or
+physical-device qualification.
 
 Trusted embedding-app native startup calls the Rust bridge's `start_native_wallet`
 with independently provisioned installation pins, authenticated genesis, the signed
@@ -483,10 +487,14 @@ public inputs `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
 Android encodes the BOI v2 authority with tag 5 and retains the v1 manifest signature domain.
 Only the selected public key is used at installation. The key is the independently selected,
 nonzero lowercase Ed25519 public-key hex. Provenance retains
-`wallet_runtime_authority` and `wallet_runtime_trust_ed25519_hex`. Authenticated
-artifact builds require both and the embedding app verifies its exact product
-selection. Partial or unknown selections fail. With both absent, managed-only
-configuration remains possible and Native original installation is unavailable.
+`wallet_runtime_authority` and `wallet_runtime_trust_ed25519_hex`, and the embedding
+app verifies its exact product selection. Every task that compiles the Android native
+bridge requires both, for example `:client-android:buildNativeLibs` and
+`:client-android:assembleRelease`. Without them Gradle stops before compiling because
+`walletRuntimeAuthority` and `walletRuntimeTrustPublicKeyHex` have no configured value.
+Supplying one alone, or an empty or unknown value, fails at configuration. Managed unit tests need
+neither input. A host bridge built directly with Cargo may omit both; Native original
+installation is then unavailable in that library.
 This build selection supplies no runtime or monetary authority by itself;
 installation still verifies the product's genuine signed originals and complete
 proof inventory through the same wallet engine.
@@ -830,7 +838,10 @@ The experimental [Spartan ML-DSA exchange](../specs/kagemusha_spartan_pq.md)
 uses `KagemushaSpartanPqWalletV1` with an installed Spartan owner and
 hardware-backed Android endorsement key. Both endpoints must explicitly
 select its bounded Norito records. It does not change the ordinary wallet
-transport or the cryptographic assumptions of the monetary proof.
+transport or the cryptographic assumptions of the monetary proof. Every
+endorsement and issuer signature is verified by the native
+`connect_norito_bridge`, also in a pure JVM issuer service. Without that library
+verification throws `IllegalStateException`.
 
 `KagemushaWalletWorkerMetricsV1.snapshot()` exposes an immutable, oldest-first
 32-record diagnostic ring with cumulative completion and eviction counts. Its
@@ -1755,6 +1766,12 @@ cargo install cargo-ndk --version 4.1.2 --locked
 export ANDROID_NDK_HOME=/absolute/path/to/android-ndk/30.0.16248370
 export MOBILE_SDK_ANDROID_ARTIFACT_DIR=/absolute/non-symlink/path/to/android-artifacts
 mkdir -p "$MOBILE_SDK_ANDROID_ARTIFACT_DIR"
+
+# Select the product's wallet runtime authority and its public signer key. Both are
+# required: boi-taira-v1, boi-taira-v2, cbsi-release-v1 or application-release-v1, and
+# 64 lowercase hex digits of the nonzero Ed25519 public key.
+export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY=<authority>
+export MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX=<public-key-hex>
 ```
 
 **Build the .so files:**

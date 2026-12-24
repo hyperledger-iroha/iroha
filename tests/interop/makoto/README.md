@@ -226,7 +226,7 @@ while its Sumeragi header links to the trusted checkpoint. Makoto rejects both b
 emitting a receipt.
 
 ```sh
-cargo iroha-fast -- build -p iroha_core --example makoto_full_payload
+scripts/cargo_fast.sh -- build -p iroha_core --example makoto_full_payload
 kamotsu --package ../iroha-makoto/bins/iroha3_peer build
 python3 -B tests/interop/makoto/check_full_payload.py
 ```
@@ -268,8 +268,8 @@ the cohort in one Torii batch and prints each transaction hash. The harness alig
 heights and actual proposal bytes in Kura to see how the proposer grouped the batch.
 
 ```sh
-cargo iroha-fast -- run -p iroha --example makoto_block_workload -- measure defaults/client.toml
-cargo iroha-fast -- run -p iroha --example makoto_block_workload -- submit /path/to/localnet/client.toml 16711680 2
+scripts/cargo_fast.sh -- run -p iroha --example makoto_block_workload -- measure defaults/client.toml
+scripts/cargo_fast.sh -- run -p iroha --example makoto_block_workload -- submit /path/to/localnet/client.toml 16711680 2
 ```
 
 ## Committee handoff

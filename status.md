@@ -235,10 +235,15 @@ recursive Cargo/Rustc controls use anonymous kernel-sealed executable originals
 and retained filesystem witnesses. These results do not qualify the combined
 Windows repairs, installed SDK packages or the release corridor.
 
-The [native Windows checks](docs/validation/windows_native.md) pass for the
-CAR library, manifest builder, fetch, orchestrator, CLI and its parity and
-integration targets. Deployment authenticates signed genesis on a larger
-Windows worker stack. Signed moderation records accommodate ML-DSA-87 within
+The [native Windows checks](docs/validation/windows_native.md) cover commit
+`0b866d2215` (December 15), with one uncommitted patch in the final rebuild,
+on Windows 11 build 26300 with MSVC Rust 1.99.1. No Windows run is recorded
+for the current tree. The six selections in that record passed 2,058 tests
+with three ignored. The Windows results in the rest of this paragraph come
+from that record. The checks pass for the CAR library, manifest builder,
+fetch, orchestrator, CLI and its parity and integration targets. Deployment
+authenticates signed genesis on a larger Windows worker stack. Signed
+moderation records accommodate ML-DSA-87 within
 the existing byte budgets. The full telemetry library passes with exclusive
 private Windows developer output and partial-record recovery. The complete
 Windows TestNetwork library and selected Linux checks pass. The selected Windows Torii
@@ -920,7 +925,13 @@ passes.
   review expose the remaining primitive and reduction gaps. A source-pinned
   [V1 inventory](docs/validation/parliament_ballot_resource_bindings_20261221/README.md)
   now cross-checks canonical framing, registration, seal, stamp, verifier
-  operations and conditional buddy allocation bounds. Compiled cost, all-input
+  operations and conditional buddy allocation bounds. The
+  [December 22 campaign](docs/validation/parliament_ballot_resource_bindings_20261222/README.md)
+  failed its 250 ms limit: 223 of 1,426 accelerated verifications on a shared
+  Apple M1 Ultra took 250 ms or longer (3 of 186 canonical, none of 248
+  charged standalone, 51 of 248 standalone release and 169 of 744 standalone
+  deploy). A repetition of the three sets with misses under lower load still
+  missed it 13 times in 1,178. Compiled cost, all-input
   allocation and native stack completion remain unproved. The [resource proposal](specs/parliament_ballot_resource_contract.md)
   now implements whole-call/byte reservations and a bounded arena/native-stack
   worker; 120 source-bound calls pass. Request-stage primitive counts now

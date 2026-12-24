@@ -3173,9 +3173,9 @@ fn verify_snapshot_root_identity(
     )
 }
 
-/// A local snapshot signature authenticates cache bytes, not execution of its World: the
-/// decoder authenticates a positive-height World against the certified parent World state
-/// root of its successor block before any caller can use it (E56).
+/// A local snapshot signature authenticates cache bytes, not execution. The decoder keeps a
+/// positive-height State as a claim until [`State::authenticate_restored_keyed_state`] rebuilds
+/// its keyed root and matches the parent State root that its certified successor binds (E56).
 fn verify_snapshot_restore_preflight(
     input: &str,
     block_hash_count: Option<usize>,
@@ -3188,7 +3188,7 @@ fn verify_snapshot_restore_preflight(
     Ok(())
 }
 
-/// Only the certified successor of a positive-height snapshot authenticates its World, so a
+/// Only the certified successor of a positive-height snapshot authenticates its State, so a
 /// snapshot at the Kura tip cannot be restored; refuse it before reading its payload.
 fn require_certified_successor(
     manifest: &EmergencyFastSnapshotManifestV1,

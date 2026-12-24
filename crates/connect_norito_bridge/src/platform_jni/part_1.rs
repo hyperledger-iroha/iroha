@@ -1404,8 +1404,10 @@ pub(super) fn java_native_public_key_from_private(
     private_key: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jbyteArray {
     let result = (|| -> Result<jni::sys::jbyteArray, String> {
-        let private_bytes = read_java_byte_array(env, &private_key, "privateKey")
-            .ok_or_else(|| "invalid private key bytes".to_string())?;
+        let private_bytes = Zeroizing::new(
+            read_java_byte_array(env, &private_key, "privateKey")
+                .ok_or_else(|| "invalid private key bytes".to_string())?,
+        );
         let public_bytes = java_public_key_from_private_bytes(algorithm_code, &private_bytes)?;
         let array = env
             .byte_array_from_slice(&public_bytes)
@@ -1426,8 +1428,10 @@ pub(super) fn java_native_keypair_from_seed(
     seed: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jobjectArray {
     let result = (|| -> Result<jni::sys::jobjectArray, String> {
-        let seed_bytes = read_java_byte_array(env, &seed, "seed")
-            .ok_or_else(|| "invalid seed bytes".to_string())?;
+        let seed_bytes = Zeroizing::new(
+            read_java_byte_array(env, &seed, "seed")
+                .ok_or_else(|| "invalid seed bytes".to_string())?,
+        );
         let (private_bytes, public_bytes) =
             java_keypair_from_seed_bytes(algorithm_code, &seed_bytes)?;
         let private_array = env
@@ -1465,8 +1469,10 @@ pub(super) fn java_native_sign_detached(
     message: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jbyteArray {
     let result = (|| -> Result<jni::sys::jbyteArray, String> {
-        let private_bytes = read_java_byte_array(env, &private_key, "privateKey")
-            .ok_or_else(|| "invalid private key bytes".to_string())?;
+        let private_bytes = Zeroizing::new(
+            read_java_byte_array(env, &private_key, "privateKey")
+                .ok_or_else(|| "invalid private key bytes".to_string())?,
+        );
         let message_bytes = read_java_byte_array(env, &message, "message")
             .ok_or_else(|| "invalid message bytes".to_string())?;
         let signature = java_sign_detached_bytes(algorithm_code, &private_bytes, &message_bytes)?;
@@ -1590,12 +1596,12 @@ pub(super) fn java_private_key(
     env: &mut jni::Env<'_>,
 ) -> Result<PrivateKey, String> {
     let algorithm = java_algorithm_from_code(algorithm_code)?;
-    let mut private_bytes = read_java_byte_array(env, private_key, "privateKey")
-        .ok_or_else(|| "invalid private key bytes".to_owned())?;
-    let key = parse_private_key_with_algorithm(&private_bytes, algorithm)
-        .map_err(|_| "invalid private key bytes".to_owned());
-    private_bytes.fill(0);
-    key
+    let private_bytes = Zeroizing::new(
+        read_java_byte_array(env, private_key, "privateKey")
+            .ok_or_else(|| "invalid private key bytes".to_owned())?,
+    );
+    parse_private_key_with_algorithm(&private_bytes, algorithm)
+        .map_err(|_| "invalid private key bytes".to_owned())
 }
 pub(super) fn java_signed_transaction_pair(
     env: &mut jni::Env<'_>,

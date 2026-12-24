@@ -14,6 +14,7 @@ on:
       - ".github/workflows/nightly_sumeragi_soak.yml"
       - "scripts/formal/isi_catalog.py"
       - "scripts/formal/isi_conformance.py"
+      - "scripts/formal/note_adaptive_openings.py"
       - "scripts/formal/parliament_*.py"
       - "scripts/formal/parliament_ballot_probe.rs"
       - "pytests/scripts/parliament_*_test.py"
@@ -126,6 +127,7 @@ on:
       - "specs/sumeragi.md"
       - "specs/sumeragi_lanes.md"
       - "crates/iroha_core/src/**"
+      - "crates/iroha_core_privacy/src/privacy_engines/**"
       - "crates/iroha_data_model/src/**"
       - "crates/iroha_executor_data_model/src/**"
       - "crates/ivm_abi/src/metadata/program_header.rs"
@@ -173,6 +175,11 @@ jobs:
           lake build ParliamentUpgrade
           lake env leanchecker ParliamentUpgrade
           lake env lean --run tools/ParliamentUpgradeVectors.lean --check
+      - name: Check the window arithmetic of the runtime upgrade rehearsal
+        working-directory: formal/lean
+        run: |
+          lake build --wfail UpgradeRehearsal
+          lake env leanchecker UpgradeRehearsal
       - name: Check source anchors for SORA Parliament and runtime upgrades
         run: python3 -B scripts/formal/parliament_upgrade_contract.py --check
       - name: Check Sumeragi safety and liveness
@@ -249,6 +256,8 @@ jobs:
         run: python3 -B scripts/formal/sumeragi_contract.py --check
       - name: Check the catalog and its Rust anchors
         run: python3 -B scripts/formal/isi_catalog.py --check
+      - name: Replay the adaptive note openings and their Rust constants
+        run: python3 -B scripts/formal/note_adaptive_openings.py
       - name: Check that the conformance vectors are what the models compute
         run: python3 -B scripts/formal/isi_conformance.py --check
       - name: Build the proof kernel mirror

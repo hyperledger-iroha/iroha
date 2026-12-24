@@ -171,6 +171,25 @@ export function parseStrictLosslessIntegerJson(text, context) {
   return parseStrictLosslessJsonValue(text, context, []);
 }
 
+const OUTSIDE_BASE64_ALPHABET = /[^A-Za-z0-9+/]/u;
+
+/**
+ * Whether text holds only the standard base64 alphabet and at most two trailing "=" characters.
+ *
+ * Do not write this as `/^[A-Za-z0-9+/]*={0,2}$/u`. That pattern keeps backtracking state for every
+ * character, and V8 12 (Node 22) throws RangeError on 8 MiB of text it stores as two-byte. Every
+ * string read from a response that also holds an I105 account address is stored that way.
+ *
+ * It lives beside the JSON reader that returns such text, in a module every browser bundle that
+ * needs the check already includes.
+ */
+export function isStandardBase64Text(text) {
+  const end = text.search(OUTSIDE_BASE64_ALPHABET);
+  if (end === -1) return true;
+  const padding = text.slice(end);
+  return padding === "=" || padding === "==";
+}
+
 /**
  * Require a selected top-level value to be a bounded JSON string when
  * present. The limit counts UTF-16 code units after JSON escape decoding.

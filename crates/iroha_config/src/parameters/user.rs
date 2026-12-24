@@ -1404,42 +1404,7 @@ impl Root {
         let ivm = self.ivm.parse();
         let mut zk = self.zk.parse();
         let concurrency = self.concurrency.parse();
-        let mut gov_provider_binding_valid = if let Err(reason) =
-            validate_consensus_signer_provider_binding_v1(
-                self.gov
-                    .parliament_tle_partial_release_signer_provider_handle
-                    .as_deref(),
-                self.gov
-                    .parliament_tle_partial_release_signer_provider_revision,
-                self.gov
-                    .parliament_tle_partial_release_signer_provider_policy_digest_hex
-                    .as_deref(),
-            ) {
-            emitter.emit(
-                Report::new(ParseError::InvalidSumeragiConfig).attach(format!(
-                    "governance Parliament TLE partial-release signer binding is invalid: {reason}"
-                )),
-            );
-            false
-        } else {
-            true
-        };
-        gov_provider_binding_valid &= if self
-            .gov
-            .parliament_tle_partial_release_signer_provider_handle
-            .is_some()
-            && sumeragi
-                .as_ref()
-                .is_some_and(|sumeragi| sumeragi.role == actual::NodeRole::Observer)
-        {
-            emitter.emit(Report::new(ParseError::InvalidSumeragiConfig).attach(
-                "an observer must not configure a Parliament TLE partial-release signer provider",
-            ));
-            false
-        } else {
-            true
-        };
-        let gov = gov_provider_binding_valid.then(|| self.gov.parse());
+        let gov = self.gov.parse();
         let nts = self.nts.parse(&mut emitter);
         let mut nexus_input = self.nexus;
         let legacy_staking = nexus_input.staking.take_legacy_genesis();
@@ -1494,7 +1459,6 @@ impl Root {
         let streaming =
             streaming.expect("streaming configuration should be valid when emitter succeeds");
         let compute = compute.expect("compute configuration should be valid when emitter succeeds");
-        let gov = gov.expect("governance provider binding should be valid when emitter succeeds");
         let genesis = genesis.expect("genesis configuration should be valid when emitter succeeds");
         let runtime_provider_broker = runtime_provider_broker
             .expect("runtime-provider broker endpoint should be valid when emitter succeeds");
@@ -2466,12 +2430,6 @@ pub struct Governance {
     /// Consensus-critical lifecycle policy for adaptive Parliament TLE keys.
     #[config(nested)]
     pub parliament_tle_key_lifecycle: ParliamentTleKeyLifecycle,
-    /// Credential-free deployment handle for the Parliament TLE release-share signer.
-    pub parliament_tle_partial_release_signer_provider_handle: Option<String>,
-    /// Exact non-zero provider contract revision for the Parliament TLE release-share signer.
-    pub parliament_tle_partial_release_signer_provider_revision: Option<u64>,
-    /// Exact non-zero public-policy digest for the Parliament TLE signer.
-    pub parliament_tle_partial_release_signer_provider_policy_digest_hex: Option<String>,
     /// Rules Committee size.
     #[config(
         env = "GOV_RULES_COMMITTEE_SIZE",
@@ -2585,9 +2543,6 @@ impl Default for Governance {
                 defaults::governance::PARLIAMENT_PUBLIC_FINDING_PHASE_BLOCKS,
             parliament_timed_ovn: ParliamentTimedOvn::default(),
             parliament_tle_key_lifecycle: ParliamentTleKeyLifecycle::default(),
-            parliament_tle_partial_release_signer_provider_handle: None,
-            parliament_tle_partial_release_signer_provider_revision: None,
-            parliament_tle_partial_release_signer_provider_policy_digest_hex: None,
             rules_committee_size: defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
             agenda_council_size: defaults::governance::PARLIAMENT_AGENDA_COUNCIL_SIZE,
             interest_panel_size: defaults::governance::PARLIAMENT_INTEREST_PANEL_SIZE,
@@ -2604,15 +2559,6 @@ impl Default for Governance {
 impl Governance {
     /// Convert user-supplied governance settings into the runtime representation.
     pub fn parse(self) -> actual::Governance {
-        let parliament_tle_partial_release_signer_provider_policy_digest =
-            validate_consensus_signer_provider_binding_v1(
-                self.parliament_tle_partial_release_signer_provider_handle
-                    .as_deref(),
-                self.parliament_tle_partial_release_signer_provider_revision,
-                self.parliament_tle_partial_release_signer_provider_policy_digest_hex
-                    .as_deref(),
-            )
-            .expect("invalid Parliament TLE partial-release signer provider binding");
         assert!(
             self.min_enactment_delay > 0,
             "min_enactment_delay must be non-zero"
@@ -2827,11 +2773,6 @@ impl Governance {
             parliament_public_finding_phase_blocks: self.parliament_public_finding_phase_blocks,
             parliament_timed_ovn,
             parliament_tle_key_lifecycle,
-            parliament_tle_partial_release_signer_provider_handle: self
-                .parliament_tle_partial_release_signer_provider_handle,
-            parliament_tle_partial_release_signer_provider_revision: self
-                .parliament_tle_partial_release_signer_provider_revision,
-            parliament_tle_partial_release_signer_provider_policy_digest,
             rules_committee_size: self.rules_committee_size,
             agenda_council_size: self.agenda_council_size,
             interest_panel_size: self.interest_panel_size,
@@ -14820,6 +14761,19 @@ impl Torii {
                 "torii.transport.http.max_connections_per_ip must not exceed max_connections",
             );
         }
+        let per_trusted_proxy = http_transport.effective_max_connections_per_trusted_proxy();
+        if per_trusted_proxy > http_transport.max_connections {
+            emit_torii_config_error(
+                emitter,
+                "torii.transport.http.max_connections_per_trusted_proxy must not exceed max_connections",
+            );
+        }
+        if http_transport.effective_max_streams() > per_trusted_proxy {
+            emit_torii_config_error(
+                emitter,
+                "torii.transport.http.max_streams must not exceed max_connections_per_trusted_proxy",
+            );
+        }
         if http_transport.header_read_timeout_ms.get().is_zero() {
             emit_torii_config_error(
                 emitter,
@@ -16345,6 +16299,17 @@ pub struct ToriiHttpTransport {
     /// Maximum accepted TCP connections retained for one source IP.
     #[config(default = "defaults::torii::transport::http::MAX_CONNECTIONS_PER_IP")]
     pub max_connections_per_ip: NonZeroUsize,
+    /// Maximum accepted TCP connections retained for one address of
+    /// `torii.transport.trusted_proxy_cidrs`, which carries many clients.
+    /// Omission selects three quarters of `max_connections`.
+    pub max_connections_per_trusted_proxy: Option<NonZeroUsize>,
+    /// Maximum event streams and WebSocket sessions held for all clients.
+    /// Omission selects two thirds of `max_connections_per_trusted_proxy`.
+    pub max_streams: Option<NonZeroUsize>,
+    /// Maximum event streams and WebSocket sessions held for one client address,
+    /// as a trusted proxy forwards it.
+    #[config(default = "defaults::torii::transport::http::MAX_STREAMS_PER_CLIENT")]
+    pub max_streams_per_client: NonZeroUsize,
     /// Absolute deadline for reading one HTTP/1 request head.
     #[config(
         default = "DurationMs(std::time::Duration::from_millis(defaults::torii::transport::http::HEADER_READ_TIMEOUT_MS))"
@@ -16367,6 +16332,9 @@ impl Default for ToriiHttpTransport {
         Self {
             max_connections: defaults::torii::transport::http::MAX_CONNECTIONS,
             max_connections_per_ip: defaults::torii::transport::http::MAX_CONNECTIONS_PER_IP,
+            max_connections_per_trusted_proxy: None,
+            max_streams: None,
+            max_streams_per_client: defaults::torii::transport::http::MAX_STREAMS_PER_CLIENT,
             header_read_timeout_ms: DurationMs(std::time::Duration::from_millis(
                 defaults::torii::transport::http::HEADER_READ_TIMEOUT_MS,
             )),
@@ -16376,6 +16344,22 @@ impl Default for ToriiHttpTransport {
             max_headers: defaults::torii::transport::http::MAX_HEADERS,
             max_header_bytes: defaults::torii::transport::http::MAX_HEADER_BYTES,
         }
+    }
+}
+impl ToriiHttpTransport {
+    fn effective_max_connections_per_trusted_proxy(&self) -> NonZeroUsize {
+        self.max_connections_per_trusted_proxy.unwrap_or_else(|| {
+            defaults::torii::transport::http::max_connections_per_trusted_proxy(
+                self.max_connections,
+            )
+        })
+    }
+    fn effective_max_streams(&self) -> NonZeroUsize {
+        self.max_streams.unwrap_or_else(|| {
+            defaults::torii::transport::http::max_streams(
+                self.effective_max_connections_per_trusted_proxy(),
+            )
+        })
     }
 }
 include!("user/torii_https_transport.rs");
@@ -16453,6 +16437,11 @@ impl ToriiTransport {
             http: actual::ToriiHttpTransport {
                 max_connections: self.http.max_connections,
                 max_connections_per_ip: self.http.max_connections_per_ip,
+                max_connections_per_trusted_proxy: self
+                    .http
+                    .effective_max_connections_per_trusted_proxy(),
+                max_streams: self.http.effective_max_streams(),
+                max_streams_per_client: self.http.max_streams_per_client,
                 header_read_timeout: self.http.header_read_timeout_ms.get(),
                 write_timeout: self.http.write_timeout_ms.get(),
                 max_headers: self.http.max_headers,

@@ -15,7 +15,7 @@
 //!   `AddSignatory`, `RemoveSignatory`, `SetAccountQuorum` and
 //!   `FinalizeAccountRecovery` compute from State (write 4, open item 21).
 //!   Both are transaction-level executor charges priced by
-//!   [`account_controller_record_gas`].
+//!   `account_controller_record_gas`.
 //! - Conservative but simple to reason about.
 //!
 //! Non-goals

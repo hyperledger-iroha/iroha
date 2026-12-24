@@ -2071,6 +2071,17 @@ state_test! { sync taira_bfv_restores_a_registered_policy_only_for_the_snapshot_
     assert!(error.to_string().contains("world.ram_lfe_program_policies.taira_restore"), "{error}");
     snapshot.as_object_mut().unwrap().insert("chain_id".into(), norito::json::to_value(&ChainId::from(chain)).unwrap());
     let restored = deserialize_state_snapshot_value(snapshot).expect("Taira restores its BFV policy");
+    let mut policies = Storage::default();
+    policies.insert(id.clone(), policy.clone());
+    // Codec work this node did not finish defers the restore; the snapshot is not invalid.
+    let unfinished = norito::core::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || deserialize::validate_ram_lfe_program_policies(&policies, Some(&ChainId::from(chain))),
+    );
+    assert!(matches!(
+        unfinished,
+        Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+    ));
     let view = restored.view();
     assert_eq!(view.world().ram_lfe_program_policies().get(&id), Some(&policy));
 }
@@ -2082,7 +2093,7 @@ state_test! { sync deserialize_rejects_invalid_ram_lfe_program_policy_storage
     let mut policies = Storage::default();
     policies.insert(program_id, policy);
     let_row! { err = deserialize::validate_ram_lfe_program_policies(&policies, None) .expect_err("invalid policy must be rejected") };
-    let message = err.to_string();
+    let message = crate::execution_attempt::expect_completed_rejection(err).to_string();
     assert!(
         message.contains("world.ram_lfe_program_policies.test_program"),
         "expected field path in error, got {message}"

@@ -1083,6 +1083,45 @@ def test_kotlin_ships_only_the_kagemusha_wallet_v1_surface():
         assert attribute in manifest
 
 
+def test_consumer_rules_keep_every_name_the_native_bridge_uses():
+    """An app's shrinker may not rename or drop a class that Rust exports for or looks up."""
+    bridge = ROOT / "crates/connect_norito_bridge/src"
+    source = "\n".join(path.read_text(encoding="utf-8") for path in sorted(bridge.rglob("*.rs")))
+    exported = {
+        package.replace("_", ".") + name for package, name in re.findall(
+            r"\bJava_(org_hyperledger_iroha_sdk_(?:[a-z0-9]+_)+)([A-Z][A-Za-z0-9]*)_", source
+        )
+    }
+    looked_up = {
+        name.replace("/", ".") for name in re.findall(r"\borg/hyperledger/iroha/sdk/[\w/]+", source)
+    }
+    sdk = "org.hyperledger.iroha.sdk."
+    assert {sdk + "crypto.NativeSignerBridge", sdk + "offline.wallet.KagemushaWalletNativeV1"} <= exported
+    assert {sdk + "address.AccountAddressNativeException",
+            sdk + "offline.wallet.KagemushaSpartanReplyV1"} <= looked_up
+
+    rules = "\n".join(
+        line for path in (
+            "core-jvm/src/main/resources/META-INF/proguard/consumer-proguard-rules.pro",
+            "kagemusha-wallet-android/consumer-rules.pro",
+        ) for line in (ROOT / "kotlin" / path).read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    kept = {
+        name: (modifiers, members) for modifiers, name, members in re.findall(
+            r"-keep((?:,\w+)*)\s+class\s+([\w.]+)(?:\*\*)?\s*\{([^}]*)\}", rules
+        )
+    }
+    assert not (exported | looked_up) - kept.keys()
+    for name in exported | looked_up:
+        modifiers, members = kept[name]
+        assert modifiers in ("", ",allowoptimization"), (name, modifiers)
+        if name in exported:
+            assert members.strip() in ("*;", "native <methods>;"), (name, members)
+        else:
+            assert members.strip(), name
+
+
 def test_swift_ships_no_old_kagemusha_surface():
     """Pin the wallet V1 wire, Apple platform, Native client and typed snapshot files."""
     swift = ROOT / "IrohaSwift"

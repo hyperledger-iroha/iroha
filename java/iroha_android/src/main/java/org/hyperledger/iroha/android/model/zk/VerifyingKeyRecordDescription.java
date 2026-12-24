@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import org.hyperledger.iroha.sdk.core.model.zk.VerifyingKeyBackendTag;
 
 /**
  * Describes the fields embedded in {@code RegisterVerifyingKey} and
@@ -159,7 +160,7 @@ public final class VerifyingKeyRecordDescription {
     final Map<String, String> args = new LinkedHashMap<>();
     args.put("record.version", Integer.toUnsignedString(version));
     args.put("record.circuit_id", circuitId);
-    args.put("record.backend_tag", backendTag.noritoValue());
+    args.put("record.backend_tag", backendTag.noritoValue);
     args.put("record.curve", curve);
     args.put("record.public_inputs_schema_hash_hex", schemaHashHex);
     args.put("record.commitment_hex", commitmentHex);
@@ -437,7 +438,7 @@ public final class VerifyingKeyRecordDescription {
       if (backendTag != expected) {
         throw new IllegalArgumentException(
             "backendTag "
-                + backendTag.noritoValue()
+                + backendTag.noritoValue
                 + " does not match verifier-registry label "
                 + backend);
       }

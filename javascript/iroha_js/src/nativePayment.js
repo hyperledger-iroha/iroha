@@ -5,6 +5,7 @@
 import { Buffer } from "node:buffer";
 import { snapshotBoundedBytes } from "./boundedByteSnapshot.js";
 import { defaultNativeRuntime, resolveNativeRuntimeBinding } from "./nativeRuntime.js";
+import { followAbortSignals } from "./pipelineTransactionStatus.js";
 
 const SESSION = new WeakMap();
 const OPERATION = new WeakMap();
@@ -97,7 +98,7 @@ function runOptions(input, action) {
   // A private follower checks the signal's native state before dispatch. It
   // also receives cancellation if a sibling listener stops event propagation,
   // and caller-owned listener methods cannot interfere with receipt cleanup.
-  const signal = source.signal === undefined ? undefined : AbortSignal.any([source.signal]);
+  const signal = source.signal === undefined ? undefined : followAbortSignals([source.signal]);
   return {
     signal,
     native: {

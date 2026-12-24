@@ -795,6 +795,9 @@ int32_t connect_norito_public_key_from_private(
     uint8_t** out_public_key_ptr,
     unsigned long* out_public_key_len);
 
+// connect_norito_free does not clear memory. Before you free *out_private_key_ptr,
+// overwrite its *out_private_key_len bytes with a call that the compiler cannot
+// remove, such as memset_s or explicit_bzero.
 int32_t connect_norito_keypair_from_seed(
     uint8_t algorithm_code,
     const uint8_t* seed_ptr,
@@ -2198,7 +2201,7 @@ uint32_t connect_norito_kagemusha_wallet_revision_v1(void);
 
 /* Canonical Load transport DATA only. Does not verify finality/proofs or change value.
  * Three selectors are exactly32 bytes; payer is strict canonical I105 UTF-8<=1024;
- * unsigned canonical receipt<=512, canonical native LoadFinality original<=262144.
+ * unsigned canonical receipt<=512, canonical native LoadFinality original<=1064960.
  * Zero means exact canonical data/selection/payer/receipt-digest binding only.
  * out_height is a writable untrusted DATA locator, zeroed on failure.
  * No pointer is retained. Native wallet Load independently authorizes all value. */

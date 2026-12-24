@@ -771,7 +771,7 @@ def test_enrollment_journal_provisioner_is_an_explicit_node_shipping_owner() -> 
     assert ENROLLMENT_JOURNAL_TOOL in TARGET_INVENTORY.resolved_default_bins(metadata)
     assert ENROLLMENT_JOURNAL_TOOL in TARGET_INVENTORY.all_workspace_bins(metadata)
     assert TARGET_INVENTORY.check_metadata(metadata) == []
-    documented_build = "cargo iroha-fast -- build -p iroha_core --bin kagemusha_enrollment_journal_init"
+    documented_build = "scripts/cargo_fast.sh -- build -p iroha_core --bin kagemusha_enrollment_journal_init"
     assert documented_build in (
         ROOT / "crates/iroha_core/src/kagemusha_wallet_v1/enrollment_issuer/README.md"
     ).read_text()

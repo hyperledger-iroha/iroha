@@ -5755,9 +5755,9 @@ and 48,000 at the minter, and the wallet's bounce step of a refused burn or
 transfer by 6,000 (§5.3.5). These are compute bounds, not fixed TON fees.
 
 For committees of 4 / 7 / 31, a signed heartbeat costs
-98,965 / 106,069 / 163,045 gas and a signed key change costs
-105,408 / 116,902 / 203,718. In the 10,000-rotation run with four keys,
-a cached heartbeat costs 25,282 and a cached key change costs 31,725.
+99,933 / 107,037 / 164,013 gas and a signed key change costs
+106,376 / 117,870 / 204,686. In the 10,000-rotation run with four keys,
+a cached heartbeat costs 26,250 and a cached key change costs 32,693.
 Both include the checkpoint and rotation messages.
 
 The minter graph includes 31 keys, all three checkpoint slots, full-width
@@ -5774,11 +5774,11 @@ genuinely signed checkpoints overtake it, for committees of 4, 7 and 31.
 Zero through two overtakes finalize once; three or four return
 `UnknownCheckpoint` without changing minter state or allocating child custody.
 One funded inline retry then finalizes once. The measured minter gas is
-50,907–51,192 for the retained reference, 19,430 for eviction refusal, and
-128,002 / 135,106 / 192,082 for inline recovery at `n = 4 / 7 / 31`.
+52,054–52,339 for the retained reference, 21,265 for eviction refusal, and
+129,136 / 136,240 / 193,216 for inline recovery at `n = 4 / 7 / 31`.
 After the original generation retires, its inline certificate is refused
-(21,655 gas); a current-generation signed history proof recovers the message
-(200,804 gas at `n = 31`). Duplicate recovery cannot mint again. Each row
+(23,482 gas); a current-generation signed history proof recovers the message
+(201,938 gas at `n = 31`). Duplicate recovery cannot mint again. Each row
 records the full trace's gas, transaction fees and returned value; durable
 contract reserves are not transaction fees. These deterministic orderings
 measure the two/three-overtake boundary and recovery cost. They establish no

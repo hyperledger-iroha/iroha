@@ -1,6 +1,6 @@
 # SoraNet transport qualification
 
-Production SoraNet QUIC is closed by three gates. This document says why each
+Production SoraNet QUIC is closed by four gates. This document says why each
 gate exists, which evidence opens it and how to produce that evidence. A gate
 is code: a person opens it in a reviewed change that cites the evidence. No
 configuration key, environment variable or script opens one.
@@ -10,6 +10,11 @@ configuration key, environment variable or script opens one.
 | G1 relay QUIC | `QUIC_DEPENDENCY_BLOCK_REASON` in `tools/soranet-relay/src/runtime.rs` | closed |
 | G2 VPN helper QUIC | `QUIC_DEPENDENCY_BLOCK_REASON` in `tools/sora-vpn-helper/src/quic.rs` | closed |
 | G3 strict constant rate | `ensure_constant_rate_runtime_available` in the relay runtime, and the `strict` check in the relay configuration | closed |
+| G4 private-read client QUIC | `QUIC_DEPENDENCY_BLOCK_REASON` in `crates/sorafs_orchestrator/src/soranet/circuit/quic.rs` | closed |
+
+The relay's private-read listener also checks G1, so private reads need G1 and
+G4. The Kaigi client in `crates/iroha_kaigi_route` has no gate of its own: it can
+only reach a relay that listens, so opening G1 opens Kaigi circuits as well.
 
 G3 depends on G1. The locked Quinn release charges a fixed cost for each queued
 DATAGRAM, which removed the memory defect that first closed G1 and G2. That fix
@@ -83,7 +88,7 @@ skipped, counted in `soranet_constant_rate_skipped_slots_total` and never made
 up, because a burst would mark the moment. T1 therefore limits a leak and is
 not only a performance target.
 
-## Criteria for G1 and G2, ordinary QUIC
+## Criteria for G1, G2 and G4, ordinary QUIC
 
 | Id | Criterion |
 |----|-----------|

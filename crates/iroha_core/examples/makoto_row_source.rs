@@ -95,7 +95,7 @@ fn load_block(kura: &Path, height: u64) -> Result<original_rows::Block> {
             max_output_bytes: 32 * 1024 * 1024,
             max_decode_allocation_bytes: 512 * 1024 * 1024,
             #[cfg(unix)]
-            owner_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&kura)?),
+            owner_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(kura)?),
         },
     )?;
     let wire = store.read_carrier(height)?;

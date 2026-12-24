@@ -51,6 +51,96 @@ fn bounded<F: std::future::Future>(
     Ok(result)
 }
 
+/// Name a validator's typed status refusal by its public reason code, and nothing else.
+fn status_refusal(error: &eyre::Report) -> Option<&'static str> {
+    match error.downcast_ref::<iroha::Error>() {
+        Some(iroha::Error::StatusUnavailable { reason, .. }) => {
+            Some(reason.map_or("unclassified", iroha::StatusFailureReason::code))
+        }
+        _ => None,
+    }
+}
+
+/// Read one applied height through the shared diagnostic poll. Only its typed local
+/// refusals are read again, and never past the original case deadline. Every refusal
+/// is logged, so a passing run still shows how often validators were busy.
+#[track_caller]
+fn applied_height<F, Fut>(
+    runtime: &tokio::runtime::Runtime,
+    deadline: Instant,
+    mut read: F,
+) -> Result<u64>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<iroha_torii_shared::status::Status>>,
+{
+    let until = tokio::time::Instant::from_std(deadline);
+    let line = std::panic::Location::caller().line();
+    let logged = || {
+        let status = read();
+        async move {
+            status.await.inspect_err(|error| {
+                if let Some(code) = status_refusal(error) {
+                    eprintln!("native_payment_status_refused code={code} line={line}");
+                }
+            })
+        }
+    };
+    Ok(bounded(runtime, deadline, status_poll::read_until(until, logged))??.blocks)
+}
+
+#[test]
+fn status_refusal_names_only_typed_reason_codes() {
+    let refused = |reason| {
+        eyre::Report::from(iroha::Error::StatusUnavailable {
+            reason,
+            retry_after: None,
+        })
+    };
+    assert_eq!(
+        status_refusal(&refused(Some(iroha::StatusFailureReason::StateBusy))),
+        Some("status_state_busy")
+    );
+    assert_eq!(status_refusal(&refused(None)), Some("unclassified"));
+    assert_eq!(status_refusal(&eyre!("status_state_busy")), None);
+}
+
+#[test]
+fn applied_height_reads_again_only_after_a_typed_busy_refusal() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()?;
+    let deadline = Instant::now() + CASE_TIMEOUT;
+    let mut reads = 0;
+    let height = applied_height(&runtime, deadline, || {
+        reads += 1;
+        let busy = reads == 1;
+        async move {
+            if busy {
+                return Err(iroha::Error::StatusUnavailable {
+                    reason: Some(iroha::StatusFailureReason::StateBusy),
+                    retry_after: None,
+                }
+                .into());
+            }
+            Ok(iroha_torii_shared::status::Status {
+                blocks: 3,
+                ..Default::default()
+            })
+        }
+    })?;
+    assert_eq!((height, reads), (3, 2));
+    let error = applied_height(&runtime, deadline, || {
+        reads += 1;
+        async { Err(eyre!("terminal status refusal")) }
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "terminal status refusal");
+    assert_eq!(reads, 3);
+    Ok(())
+}
+
 #[test]
 fn native_payment_deadline_refuses_expired_dispatch_and_identifies_the_phase() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -591,7 +681,9 @@ fn submit_maximum_payments(
     recipient: &AccountId,
     deadline: Instant,
 ) -> Result<MaximumPayments> {
-    let start = deadline - CASE_TIMEOUT;
+    let start = deadline
+        .checked_sub(CASE_TIMEOUT)
+        .expect("the deadline is one case timeout after the start");
     ensure!(network.validators().len() == 4);
     let (wire, selected) = pins(network)?;
     let initial = verifier(&wire, &selected)?;
@@ -600,7 +692,10 @@ fn submit_maximum_payments(
         .client_for(payer, key(0x76).private_key().clone())
         .with_request_deadline(deadline)?;
     require_fixed_parameters(&gateway.client().get_parameters()?)?;
-    ensure!(bounded(rt, deadline, gateway.client().status().get())??.blocks == 1);
+    let height = applied_height(rt, deadline, || async {
+        gateway.client().status().get().await.map_err(Into::into)
+    })?;
+    ensure!(height == 1);
     let original_pids = transport::processes(network, rt, deadline)?;
     ensure!(
         original_pids
@@ -632,7 +727,7 @@ fn submit_maximum_payments(
     }
     drop(over_wire);
     for peer in network.validators() {
-        ensure!(bounded(rt, deadline, peer.status())??.blocks == 1);
+        ensure!(applied_height(rt, deadline, || peer.status())? == 1);
     }
     check_balances(network, payer, recipient, 0, 0, deadline)?;
     eprintln!(
@@ -847,7 +942,9 @@ fn recover_maximum_payments(
     )??;
     bounded(rt, deadline, network.ensure_blocks(3))??;
     bounded(rt, deadline, wait_for_applied_height(network, 3))??;
-    let start = deadline - CASE_TIMEOUT;
+    let start = deadline
+        .checked_sub(CASE_TIMEOUT)
+        .expect("the deadline is one case timeout after the start");
     eprintln!(
         "native_payment_elapsed_ms restarted={}",
         start.elapsed().as_millis()
@@ -939,7 +1036,10 @@ fn recover_maximum_payments(
         ensure!(recovered_identity == case.identity);
     }
     for resumed in clients {
-        ensure!(bounded(rt, deadline, resumed.client().status().get())??.blocks == 3);
+        let height = applied_height(rt, deadline, || async {
+            resumed.client().status().get().await.map_err(Into::into)
+        })?;
+        ensure!(height == 3);
     }
     check_balances(network, payer, recipient, 2, 250_000, deadline)?;
     // Reopen the post-restart store independently. The original successful

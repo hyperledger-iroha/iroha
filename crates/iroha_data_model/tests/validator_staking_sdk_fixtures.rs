@@ -2,6 +2,12 @@
 //!
 //! These rows pin DTO wire shape only. Cryptographic and committee activation
 //! validity is exercised by Core and disposable-network qualification.
+//! Rows named `refused_*` hold encodings that Rust refuses, either when decoding
+//! or in `validate`; every SDK must refuse them as well.
+//!
+//! The rows build instructions from their fields, so the target needs a feature:
+//! `cargo test -p iroha_data_model --features transparent_api --test validator_staking_sdk_fixtures`.
+//! Add `-- --ignored --nocapture <producer>` to print the rows of one fixture file.
 
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, Signature, SignatureOf};
 use iroha_data_model::{
@@ -37,7 +43,8 @@ use iroha_data_model::{
     parameter::system::SumeragiNposParameters,
     sumeragi::epoch::{
         BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, VOTING_UPGRADE_VERSION,
-        ValidatorEpochAuthorizationV1, ValidatorEpochDecisionV1, ValidatorGenerationV1,
+        ValidatorEpochAuthorizationErrorV1, ValidatorEpochAuthorizationV1,
+        ValidatorEpochDecisionV1, ValidatorGenerationV1,
     },
 };
 use iroha_model_base::{metadata::Metadata, peer::PeerId, topology::LaneId};
@@ -84,6 +91,13 @@ fn dkg_session(network_id: NetworkId) -> GlobalThresholdBeaconDkgSessionV1 {
         commitments_end_height: 111,
         deliveries_end_height: 121,
         acceptances_end_height: 131,
+    }
+}
+
+fn installed_beacon(session: GlobalThresholdBeaconDkgSessionV1) -> InstalledBeaconEpochBindingV1 {
+    InstalledBeaconEpochBindingV1 {
+        session_id: session.session_id,
+        transcript_hash: [0x58; 32],
     }
 }
 
@@ -175,10 +189,7 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
     };
     let session = dkg_session(network_id);
     let transcript = dkg_transcript(session, &peers);
-    let installed = InstalledBeaconEpochBindingV1 {
-        session_id: session.session_id,
-        transcript_hash: [0x58; 32],
-    };
+    let installed = installed_beacon(session);
     let activation = ValidatorEpochAuthorizationV1 {
         version: 1,
         network_id,
@@ -242,7 +253,7 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
     let xor = SumeragiNposParameters::default()
         .xor_asset_definition_id()
         .clone();
-    let [pq_generation, pq_authorization, voting_upgrade] = pq_epoch_rows(network_id, installed);
+    let pq = pq_epoch_records(network_id, installed);
     let plan = PublicLaneMonetaryPlanV1 {
         network_scope: PublicLaneMonetaryScopeV1::Network(network_id),
         valid_until_height: 210,
@@ -324,9 +335,10 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
         ("monetary_slash_plan", slash_plan.encode()),
         ("fee_reward_claim_plan", fee_reward_plan.encode()),
         ("rebind_peer", rebind.encode()),
-        pq_generation,
-        pq_authorization,
-        voting_upgrade,
+        ("pq_validator_generation", pq.generation.encode()),
+        ("pq_epoch_authorization", pq.genesis.encode()),
+        ("pq_retention_authorization", pq.retention.encode()),
+        ("voting_upgrade_authorization", pq.voting_upgrade.encode()),
     ];
     let withdrawal_request = Hash::new(b"sdk-withdrawal-request");
     let instructions = instruction_rows(
@@ -427,11 +439,19 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
     rows
 }
 
-/// ML-DSA-65 generation, signed-genesis PQ beacon and voting-upgrade authorizations.
-fn pq_epoch_rows(
+/// ML-DSA-65 generation, signed-genesis PQ beacon, its first retained epoch and
+/// voting-upgrade authorizations.
+struct PqEpochRecords {
+    generation: ValidatorGenerationV1,
+    genesis: ValidatorEpochAuthorizationV1,
+    retention: ValidatorEpochAuthorizationV1,
+    voting_upgrade: ValidatorEpochAuthorizationV1,
+}
+
+fn pq_epoch_records(
     network_id: NetworkId,
     installed: InstalledBeaconEpochBindingV1,
-) -> [(&'static str, Vec<u8>); 3] {
+) -> PqEpochRecords {
     let peers = peers(Algorithm::MlDsa);
     let genesis = generation(network_id, &peers, 0);
     genesis.validate().expect("ordered ML-DSA generation");
@@ -451,6 +471,17 @@ fn pq_epoch_rows(
     genesis_authorization
         .validate_against_generation(&genesis)
         .expect("signed PQ genesis authorization");
+    let retention = ValidatorEpochAuthorizationV1 {
+        epoch: 1,
+        first_height: 101,
+        last_height: 200,
+        previous_authorization_id: genesis_authorization.authorization_id().unwrap(),
+        decision: ValidatorEpochDecisionV1::Retain,
+        ..genesis_authorization
+    };
+    retention
+        .validate_successor(&genesis_authorization)
+        .expect("retained PQ authorization");
     // The voting handoff activates ML-DSA seats and retains the installed threshold beacon.
     let upgraded = generation(network_id, &peers, 1);
     let voting_upgrade = ValidatorEpochAuthorizationV1 {
@@ -469,11 +500,12 @@ fn pq_epoch_rows(
     voting_upgrade
         .validate_against_generation(&upgraded)
         .expect("voting upgrade authorization");
-    [
-        ("pq_validator_generation", genesis.encode()),
-        ("pq_epoch_authorization", genesis_authorization.encode()),
-        ("voting_upgrade_authorization", voting_upgrade.encode()),
-    ]
+    PqEpochRecords {
+        generation: genesis,
+        genesis: genesis_authorization,
+        retention,
+        voting_upgrade,
+    }
 }
 
 /// Delegation terms at the full `u64` capacity, which no JavaScript number represents.
@@ -549,6 +581,253 @@ fn instruction_rows(
         .collect()
 }
 
+/// Where Rust refuses a `refused_*` row.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    Decode,
+    Validate(ValidatorEpochAuthorizationErrorV1),
+}
+
+fn refused_version(actual: u16) -> Refusal {
+    Refusal::Validate(ValidatorEpochAuthorizationErrorV1::UnsupportedVersion { actual })
+}
+
+fn refused_field(field: &'static str) -> Refusal {
+    Refusal::Validate(ValidatorEpochAuthorizationErrorV1::InvalidField { field })
+}
+
+/// Concatenate compact-length fields. The refused rows need layouts that no Rust value can
+/// hold; `raw_layouts_match_the_rust_encoder` compares this writer with the derived one.
+fn record(fields: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for field in fields {
+        let mut length = field.len();
+        while length >= 0x80 {
+            bytes.push(u8::try_from(length & 0x7f).unwrap() | 0x80);
+            length >>= 7;
+        }
+        bytes.push(u8::try_from(length).unwrap());
+        bytes.extend_from_slice(field);
+    }
+    bytes
+}
+
+fn record_fields(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut fields = Vec::new();
+    while !bytes.is_empty() {
+        let mut length = 0_usize;
+        for shift in (0..).step_by(7) {
+            let byte = bytes[0];
+            bytes = &bytes[1..];
+            length |= usize::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let (field, rest) = bytes.split_at(length);
+        fields.push(field.to_vec());
+        bytes = rest;
+    }
+    fields
+}
+
+fn vector(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = u64::try_from(items.len()).unwrap().to_le_bytes().to_vec();
+    bytes.extend(record(items));
+    bytes
+}
+
+/// Encode a generation from `(algorithm tag, raw key)` seats, ordered by raw key.
+fn raw_generation(generation: u64, mut seats: Vec<(Algorithm, Vec<u8>)>) -> Vec<u8> {
+    seats.sort_by(|left, right| left.1.cmp(&right.1));
+    let validators = seats
+        .into_iter()
+        .map(|(algorithm, key)| {
+            let key = std::iter::once(algorithm as u8)
+                .chain(key)
+                .map(|byte| vec![byte])
+                .collect::<Vec<_>>();
+            record(&[vector(&key)])
+        })
+        .collect::<Vec<_>>();
+    record(&[
+        network().as_bytes().to_vec(),
+        generation.to_le_bytes().to_vec(),
+        vector(&validators),
+    ])
+}
+
+fn raw_seats(algorithm: Algorithm) -> Vec<(Algorithm, Vec<u8>)> {
+    peers(algorithm)
+        .iter()
+        .map(|peer| {
+            let (algorithm, key) = peer.public_key().to_bytes();
+            (algorithm, key.to_vec())
+        })
+        .collect()
+}
+
+fn replace_field(encoded: &[u8], index: usize, value: Vec<u8>) -> Vec<u8> {
+    let mut fields = record_fields(encoded);
+    fields[index] = value;
+    record(&fields)
+}
+
+/// Each row differs from an accepted row in the one property its name gives.
+fn refused_fixture_rows() -> Vec<(&'static str, Vec<u8>, Refusal)> {
+    const BEACON_FIELD: usize = 7;
+    const DECISION_FIELD: usize = 10;
+    let network_id = network();
+    let records = pq_epoch_records(network_id, installed_beacon(dkg_session(network_id)));
+    let bls = raw_seats(Algorithm::BlsNormal);
+    let ml_dsa = raw_seats(Algorithm::MlDsa);
+    let shortened = |mut seats: Vec<(Algorithm, Vec<u8>)>| {
+        seats[1].1.pop();
+        seats
+    };
+    let mixed = bls[..3].iter().chain(&ml_dsa[..1]).cloned().collect();
+    let upgrade = records.voting_upgrade;
+    let installed = upgrade.beacon;
+    let retained = records.retention;
+    let pq_beacon_with_body = [2_u32.to_le_bytes().to_vec(), record(&[vec![0; 64]])].concat();
+    vec![
+        (
+            "refused_validator_generation_mixed_suites",
+            raw_generation(0, mixed),
+            refused_field("validator_generation"),
+        ),
+        (
+            "refused_validator_generation_ed25519_suite",
+            raw_generation(0, raw_seats(Algorithm::Ed25519)),
+            refused_field("validator_generation"),
+        ),
+        (
+            "refused_validator_generation_short_bls_normal_key",
+            raw_generation(0, shortened(bls)),
+            Refusal::Decode,
+        ),
+        (
+            "refused_validator_generation_short_ml_dsa_key",
+            raw_generation(0, shortened(ml_dsa)),
+            Refusal::Decode,
+        ),
+        (
+            "refused_epoch_authorization_version_0",
+            ValidatorEpochAuthorizationV1 {
+                version: 0,
+                ..upgrade
+            }
+            .encode(),
+            refused_version(0),
+        ),
+        (
+            "refused_epoch_authorization_version_3",
+            ValidatorEpochAuthorizationV1 {
+                version: 3,
+                ..upgrade
+            }
+            .encode(),
+            refused_version(3),
+        ),
+        (
+            "refused_epoch_authorization_upgrade_before_epoch_3",
+            ValidatorEpochAuthorizationV1 {
+                epoch: 2,
+                ..upgrade
+            }
+            .encode(),
+            refused_version(2),
+        ),
+        (
+            "refused_epoch_authorization_upgrade_by_retention",
+            ValidatorEpochAuthorizationV1 {
+                transition_id: [0; 32],
+                decision: ValidatorEpochDecisionV1::Retain,
+                ..upgrade
+            }
+            .encode(),
+            refused_version(2),
+        ),
+        (
+            "refused_epoch_authorization_upgrade_by_cancellation",
+            ValidatorEpochAuthorizationV1 {
+                decision: ValidatorEpochDecisionV1::RetainAndCancel,
+                ..upgrade
+            }
+            .encode(),
+            refused_version(2),
+        ),
+        (
+            "refused_epoch_authorization_upgrade_by_genesis",
+            ValidatorEpochAuthorizationV1 {
+                version: VOTING_UPGRADE_VERSION,
+                ..records.genesis
+            }
+            .encode(),
+            refused_version(2),
+        ),
+        (
+            "refused_epoch_authorization_upgrade_with_pq_beacon",
+            ValidatorEpochAuthorizationV1 {
+                beacon: BeaconEpochBindingV1::PqV1,
+                ..upgrade
+            }
+            .encode(),
+            refused_version(2),
+        ),
+        (
+            "refused_epoch_authorization_upgrade_with_bootstrap_beacon",
+            ValidatorEpochAuthorizationV1 {
+                beacon: BeaconEpochBindingV1::Bootstrap,
+                ..upgrade
+            }
+            .encode(),
+            refused_field("epoch_authorization.beacon"),
+        ),
+        (
+            "refused_epoch_authorization_retention_with_bootstrap_beacon",
+            ValidatorEpochAuthorizationV1 {
+                beacon: BeaconEpochBindingV1::Bootstrap,
+                ..retained
+            }
+            .encode(),
+            refused_field("epoch_authorization.beacon"),
+        ),
+        (
+            "refused_epoch_authorization_genesis_with_installed_beacon",
+            ValidatorEpochAuthorizationV1 {
+                beacon: installed,
+                ..records.genesis
+            }
+            .encode(),
+            refused_field("epoch_authorization.genesis"),
+        ),
+        (
+            "refused_epoch_authorization_pq_beacon_with_body",
+            replace_field(&retained.encode(), BEACON_FIELD, pq_beacon_with_body),
+            Refusal::Decode,
+        ),
+        (
+            "refused_epoch_authorization_unknown_beacon",
+            replace_field(
+                &retained.encode(),
+                BEACON_FIELD,
+                3_u32.to_le_bytes().to_vec(),
+            ),
+            Refusal::Decode,
+        ),
+        (
+            "refused_epoch_authorization_unknown_decision",
+            replace_field(
+                &retained.encode(),
+                DECISION_FIELD,
+                4_u32.to_le_bytes().to_vec(),
+            ),
+            Refusal::Decode,
+        ),
+    ]
+}
+
 // `preparation_v1.tsv` holds complete frames: the preparation exchanges and the
 // instructions built from them. Bare DTO payloads stay in `norito_v1.tsv`.
 fn is_preparation_row(name: &str) -> bool {
@@ -560,6 +839,11 @@ fn fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
     all_fixture_rows()
         .into_iter()
         .filter(|(name, _)| !is_preparation_row(name))
+        .chain(
+            refused_fixture_rows()
+                .into_iter()
+                .map(|(name, bytes, _)| (name, bytes)),
+        )
         .collect()
 }
 
@@ -721,6 +1005,122 @@ fn operation_specific_monetary_fixtures_roundtrip_exact_bindings_and_network_xor
                 assert_eq!(plan.destination_asset, registration.source_asset);
             }
         }
+    }
+}
+
+#[test]
+fn raw_layouts_match_the_rust_encoder() {
+    for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+        let expected = generation(network(), &peers(algorithm), 7).encode();
+        assert_eq!(raw_generation(7, raw_seats(algorithm)), expected);
+        assert_eq!(record(&record_fields(&expected)), expected);
+    }
+    let network_id = network();
+    let encoded = pq_epoch_records(network_id, installed_beacon(dkg_session(network_id)))
+        .retention
+        .encode();
+    assert_eq!(
+        replace_field(&encoded, 7, 2_u32.to_le_bytes().to_vec()),
+        encoded,
+        "field 7 is the unit PQ beacon"
+    );
+    assert_eq!(
+        replace_field(&encoded, 10, 2_u32.to_le_bytes().to_vec()),
+        encoded,
+        "field 10 is the unit retention decision"
+    );
+}
+
+fn admit_generation(bytes: &[u8]) -> Result<ValidatorGenerationV1, Refusal> {
+    let value = ValidatorGenerationV1::decode_all(&mut &*bytes).map_err(|_| Refusal::Decode)?;
+    value.validate().map_err(Refusal::Validate)?;
+    Ok(value)
+}
+
+fn admit_authorization(bytes: &[u8]) -> Result<ValidatorEpochAuthorizationV1, Refusal> {
+    let value =
+        ValidatorEpochAuthorizationV1::decode_all(&mut &*bytes).map_err(|_| Refusal::Decode)?;
+    value.validate().map_err(Refusal::Validate)?;
+    Ok(value)
+}
+
+#[test]
+fn accepted_generations_and_authorizations_cover_both_voting_suites() {
+    let rows = fixture_rows();
+    let row = |name: &str| {
+        let (_, bytes) = rows.iter().find(|(kind, _)| *kind == name).unwrap();
+        bytes.as_slice()
+    };
+    for (name, algorithm) in [
+        ("validator_generation", Algorithm::BlsNormal),
+        ("pq_validator_generation", Algorithm::MlDsa),
+    ] {
+        let value = admit_generation(row(name)).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(value.encode(), row(name), "{name} exact roundtrip");
+        for peer in &value.validators {
+            assert_eq!(peer.public_key().try_algorithm(), Ok(algorithm), "{name}");
+        }
+    }
+    let installed = BeaconEpochBindingV1::Installed(installed_beacon(dkg_session(network())));
+    for (name, expected) in [
+        (
+            "epoch_authorization",
+            (
+                1,
+                0,
+                ValidatorEpochDecisionV1::Genesis,
+                BeaconEpochBindingV1::Bootstrap,
+            ),
+        ),
+        (
+            "pq_epoch_authorization",
+            (
+                1,
+                0,
+                ValidatorEpochDecisionV1::Genesis,
+                BeaconEpochBindingV1::PqV1,
+            ),
+        ),
+        (
+            "pq_retention_authorization",
+            (
+                1,
+                1,
+                ValidatorEpochDecisionV1::Retain,
+                BeaconEpochBindingV1::PqV1,
+            ),
+        ),
+        (
+            "voting_upgrade_authorization",
+            (
+                VOTING_UPGRADE_VERSION,
+                3,
+                ValidatorEpochDecisionV1::Activate,
+                installed,
+            ),
+        ),
+    ] {
+        let value =
+            admit_authorization(row(name)).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(value.encode(), row(name), "{name} exact roundtrip");
+        assert_eq!(
+            (value.version, value.epoch, value.decision, value.beacon),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn refused_rows_are_refused_by_rust_for_their_named_reason() {
+    for (name, bytes, refusal) in refused_fixture_rows() {
+        let actual = if name.starts_with("refused_validator_generation_") {
+            admit_generation(&bytes).map(|_| ())
+        } else {
+            assert!(name.starts_with("refused_epoch_authorization_"), "{name}");
+            admit_authorization(&bytes).map(|_| ())
+        };
+        assert_eq!(actual, Err(refusal), "{name}");
     }
 }
 

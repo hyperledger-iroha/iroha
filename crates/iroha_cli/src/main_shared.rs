@@ -33,6 +33,7 @@ mod jurisdiction;
 mod nexus;
 mod offline;
 mod operator_key;
+mod owned_process_group;
 mod runtime;
 mod sccp;
 mod soracloud;
@@ -766,6 +767,24 @@ trait RunContext {
         wait_for_confirmation: bool,
         gas_limit: Option<u64>,
     ) -> Result<()> {
+        self.submit_with_receipt_fields(
+            instructions,
+            metadata,
+            wait_for_confirmation,
+            gas_limit,
+            &[],
+        )
+    }
+    /// Submit like [`Self::submit_with_metadata_and_gas`] and report the command's own `fields`
+    /// with the submission, so that standard output stays one JSON document.
+    fn submit_with_receipt_fields(
+        &mut self,
+        instructions: impl Into<Executable>,
+        metadata: Metadata,
+        wait_for_confirmation: bool,
+        gas_limit: Option<u64>,
+        fields: &[(&'static str, String)],
+    ) -> Result<()> {
         let executable = instructions.into();
         let executable = match executable {
             Executable::ContractCall(invocation) => {
@@ -844,19 +863,34 @@ trait RunContext {
                 .wrap_err(err_msg.clone())?;
             (hash, i18n.t("info.tx_submitted_no_confirmation"))
         };
+        self.print_submission(hash, &transaction, &fee_quote, &confirmation_msg, fields)
+    }
+    /// Print one submitted transaction followed by the command's own `fields`.
+    fn print_submission(
+        &mut self,
+        hash: HashOf<SignedTransaction>,
+        transaction: &SignedTransaction,
+        fee_quote: &FeeQuoteResponse,
+        confirmation: &str,
+        fields: &[(&'static str, String)],
+    ) -> Result<()> {
         match self.output_format() {
             CliOutputFormat::Json => {
-                let result = json_utils::json_object(transaction_submission_receipt_fields(
-                    hash,
-                    &transaction,
-                    &fee_quote,
-                )?)?;
-                self.print_data(&result)
+                let mut receipt =
+                    transaction_submission_receipt_fields(hash, transaction, fee_quote)?;
+                for (name, value) in fields {
+                    receipt.push((*name, json_utils::json_value(value)?));
+                }
+                self.print_data(&json_utils::json_object(receipt)?)
             }
             CliOutputFormat::Text => {
-                print_fee_quote_text(self, &fee_quote)?;
-                self.println(confirmation_msg)?;
-                self.println(format!("{}: {}", i18n.t("label.hash"), hash))?;
+                print_fee_quote_text(self, fee_quote)?;
+                self.println(confirmation)?;
+                let label = self.i18n().t("label.hash");
+                self.println(format!("{label}: {hash}"))?;
+                for (name, value) in fields {
+                    self.println(format!("{name}: {value}"))?;
+                }
                 Ok(())
             }
         }

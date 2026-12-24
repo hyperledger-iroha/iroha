@@ -456,7 +456,6 @@ CLI_SURFACES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "--base-api-port",
             "--base-p2p-port",
             "--block-cadence-ms",
-            "--runtime-foundation",
         ),
     ),
     (
@@ -2674,9 +2673,6 @@ def generate_network(
             str(p2p_port),
             "--block-cadence-ms",
             str(block_cadence_ms),
-            # Without these rules every node keeps Inrou hosting fenced.
-            "--runtime-foundation",
-            "soracloud-hosting",
         ],
         cwd=REPO_ROOT,
         timeout=None,

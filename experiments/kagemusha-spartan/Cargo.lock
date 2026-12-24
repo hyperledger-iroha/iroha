@@ -1202,6 +1202,7 @@ dependencies = [
  "iroha_aigis",
  "iroha_allocation",
  "iroha_fhe",
+ "iroha_fs",
  "iroha_primitives",
  "iroha_schema",
  "k256",
@@ -1306,6 +1307,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroha_fs"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "rustix",
+ "windows-sys",
+ "zeroize",
+]
+
+[[package]]
 name = "iroha_macro"
 version = "2.0.0-rc.2.0"
 dependencies = [
@@ -1318,7 +1328,6 @@ version = "2.0.0-rc.2.0"
 dependencies = [
  "icu_normalizer",
  "idna",
- "iroha_allocation",
  "iroha_crypto",
  "iroha_data_model_derive",
  "iroha_primitives",
@@ -1481,7 +1490,6 @@ checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
- "hybrid-array",
 ]
 
 [[package]]

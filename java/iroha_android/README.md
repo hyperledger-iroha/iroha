@@ -275,56 +275,20 @@ submission still requires a wire-framed instruction.
 
 ## Subscriptions
 
+`SubscriptionToriiClient.getSubscription(id)` reads one subscription. The methods
+that create a plan or a subscription, pause, resume, cancel, keep or charge one, or
+record usage send nothing: each returns a failed future with a
+`SubscriptionToriiException`. Build and sign such a transaction locally and submit it
+with `HttpClientTransport.submitTransaction(...)`. This SDK has no builder for the
+subscription instructions, and it never sends a private key to Torii.
+
+Subscription, subscription-plan and UAID-manifest lists are owned by the
+Kotlin/JVM SDK, which reads the node's shared list pages. Java callers use
+`org.hyperledger.iroha.sdk.client.HttpClientTransport`:
+
 ```java
-import java.net.URI;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import org.hyperledger.iroha.android.client.SubscriptionToriiClient;
-import org.hyperledger.iroha.android.numeric.NumericV1;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateRequest;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateRequest;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionUsageRequest;
-
-SubscriptionToriiClient client =
-    SubscriptionToriiClient.builder()
-        .baseUri(URI.create("https://example.com"))
-        .build();
-
-Map<String, Object> plan = new LinkedHashMap<>();
-plan.put("kind", "fixed");
-plan.put("price", "120");
-plan.put("period", "month");
-
-SubscriptionPlanCreateResponse planResponse =
-    client.createSubscriptionPlan(
-            SubscriptionPlanCreateRequest.builder()
-                .authority("<provider_account_i105>")
-                .privateKey("<hex>")
-                .planId("aws_compute#commerce")
-                .plan(plan)
-                .build())
-        .join();
-
-SubscriptionCreateResponse subscriptionResponse =
-    client.createSubscription(
-            SubscriptionCreateRequest.builder()
-                .authority("<subscriber_account_i105>")
-                .privateKey("<hex>")
-                .subscriptionId("sub-001$subscriptions")
-                .planId("aws_compute#commerce")
-                .build())
-        .join();
-
-client.recordSubscriptionUsage(
-        "sub-001$subscriptions",
-        SubscriptionUsageRequest.builder()
-            .authority("<provider_account_i105>")
-            .privateKey("<hex>")
-            .unitKey("compute_ms")
-            .delta(NumericV1.QuantityValue.parseCanonical("3600000"))
-            .build())
+List<SubscriptionRow> active = transport.subscriptions()
+    .fetchAll(ListQuery.builder().filter(Filter.field("status").eq("active")).build())
     .join();
 ```
 
@@ -362,10 +326,10 @@ VerifyingKeyTransactionDraft registerDraft =
     .registerVerifyingKey(
         VerifyingKeyRegisterRequest.builder()
             .authority("<authority_i105>")
-            .backend("halo2/ipa")
+            .backend("pipa-r/pasta")
             .name("vk_main")
             .version(1L)
-            .circuitId("halo2/ipa::transfer_v1")
+            .circuitId("pipa-r/pasta::transfer_v1")
             .publicInputsSchemaHashHex("a".repeat(64))
             .gasScheduleId("halo2_default")
             .verifyingKeyBytes(vkBytes)
@@ -378,10 +342,10 @@ VerifyingKeyTransactionDraft updateDraft =
     .updateVerifyingKey(
         VerifyingKeyUpdateRequest.builder()
             .authority("<authority_i105>")
-            .backend("halo2/ipa")
+            .backend("pipa-r/pasta")
             .name("vk_main")
             .version(2L)
-            .circuitId("halo2/ipa::transfer_v1")
+            .circuitId("pipa-r/pasta::transfer_v1")
             .publicInputsSchemaHashHex("a".repeat(64))
             .status("Withdrawn")
             .build())
@@ -429,7 +393,6 @@ java/iroha_android
 │   │       ├── subscriptions
 │   │       │   ├── SubscriptionPlanCreateRequest.java
 │   │       │   ├── SubscriptionCreateRequest.java
-│   │       │   ├── SubscriptionListResponse.java
 │   │       │   └── SubscriptionToriiException.java
 │   │       └── tx
 │   │           ├── SignedTransaction.java
@@ -992,19 +955,11 @@ transaction API; submission failures are reconciled by transaction hash.
 the exact lowercase BLAKE3-256 digest of the canonical UTF-8 JSON request
 payload. An omitted payload hashes the empty byte sequence; noncanonical hex or
 a digest mismatch fails closed before the draft is returned.
-Encrypted RAM-LFE is unavailable until its diagnostic exact-lift BFV profile is
-replaced. Execute responses contain ciphertext and a receipt; they do not provide
-a plaintext opening. Identifier requests require an independently authenticated
-opening. The retired execute `output_opening` field is rejected.
-Local plaintext encryption refuses with `ram_lfe_encryption_unavailable`; public
-seed overrides and the insecure production encryptor are removed. The canonical
-Kotlin/JVM API exposes `RamLfeEncryptionUnavailableException` to Java callers.
-Retired backend names and unknown modes are rejected on decode.
-
-Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify calls require
-`ToriiCanonicalRequestAuth` plus `ClientConfig.localSigningContext`. They sign the
-exact POST path and body once, reject precomputed canonical headers, and bind a
-claim-receipt path to the same exact canonical I105 signer account.
+Identifier policies, claims and receipts and RAM-LFE programs are owned by the
+Kotlin/JVM SDK. Java callers use `org.hyperledger.iroha.sdk.client`:
+`HttpClientTransport`, `IdentifierResolveRequest`, `RamLfeExecuteRequest` and
+`IdentifierReceiptVerifier`, which requires the caller's independently selected
+`NetworkId`. This library has no copy of those requests, parsers or verifier.
 
 ### Sora VPN native lease flow
 

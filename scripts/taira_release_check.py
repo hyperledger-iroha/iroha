@@ -2685,6 +2685,8 @@ WALLET_STAGES = (("bounded faucet proof-of-work deadline", (
     "faucet_pow::resource_tests::faucet_preparation_deadline_stops_cpu_work_before_dispatch",
 )),)
 
+# The stopped owner's lock, processes, worker cgroups and firewall belong to one crate,
+# which the reset host and the node supervisor share.
 INROU_OWNER_STAGES = (("dead and stopped Inrou owner custody", (
     "reclaim::tests::firewall_opens_only_after_the_owner_is_vacant_twice",
     "reclaim::tests::a_dead_owner_loses_its_empty_workers_before_its_last_process_is_judged",

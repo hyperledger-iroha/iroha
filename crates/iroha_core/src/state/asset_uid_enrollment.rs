@@ -193,7 +193,7 @@ pub fn system(
     system_with_owner(world, definition, account, None)
 }
 
-fn system_with_owner(
+pub(crate) fn system_with_owner(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
     account: &AccountId,
@@ -337,10 +337,13 @@ pub fn require_active_beneficial_with_owner(
 /// This is also the snapshot invariant: revocation does not make existing funds
 /// disappear or reclassify them as retail. A stale institutional approval stops
 /// new movements while preserving the retained institutional ownership category.
+/// A transaction passes itself as `owner`, so a refused local read defers it.
 pub fn validate_reconciliation(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
+    owner: Option<&WorldTransaction<'_, '_>>,
 ) -> Result<(), Error> {
+    let beneficial = |account: &AccountId| beneficial_with_owner(world, definition, account, owner);
     // Build one borrowed index for the exact asset. Each retained row is visited
     // once; activation must not rescan all escrows for every positive holder.
     let mut custody = BTreeMap::new();
@@ -349,7 +352,7 @@ pub fn validate_reconciliation(
             continue;
         }
         if custody.insert(&record.custody, record).is_some()
-            || beneficial(world, definition, &record.custody)?.is_some()
+            || beneficial(&record.custody)?.is_some()
         {
             return Err(reject("asset custody classification is ambiguous"));
         }
@@ -359,7 +362,7 @@ pub fn validate_reconciliation(
                 .assets()
                 .get(&id)
                 .is_none_or(|value| value.as_ref() != &record.remaining_amount)
-                || beneficial(world, definition, &record.seller)?.is_none()
+                || beneficial(&record.seller)?.is_none()
             {
                 return Err(reject("unresolved native custody is not fully reconciled"));
             }
@@ -375,7 +378,7 @@ pub fn validate_reconciliation(
                 "positive non-Global balance blocks UID enrollment activation",
             ));
         }
-        if beneficial(world, definition, id.account())?.is_some() {
+        if beneficial(id.account())?.is_some() {
             continue;
         }
         let record = custody.get(id.account()).ok_or_else(|| {
@@ -383,7 +386,7 @@ pub fn validate_reconciliation(
         })?;
         if record.remaining_amount.is_zero()
             || asset.value().as_ref() != &record.remaining_amount
-            || beneficial(world, definition, &record.seller)?.is_none()
+            || beneficial(&record.seller)?.is_none()
         {
             return Err(reject(
                 "unreconciled native custody blocks UID enrollment activation",
@@ -404,7 +407,7 @@ pub fn validate_persistence(world: &impl WorldReadOnly) -> Result<(), Error> {
                 return Err(reject("invalid retained asset enrollment"));
             }
             world.asset_definition(&value.asset_definition_id)?;
-            validate_reconciliation(world, &value.asset_definition_id)?;
+            validate_reconciliation(world, &value.asset_definition_id, None)?;
         } else if key.as_ref().starts_with(SYSTEM_ROOT) {
             let value: AssetUidSystemAccountV1 =
                 read(world, key)?.ok_or_else(|| reject("missing system enrollment"))?;

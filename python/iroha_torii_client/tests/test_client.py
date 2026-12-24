@@ -774,7 +774,7 @@ VPN_QUOTE_SESSION_ID = "44" * 16
 VPN_PAYMENT_HASH = "22" * 32
 VPN_METERING_KEY = "33" * 32
 VPN_LEASE_ID = VPN_QUOTE_ID
-VPN_HELPER_TICKET_HEX = "5356504e48543100" + "00" * 780
+VPN_HELPER_TICKET_HEX = "5356504e48543100" + "00" * 781
 VPN_RELAY_ID_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 VPN_RELAY_MLDSA65_PUBLIC_KEY_HEX = "55" * 1_952
 
@@ -1267,6 +1267,8 @@ def test_vpn_trust_responses_reject_invalid_mldsa65_public_key(
 )
 def test_vpn_session_rejects_noncanonical_helper_ticket(helper_ticket_hex: str) -> None:
     payload = _vpn_session_payload()
+    # The unchanged session is accepted, so only the changed ticket can cause the refusal.
+    ToriiClient._parse_vpn_session(payload, context="vpn session response")
     payload["helper_ticket_hex"] = helper_ticket_hex
 
     with pytest.raises(
@@ -4010,7 +4012,7 @@ def test_governance_selectors_reject_before_transport(selector: str) -> None:
         lambda: client.get_governance_locks(selector, canonical_auth=_governance_auth()),
         lambda: client.get_governance_referendum(selector, canonical_auth=_governance_auth()),
         lambda: client.get_governance_tally(selector, canonical_auth=_governance_auth()),
-        lambda: client.submit_plain_ballot(
+        lambda: client.draft_plain_ballot(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             referendum_id=selector,
@@ -4020,7 +4022,7 @@ def test_governance_selectors_reject_before_transport(selector: str) -> None:
             direction="Aye",
             canonical_auth=_governance_auth(),
         ),
-        lambda: client.submit_zk_ballot_v1(
+        lambda: client.draft_zk_ballot_v1(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             election_id=selector,

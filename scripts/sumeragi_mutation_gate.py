@@ -17,9 +17,18 @@ Purpose
     A mutation is
       killed_by_test           at least one of its named tests failed (the §13.4 requirement);
       killed_by_scenario_only  its named tests passed, a listed scenario failed;
+      not_proven               the mutant failed, but no control that could kill it passed in the
+                               unmutated baseline. A control that is already broken fails with
+                               every mutation, so only tests that passed unmutated can kill;
       survived                 nothing failed;
       error                    build/execution failed, timed out, or a filter matched no
                                declared control. A process failure is not a mutation kill.
+
+    The baseline runs beside the mutants, so kills are checked against it after both end. A
+    mutation with declared causes needs every named control to pass unmutated; otherwise one
+    failed control that passes unmutated is enough. Each such row lists its failed controls
+    without a passing baseline result in `not_passing_unmutated`. --skip-baseline leaves kills
+    unchecked, and the summary then reports the baseline as skipped.
 
     Deadlines classify execution as an error. After a deadline the runner waits for
     its owned child to exit naturally and retains the output without sending
@@ -92,7 +101,8 @@ Outputs
                                before/after checks and command/deadline for each phase
 
 Exit status
-    0 when the baseline passes and no mutation survived or errored; 1 otherwise. With --strict
+    0 when the baseline passes and no mutation survived, errored or stayed not_proven; 1
+    otherwise. With --strict
     (the literal §13.4 CI rule) a mutation killed only by its scenario also fails the gate.
     Strict runs require the unmutated baseline; --skip-baseline is a diagnostic option.
 
@@ -1683,7 +1693,8 @@ CORE_MUTATIONS = [
        'sumeragi::node::tests::dataspace_roots::scope_refusal_tests::signed_private_account_permission_read_defers_without_constructing_a_json_token',
        'validation_fee::tests::registry_refusal_tests::signed_fee_runtime_read_does_not_turn_scope_refusal_into_a_nonmatching_origin',
        'validation_fee::tests::registry_refusal_tests::original_retained_fee_registry_does_not_publish_local_decode_refusal_as_malformed',
-       'smartcontracts::isi::world::isi::tests::signed_payout_scope_refusal_cannot_publish_a_parliament_terminal_outcome']),
+       'smartcontracts::isi::world::isi::tests::signed_payout_scope_refusal_cannot_publish_a_parliament_terminal_outcome',
+       'executor::permission_payload_deferral_tests::payload_constraints_defer_a_local_refusal']),
     m("HC32", "original decode refusals: erase reward-credit, native worker, Kaigi and SCCP policy retryability",
       ["validation_fee_rewards::tests::original_fee_credit_alias_decode_refusal_preserves_balance_and_retries",
        "validation_fee_rewards::tests::original_fee_credit_owner_decode_refusal_preserves_exact_binding_and_retries",
@@ -4720,6 +4731,43 @@ def evaluate_baseline(args, target_dir, mutations):
     return result
 
 
+def passing_unmutated(baseline, phase, selectors):
+    """Tests that completed and passed in the baseline step of this exact selector tuple."""
+    steps = ((baseline or {}).get(phase) or {}).get("steps", [])
+    return {name for step in steps
+            if step["filters"] == list(selectors) and step["status"] in ("pass", "fail")
+            for name in step["ran"] if name not in step["failed"]}
+
+
+def require_passing_baseline(result, mu, baseline):
+    """Withdraw a kill whose controls have no passing unmutated result; return whether it was.
+
+    The mutant's verdict sees only the mutant run, where a control that is broken anyway looks
+    like a kill. A baseline that passed as a whole ran and passed every selected control, also
+    when a later source observation error replaced its verdict; that error fails the gate itself.
+    """
+    verdict = result["verdict"]
+    if (verdict not in ("killed_by_test", "killed_by_scenario_only")
+            or (baseline or {}).get("execution_verdict", (baseline or {}).get("verdict")) == "pass"):
+        return False
+    if verdict == "killed_by_test":
+        failed = result.get("named", {}).get("required_failed", [])
+        passing = passing_unmutated(baseline, "named", mu.tests)
+    else:
+        failed = result.get("scenario", {}).get("required_failed", [])
+        passing = set().union(*(passing_unmutated(baseline, "scenario", (SCENARIOS[s],))
+                                for s in mu.scenarios))
+    broken = sorted(set(failed) - passing)
+    result["not_passing_unmutated"] = broken
+    # Every declared causal control is part of the kill; without causes one control suffices.
+    if failed and (not broken if mu.causes else len(broken) < len(set(failed))):
+        return False
+    result.update(verdict="not_proven", execution_verdict=verdict,
+                  reason="no passing unmutated result for "
+                         + (", ".join(broken) or "any failed control"))
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Sumeragi §13.4 mutation gate: every mutation must be killed by its named "
@@ -4889,7 +4937,11 @@ def main():
                 done[0] += 1
                 extra = res.get("reason", "")
                 failed = res.get("named", {}).get("failed", [])
-                print(f"[{done[0]}/{total}] {res['id']}: {res['verdict']} {extra} "
+                verdict = res["verdict"]
+                if (verdict.startswith("killed") and not args.skip_baseline
+                        and results.get("baseline", {}).get("verdict") != "pass"):
+                    verdict += " (pending the baseline)"
+                print(f"[{done[0]}/{total}] {res['id']}: {verdict} {extra} "
                       f"{' '.join(t.split('::')[-1] for t in failed)}", flush=True)
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True)
@@ -4912,6 +4964,11 @@ def main():
     source["boundaries_match"] = source["before"] is not None and source["before"] == source["after"]
     source["unchanged"] = source["boundaries_match"] and not source["errors"]
 
+    if not args.skip_baseline:
+        for mu in selected:
+            if require_passing_baseline(results[mu.id], mu, results.get("baseline")):
+                print(f"{mu.id}: not_proven {results[mu.id]['reason']}", flush=True)
+
     verdicts = {}
     for mu in selected:
         verdicts.setdefault(results[mu.id]["verdict"], []).append(mu.id)
@@ -4922,6 +4979,7 @@ def main():
         "mutations": len(selected),
         "killed_by_test": verdicts.get("killed_by_test", []),
         "killed_by_scenario_only": verdicts.get("killed_by_scenario_only", []),
+        "not_proven": verdicts.get("not_proven", []),
         "survived": verdicts.get("survived", []),
         "error": verdicts.get("error", []),
         "scenario_missed": [mu.id for mu in selected
@@ -4946,7 +5004,7 @@ def main():
     print(f"report: {report_path}")
     failed = (summary["source"] != "pass"
               or summary["baseline"] not in ("pass", "skipped")
-              or summary["survived"] or summary["error"]
+              or summary["survived"] or summary["error"] or summary["not_proven"]
               or (args.strict and summary["killed_by_scenario_only"]))
     return 1 if failed else 0
 

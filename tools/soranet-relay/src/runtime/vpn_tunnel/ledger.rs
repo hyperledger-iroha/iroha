@@ -107,6 +107,7 @@ pub(super) struct UsageLedger {
 }
 
 impl UsageLedger {
+    /// The account of a session that has not used anything yet.
     #[cfg(test)]
     pub(super) fn new(ticket: Arc<VpnHelperTicketV1>, limits: CreditLimits) -> Self {
         Self::restore(ticket, limits, LedgerSnapshot::default())

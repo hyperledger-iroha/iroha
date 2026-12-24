@@ -20,8 +20,6 @@ use iroha_inrou_owner::{
 };
 #[cfg(any(target_os = "linux", test))]
 use sha2::{Digest as _, Sha256};
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::MetadataExt as _;
 
 #[cfg(any(target_os = "linux", test))]
 const REQUEST_SCHEMA: &str = "taira.stopped-owner-maintenance.request.v1";

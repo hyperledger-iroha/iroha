@@ -40,6 +40,24 @@ theorem controller_replace_succeeds :
   simp only [mergeSort_eq]
   decide +kernel
 
+def payeeWorld (m : Iroha.Isi.Registry.AccountRemoval.Monetary) : World Whole.State :=
+  {replaceWorld with fam := {replaceState with retained := {replaceState.retained with monetary := m}}}
+
+/-- The same replacement is refused while either parameter cut names alice as fee sink, sponsor
+vault, stake escrow or slash sink. A claim-fee exemption does not refuse it. -/
+theorem controller_replace_payees_refused :
+    let m := replaceState.retained.monetary
+    let ok := fun m => (Whole.replace codec alice alice jointPolicy).succeeds (payeeWorld m)
+    ok {m with pending := {m.pending with fees := some ⟨alice, bob, []⟩}} = false ∧
+    ok {m with predecessor := {m.predecessor with fees := some ⟨bob, alice, []⟩}} = false ∧
+    ok {m with predecessor := {m.predecessor with staking := some ⟨alice, bob, ""⟩}} = false ∧
+    ok {m with pending := {m.pending with legacyGenesis := some ⟨bob, alice, ""⟩}} = false ∧
+    ok {m with pending := {m.pending with fees := some ⟨bob, bob, [alice]⟩}} = true := by
+  unfold Whole.replace Whole.replaceController Whole.settleMembers Members.finish Members.next
+    Members.toSpec Members.reconcile Members.store Members.sync
+  simp only [mergeSort_eq]
+  decide +kernel
+
 witness "iroha.account.controller.replace" := controller_replace_succeeds
 
 /-! ### Recovery -/

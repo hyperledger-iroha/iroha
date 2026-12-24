@@ -31,12 +31,17 @@ def reports(root: Path, name: str = "TEST-canonical.xml") -> list[Path]:
     return paths
 
 
-def test_all_five_tasks_require_actual_execution_and_bind_report_bytes(tmp_path: Path) -> None:
+def test_all_six_tasks_require_actual_execution_and_bind_report_bytes(tmp_path: Path) -> None:
     reports(tmp_path)
     result = checker.validate_reports(tmp_path)
     assert result["status"] == "verified"
     assert [row["task"] for row in result["tasks"]] == [
-        f":{module}:{task}" for module, task in checker.TASKS
+        ":core-jvm:test",
+        ":tools:test",
+        ":client-android:testDebugUnitTest",
+        ":client-android:testDebugHostNative",
+        ":kagemusha-wallet-android:testDebugUnitTest",
+        ":kagemusha-wallet-android:testDebugHostNative",
     ]
     assert all(row["executed"] == 1 and row["reports"] == 1 for row in result["tasks"])
     assert checker.validate_reports(tmp_path) == result
@@ -83,7 +88,7 @@ def test_non_xml_metadata_is_not_test_execution(tmp_path: Path) -> None:
         checker.validate_reports(tmp_path)
 
 
-@pytest.mark.parametrize("index", range(5))
+@pytest.mark.parametrize("index", range(len(checker.TASKS)))
 def test_manifest_or_other_tasks_cannot_substitute_for_a_missing_report(
     tmp_path: Path, index: int
 ) -> None:

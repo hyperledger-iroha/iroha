@@ -252,18 +252,19 @@ default cadence. FASTPQ and execution-output capacity are immutable after genesi
 
 ## Seven-validator consensus thresholds
 
-Targets are evaluated during the steady-state window. View-change and
-backpressure rates are per-peer maxima.
+The test fails when the steady-state window exceeds one of these limits. The
+view-change rate is a per-peer maximum. Nothing compares the measured rate with
+the 10,000 transactions per second in the test names: the rate is a measurement,
+not a gate.
 
-| Mode | Commit p95 (ms) | Commit p99 (ms) | View-change rate (per sec) | Backpressure rate (per sec) | Queue saturation fraction |
-| ---- | -------------- | -------------- | -------------------------- | --------------------------- | ------------------------- |
-| Permissioned | <= 1500 | <= 2000 | <= 0.10 | <= 2.0 | <= 0.20 |
-| NPoS | <= 2000 | <= 3000 | <= 0.20 | <= 3.0 | <= 0.30 |
+| Mode | Commit p95 (ms) | Commit p99 (ms) | View-change rate (per sec) | Queue saturation fraction |
+| ---- | -------------- | -------------- | -------------------------- | ------------------------- |
+| Permissioned | <= 1500 | <= 2000 | <= 0.10 | <= 0.20 |
+| NPoS | <= 2000 | <= 3000 | <= 0.20 | <= 0.30 |
 
 Override via environment variables:
 `IROHA_THROUGHPUT_SLO_P95_MS`, `IROHA_THROUGHPUT_SLO_P99_MS`,
-`IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE`, `IROHA_THROUGHPUT_SLO_BACKPRESSURE_RATE`,
-`IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC`.
+`IROHA_THROUGHPUT_SLO_VIEW_CHANGE_RATE`, `IROHA_THROUGHPUT_SLO_QUEUE_SAT_FRAC`.
 
 ## Measurement Windows
 
@@ -336,15 +337,20 @@ Recommended wrapper:
 scripts/run_localnet_throughput.sh --release --artifact-dir ./artifacts/localnet-throughput
 ```
 
-For repeated local runs, add `--target-dir <dir>` to pin `CARGO_TARGET_DIR`.
-When an `iroha3d` binary already exists under that target root, the wrapper now
-reuses it and auto-sets `IROHA_TEST_SKIP_BUILD=1`; pass `--no-skip-build` to
-force the legacy nested-build path.
+The wrapper builds `iroha3d` in the selected profile with Cargo, which rebuilds it
+when a source changed, and passes that path to the test. A
+`TEST_NETWORK_BIN_IROHAD` set by the caller is measured as it is; the wrapper
+reports that its profile and sources were not checked. It sets
+`IROHA_TEST_REQUIRE_NETWORK=1`, so refused sockets fail the run, prints the
+measured rates and fails when the test printed none. Add `--target-dir <dir>` to
+pin `CARGO_TARGET_DIR` for repeated runs.
 
-Manual command:
+Manual command, after building the release `iroha3d`:
 
 ```bash
-IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
+IROHA_TEST_REQUIRE_NETWORK=1 \
+  TEST_NETWORK_BIN_IROHAD="$PWD/target/release/iroha3d" \
+  IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
   cargo test -p integration_tests --release \
   --test consensus_and_da \
   sumeragi_localnet_smoke::permissioned_localnet_throughput_10k_tps \
@@ -354,7 +360,9 @@ IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
 NPoS run:
 
 ```bash
-IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
+IROHA_TEST_REQUIRE_NETWORK=1 \
+  TEST_NETWORK_BIN_IROHAD="$PWD/target/release/iroha3d" \
+  IROHA_THROUGHPUT_ARTIFACT_DIR=./artifacts/localnet-throughput \
   cargo test -p integration_tests --release \
   --test consensus_and_da \
   sumeragi_localnet_smoke::npos_localnet_throughput_10k_tps \
@@ -401,7 +409,6 @@ Results
 - Committed TPS:
 - Commit p95/p99 (ms):
 - View-change rate (avg/max):
-- Backpressure rate (avg/max):
 - Queue saturation fraction:
 - Notes:
 ```
@@ -1706,12 +1713,12 @@ and `disjoint_pairs_20000_committed_tps` or `shared_recipient_20000_committed_tp
 in place of `four_validator_transfer_throughput_smoke`.
 
 ```bash
-cargo iroha-fast -- build -p irohad --bin iroha3d --bin iroha_test_runtime_provider_broker \
+scripts/cargo_fast.sh -- build -p irohad --bin iroha3d --bin iroha_test_runtime_provider_broker \
   --features test-network-disposable-broker
 TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" \
   TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER="$PWD/target/debug/iroha_test_runtime_provider_broker" \
   IROHA_TEST_SKIP_BUILD=1 \
-  cargo iroha-fast -- test -p integration_tests --test core_api \
+  scripts/cargo_fast.sh -- test -p integration_tests --test core_api \
   native_payment_network::transfer_throughput::four_validator_transfer_throughput_smoke \
   -- --exact --ignored --nocapture
 ```

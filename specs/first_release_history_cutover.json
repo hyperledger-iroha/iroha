@@ -1558,13 +1558,6 @@
       "summary": "ZK-AMS MKHE public-polynomial reader still handles the 38-limb release layout"
     },
     {
-      "id": "T1-A12",
-      "owner": "outside-zk-plan:consensus",
-      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-      "anchor": "Preserve deterministic lifecycle history for legacy fixture",
-      "summary": "peer unregistration synthesizes a consensus-key record for peers registered without a proof of possession"
-    },
-    {
       "id": "T1-A13",
       "owner": "outside-zk-plan:query",
       "path": "crates/iroha_data_model/src/query/tx_predicate.rs",

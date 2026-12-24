@@ -1,4 +1,4 @@
-import Iroha.Core.Catalog
+import Iroha.Isi.Asset.StakingCustody
 
 /-! Native FI registry rows and the typed observations of their canonical frames.
 The byte length and canonical codec are explicit. An occupied malformed row remains occupied.
@@ -84,10 +84,17 @@ structure Anchor where
   count : Nat
   deriving DecidableEq, Inhabited
 
+/-- `AssetUidEnrollmentV1`: enrollment governs every movement of the asset once this row exists. -/
+structure Enrollment where
+  asset : AssetDefId
+  height : Nat
+  deriving DecidableEq, Inhabited
+
 def Eligibility.key (v : Eligibility) : OwnerKey := (v.asset, v.fi)
 def Attestation.key (v : Attestation) : AttKey := (v.asset, v.wallet, v.fi, v.ref)
 def Link.key (v : Link) : OwnerKey := (v.asset, v.wallet)
 def fiValid (k : OwnerKey) (v : Eligibility) := v.key == k && v.rev != 0
+def enrollmentValid (d : AssetDefId) (v : Enrollment) := v.asset == d && v.height != 0
 def attValid (k : AttKey) (v : Attestation) :=
   v.key == k && v.ref != 0 && v.rev != 0 && v.wallet != v.fi
 def linkShape (v : Link) :=
@@ -112,6 +119,8 @@ structure State where
   systemOccupied : OwnerKey → Bool
   policy : (AssetDefId × Nat) → Row Policy
   escrows : List Escrow
+  enrollment : AssetDefId → Row Enrollment
+  staking : StakingCustody
   incarnation : AssetDefId → Option Nat
   anchors : ScopeKey → Row Anchor
   instanceHash : Nat → Option Nat

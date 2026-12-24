@@ -1204,6 +1204,7 @@ def test_core_registry_refusal_gate_requires_native_fee_host_and_parliament_cont
         'validation_fee::tests::registry_refusal_tests::signed_fee_runtime_read_does_not_turn_scope_refusal_into_a_nonmatching_origin',
         'validation_fee::tests::registry_refusal_tests::original_retained_fee_registry_does_not_publish_local_decode_refusal_as_malformed',
         'smartcontracts::isi::world::isi::tests::signed_payout_scope_refusal_cannot_publish_a_parliament_terminal_outcome',
+        'executor::permission_payload_deferral_tests::payload_constraints_defer_a_local_refusal',
     )
     assert not rule.scenarios
     assert gate.has_switch("HC30", core=True)
@@ -2925,6 +2926,131 @@ def test_main_report_preserves_strict_and_error_semantics_of_grouped_scenarios(
     assert report['summary']['error'] == ([mu.id] if verdict == 'error' else [])
 
 
+def grouped_gate_run(monkeypatch, tmp_path, mutations, terminals, *options):
+    """Run main() over mocked steps; terminals maps (mutation id or None, selectors) to a Step.
+
+    Unlisted steps pass. These doubles exercise accounting and are not native evidence.
+    """
+    monkeypatch.setattr(gate, "MUTATIONS", mutations)
+    monkeypatch.setattr(gate, "has_switch", lambda *args, **kwargs: True)
+    monkeypatch.setattr(gate, "build", lambda *args: gate.Step(status="pass"))
+    def run_step(args, target, mutation, filters, seeds, timeout, log, artifact=None):
+        return terminals.get((mutation, tuple(filters)),
+                             gate.Step(status="pass", selected=list(filters), ran=list(filters)))
+    monkeypatch.setattr(gate, "run_step", run_step)
+    monkeypatch.setattr(sys, "argv", ["gate", "--strict", "--target-dir", str(tmp_path), *options])
+    code = gate.main()
+    report = json.loads((tmp_path / "report.json").read_text())
+    return code, report["summary"], {row["id"]: row for row in report["mutations"]}
+
+
+def failed_step(failed, ran, **options):
+    return gate.Step(status="fail", failed=list(failed), ran=list(ran), selected=list(ran), **options)
+
+
+BOTH = ("tests::a", "tests::b")
+
+
+@pytest.mark.parametrize("jobs", ["1", "4"])
+@pytest.mark.parametrize("unmutated,mutated,verdict,broken", [
+    # The only named control that fails with the mutation also fails without it.
+    (failed_step(["tests::a"], BOTH), ["tests::a"], "not_proven", ["tests::a"]),
+    (failed_step(BOTH, BOTH), BOTH, "not_proven", list(BOTH)),
+    # The other named control passes unmutated and fails with the mutation.
+    (failed_step(["tests::a"], BOTH), BOTH, "killed_by_test", ["tests::a"]),
+    (failed_step(["tests::a"], BOTH), ["tests::b"], "killed_by_test", []),
+    # A baseline step without complete results shows no control passing.
+    (gate.Step(status="timeout", ran=["tests::a"]), BOTH, "not_proven", list(BOTH)),
+    (gate.Step(status="missing-test", ran=["tests::a"]), BOTH, "not_proven", list(BOTH)),
+    (gate.Step(status="execution-error"), BOTH, "not_proven", list(BOTH)),
+])
+def test_only_controls_that_pass_unmutated_can_kill(
+    monkeypatch, tmp_path, jobs, unmutated, mutated, verdict, broken
+):
+    table = [gate.m("SYNTHETIC_A", "broken control fixture", BOTH),
+             gate.m("SYNTHETIC_B", "sound control fixture", ["tests::c"])]
+    code, summary, rows = grouped_gate_run(monkeypatch, tmp_path, table, {
+        (None, BOTH): unmutated,
+        ("SYNTHETIC_A", BOTH): failed_step(mutated, BOTH),
+        ("SYNTHETIC_B", ("tests::c",)): failed_step(["tests::c"], ["tests::c"]),
+    }, "--jobs", jobs)
+    assert code == 1 and summary["baseline"] == "fail"
+    row = rows["SYNTHETIC_A"]
+    assert row["verdict"] == verdict and row["not_passing_unmutated"] == broken
+    assert summary["not_proven"] == (["SYNTHETIC_A"] if verdict == "not_proven" else [])
+    if verdict == "not_proven":
+        assert row["execution_verdict"] == "killed_by_test"
+        assert all(name in row["reason"] for name in broken)
+    # A broken control of one row leaves the proven rows of other controls alone.
+    assert rows["SYNTHETIC_B"]["verdict"] == "killed_by_test"
+    assert summary["killed_by_test"] == [mid for mid in rows if rows[mid]["verdict"] == "killed_by_test"]
+
+
+def test_leaf_selector_kill_requires_the_same_full_test_to_pass_unmutated(monkeypatch, tmp_path):
+    ran = ("one::named", "two::named")
+    table = [gate.m("SYNTHETIC_A", "leaf fixture", ["named"])]
+    _, summary, rows = grouped_gate_run(monkeypatch, tmp_path, table, {
+        (None, ("named",)): failed_step(["one::named"], ran),
+        ("SYNTHETIC_A", ("named",)): failed_step(["one::named"], ran),
+    })
+    assert summary["not_proven"] == ["SYNTHETIC_A"] and summary["killed_by_test"] == []
+    assert rows["SYNTHETIC_A"]["not_passing_unmutated"] == ["one::named"]
+
+
+@pytest.mark.parametrize("broken", [("tests::a",), ()])
+def test_causal_kill_requires_every_declared_control_to_pass_unmutated(monkeypatch, tmp_path, broken):
+    causes = tuple(gate.ExpectedFailure(f"cause of {name}", "crates/fixture.rs") for name in BOTH)
+    table = [gate.m("SYNTHETIC_A", "causal fixture", BOTH, causes=causes),
+             gate.m("SYNTHETIC_B", "unrelated baseline failure", ["tests::c"])]
+    panics = {name: [{"thread": name, "source": cause.source, "message": cause.cause}]
+              for name, cause in zip(BOTH, causes)}
+    terminals = {(None, ("tests::c",)): failed_step(["tests::c"], ["tests::c"]),
+                 ("SYNTHETIC_A", BOTH): failed_step(BOTH, BOTH, panics=panics, panic_owners_valid=True)}
+    if broken:
+        terminals[None, BOTH] = failed_step(broken, BOTH)
+    code, summary, rows = grouped_gate_run(monkeypatch, tmp_path, table, terminals)
+    assert code == 1 and all(rows["SYNTHETIC_A"]["named"]["causal_failures"].values())
+    assert rows["SYNTHETIC_A"]["verdict"] == ("not_proven" if broken else "killed_by_test")
+    assert summary["not_proven"] == (["SYNTHETIC_A"] if broken else [])
+
+
+@pytest.mark.parametrize("scenario_passes", [False, True])
+def test_scenario_kill_requires_that_scenario_to_pass_unmutated(monkeypatch, tmp_path, scenario_passes):
+    first, second = list(gate.SCENARIOS)[:2]
+    broken, sound = (gate.SCENARIOS[first],), (gate.SCENARIOS[second],)
+    table = [gate.m("SYNTHETIC_A", "scenario fixture", ["tests::a"], [first, second])]
+    terminals = {(None, broken): failed_step(broken, broken),
+                 ("SYNTHETIC_A", broken): failed_step(broken, broken)}
+    if scenario_passes:
+        terminals["SYNTHETIC_A", sound] = failed_step(sound, sound)
+    code, summary, rows = grouped_gate_run(monkeypatch, tmp_path, table, terminals)
+    verdict = "killed_by_scenario_only" if scenario_passes else "not_proven"
+    assert code == 1 and rows["SYNTHETIC_A"]["verdict"] == verdict
+    assert rows["SYNTHETIC_A"]["not_passing_unmutated"] == list(broken)
+    assert summary[verdict] == ["SYNTHETIC_A"]
+
+
+def test_progress_never_calls_an_unchecked_or_withdrawn_kill_final(monkeypatch, tmp_path, capsys):
+    table = [gate.m("SYNTHETIC_A", "progress fixture", ["tests::a"])]
+    broken = failed_step(["tests::a"], ["tests::a"])
+    grouped_gate_run(monkeypatch, tmp_path, table, {
+        (None, ("tests::a",)): broken, ("SYNTHETIC_A", ("tests::a",)): broken})
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("[2/2] SYNTHETIC_A: killed_by_test (pending the baseline)") for line in lines)
+    assert "SYNTHETIC_A: not_proven no passing unmutated result for tests::a" in lines
+
+
+def test_skipped_baseline_stays_a_diagnostic_without_withdrawing_kills(monkeypatch, tmp_path):
+    monkeypatch.setattr(gate, "MUTATIONS", [gate.m("SYNTHETIC_A", "diagnostic fixture", ["tests::a"])])
+    monkeypatch.setattr(gate, "evaluate", lambda args, target, mu: {"id": mu.id, "verdict": "killed_by_test"})
+    monkeypatch.setattr(sys, "argv", ["gate", "--skip-baseline", "--target-dir", str(tmp_path)])
+    assert gate.main() == 0
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["summary"]["baseline"] == "skipped"
+    assert report["summary"]["killed_by_test"] == ["SYNTHETIC_A"]
+    assert "not_passing_unmutated" not in report["mutations"][0]
+
+
 @pytest.mark.parametrize('held_name,skip_baseline,refused', [
     ('baseline.build.runtime.json', False, True),
     ('baseline.build.log', True, False),
@@ -3159,7 +3285,10 @@ def test_worker_exception_retains_original_item_and_complete_failed_report(
                               }}
     assert report["summary"]["baseline"] == ("error" if failed_item == "baseline" else "pass")
     assert report["summary"]["error"] == ([] if failed_item == "baseline" else [failed_id])
-    assert report["summary"]["killed_by_test"] == [mu.id for mu in table if mu.id != failed_id]
+    unfailed = [mu.id for mu in table if mu.id != failed_id]
+    # Without any baseline result no control is known to pass unmutated.
+    assert report["summary"]["killed_by_test"] == ([] if failed_item == "baseline" else unfailed)
+    assert report["summary"]["not_proven"] == (unfailed if failed_item == "baseline" else [])
     assert report["summary"]["survived"] == report["summary"]["killed_by_scenario_only"] == []
     assert "[4/4]" in capsys.readouterr().out
 
@@ -3211,7 +3340,8 @@ def test_missing_required_baseline_cannot_be_relabelled_as_skipped(monkeypatch, 
     report = gate.json.loads((tmp_path / "report.json").read_text())
     assert report["baseline"] is None
     assert report["summary"]["baseline"] == "error"
-    assert report["summary"]["killed_by_test"] == [table[0].id]
+    assert report["summary"]["killed_by_test"] == []
+    assert report["summary"]["not_proven"] == [table[0].id]
 
 
 @pytest.mark.parametrize("workflow_name,step_name,expected_argv,explicit_count", (

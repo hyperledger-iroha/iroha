@@ -859,15 +859,16 @@ fn sidecar_custody_preserves_staging_on_unknown_or_unsafe_committed_entry() {
 fn sidecar_custody_restart_preserves_authenticated_records_under_64_descriptor_limit() {
     const CHILD_MARKER: &str = "IROHA_SIDECAR_STAGING_LIMIT_TEST";
     if std::env::var_os(CHILD_MARKER).is_none() {
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "private_settlement::sidecar_store::tests::sidecar_custody_restart_preserves_authenticated_records_under_64_descriptor_limit",
-                "--nocapture",
-            ])
-            .env(CHILD_MARKER, "1")
-            .output()
-            .unwrap();
+        let result = crate::unit_test_support::test_child_output(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "private_settlement::sidecar_store::tests::sidecar_custody_restart_preserves_authenticated_records_under_64_descriptor_limit",
+                    "--nocapture",
+                ])
+                .env(CHILD_MARKER, "1"),
+        )
+        .unwrap();
         let stdout = String::from_utf8_lossy(&result.stdout);
         assert!(
             result.status.success()

@@ -80,10 +80,10 @@ public final class ProofAttachmentNoritoTests {
     expectThrows(() -> TransactionPayloadAdapter.decodeProofAttachmentPayload(trailingTail));
 
     final ByteArrayOutputStream oversized = new ByteArrayOutputStream();
-    write(oversized, field(encodeString("halo2/ipa")));
+    write(oversized, field(encodeString("pipa-r/pasta")));
     write(oversized, u64(ProofAttachment.MAXIMUM_ENCODED_PROOF_BOX_BYTES + 1L));
     final ByteArrayOutputStream oversizedProofBackend = new ByteArrayOutputStream();
-    write(oversizedProofBackend, field(encodeString("halo2/ipa")));
+    write(oversizedProofBackend, field(encodeString("pipa-r/pasta")));
     write(oversizedProofBackend, field(u64(8L + 256L + 1L)));
     final ByteArrayOutputStream oversizedVerifierReference = new ByteArrayOutputStream();
     write(oversizedVerifierReference, requiredAttachmentPrefix());
@@ -109,9 +109,9 @@ public final class ProofAttachmentNoritoTests {
             1L,
             Arrays.asList(fill(0x22, 32), fill(0x44, 32)));
     return new ProofAttachment(
-        "halo2/ipa",
+        "pipa-r/pasta",
         new byte[] {1, 2},
-        new ProofVerifierKeyRef("halo2/ipa", "vk_transfer"),
+        new ProofVerifierKeyRef("pipa-r/pasta", "vk_transfer"),
         null,
         null,
         new LanePrivacyProof(7, LanePrivacyWitness.merkle(witness)));
@@ -128,7 +128,7 @@ public final class ProofAttachmentNoritoTests {
   }
 
   private static byte[] requiredAttachmentPrefix() {
-    final String backend = "halo2/ipa";
+    final String backend = "pipa-r/pasta";
     final ByteArrayOutputStream output = new ByteArrayOutputStream();
     write(output, field(encodeString(backend)));
     write(output, field(manualProofBox(backend, new byte[] {1, 2})));

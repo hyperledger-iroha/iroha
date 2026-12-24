@@ -7,6 +7,7 @@ import { snapshotBoundedBytes } from "./boundedByteSnapshot.js";
 import { defaultNativeRuntime, resolveNativeRuntimeBinding } from "./nativeRuntime.js";
 import { networkIdBytes } from "./networkId.js";
 import { checkAnonymousParliamentDraft } from "./parliamentApiV1.js";
+import { followAbortSignals } from "./pipelineTransactionStatus.js";
 
 const BODY_LIMIT = 163_840;
 // The canonical V1 record ceiling is tighter than the 1 MiB HTTP read limit.
@@ -49,7 +50,7 @@ function records({ authenticatedSeal, board }) {
 
 async function prepare(signal, start) {
   // An independent follower keeps caller-owned listeners from hiding an abort.
-  const stop = signal === undefined ? undefined : AbortSignal.any([signal]);
+  const stop = signal === undefined ? undefined : followAbortSignals([signal]);
   stop?.throwIfAborted();
   const binding = resolveNativeRuntimeBinding(defaultNativeRuntime);
   const job = start(binding);

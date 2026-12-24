@@ -32,7 +32,7 @@ mod ledger_finality_tests;
 pub const KAGEMUSHA_WALLET_LEDGER_OUTPUT_MAX_BYTES_V1: usize =
     ExecutionOutputPolicyV1::bootstrap().max_output_bytes as usize;
 /// Two audit paths of at most 32 siblings, their leaf indices, the entrypoint hash, the
-/// version and canonical framing.
+/// version and canonical framing. Load finality, with one path and one digest, uses it too.
 pub const KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1: usize = 16 * 1024;
 /// Complete ledger finality frame: one certificate, one complete output row and framing.
 /// The 1 MiB certificate and row limits plus 16 KiB of framing total 2,113,536 bytes.

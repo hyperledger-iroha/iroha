@@ -65,7 +65,6 @@ mod tests {
 }
 /// Incentive and payout scaffolding for SoraNet relays.
 pub mod incentives;
-/// Credentials and framing for a Kaigi route through an exit relay.
 pub mod kaigi_route;
 /// Aggregated privacy-preserving telemetry buckets and summaries.
 pub mod privacy_metrics;
@@ -75,7 +74,6 @@ pub mod ticket;
 pub mod vpn;
 /// IP packets that may cross a paid VPN tunnel.
 pub mod vpn_packet;
-/// Messages that open, resume and continue a paid VPN session.
 pub mod vpn_session;
 /// Re-export commonly used `SoraNet` types.
 pub mod prelude {

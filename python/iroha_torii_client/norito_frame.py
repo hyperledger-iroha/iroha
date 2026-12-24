@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Optional
+import json
+from typing import Optional, Sequence
 
 _HEADER_BYTES = 40
 _MAX_HEADER_PADDING_BYTES = 64
@@ -78,6 +79,34 @@ def encode_norito_frame(
             bytes(padding_length),
             payload,
         )
+    )
+
+
+def set_protected_namespaces_frame(namespaces: Sequence[str]) -> bytes:
+    """Encode the ``SetParameter`` that replaces ``gov_protected_namespaces`` with this list.
+
+    Every name is a printable-ASCII token, for which compact Python JSON and
+    Norito JSON are the same text.
+    """
+
+    def field_bytes(value: bytes) -> bytes:
+        length, prefix = len(value), bytearray()
+        while length > 0x7F:
+            prefix.append(length & 0x7F | 0x80)
+            length >>= 7
+        return bytes([*prefix, length]) + value
+
+    def newtype_string(value: str) -> bytes:
+        return field_bytes(field_bytes(field_bytes(value.encode("ascii"))))
+
+    custom = newtype_string("gov_protected_namespaces") + newtype_string(
+        json.dumps(list(namespaces), separators=(",", ":"))
+    )
+    parameter = (5).to_bytes(4, "little") + field_bytes(custom)
+    return encode_norito_frame(
+        field_bytes(parameter),
+        type_name="iroha_data_model::isi::transparent::SetParameter",
+        flags=_COMPACT_LEN_FLAG,
     )
 
 

@@ -437,6 +437,7 @@ jobs:
         run: python3 -m pip install -r scripts/requirements.txt
       - name: Validate cross-package version map
         id: version
+        shell: bash
         run: |
           python3 scripts/check_sorafs_release_automation.py | tee release-automation-summary.json
           python3 scripts/check_sorafs_release_version_map.py | tee version-map-summary.first.json

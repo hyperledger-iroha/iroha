@@ -159,6 +159,7 @@ isi "soracloud::RecordSoracloudRuntimeReceipt" where
 
 isi "soracloud::RecordSoracloudMailboxMessage" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RecordSoracloudMailboxMessage {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_service_runtime_authority(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_mailbox_message(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_consensus_verified_ordered_mailbox_execution("]
   model := RecordMailbox.exec

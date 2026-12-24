@@ -19,8 +19,6 @@ import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
-import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
-import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /** Focused tests for the fresh transaction-submission compatibility guard. */
@@ -295,7 +293,7 @@ public final class TransactionSubmissionCompatibilityTests {
       return new SignedTransaction(
           codec.encodeTransaction(payload),
           filledBytes(64, (byte) (seed + 1)),
-          AuthorityWitness.single(SigningAlgorithm.ED25519, filledBytes(32, (byte) (seed + 2))),
+          TestAccountIds.ed25519Witness(0x37),
           codec.schemaName());
     } catch (final Exception error) {
       throw new IllegalStateException("failed to encode compatibility test transaction", error);

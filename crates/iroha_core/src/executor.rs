@@ -2032,26 +2032,27 @@ fn ensure_contract_code_management_permission_lifecycle(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
     permission: &Permission,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let is_genesis = is_initial_genesis_context(state_transaction);
     match permission.name() {
         "CanGrantSmartContractCodeManagement" => {
             executor_permission::smart_contract::CanGrantSmartContractCodeManagement::try_from(
                 permission,
             )
-            .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+            .map_err(|error| permission_payload_attempt_error(permission, error))?;
             if is_genesis {
                 Ok(())
             } else {
                 Err(ValidationFail::NotPermitted(
                     "CanGrantSmartContractCodeManagement is only granted or revoked in genesis"
                         .to_owned(),
-                ))
+                )
+                .into())
             }
         }
         "CanManageSmartContractCode" => {
             executor_permission::smart_contract::CanManageSmartContractCode::try_from(permission)
-                .map_err(|error| invalid_initial_permission_payload(permission, error))?;
+                .map_err(|error| permission_payload_attempt_error(permission, error))?;
             let manager: Permission =
                 executor_permission::smart_contract::CanGrantSmartContractCodeManagement.into();
             if is_genesis
@@ -2061,7 +2062,7 @@ fn ensure_contract_code_management_permission_lifecycle(
             } else {
                 Err(ValidationFail::NotPermitted(
                     "granting or revoking CanManageSmartContractCode requires CanGrantSmartContractCodeManagement".to_owned(),
-                ))
+                ).into())
             }
         }
         _ => Ok(()),
@@ -2071,7 +2072,7 @@ fn ensure_contract_deployment_permission_mutation_allowed(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
     instruction: &InstructionBox,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let validate = |permission: &Permission| {
         ensure_contract_code_management_permission_lifecycle(
             state_transaction,
@@ -2109,7 +2110,7 @@ fn ensure_contract_entrypoint_authorization_mutation_allowed(
     state_transaction: &StateTransaction<'_, '_>,
     authority: &AccountId,
     instruction: &InstructionBox,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let validate = |permission: &Permission| {
         if permission.name() == "CanUseContractPermission" {
             return if contract_permission_delegation_allowed(
@@ -2119,7 +2120,7 @@ fn ensure_contract_entrypoint_authorization_mutation_allowed(
             )? {
                 Ok(())
             } else {
-                Err(ValidationFail::NotPermitted("only an exact holder or the current account lifecycle owner may grant or revoke a declared instance permission".to_owned()))
+                Err(ValidationFail::NotPermitted("only an exact holder or the current account lifecycle owner may grant or revoke a declared instance permission".to_owned()).into())
             };
         }
         if permission.name() != "CanInvokeContractEntrypoint" {
@@ -2134,7 +2135,7 @@ fn ensure_contract_entrypoint_authorization_mutation_allowed(
         }
         Err(ValidationFail::NotPermitted(
             "only genesis, an exact holder, a smart-contract code manager, or the current account lifecycle owner may grant or revoke an exact contract entrypoint permission".to_owned(),
-        ))
+        ).into())
     };
     if let Some(register) = extract_register_role(instruction) {
         for permission in register.object().inner().permissions() {
@@ -2163,7 +2164,7 @@ fn ensure_contract_runtime_permission_mutation_allowed(
     authority: &AccountId,
     instruction: &InstructionBox,
     contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let Some(context) = contract_runtime_context else {
         return Ok(());
     };
@@ -2181,7 +2182,7 @@ fn ensure_contract_runtime_permission_mutation_allowed(
         return Err(ValidationFail::NotPermitted(
             "deployed contracts may not register, unregister, or mutate role membership or role permissions"
                 .to_owned(),
-        ));
+        ).into());
     }
     let Some(PermissionOrRoleMutation::AccountPermission { permission, .. }) = mutation else {
         return Ok(());
@@ -2192,15 +2193,17 @@ fn ensure_contract_runtime_permission_mutation_allowed(
         return Err(ValidationFail::NotPermitted(
             "deployed contract permission mutation must be bound to its immutable subject and address"
                 .to_owned(),
-        ));
+        ).into());
     }
-    if let Ok(scoped) =
-        executor_permission::smart_contract::CanUseContractPermission::try_from(permission)
+    if let Some(scoped) = permission_token_attempt::<
+        executor_permission::smart_contract::CanUseContractPermission,
+    >(permission)?
     {
         if scoped.contract == context.contract_address {
             return Ok(());
         }
-    } else if let Ok(transfer) = executor_permission::asset::CanTransferAsset::try_from(permission)
+    } else if let Some(transfer) =
+        permission_token_attempt::<executor_permission::asset::CanTransferAsset>(permission)?
     {
         // A contract can delegate custody of one exact balance that it owns.
         // Possessing a caller's transfer token never permits redelegating it.
@@ -2211,13 +2214,17 @@ fn ensure_contract_runtime_permission_mutation_allowed(
             return Ok(());
         }
     }
-    let trigger = executor_permission::trigger::CanModifyTriggerMetadata::try_from(permission)
-        .map(|token| token.trigger)
-        .or_else(|_| {
-            executor_permission::trigger::CanExecuteTrigger::try_from(permission)
+    let trigger = match permission_token_attempt::<
+        executor_permission::trigger::CanModifyTriggerMetadata,
+    >(permission)?
+    {
+        Some(token) => Some(token.trigger),
+        None => {
+            permission_token_attempt::<executor_permission::trigger::CanExecuteTrigger>(permission)?
                 .map(|token| token.trigger)
-        });
-    if let Ok(trigger) = trigger {
+        }
+    };
+    if let Some(trigger) = trigger {
         if valid_contract_runtime_subject(world, authority, Some(context))
             && crate::smartcontracts::isi::triggers::isi::trigger_belongs_to(
                 world, &trigger, authority,
@@ -2229,7 +2236,7 @@ fn ensure_contract_runtime_permission_mutation_allowed(
     Err(ValidationFail::NotPermitted(
         "deployed contracts may grant or revoke only exact own-instance CanUseContractPermission, own-source CanTransferAsset, or own-trigger CanModifyTriggerMetadata/CanExecuteTrigger tokens"
             .to_owned(),
-    ))
+    ).into())
 }
 fn parse_account_id_literal(
     world: &impl WorldReadOnly,
@@ -9079,12 +9086,14 @@ impl Executor {
             state_transaction,
             authority,
             instruction,
-        )?;
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
         ensure_contract_entrypoint_authorization_mutation_allowed(
             state_transaction,
             authority,
             instruction,
-        )?;
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
         ensure_lifecycle_hook_cannot_mutate_contract_binding(
             contract_runtime_context,
             instruction,
@@ -9094,7 +9103,8 @@ impl Executor {
             authority,
             instruction,
             contract_runtime_context,
-        )?;
+        )
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
         if let Some(registration) = instruction.as_any().downcast_ref::<
             iroha_data_model::isi::runtime_obligation::RegisterContractRuntimeObligationV1>()
         {
@@ -9156,37 +9166,6 @@ impl Executor {
         contract_runtime_context: Option<&ContractRuntimeExecutionContext>,
         attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
     ) -> Result<(), ValidationFail> {
-        fn has_modify_nft_metadata_permission(
-            state_transaction: &mut StateTransaction<'_, '_>,
-            authority: &AccountId,
-            nft_id: &iroha_data_model::nft::NftId,
-        ) -> Result<bool, ValidationFail> {
-            let is_target_permission = |permission: &Permission| -> bool {
-                permission
-                    .payload()
-                    .try_into_any_norito::<executor_permission::nft::CanModifyNftMetadata>()
-                    .is_ok_and(|token| token.nft == *nft_id)
-            };
-            {
-                let permissions = state_transaction
-                    .world
-                    .account_permissions_iter(authority)
-                    .map_err(|err| {
-                        ValidationFail::InstructionFailed(InstructionExecutionError::Find(err))
-                    })?;
-                if permissions.into_iter().any(is_target_permission) {
-                    return Ok(true);
-                }
-            }
-            for role_id in state_transaction.world.account_roles_iter(authority) {
-                if let Some(role) = state_transaction.world.roles.get(role_id)
-                    && role.permissions.iter().any(is_target_permission)
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
         if matches!(profile, InstructionExecutionProfile::Runtime) {
             iroha_logger::trace!(
                 instr = %instruction.id(),
@@ -9269,8 +9248,11 @@ impl Executor {
             let role = register_role.object();
             let mut normalized_role = Role::new(role.id().clone(), role.grant_to().clone());
             for permission in role.inner().permissions() {
-                let normalized =
-                    normalize_role_permission_for_initial_executor(state_transaction, permission)?;
+                let normalized = normalize_role_permission_for_initial_executor(
+                    state_transaction,
+                    permission,
+                )
+                .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
                 if !is_genesis
                     && !selected_permission_mutation_allowed(
                         state_transaction,
@@ -9425,7 +9407,8 @@ impl Executor {
                         ValidationFail::InstructionFailed(InstructionExecutionError::Find(err))
                     })?;
                 if &domain_owner != authority
-                    && !has_modify_nft_metadata_permission(state_transaction, authority, &nft_id)?
+                    && !has_modify_nft_metadata_permission(state_transaction, authority, &nft_id)
+                        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
                 {
                     return Err(ValidationFail::NotPermitted(
                         "Can't modify NFT from domain owned by another account".to_owned(),
@@ -11275,5 +11258,42 @@ mod reputation_exemption_tests {
             stray.verify_signature(),
             Err(TransactionSignatureError::UnexpectedMultisigSignatures)
         );
+    }
+}
+
+#[cfg(test)]
+mod migration_display_tests {
+    use super::{ExecutorMigrationError, VMError, VmTrap};
+
+    // These texts can be committed (specs/stable_rejection_text.md) and are frozen.
+    #[test]
+    fn executor_migration_display_texts_are_frozen() {
+        let cases = [
+            (
+                ExecutorMigrationError::Rejected(VMError::Trap(VmTrap::OutOfGas)),
+                "executor migration rejected: out of gas",
+            ),
+            (
+                ExecutorMigrationError::LiveCustody,
+                "executor migration would strand live obligations",
+            ),
+            (
+                ExecutorMigrationError::LocalRefusalRetained,
+                "local executor migration did not complete; original refusal retained in State",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    // A new variant fails to compile here until its text is pinned above.
+    #[expect(dead_code, reason = "the match is checked for exhaustiveness only")]
+    fn pinned(error: &ExecutorMigrationError) {
+        match error {
+            ExecutorMigrationError::Rejected(_)
+            | ExecutorMigrationError::LiveCustody
+            | ExecutorMigrationError::LocalRefusalRetained => {}
+        }
     }
 }

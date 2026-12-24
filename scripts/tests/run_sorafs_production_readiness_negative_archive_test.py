@@ -258,6 +258,28 @@ def test_toolchain_snapshot_binds_runner_checker_and_inventory() -> None:
     assert len(snapshot.aggregate_sha256) == 64
 
 
+@pytest.mark.parametrize("extra", (0, 1))
+def test_toolchain_snapshot_enforces_its_file_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int
+) -> None:
+    """The snapshot accepts exactly the bound and refuses one file more."""
+
+    names = [MODULE.BUNDLED_RUNNER.name, MODULE.BUNDLED_CHECKER.name]
+    names += [
+        f"tool_{index:04}.py"
+        for index in range(MODULE.MAX_TOOLCHAIN_FILES + extra - len(names))
+    ]
+    for name in names:
+        (tmp_path / name).write_bytes(b"pass\n")
+    monkeypatch.setattr(MODULE, "SCRIPT_DIR", tmp_path)
+
+    if extra:
+        with pytest.raises(MODULE.NegativeArchiveError, match="outside its bound"):
+            MODULE._snapshot_toolchain()
+    else:
+        assert len(MODULE._snapshot_toolchain().rows) == MODULE.MAX_TOOLCHAIN_FILES
+
+
 def test_foundational_verifier_is_staged_and_forwarded_outside_inventory(
     tmp_path: Path,
 ) -> None:

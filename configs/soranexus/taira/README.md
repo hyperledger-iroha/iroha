@@ -82,9 +82,8 @@ and uses the adjacent sanitizer under Bubblewrap for attachment uploads.
 The harness checks all five binaries before replacing its previous bundle,
 which defaults to `/var/lib/iroha-taira-devnet/`. Kagami generates four
 fresh-key NPoS validators for the canonical Taira chain with the required
-storage profile. Their genesis activates the SoraCloud hosting rules
-(`--runtime-foundation soracloud-hosting`). The harness validates each
-configuration, then the compiled
+storage profile. Their genesis selects the plain runtime baseline. The harness
+validates each configuration, then the compiled
 `iroha taira inrou-stage` command stages the trusted guest and, through the
 required `--bind-validator-config-dir`, atomically binds each peer to the
 complete first-release Inrou backend: one
@@ -199,8 +198,8 @@ accounts or persist deployment credentials.
 
 ### Prepare the fixed Inrou host runtime
 
-On each native x86_64 Linux validator, install packages that provide
-root-owned, single-link executables at these exact paths:
+The Taira validator host runs Ubuntu 26.04 on x86_64. Install the distribution's
+packages that provide root-owned, single-link executables at these exact paths:
 
 - `/usr/bin/qemu-system-x86_64`
 - `/usr/bin/setpriv`
@@ -209,20 +208,28 @@ root-owned, single-link executables at these exact paths:
 - `/usr/bin/nsenter`
 - `/usr/bin/socat`
 
-QEMU must implement `-run-with exit-with-parent=on`; the stock Debian 13
-QEMU 10 package lacks this required lifecycle capability. With the official
-`trixie-backports` APT source enabled, install the supported QEMU packages
-before packaging the closure:
-
-```bash
-sudo apt-get update
-sudo apt-get install -t trixie-backports qemu-system-x86
-```
-
-The packager probes the exact executable with `-run-with help` and requires
+QEMU must implement `-run-with exit-with-parent=on`. The packager probes the
+exact executable with `-run-with help` and requires
 `exit-with-parent=<bool (on/off)>` before publishing the immutable closure.
 An older package must be upgraded; keep the lifecycle option enabled. Run this
 host dependency preparation before starting a release build or rollout.
+
+Deployment also requires AppArmor policy ABI 5.0, which the signed
+[validator template](inrou-ovh.apparmor.in) uses, and the distribution's `bwrap`
+and `unpriv_bwrap` profiles in enforce mode. This command must print both names;
+without them the updater and a fresh installation refuse to start:
+
+```bash
+sudo grep -E '^(bwrap|unpriv_bwrap) \(enforce\)$' /sys/kernel/security/apparmor/profiles
+```
+
+Keep both profiles loaded while the validators run, and repeat the command after
+any AppArmor or bubblewrap package change. The attachment sanitizer does not depend
+on them: its own capability-free profile ships in the template and loads with the
+daemon's. QEMU still enters `unpriv_bwrap` through a `pix` rule. If that profile is
+missing at launch, AppArmor does not refuse QEMU, and QEMU loses that layer. It then
+relies on `setpriv`, which has already removed root and every capability, and on the
+template's `taira-drop` profile.
 
 QEMU, `setpriv`, `ldd`, `bwrap`, and `nsenter` must be direct files. The `socat`
 entry may resolve through package-managed symlinks. The QEMU and `setpriv` ELF
@@ -626,8 +633,9 @@ the account ID is a commitment that carries no key, so the alias is derived from
 this key and preflight rejects a key that does not bind the canary account.
 
 The inventory must also contain `faucet_policy` with the exact canonical
-single-signatory faucet `authority`, resolved Base58 `asset_definition_id`, and
-positive fixed `amount` from the rendered Taira configuration. The signed
+single-signatory faucet `authority`, its canonical `authority_public_key`,
+resolved Base58 `asset_definition_id`, and positive fixed `amount` from the
+rendered Taira configuration. The signed
 authorization repeats and binds this policy. Prepared faucet envelopes are
 accepted only when their signer, transfer asset, amount, fee closure, and
 instruction bytes all match these independently admitted values; no value is
@@ -677,12 +685,13 @@ exactly five ordered runtime artifacts: `iroha3d`, `config`, `genesis`,
 revision, path, hash, size and mode; the daemon may come from a different pinned
 release. Candidate validators require all thirteen artifacts.
 Every occupied validator record also requires `service_state`: explicitly
-`running` with null content, or `stopped` with the independently selected state
-root's `device` and nonzero `inode`. Missing state has no default. Running requires
-the exact live prior process; a failed probe never changes it to stopped. Stopped
-requires the exact prior artifacts, loaded unit and selector, a terminal inactive
-or failed unit with no job/PID/cgroup members or escaped state references, and the
-signed state directory identity. This is occupied state, never vacancy or a claim
+`running` or `stopped`, each with the independently selected state root's `device`
+and nonzero `inode`. Missing state or identity has no default. Both require the
+exact prior artifacts, loaded unit and selector and the signed state directory
+identity. Running also requires the exact live prior process; a failed probe never
+changes it to stopped. Stopped requires a terminal inactive or failed unit with no
+job/PID/cgroup members or escaped state references.
+This is occupied state, never vacancy or a claim
 that the predecessor is healthy. A vacant
 target still requires independent trusted dispatcher/guard provisioning,
 Linux/x86_64 and no running predecessor. Core validators may report KVM API 0
@@ -721,8 +730,10 @@ Existing accounts, balances, aliases, contracts and catalog state remain in that
 old chain unless explicitly included in the new genesis; the new network identity
 requires new client/trust bindings. Keep the exact prior artifacts and archive.
 Before deployment is proven, rollback restores the old directory inode, release
-selector and unit. A signed running predecessor must restart and pass process
-attestation; a signed stopped predecessor remains stopped with absence rechecked.
+selector and unit. It proves the signed directory identity before it stops the
+unit, so it never stops a validator that it cannot restore. A signed running
+predecessor must restart and pass process attestation; a signed stopped
+predecessor remains stopped with absence rechecked.
 Restoring a failed predecessor does not repair it. Unresolved mutation outcomes
 remain journaled, and a proven deployment proceeds through sealing/cleanup rather
 than rollback. A reset requires explicit approval of this state replacement.
@@ -937,18 +948,22 @@ mv "$network/genesis.expected_hash.next" "$network/genesis.expected_hash"
 3. Continue with `materialize-validator-config`, `prepare-public-inputs`
    (which refuses an unseated network) and the rest of the public reset.
 4. Distribute the citizen keys to distinct participants.
-5. In the reset ceremony, install the global-beacon session and the first
-   Parliament TLE session and keep every validator's beacon and TLE signers
-   running (§4.14.5 items 5 to 7). TODO(ws55): the in-node beacon/TLE DKG
-   automation and node-generated credentials replace the manual ceremony.
-6. Run the Parliament driver from a funded account, with one `--release-peer`
-   per validator Torii root:
-   `iroha --config <client.toml> sccp governance drive --release-peer <torii-1> ... --release-peer <torii-N> [--relay-dir <dir>]`.
-   Keep it running while any SCCP proposal is Proposed or any attempt is
-   active (§4.14.5 item 4). The driver does not vote or endorse; citizens act for
-   themselves (`scripts/taira_devnet.py citizens` responds to invitations and
-   endorses public findings for the genesis citizens on devnets, see
-   [Devnet citizens](#devnet-citizens)).
+5. In the reset ceremony, install the global-beacon session and keep every
+   validator's beacon signer running (§4.14.5 items 5 and 7). There is no
+   Parliament TLE session to install and no TLE signer to run: the daemon has no
+   such signer, the reset tooling prepares no such key, and the anonymous ballot
+   that decides SCCP proposals uses neither (§4.14.5 item 6). TODO(ws55): the
+   in-node beacon DKG automation and node-generated credentials replace the
+   manual ceremony.
+6. Optionally, run the Parliament driver from any funded account:
+   `iroha --config <client.toml> sccp governance drive`.
+   No step depends on it (§4.14.5 item 4). Due transitions run at block start;
+   the driver only creates attempts for proposed SCCP proposals and requests
+   sortition, which any account may also submit. It stops with an error while the
+   network reports the Parliament ballot as unavailable. The driver does not vote
+   or endorse; citizens act for themselves (`scripts/taira_devnet.py citizens`
+   responds to invitations and endorses public findings for the genesis citizens
+   on devnets, see [Devnet citizens](#devnet-citizens)).
 7. Check the result with `iroha taira doctor --parliament`.
 
 ### Doctor
@@ -964,13 +979,17 @@ running an older live `[gov]` profile passes both. The live bond, escrow,
 timed-OVN windows, `max_corpus_entries` and body sizes are served by
 `/v1/gov/capabilities`, but that route is account-signed, Torii rejects an
 unregistered signer, and the doctor deliberately loads no signing identity.
-`--parliament` therefore adds one warning for each live requirement: the
-eligible citizen census against every body size, the live `[gov]` profile,
-escrow and adaptive faucet policy, the global-beacon session and roster, and
-the Parliament TLE session with its remaining fresh-ballot capacity and
-lifetime. TODO(ws35): a signer-free Parliament readiness projection turns these
-into live checks. TODO(ws42): the doctor does not yet report SCCP attempt
-progress (next due checkpoint, last progress, tip growth).
+
+`--parliament` also reads the public SCCP governance readiness of the selected
+peer. It reports the committed height, the body sizes and, when the peer supplies
+it, the number of eligible citizens. It fails when the readiness cannot be read,
+or when no global-beacon session is active or the session does not match the
+current roster. It warns when the citizen count is missing, when the Parliament
+ballot or SCCP reconciliation is unavailable, and when the attempt latency has no
+finite bound. Two warnings are always present, because public readiness does not
+cover them: the live `[gov]` profile, escrow and adaptive faucet policy
+(TODO(ws35)), and SCCP attempt progress (next due checkpoint, last progress, tip
+growth; TODO(ws42)). These are one peer's reports and never authorize a launch.
 
 ### Devnet citizens
 
@@ -1129,8 +1148,8 @@ Applied predecessor envelope. Do not invoke it manually unless implementing or
 auditing that coordinator protocol. Keep the populated example client config
 and owner-only onboarding-token file in the admitted runtime workspace.
 The faucet child additionally requires `--faucet-authority`,
-`--faucet-asset-id`, and `--faucet-amount`; these must come from the signed
-inventory and never from a prepared response.
+`--faucet-authority-public-key`, `--faucet-asset-id`, and `--faucet-amount`; these
+must come from the signed inventory and never from a prepared response.
 
 Do not persist signing keys, onboarding tokens, bearer tokens, or forwarded
 authorization headers in this repository.

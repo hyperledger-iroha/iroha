@@ -192,7 +192,7 @@ const proposal = await torii.getGovernanceProposal("ab".repeat(32), {
 console.log(proposal?.proposal?.kind, proposal?.proposal?.status);
 ```
 
-### Submit proposals and ballots
+### Draft proposals and ballots
 
 Governance draft and ballot helpers require canonical request authentication;
 their options also accept an optional `signal` so UI layers can cancel
@@ -213,7 +213,7 @@ const deployDraft = await torii.governanceProposeDeployContract({
 }, { signal: writeController.signal, canonicalAuth });
 console.log("draft instructions", deployDraft.tx_instructions.length);
 
-const ballot = await torii.governanceSubmitPlainBallot({
+const ballot = await torii.draftGovernancePlainBallot({
   authority,
   networkId: NetworkId.parse(process.env.NETWORK_ID),
   referendumId: "ref-plain",
@@ -225,7 +225,7 @@ const ballot = await torii.governanceSubmitPlainBallot({
 console.log("ballot draft instructions", ballot.tx_instructions.length);
 
 const zkOwner = "<i105-account-id>"; // canonical I105 account id for ZK public inputs
-await torii.governanceSubmitZkBallotV1({
+await torii.draftGovernanceZkBallotV1({
   authority,
   networkId: NetworkId.parse(process.env.NETWORK_ID),
   electionId: "ref-zk",
@@ -238,7 +238,7 @@ await torii.governanceSubmitZkBallotV1({
 }, { signal: writeController.signal, canonicalAuth });
 ```
 
-`governanceSubmitPlainBallot` and `governanceSubmitZkBallotV1` target the
+`draftGovernancePlainBallot` and `draftGovernanceZkBallotV1` target the
 standalone referendum subsystem. Parliament proposals use the attempt lifecycle
 instead; the two paths are not interchangeable.
 

@@ -1,6 +1,6 @@
 //! Export the local observer's public bootstrap profile and its separately protected identity key.
 #[path = "makoto_peer/bootstrap.rs"]
-mod bootstrap;
+pub(crate) mod bootstrap;
 
 use bootstrap::Result;
 use iroha_config::parameters::actual::RelayMode;

@@ -2225,6 +2225,31 @@
    ]
   },
   {
+   "id": "cfg.execution_policy.frozen_parliament_tle_signer_v1",
+   "kind": "node_local_config",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_config/src/parameters/actual.rs",
+   "symbol": "fn push_frozen_parliament_tle_signer_binding_v1(&mut self)",
+   "gates": "Three fixed slots of the deleted Parliament TLE signer binding in the signed V1 execution-policy digest.",
+   "decided_by": "The builder emits an absent handle, revision and policy digest from literals. No configuration key feeds them and no signer reads them.",
+   "attribution": "read",
+   "note": "The three field names, types, absent values and order form part of the signed V1 preimage. Every node writes the same bytes.",
+   "sites": [],
+   "anchors": [
+    {
+     "path": "crates/iroha_config/src/parameters/actual.rs",
+     "contains": "policy.push_frozen_parliament_tle_signer_binding_v1();"
+    }
+   ],
+   "tests": [
+    {
+     "path": "crates/iroha_config/src/parameters/actual/tests.rs",
+     "name": "frozen_parliament_tle_signer_binding_v1_keeps_its_absent_signed_slots"
+    }
+   ]
+  },
+  {
    "id": "cfg.nexus.private_settlement_frozen_v1",
    "kind": "node_local_config",
    "status": "not_a_gate",
@@ -2474,7 +2499,7 @@
    "gates": "The complete root monetary schedule, exact currency, sink, sponsor custody and Global claim exemptions.",
    "decided_by": "The mandatory root_fees_v1 parameter, validated and atomically projected by StateParameters. Each block freezes its predecessor projection; restore rebuilds it from original canonical Parameters. H1 authors exactly one original policy and retains both signed policy digest checks. Currency and sponsor custody are immutable after H1; other authorized terms apply next block. Node fee and fee-relay worker configuration are removed.",
    "attribution": "read",
-   "open_reason": "Execution and quote readers borrow committed StateParameters fee policy. The three detector occurrences in executor.rs and executor/root_fees.rs pass nexus.fees to captured_execution_policy only as the alternate for test-only mutation HC396. Production requires original.root_fees() and refuses its absence; the alternate is never a fallback. Two Torii fee projection consumers remain recorded. Current-candidate native compilation, generated digests/fixtures, retained-parameter resource custody and combined network qualification remain pending; no complete F.4 or monetary qualification is claimed.",
+   "open_reason": "Execution and quote readers borrow committed StateParameters fee policy. The two detector occurrences in executor.rs and executor/root_fees.rs pass nexus.fees to captured_execution_policy only as the alternate for test-only mutation HC396. Production requires original.root_fees() and refuses its absence; the alternate is never a fallback. Two Torii fee projection consumers remain recorded. Current-candidate native compilation, generated digests/fixtures, retained-parameter resource custody and combined network qualification remain pending; no complete F.4 or monetary qualification is claimed.",
    "sites": [
     ["crates/iroha_core/src/executor.rs", "node_policy_read", "fees", 1],
     ["crates/iroha_core/src/executor/root_fees.rs", "node_policy_read", "fees", 1],
@@ -4459,6 +4484,7 @@
    "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
    "attribution": "path_rule",
    "sites": [
+    ["crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_crypto/src/ram_lfe.rs", "unavailable", "local_resource", 4],
     ["crates/iroha_crypto/src/ram_lfe/canonical.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_crypto/src/ram_lfe/phone_control.rs", "unavailable", "local_resource", 2]
@@ -4799,7 +4825,7 @@
    "note": "Publishing an HttpService on Inrou requires the local durable preseed receipt or signed rolling receipts from the target hosts. The optional devnet rehearsal is separate. Operators can inspect pin approval, revision readiness and rollback progress. Inrou slot status reports host eligibility, lease egress, process and configuration generation, guest health and reachability. HostUnavailable means the host lost eligibility. Unavailable reports guest health. These observations can differ across nodes and do not determine FHE proof validity.",
    "sites": [
     ["crates/iroha_cli/src/soracloud.rs", "qualification", "qualification", 53],
-    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 49],
+    ["crates/iroha_cli/src/soracloud.rs", "qualification", "readiness", 47],
     ["crates/iroha_cli/src/soracloud/availability.rs", "qualification", "qualification", 1],
     ["crates/iroha_cli/src/soracloud/readiness.rs", "qualification", "readiness", 8],
     ["crates/iroha_cli/src/soracloud/revision.rs", "qualification", "readiness", 2],
@@ -7211,6 +7237,14 @@
      ]
     },
     {
+     "entry": "cfg.execution_policy.frozen_parliament_tle_signer_v1",
+     "fields": [
+      "governance.parliament_tle_partial_release_signer_provider_handle",
+      "governance.parliament_tle_partial_release_signer_provider_revision",
+      "governance.parliament_tle_partial_release_signer_provider_policy_digest"
+     ]
+    },
+    {
      "entry": "cfg.execution_policy.frozen_provenance_v1",
      "fields": [
       "governance.runtime_upgrade_provenance.mode",
@@ -7359,9 +7393,6 @@
       "governance.parliament_timed_ovn.max_corpus_entries",
       "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
       "governance.parliament_tle_key_lifecycle.max_fresh_ballots_per_session",
-      "governance.parliament_tle_partial_release_signer_provider_handle",
-      "governance.parliament_tle_partial_release_signer_provider_revision",
-      "governance.parliament_tle_partial_release_signer_provider_policy_digest",
       "governance.rules_committee_size",
       "governance.agenda_council_size",
       "governance.interest_panel_size",
@@ -7840,9 +7871,9 @@
   }
  },
  "summary": {
-  "entries": 253,
-  "sites": 1677,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 39, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 254,
+  "sites": 1678,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 39, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

@@ -13,7 +13,8 @@ import Iroha.Isi.Registry.MultisigTerminal
 /-! One state for the complete controller change. Each table has a single owner; the phase
 models see it through a lens. `signers` is refreshed from the directory before signatories are
 registered and absorbed afterwards. `retained`, `sellers`, `buyers` and `reserves` are tables
-that name the account and that no phase reads or writes. The maintenance indices and the
+that name the account and that no phase writes. The preflight reads the monetary policy of
+`retained` and no phase reads the rest. The maintenance indices and the
 relocation indexes are two projections of the same holder tables. -/
 namespace Iroha.Isi.Account.Rekey.Whole
 open Iroha.Isi.Account.Alias (Bindings put)
@@ -137,7 +138,8 @@ def membersLens : Lens State Members.State where
 def preflightView (w : World State) : World Preflight.State :=
   let s := w.fam
   ⟨w.ledger,w.authz,⟨s.sorafs,s.day,s.custody,s.bonds,s.historyKeys,s.dir.bindings,s.parliament,
-    s.receipts,s.privacy,s.dir.kaigi,s.leases,s.assetKeys,s.refs.lane,s.typedCalls⟩⟩
+    s.receipts,s.privacy,s.dir.kaigi,s.leases,s.assetKeys,s.refs.lane,s.retained.monetary,
+    s.typedCalls⟩⟩
 
 def spaceKey (k : Nat × String) : Alias.ScopeKey := (⟨k.1⟩,k.2)
 

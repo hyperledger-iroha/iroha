@@ -330,6 +330,10 @@ async fn consensus_status(
 
 /// Observe the bounded roster concurrently while the evidence is in the view window.
 /// Keep each voter paired with its result in roster order across successive polls.
+#[expect(
+    clippy::future_not_send,
+    reason = "the future of an `AsyncFn` cannot be bounded as `Send`; every caller awaits this in place"
+)]
 async fn observe_witnesses<W: Copy, T>(
     witnesses: &[W],
     deadline: Instant,

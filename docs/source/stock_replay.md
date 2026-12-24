@@ -613,8 +613,13 @@ receipt. Preserve the original approval and position for recovery.
 
 Keep the [historical Taira transition](../../specs/runtime/taira_keyed_state_v1.md)
 separate. The [account ID cutover](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
-permits a new signed testnet on confirmed incompatibility. Original
-transactions remain evidence under their prior NetworkId. The [release catalog](../../specs/runtime_baseline_catalog.json)
+grants no authority to replace an occupied network on confirmed
+incompatibility. The deployment stops and all four stores stay in place. A
+distinct network needs a separately authorized genesis that preserves the
+complete current State. The one exception is the
+[approved replacement](taira_release.md#replace-the-one-approved-network) of a
+single named network. Original transactions remain evidence under their
+prior NetworkId. The [release catalog](../../specs/runtime_baseline_catalog.json)
 added `world.account_controllers` and changed `iroha.baseline` and `abi.v1`,
 moving the baseline selection from `56c23286…` to `618f1b7d…`. Core derives
 the repair, Time and Ironwood selections from that baseline. The 15 December

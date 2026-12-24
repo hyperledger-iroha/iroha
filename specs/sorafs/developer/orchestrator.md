@@ -395,8 +395,10 @@ When the proxy runs in bridge mode it serves four application services:
   configured default extension, and reject compressed payloads unless
   `allow_zst` is set. Successful bridges reply with `STREAM_ACK_OK` before
   transferring the archive bytes so clients can pipeline verification.
-- **`kaigi`** – streams a public room spool using the same filesystem rules as
-  `norito` while reporting the configured room policy.
+- **`kaigi`** – streams files of the configured public room spool under the same
+  filesystem rules as `norito` and acknowledges `room-policy=public`.
+  Authenticated rooms have no file delivery: the proxy cannot verify a viewer's
+  current grant for a call.
 
 All filesystem services canonicalise a non-symlink root at startup and fail
 closed on platforms that cannot enforce Unix custody. Every root and descendant

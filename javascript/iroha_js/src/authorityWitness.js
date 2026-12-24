@@ -499,7 +499,7 @@ function readVarint(bytes, offset, context) {
 /** Read a key from the canonical `PublicKey` multihash spelling. */
 function parsePublicKeyText(value, context) {
   if (typeof value !== "string" || value.length === 0 || value.length % 2 !== 0
-      || !/^[0-9a-fA-F]+$/u.test(value)) {
+      || !/^[0-9a-fA-F]+$/.test(value)) {
     throw new TypeError(`${context} must be a canonical public-key multihash`);
   }
   const bytes = Buffer.from(value, "hex");

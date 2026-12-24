@@ -418,8 +418,10 @@ fn success_failure_and_unwind_clear_real_staging_without_partial_publication() {
     let original = source(log, 2);
     let mut actual = original.clone();
     autoreleasepool(|| transform(&mut actual, log, root, false).unwrap());
+    // Metal drops its references to a command's buffers after the command reads
+    // as completed, so in every phase the final owner may be on Metal's thread.
+    observed.wait_for_cleared(8192);
     let after_success = observed.counts().0;
-    assert!(after_success >= 8192);
     assert_eq!(observed.counts().1, 0);
     actual = original.clone();
     autoreleasepool(|| {
@@ -427,7 +429,8 @@ fn success_failure_and_unwind_clear_real_staging_without_partial_publication() {
         assert!(transform(&mut actual, log, root, false).is_err());
     });
     assert_eq!(actual, original);
-    assert!(observed.counts().0 >= after_success + 8192);
+    observed.wait_for_cleared(after_success + 8192);
+    let after_failure = observed.counts().0;
     assert_eq!(observed.counts().1, 0);
     assert!(!backend_quarantined());
 
@@ -469,6 +472,7 @@ fn success_failure_and_unwind_clear_real_staging_without_partial_publication() {
         drop(command);
         weak
     });
+    observed.wait_for_cleared(after_failure + 8192);
     assert!(weak.upgrade().is_none());
     assert_eq!(actual, original);
     assert_eq!(observed.counts().1, 0);

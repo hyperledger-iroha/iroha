@@ -1804,54 +1804,54 @@ public final class IrohaSDK: @unchecked Sendable {
         return try ConfidentialKeyset.derive(seedHex: trimmedHex, seedBase64: trimmedBase64)
     }
 
-    public func submitGovernanceDeployContractProposal(_ request: ToriiGovernanceDeployContractProposalRequest,
-                                                       canonicalAuth: ToriiCanonicalRequestAuth,
-                                                       completion: @escaping (Result<ToriiGovernanceProposalResponse, Error>) -> Void) {
+    public func draftGovernanceDeployContractProposal(_ request: ToriiGovernanceDeployContractProposalRequest,
+                                                      canonicalAuth: ToriiCanonicalRequestAuth,
+                                                      completion: @escaping (Result<ToriiGovernanceProposalResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.submitGovernanceDeployContractProposal(
+        toriiRestClient.draftGovernanceDeployContractProposal(
             request, canonicalAuth: canonicalAuth, completion: completion
         )
     }
 
-    public func submitGovernancePlainBallot(_ request: ToriiGovernancePlainBallotRequest,
-                                            canonicalAuth: ToriiCanonicalRequestAuth,
-                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
-        guard let toriiRestClient else {
-            completion(.failure(Self.restUnavailableError()))
-            return
-        }
-        toriiRestClient.submitGovernancePlainBallot(
-            request,
-            canonicalAuth: canonicalAuth,
-            completion: completion
-        )
-    }
-
-    public func submitGovernanceZkBallotV1(_ request: ToriiGovernanceZkBallotV1Request,
+    public func draftGovernancePlainBallot(_ request: ToriiGovernancePlainBallotRequest,
                                            canonicalAuth: ToriiCanonicalRequestAuth,
                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.submitGovernanceZkBallotV1(
+        toriiRestClient.draftGovernancePlainBallot(
             request,
             canonicalAuth: canonicalAuth,
             completion: completion
         )
     }
 
-    public func submitGovernanceZkBallotProofV1(_ request: ToriiGovernanceZkBallotProofRequest,
-                                                canonicalAuth: ToriiCanonicalRequestAuth,
-                                                completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
+    public func draftGovernanceZkBallotV1(_ request: ToriiGovernanceZkBallotV1Request,
+                                          canonicalAuth: ToriiCanonicalRequestAuth,
+                                          completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.submitGovernanceZkBallotProofV1(
+        toriiRestClient.draftGovernanceZkBallotV1(
+            request,
+            canonicalAuth: canonicalAuth,
+            completion: completion
+        )
+    }
+
+    public func draftGovernanceZkBallotProofV1(_ request: ToriiGovernanceZkBallotProofRequest,
+                                               canonicalAuth: ToriiCanonicalRequestAuth,
+                                               completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
+        guard let toriiRestClient else {
+            completion(.failure(Self.restUnavailableError()))
+            return
+        }
+        toriiRestClient.draftGovernanceZkBallotProofV1(
             request,
             canonicalAuth: canonicalAuth,
             completion: completion
@@ -1922,55 +1922,55 @@ public final class IrohaSDK: @unchecked Sendable {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernanceDeployContractProposal(
+    public func draftGovernanceDeployContractProposal(
         _ request: ToriiGovernanceDeployContractProposalRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceProposalResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernanceDeployContractProposal(
+        return try await toriiRestClient.draftGovernanceDeployContractProposal(
             request, canonicalAuth: canonicalAuth
         )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernancePlainBallot(
+    public func draftGovernancePlainBallot(
         _ request: ToriiGovernancePlainBallotRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernancePlainBallot(
+        return try await toriiRestClient.draftGovernancePlainBallot(
             request,
             canonicalAuth: canonicalAuth
         )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernanceZkBallotV1(
+    public func draftGovernanceZkBallotV1(
         _ request: ToriiGovernanceZkBallotV1Request,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernanceZkBallotV1(
+        return try await toriiRestClient.draftGovernanceZkBallotV1(
             request,
             canonicalAuth: canonicalAuth
         )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernanceZkBallotProofV1(
+    public func draftGovernanceZkBallotProofV1(
         _ request: ToriiGovernanceZkBallotProofRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernanceZkBallotProofV1(
+        return try await toriiRestClient.draftGovernanceZkBallotProofV1(
             request,
             canonicalAuth: canonicalAuth
         )

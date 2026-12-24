@@ -260,14 +260,16 @@ impl VpnSessionTermsV1 {
             };
         };
         let body = &voucher.body;
-        // The client signs its vouchers with the metering key that the ticket names.
-        let is_signed =
-            voucher.client_public_key == ticket.metering_public_key && voucher.verify().is_ok();
         if body.session_id != ticket.session_id
             || body.quote_id != ticket.quote_id
             || body.relay_id != ticket.relay_id
-            || !is_signed
         {
+            return Err(VpnSessionMessageError::Signature);
+        }
+        // The relay sends the voucher together with the key that verifies it. Only the metering
+        // key of the ticket may authorize usage, so a valid signature alone proves nothing.
+        let authorized_key = &ticket.metering_public_key;
+        if voucher.client_public_key != *authorized_key || voucher.verify().is_err() {
             return Err(VpnSessionMessageError::Signature);
         }
         if !body.authorizes(used.0, used.1, used.2) {
@@ -720,5 +722,29 @@ mod tests {
             terms(Some(other), (0, 0, 0)).verify(&ticket),
             Err(VpnSessionMessageError::Signature)
         );
+    }
+
+    /// Every voucher here has a valid signature, so only its binding to the ticket can refuse it.
+    #[test]
+    fn terms_refuse_a_validly_signed_voucher_of_another_session_or_key() {
+        const METERING: u8 = 7;
+        const TICKET_ISSUER: u8 = 9;
+        let verify = |signer: u8, change: fn(&mut VpnUsageVoucherBodyV1)| {
+            let mut body = voucher(100, 200, 300, METERING).body;
+            change(&mut body);
+            let voucher = VpnUsageVoucherV1::try_sign(body, key(signer).private_key())
+                .expect("fixture voucher");
+            voucher.verify().expect("valid signature");
+            terms(Some(voucher), (100, 200, 300)).verify(&ticket())
+        };
+        assert_eq!(verify(METERING, |_| {}), Ok(()));
+        for refused in [
+            verify(TICKET_ISSUER, |_| {}),
+            verify(METERING, |body| body.session_id = [0x12; 16]),
+            verify(METERING, |body| body.quote_id = [0x23; 32]),
+            verify(METERING, |body| body.relay_id = [0x56; 32]),
+        ] {
+            assert_eq!(refused, Err(VpnSessionMessageError::Signature));
+        }
     }
 }

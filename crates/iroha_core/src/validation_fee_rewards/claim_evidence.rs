@@ -148,7 +148,8 @@ impl SignedClaims {
                     let receipt = receipts
                         .remove(&payment.beneficiary_id)
                         .ok_or("missing receipt for a successful signed reward claim")?;
-                    if receipt.account_id != claim.account
+                    let recipient = &claim.account;
+                    if &receipt.account_id != recipient
                         || receipt.beneficiary_revision != payment.beneficiary_revision
                         || receipt.lifecycle_seal != payment.lifecycle_seal
                         || receipt.claimed_at_height != height

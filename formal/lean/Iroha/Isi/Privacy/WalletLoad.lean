@@ -1,10 +1,13 @@
-import Iroha.Isi.Privacy.WalletRedemption
 import Iroha.Isi.Privacy.WalletLoadTypes
 import Iroha.Isi.Privacy.SpartanUnload
 
 /-! Ordinary KAGEMUSHA Load on the native transaction frame. The exact wallet and issuance
 rows and the system event are published after the complete numeric movement batch. Hashing,
-bounded canonical encoding/decoding and signing are parameterized by their actual inputs. -/
+bounded canonical encoding/decoding and signing are parameterized by their actual inputs.
+
+The stored redemption rows (outstanding principal and positive count) are not part of the model
+state. `stageAllowed` covers only the completion check on an indexed producer. For other reasons,
+such as a counter overflow, `redemption.rs::stage` can refuse a Load that this model accepts. -/
 namespace Iroha.Isi.Privacy.Wallet.Load
 
 structure Material extends Spartan.Crypto where
@@ -211,16 +214,6 @@ theorem retry_is_identity (h : (exec c a i).run w = .ok ((),v))
   cases hp
   exact ha
 
-/-- The indexed producer publishes the movement and accounting atomically.
-A successful attempt identifies its precise plan. The additional stage may
-refuse, and every accepted stage preserves principal and the root count. -/
-theorem indexed_principal (h : (exec c a i).run w = .ok ((),v)) :
-    ∃ cmd, decoded c.decodeQuote i = some cmd ∧ ∃ p, plan c w a cmd = .ok p ∧
-      stageAllowed c w.fam p = true ∧ Applied c a w v p ∧
-      Redemption.Conserves true (p.map fun row => row.issuance.body.amount) := by
-  obtain ⟨_,_,_,_,_,cmd,hc,p,hp,allowed,applied⟩ := (ok_iff ..).1 h
-  exact ⟨cmd,hc,p,hp,allowed,applied,Redemption.conserves _ _⟩
-
 isi "iroha.kagemusha.wallet.ledger.v1" / "IssueLoad" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn execute_with_verifier(",
     "crates/iroha_core/src/state/kagemusha_load_entrypoint.rs::pub(crate) fn require_direct_kagemusha_load(",
@@ -241,7 +234,7 @@ isi "iroha.kagemusha.wallet.ledger.v1" / "IssueLoad" where
   characterization := [ok_iff]
   effects := [effects_exec]
   authority := [authority]
-  conservation := [indexed_principal,conservation,supply]
+  conservation := [conservation,supply]
   invariant := [retry_is_identity]
 
 end Iroha.Isi.Privacy.Wallet.Load

@@ -189,8 +189,11 @@ def _running_release(i: int, deployment: dict, plan: dict | None, previous_hash:
     link = selector.lstat()
     require(stat.S_ISLNK(link.st_mode) and link.st_uid == OWNER and os.readlink(selector) == str(selected),
             f"{slug} configuration selector differs")
+    ledger = STATE / slug
+    _directory(ledger, private=False)
+    original = ledger.lstat()
     journal_path = deployment.get("kura_hash_journal", "storage/kura/blocks/canonical/blocks.hashes")
-    journal = native.direct(STATE / slug / journal_path).lstat()
+    journal = native.direct(ledger / journal_path).lstat()
     require(stat.S_ISREG(journal.st_mode) and journal.st_uid == OWNER and journal.st_size > 0,
             f"{slug} has no retained ledger")
     unit = UNITS / f"iroha3d-{slug}.service"
@@ -229,10 +232,13 @@ def _running_release(i: int, deployment: dict, plan: dict | None, previous_hash:
             and actual in (argv, [*argv, "--sumeragi-assert-fresh-key"])
             and os.readlink(process / "exe") == str(daemon), f"{slug} running command differs")
     guest.public_identity(i, expected_commit=current["commit"], minimum_height=deployment["replay_floor"])
-    require(guest.systemd(unit.name) == state and native.identity(link) == native.identity(selector.lstat()),
+    after = ledger.lstat()
+    require(guest.systemd(unit.name) == state and native.identity(link) == native.identity(selector.lstat())
+            and (after.st_dev, after.st_ino) == (original.st_dev, original.st_ino),
             f"{slug} changed during observation")
+    # A rollback restores this directory and no other.
     return dict(commit=config_commit, release_root=str(selected), argv=actual, artifacts=artifacts,
-                service_state=dict(state="running", value=None))
+                service_state=dict(state="running", value=dict(device=original.st_dev, inode=original.st_ino)))
 
 
 def check_occupied(custody: Path, deployment: dict) -> tuple[dict, list[str], list[dict]]:
@@ -531,4 +537,11 @@ def deploy_reset(output: Path, bin_dir: Path, commit: str, genesis: dict, source
     native.run_native([*cli, "apply", *authentication, *runtime], logs / "apply", phase="apply",
                       journal_path=journal / (intent["deployment_id"] + ".journal.json"))
     proof = native.completed_attempt({"runtime_root": str(RUNTIME)}, output, required=True)
+    # Commissioning is complete and stays up: a validator outside its profile only fails
+    # this command and later checks of the installed release. After a replacement the
+    # controller makes the same check once its anchor names the new network, because a
+    # failure here would leave the anchor on a network that no longer runs.
+    if deployment is None:
+        for role in ROLES:
+            guest.require_inrou_label(role, int(guest.systemd(f"iroha3d-{role}.service")["MainPID"]), commit)
     return dict(result, completed=True, receipt=proof["path"], receipt_sha256=proof["sha256"])

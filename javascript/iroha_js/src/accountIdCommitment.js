@@ -287,7 +287,7 @@ export class AccountIdBytes {
    * empty input, then the header byte, then the length.
    */
   static fromCanonicalHex(text) {
-    if (typeof text !== "string" || !/^0x(?:[0-9a-f]{2})*$/u.test(text)) {
+    if (typeof text !== "string" || !/^0x(?:[0-9a-f]{2})*$/.test(text)) {
       throw refusal(
         AccountIdCommitmentErrorCode.INVALID_HEX_ADDRESS,
         "account ID hex must be 0x followed by an even number of lowercase hex digits",

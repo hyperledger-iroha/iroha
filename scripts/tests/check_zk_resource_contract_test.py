@@ -662,6 +662,7 @@ def test_declared_items_are_not_yet_implemented_and_state_their_requirements() -
     queue_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in queue_source
     # Proof work shares one pool, which starts nothing above the configured concurrency.
+    assert "self.ballot_verifiers" in queue_source
     assert ".verify(admitted, envelope, &self.ballot_bounds, now_ms)" in queue_source
     pool_source = (ROOT / "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs").read_text(encoding="utf-8")
     assert "const ANONYMOUS_BALLOT" not in pool_source
@@ -3832,7 +3833,7 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
         if "features" in test
     }
     assert gated[("crates/iroha_core/tests/zk_roots_get_cap.rs", "zk_roots_get_respects_cap_and_max")] == [
-        "zk-tests",
+        "iroha-core-tests",
     ]
     assert gated[("crates/iroha_core/tests/zk_proof_retention.rs", "manual_prune_instruction_applies_new_cap")] == [
         "zk-tests"
@@ -3913,8 +3914,9 @@ def test_feature_gated_tests_record_the_features_that_compile_them(tmp_path: Pat
     assert not any("zk-stark" in command or "proofs-stark" in command for command in commands)
     assert any(
         command.startswith(
-            "cargo test --locked -p iroha_core --features zk-tests --test iroha_core_group_05 -- "
+            "cargo test --locked -p iroha_core --features iroha-core-tests --test iroha_core_group_05 -- "
         )
+        and "zk_roots_get_respects_cap_and_max" in command
         for command in commands
     )
     assert any(

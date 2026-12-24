@@ -798,6 +798,7 @@ MODELS = {
     "Sumeragi.CompiledBuildState": {
         "machine/propose": ("fn request_build(", "fn build_tick(", "fn on_payload_built(",
                             "fn wait_for_work(", "fn on_control_witness_built(",
+                            "fn on_payload_authored(",
                             "fn on_payload_ready(", "fn propose_block("),
         "machine/round": ("fn reset_view(", "fn enter_height(", "fn commit_height(",
                           "fn flush_pending_apply("),
@@ -923,6 +924,121 @@ MODELS = {
     },
 }
 
+RULE_REASON = "rule without its own Rust pin"
+
+# Why a module under formal/lean/Sumeragi has no entry in MODELS. "compared by <script>"
+# names the script that matches the module's Rust text with the source tree.
+REASONS = (
+    "compared by sumeragi_driver_refinement.py",
+    "compared by sumeragi_signing_refinement.py",
+    "compared by sumeragi_timeout_refinement.py",
+    # A translator writes the file from compiler output and its --check compares the two.
+    "generated program",
+    # Closed instances, controls, readers of replay transcripts and the axiom audit.
+    "witness or fixture",
+    # Every statement is about definitions of registered, compared or generated modules.
+    "composition of registered modules",
+    # The node does not implement the rule, or the module states a bound on any rule.
+    "design only",
+    # The module defines, interprets or assumes a Rust rule that no script compares with
+    # its text. This is also the entry for a module whose kind is in doubt.
+    RULE_REASON,
+)
+
+# Every module that MODELS does not register, by reason. --check fails if a module is in
+# neither table or in both, and if an entry has no file.
+UNREGISTERED = {
+    reason: tuple(f"Sumeragi.{name}" for name in names.split())
+    for reason, names in {
+        "compared by sumeragi_driver_refinement.py": """
+            AppliedNotice CertificateBitmap CommitApply CommitInstall CommitWorker CrashApplication
+            DelayedApply DriverBarrier DriverCommitLock DriverFeedback DriverOutbox DriverPersistence
+            DriverPrepareSigning DriverTick DriverTimeoutReservation DriverTransport DriverVoteFrame
+            DriverVoteRoute ExecutorPrepare ExecutorPublication HeightResume KuraDurability KuraReopen
+            ReceiveVote RouteCertificate RouteInstall TipWindow VoteIngress VotePool VotePreimage
+        """,
+        "compared by sumeragi_signing_refinement.py": """
+            CommitSelection PrepareReservation SigningRefinement
+        """,
+        "compared by sumeragi_timeout_refinement.py": """
+            TimeoutTableRefinement TimerConfiguration ViewDeadline
+        """,
+        "generated program": """
+            ArithmeticPrograms CompiledAppliedProgram CompiledBodyProgram CompiledBuildStateProgram
+            CompiledCacheWritersProgram CompiledCertCacheProgram CompiledCollectProgram
+            CompiledCommitHeightProgram CompiledCommitRouteProgram CompiledCommitStageProgram
+            CompiledDispatchProgram CompiledEnterProgram CompiledExecQueueProgram CompiledFlushProgram
+            CompiledFormTcProgram CompiledFormationProgram CompiledInstallProgram CompiledIntakeProgram
+            CompiledJustifyProgram CompiledLearnProgram CompiledOnVoteProgram CompiledOwnProposalProgram
+            CompiledPlanProgram CompiledPlanValidationProgram CompiledPoolProgram CompiledRecordCheckProgram
+            CompiledResendProgram CompiledRestoreProgram CompiledRestoreViewProgram CompiledResumeProgram
+            CompiledSignerKeysProgram CompiledSigningProgram CompiledSigningTraceProgram
+            CompiledTcVerifierProgram CompiledTimeoutLinkProgram CompiledTimeoutPoolProgram
+            CompiledValidateHeightProgram CompiledVerifiedTcProgram CompiledVerifierProgram
+            CompiledViewInvariantProgram CompiledWantedProgram CompiledWindowProgram InputProgram
+            ProfileSitesEnterReleaseProgram TmoEncoderProgram
+        """,
+        "witness or fixture": """
+            ApplyReplay AvailabilityExample AvailabilityWitness CompiledAgreementWitness
+            CompiledCycleWitness CompiledFormTcWitness CompiledIntakeCacheWitness CompiledProgressWitness
+            CompiledRulesRestartWitness CompiledRulesRestoredWitness CompiledRulesWitness
+            CompiledTimeoutPoolWitness DriverPrepareWitness DriverReplay EntryCasesWitness
+            FourValidatorExample JoinedReplay LaneSafetyWitness LivenessWitness NativeApplyControls
+            NativeNoticeOriginWitness OwnProposalWitness ProofAudit RestartSigningWitness
+            RestoredRecordRulesWitness RestoredViewInvariantWitness RouteControls SafetyWitness
+            SigningTraceInvariantsWitness StoreReplay TcOverflowWitness TimeoutPoolLinksWitness
+            TipWindowControls Trace TraceAgreement TraceControls VerifierContractsWitness
+            VotePoolSharesWitness VoteReplay VoteReplayWire WitnessBase WitnessSession
+        """,
+        "composition of registered modules": """
+            Availability CompiledApplied CompiledCollect CompiledCommitHeight CompiledExecQueue
+            CompiledInstall CompiledPlan CompiledPlanValidation CompiledResume CompiledSignerKeys
+            CompiledWanted CompiledWindow InputIR
+        """,
+        "design only": """
+            Exclusion ExclusionFormation ExclusionRecovery ExclusionTrace RetentionLowerBound
+        """,
+        RULE_REASON: """
+            AppliedWindow ApplyHeader ArchiveRetry ArithmeticIR Bootstrap CertifiedApply CertifiedStore
+            CommitteeCycle CommitteeHandoff CompiledAgreement CompiledBody CompiledCommitRoute
+            CompiledContinue CompiledCycle CompiledDispatch CompiledFlush CompiledFormationRoutes
+            CompiledProgress CompiledRouteAgreement CompiledRules CompiledSafety CompiledVerifiedTc
+            CrashFeedback DispatchSemantics DriverCommitPublication DriverCoupled DriverFairness
+            DriverFileWorker DriverOrdering DriverPrepare DriverPreparePublication DriverPublication
+            DriverRecordOrigin DriverTickService DriverTimeoutRelease EntryCasesCore FeedbackAgreement
+            Finality FormationReentry HonestSafety HybridAccounting HybridGroups HybridOrigin IngressQuorum
+            InputMachine NativeApply NodeApplication NodeTiming NoritoChecksum OwnProposalGate
+            PacemakerRefinement PipelineTiming ProfileSites ProfileSitesBitmap ProfileSitesEnter
+            ProfileSitesSync PublicationAgreement PublishedVote QuorumArithmetic ReceivedQuorum
+            RouteFeedback RouteOccurrence RouteOrigin StoreAuthority TcOverflow TimeoutPoolLinks
+            TimerCooldown VerifierContracts VoteAuthentication VoteExchange VoteOrigin VotePoolAgreement
+            WorkerEmission
+        """,
+    }.items()
+}
+
+
+def coverage(lean: Path) -> list[str]:
+    """List modules that neither table explains, that both do, or that have no file."""
+    problems = [f"unknown reason for unregistered modules: {reason}" for reason in UNREGISTERED if reason not in REASONS]
+    reasons: dict[str, list[str]] = {}
+    for reason, names in UNREGISTERED.items():
+        for name in names:
+            reasons.setdefault(name, []).append(reason)
+    present = {
+        ".".join(path.relative_to(lean).with_suffix("").parts) for path in (lean / "Sumeragi").rglob("*.lean")
+    }
+    for name in sorted(present - MODELS.keys() - reasons.keys()):
+        problems.append(f"{name}: in neither MODELS nor UNREGISTERED; register it or give the reason")
+    for name in sorted((MODELS.keys() | reasons.keys()) - present):
+        problems.append(f"missing Lean module {name}")
+    for name in sorted(MODELS.keys() & reasons.keys()):
+        problems.append(f"{name}: both registered in MODELS and listed in UNREGISTERED")
+    for name, given in sorted(reasons.items()):
+        if len(given) > 1:
+            problems.append(f"{name}: listed in UNREGISTERED more than once: {', '.join(given)}")
+    return problems
+
 
 def reviewed_sources(prefix: str = "") -> dict[str, dict[str, str]]:
     """Read the implementation at each anchor and hash the complete Rust item."""
@@ -979,6 +1095,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         prefix = "Sumeragi.Availability" if args.check_availability else ""
+        if not args.check_availability and not args.refresh:
+            if problems := coverage(ROOT / "formal/lean"):
+                print("\n".join(problems), file=sys.stderr)
+                return 1
         actual = reviewed_sources(prefix)
         if args.refresh:
             MANIFEST.write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n", encoding="utf-8")

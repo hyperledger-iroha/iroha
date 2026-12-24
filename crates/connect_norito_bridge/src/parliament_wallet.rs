@@ -309,7 +309,10 @@ pub extern "C" fn connect_norito_parliament_wallet_cancel_v1(id: i64) -> i32 {
 /// Idempotently discard the handle. No worker or result ownership crosses this boundary.
 #[unsafe(no_mangle)]
 pub extern "C" fn connect_norito_parliament_wallet_close_v1(id: i64) {
-    guarded(|| Some(close(id)));
+    guarded(|| {
+        close(id);
+        Some(())
+    });
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ def admission0 : Admission.State :=
 
 def uid0 : Uid.State :=
   ⟨fun _ => alice, fun _ => true, fun _ => .absent, fun _ => .absent, fun _ => .absent,
-    fun _ => .absent, fun _ => .absent, fun _ => .absent, [], fun _ => [], fun _ => false,
+    fun _ => .absent, fun _ => .absent, fun _ => .absent, [], .empty, fun _ => [], fun _ => false,
     fun _ => none, fun _ => alice, 0, fun _ => false, fun _ => false, fun _ => false,
     fun _ => false, fun _ => false⟩
 
@@ -43,7 +43,8 @@ def payment0 : Payment.State :=
 def fi0 : Fi.Observation :=
   { owner := fun _ => alice, global := fun _ => true, fi := fun _ => none, att := fun _ => none,
     links := fun _ => none, binding := fun _ => none, systemOccupied := fun _ => false,
-    policy := fun _ => none, escrows := [], incarnation := fun _ => none, anchors := fun _ => none,
+    policy := fun _ => none, escrows := [], enrollment := fun _ => none, staking := .empty,
+    incarnation := fun _ => none, anchors := fun _ => none,
     instanceHash := fun _ => none, addressForSubject := fun _ => none,
     subjectForAddress := fun _ => alice, fiSize := fun _ => none, attSize := fun _ => none,
     linkSize := fun _ => none, anchorSize := fun _ => none, scopeKeyEncodes := fun _ => false,

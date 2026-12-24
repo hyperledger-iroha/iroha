@@ -1280,10 +1280,14 @@ mod tests {
             [&["schedule-unbond"][..], &target, &unbond, &release].concat(),
         ] {
             let mut context = TestContext::new();
-            parse_command(&command)
+            let error = parse_command(&command)
                 .unwrap()
                 .run(&mut context)
                 .expect_err("a release thousands of years away needs an explicit override");
+            assert!(
+                error.to_string().contains("--allow-distant-release"),
+                "{error:#}"
+            );
             assert!(context.submitted.is_none());
             let explicit = [command.as_slice(), &["--allow-distant-release"]].concat();
             parse_command(&explicit).unwrap().run(&mut context).unwrap();

@@ -7439,26 +7439,20 @@ pub mod isi {
                 state_transaction.world.parameters.get(),
             )
             .map_err(|error| {
-                InstructionExecutionError::InvariantViolation(
-                    format!("invalid protected-contract namespace policy: {error}").into(),
-                )
+                state_transaction
+                    .world
+                    .attempt_error_to_instruction_error(error.map_rejection(|error| {
+                        InstructionExecutionError::InvariantViolation(
+                            format!("invalid protected-contract namespace policy: {error}").into(),
+                        )
+                    }))
             })?
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-            if protected.contains("*")
-                || protected.contains(contract_address.as_str())
-                || contract_address.dataspace_id().is_ok_and(|dataspace_id| {
-                    protected.contains(&format!("dataspace:{}", dataspace_id.as_u64()))
-                        || protected.iter().any(|namespace| {
-                            state_transaction
-                                .nexus
-                                .dataspace_catalog
-                                .by_alias(namespace)
-                                .is_some_and(|entry| entry.id == dataspace_id)
-                        })
-                })
-            {
+            .unwrap_or_default();
+            if crate::smartcontracts::code::protected_contract_namespaces_cover(
+                &protected,
+                &contract_address,
+                &state_transaction.nexus.dataspace_catalog,
+            ) {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "protected contract namespaces require Parliament deployment".into(),
                 ));
@@ -14946,28 +14940,16 @@ pub mod isi {
                     )),
                 ));
             }
-            world.peers.remove(index);
             let key_label = peer_id.public_key().to_string();
             let mut ids = consensus_key_ids_for_public_key(world, &key_label);
             if ids.is_empty() {
-                // Preserve deterministic lifecycle history for legacy fixture
-                // peers that predate proof-bound registration. Never synthesize
-                // this Validator role when a Committee record already exists.
-                let candidate_id = derive_validator_key_id(peer_id.public_key());
-                let lifecycle_record = ConsensusKeyRecord {
-                    id: candidate_id.clone(),
-                    public_key: peer_id.public_key().clone(),
-                    pop: None,
-                    activation_height: block_height,
-                    expiry_height: Some(block_height),
-                    replaces: None,
-                    status: ConsensusKeyStatus::Disabled,
-                };
-                world
-                    .consensus_keys
-                    .insert(candidate_id.clone(), lifecycle_record);
-                ids.push(candidate_id);
+                // Registration writes a peer together with its indexed key record, and no
+                // instruction removes that index row.
+                return Err(InstructionExecutionError::InvariantViolation(
+                    "registered peer has no consensus key record".into(),
+                ));
             }
+            world.peers.remove(index);
             ids.sort();
             ids.dedup();
             world.consensus_keys_by_pk.insert(key_label, ids.clone());
@@ -17797,7 +17779,8 @@ pub mod isi {
                             .map_err(|err| {
                                 InstructionExecutionError::InvariantViolation(
                                     format!(
-                                        "account alias `{label:?}` could not resolve its qualified domain: {err}"
+                                        "account alias `{label:?}` could not resolve its qualified domain: {err}",
+                                        label = crate::stable_debug::Ascii(&label),
                                     )
                                     .into(),
                                 )
@@ -18122,6 +18105,14 @@ pub mod isi {
                         .world
                         .attempt_error_to_instruction_error(error)
                 })?;
+            super::parameter_validation::validate_protected_contract_namespaces_parameter(
+                parameter,
+            )
+            .map_err(|error| {
+                state_transaction
+                    .world
+                    .attempt_error_to_instruction_error(error)
+            })?;
             state_transaction.validate_execution_output_parameter(parameter)?;
             if let Parameter::Sumeragi(change) = parameter {
                 if let iroha_data_model::parameter::system::SumeragiParameter::MaxClockDriftMs(
@@ -18644,6 +18635,20 @@ pub mod isi {
             Ok(())
         }
     }
+    /// The committed text of a rejected executor migration: `Migration failed`,
+    /// then `: ` and the message of each error in the VM error's source chain.
+    /// It carries no source location and no backtrace, so it depends neither on
+    /// where the node was built nor on its environment.
+    fn migration_failure_text(error: &(dyn std::error::Error + 'static)) -> String {
+        let mut text = String::from("Migration failed");
+        let mut next = Some(error);
+        while let Some(cause) = next {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            next = cause.source();
+        }
+        text
+    }
     impl Execute for Upgrade {
         #[metrics(+"upgrade_executor")]
         fn execute(
@@ -18677,10 +18682,7 @@ pub mod isi {
                     }
                     crate::executor::ExecutorMigrationError::Rejected(error) => {
                         InstructionExecutionError::InvalidParameter(
-                            InvalidParameterError::SmartContract(format!(
-                                "{:?}",
-                                eyre::eyre!(error).wrap_err("Migration failed"),
-                            )),
+                            InvalidParameterError::SmartContract(migration_failure_text(&error)),
                         )
                     }
                 })?;
@@ -24330,6 +24332,7 @@ AccountEvent::PermissionRemoved(change))
         include!("world_validation_fee_tests.rs");
         include!("world_fee_sponsor_ledger_effect_tests.rs");
         include!("world_parliament_due_effect_tests.rs");
+        include!("world_certified_activation_tests.rs");
         include!("world_sorafs_authority_tests.rs");
         include!("world_parliament_initial_sortition_tests.rs");
         include!("world_parliament_sortition_retry_tests.rs");
@@ -30919,6 +30922,23 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             // World should not contain the peer
             assert!(stx.world.peers().iter().all(|p| p != &peer_id));
         });
+        /// Blank state whose pipeline admits BLS peers.
+        fn peer_registration_state() -> State {
+            let mut state = blank_state();
+            let mut pipeline = state.view().pipeline().clone();
+            pipeline.signature_batch_max_bls = 4;
+            state.set_pipeline(pipeline);
+            state
+        }
+        /// Register a fresh global voter with its proof of possession.
+        fn register_fresh_peer(stx: &mut StateTransaction<'_, '_>) -> PeerId {
+            let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
+            let peer_id = PeerId::new(keypair.public_key().clone());
+            let pop = iroha_crypto::bls_normal_pop_prove(keypair.private_key()).expect("peer pop");
+            iroha_data_model::isi::register::RegisterPeerWithPop::new(peer_id.clone(), pop)
+                .expect_execute(&ALICE_ID, stx, "register peer");
+            peer_id
+        }
         world_test!(unregister_peer_rejects_live_validator_and_preserves_stake_custody {
             blank_state_transaction!(state, block, state_block, stx);
             let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
@@ -31039,13 +31059,12 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             assert!(stx.world.peers().iter().any(|peer| peer == &peer_id));
         });
         world_test!(unregister_peer_allows_a_completed_validator_tenure {
-            blank_state_transaction!(state, block, state_block, stx);
-            let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let peer_id = PeerId::new(keypair.public_key().clone());
-            let validator = AccountId::new(keypair.public_key().clone());
+            let state = peer_registration_state();
+            state_transaction!(state, block, state_block, stx);
+            let peer_id = register_fresh_peer(&mut stx);
+            let validator = AccountId::new(peer_id.public_key().clone());
             let current_height = stx.block_height();
             assert!(current_height > 0);
-            let _ = stx.world.peers.push(peer_id.clone());
             stx.world.public_lane_validators.insert(
                 (LaneId::SINGLE, validator.clone()),
                 iroha_data_model::nexus::PublicLaneValidatorRecord {
@@ -31076,18 +31095,55 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 .get(&(LaneId::SINGLE, validator))
                 .expect("historical validator tenure remains retained");
             assert_eq!(record.deactivation_height, Some(current_height));
+            let key = stx
+                .world
+                .consensus_keys
+                .get(&derive_validator_key_id(peer_id.public_key()))
+                .expect("removal retains the registered key record");
+            assert_eq!(key.status, ConsensusKeyStatus::Disabled);
+            assert_eq!(key.expiry_height, Some(current_height));
+            assert!(key.pop.is_some(), "removal keeps the registered proof");
         });
-        world_test!(unregister_peer_uses_authoritative_validator_peer_binding {
+        world_test!(unregister_peer_refuses_a_peer_without_its_registered_key {
             blank_state_transaction!(state, block, state_block, stx);
             let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
             let peer_id = PeerId::new(keypair.public_key().clone());
-            let validator = AccountId::new(keypair.public_key().clone());
+            // No instruction can produce this State.
+            let _ = stx.world.peers.push(peer_id.clone());
+
+            let error = Unregister::<Peer>::peer(peer_id.clone())
+                .execute(&ALICE_ID, &mut stx)
+                .expect_err("a peer without a key record must not be given one");
+
+            assert!(
+                matches!(&error, Error::InvariantViolation(message)
+                    if &**message == "registered peer has no consensus key record"),
+                "unexpected rejection: {error}"
+            );
+            assert!(stx.world.peers().iter().any(|peer| peer == &peer_id));
+            assert!(
+                stx.world
+                    .consensus_keys
+                    .get(&derive_validator_key_id(peer_id.public_key()))
+                    .is_none()
+            );
+            assert!(
+                stx.world
+                    .consensus_keys_by_pk
+                    .get(&peer_id.public_key().to_string())
+                    .is_none()
+            );
+        });
+        world_test!(unregister_peer_uses_authoritative_validator_peer_binding {
+            let state = peer_registration_state();
+            state_transaction!(state, block, state_block, stx);
+            let peer_id = register_fresh_peer(&mut stx);
+            let validator = AccountId::new(peer_id.public_key().clone());
             let other_peer = PeerId::new(
                 checked_keypair_with_algorithm(Algorithm::BlsNormal)
                     .public_key()
                     .clone(),
             );
-            let _ = stx.world.peers.push(peer_id.clone());
             stx.world.public_lane_validators.insert(
                 (LaneId::SINGLE, validator.clone()),
                 iroha_data_model::nexus::PublicLaneValidatorRecord {
@@ -31119,11 +31175,10 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             ));
         });
         world_test!(unregister_peer_ignores_mismatched_public_lane_validator_rows {
-            blank_state_transaction!(state, block, state_block, stx);
-            let keypair = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-            let peer_id = PeerId::new(keypair.public_key().clone());
-            let validator = AccountId::new(keypair.public_key().clone());
-            let _ = stx.world.peers.push(peer_id.clone());
+            let state = peer_registration_state();
+            state_transaction!(state, block, state_block, stx);
+            let peer_id = register_fresh_peer(&mut stx);
+            let validator = AccountId::new(peer_id.public_key().clone());
             stx.world.public_lane_validators.insert(
                 (LaneId::SINGLE, validator.clone()),
                 iroha_data_model::nexus::PublicLaneValidatorRecord {
@@ -33899,6 +33954,25 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 Some(&custom),
             );
         });
+        world_test!(set_parameter_defers_an_unfinished_protected_namespace_read {
+            use iroha_data_model::parameter::CustomParameter;
+            blank_state_transaction!(state, block, state_block, stx);
+            let instruction = SetParameter(Parameter::Custom(CustomParameter::new(
+                crate::smartcontracts::code::PROTECTED_CONTRACT_NAMESPACES_PARAMETER
+                    .parse()
+                    .expect("parameter id"),
+                Json::new(vec!["apps".to_owned()]),
+            )));
+            let before = stx.world.parameters.get().clone();
+            let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+            let error = norito::with_decode_limits_scope(limits, || {
+                instruction.execute(&ALICE_ID, &mut stx)
+            }).expect_err("local decoder refusal must leave the parameter uncommitted");
+            assert!(!matches!(error, InstructionExecutionError::InvalidParameter(_)));
+            assert!(stx.is_execution_deferred());
+            assert!(stx.borrow_execution_deferral().unwrap().decode_refusal().is_some());
+            assert_eq!(*stx.world.parameters.get(), before);
+        });
         world_test!(set_parameter_private_settlement_preserves_current_and_pending_authority {
             use iroha_data_model::privacy::{PrivateSettlementPolicyV1, PrivateSettlementPolicyUpdateV1};
             blank_state_transaction!(state, block, state_block, stx);
@@ -36078,7 +36152,55 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             );
             assert!(stx.world.contract_instances.get(&contract_address).is_none());
         });
-        world_test!(activate_contract_instance_requires_governance_for_protected_namespace {
+        world_test!(commit_contract_deployment_defers_an_unfinished_protected_namespace_read {
+            component_test_state_transaction!(state, block, stx);
+            Register::account(Account::new(ALICE_ID.clone()))
+                .expect_execute(&ALICE_ID, &mut stx, "seed authority");
+            grant_contract_lifecycle_authority(&mut stx, &ALICE_ID);
+            let deployment = scode::CommitContractDeployment {
+                // Refused directly after the policy check, so nothing later can defer.
+                expected_deploy_nonce: 1,
+                contract_address: ContractAddress::derive(
+                    stx.network_id(),
+                    &ALICE_ID,
+                    1,
+                    DataSpaceId::UNIVERSAL,
+                )
+                .expect("contract address"),
+                code_hash: Hash::new(b"unfinished protected namespace read"),
+                contract_alias: "apps::universal".parse().expect("contract alias"),
+                lease_expiry_ms: None,
+                expected_previous_contract_address: None,
+            };
+            let no_allocation =
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+            let error = norito::with_decode_limits_scope(no_allocation, || {
+                deployment.clone().execute(&ALICE_ID, &mut stx)
+            })
+            .expect_err("the nonce is stale");
+            let message = smart_contract_error_message(
+                iroha_data_model::ValidationFail::InstructionFailed(error),
+            );
+            assert_contains!(message, "stale contract deployment nonce", "{message}");
+            assert!(!stx.is_execution_deferred(), "without a policy nothing is deferred");
+
+            let parameter = iroha_data_model::parameter::custom::CustomParameter::new(
+                iroha_data_model::parameter::custom::CustomParameterId(
+                    crate::smartcontracts::code::PROTECTED_CONTRACT_NAMESPACES_PARAMETER
+                        .parse()
+                        .expect("parameter id"),
+                ),
+                Json::new(vec!["apps".to_owned()]),
+            );
+            stx.world.set_parameter_for_testing(Parameter::Custom(parameter)).expect("valid fixture parameters");
+            norito::with_decode_limits_scope(no_allocation, || {
+                deployment.execute(&ALICE_ID, &mut stx)
+            })
+            .expect_err("the instruction did not complete");
+            assert!(stx.is_execution_deferred());
+            assert!(stx.borrow_execution_deferral().unwrap().decode_refusal().is_some());
+        });
+        world_test!(activate_contract_instance_refuses_an_account_for_a_parliament_owned_contract {
             component_test_state_transaction!(state, block, stx);
             Register::account(Account::new(ALICE_ID.clone()))
                 .expect_execute(&ALICE_ID, &mut stx, "seed authority");
@@ -36137,11 +36259,11 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 expected_revision: 1,
                 code_hash,
             }
-            .expect_execute_err(&ALICE_ID, &mut stx, "protected namespace must remain governance-gated");
+            .expect_execute_err(&ALICE_ID, &mut stx, "an account cannot activate a Parliament-owned contract");
             let msg = smart_contract_error_message(
                 iroha_data_model::ValidationFail::InstructionFailed(err),
             );
-            assert_contains!(msg, "current account owner", "unexpected protected-namespace error: {msg}");
+            assert_contains!(msg, "current account owner", "unexpected ownership error: {msg}");
         });
         world_test!(contract_lifecycle_ownership_is_two_step_revocable_and_revision_guarded {
             component_test_state_transaction!(state, block, stx);

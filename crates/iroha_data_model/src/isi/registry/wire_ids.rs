@@ -62,7 +62,7 @@ macro_rules! built_in_wire_id_with_scope {
     not(test),
     allow(
         unused_macro_rules,
-        reason = "each form serves the payload shape of a future registration; the slice-tolerant form has no user yet"
+        reason = "each form serves one payload shape and decode policy, and stays defined even when no registration uses it"
     )
 )]
 macro_rules! built_in_wire_id {

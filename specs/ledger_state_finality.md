@@ -27,6 +27,14 @@ The governed commitment profile determines how to interpret those two raw
 digests. A reader of the GET response obtains them from the included finality
 proof. Proofs for individual keys use the signed POST below.
 
+Each read returns a complete executed block, so it pays the admission of the
+bridge finality routes: the finality rate cost, one heavy-query permit held by
+the worker that builds the proof, and the exact response bytes. A caller over
+any of these limits receives `429` and can repeat the read later. A response
+larger than the node's `torii.max_content_len` is never sent: like the bridge
+finality routes, these reads then answer `500`, and repeating the request does
+not help.
+
 Missing finality returns no successful response. Malformed, forged,
 wrong-height, or wrong-block evidence fails closed. The block result Merkle
 root and retired QC projections are not state-root or state-proof authorities.
@@ -89,7 +97,7 @@ in the same run. After the old endpoint was removed, the keyed reader measured
 this Mac. Remote network round-trip latency is additional.
 
 To repeat the keyed measurement, run
-`cargo iroha-fast -- test -p iroha_torii --lib measure_ironwood_payment_context_http -- --ignored --nocapture --test-threads=1`.
+`scripts/cargo_fast.sh -- test -p iroha_torii --lib measure_ironwood_payment_context_http -- --ignored --nocapture --test-threads=1`.
 
 The paired Core fixture also times complete signed-block execution, certification
 and publication, using 20 measured blocks per profile and reversing the run order.
@@ -98,6 +106,6 @@ times of 334.799, 257.038 and 235.010 ms for LtHash, versus 255.552, 252.292 and
 229.366 ms for keyed State, respectively. With no additional contract rows, a separate
 comparison measured 286.274 ms and 280.644 ms. Timing varies with host
 load. Reproduce the populated run with
-`IROHA_STATE_TIMING_ROWS=1024 cargo iroha-fast -- test -p iroha_core --lib certified_ironwood_state_publication_and_read_timing -- --ignored --nocapture --test-threads=1`.
+`IROHA_STATE_TIMING_ROWS=1024 scripts/cargo_fast.sh -- test -p iroha_core --lib certified_ironwood_state_publication_and_read_timing -- --ignored --nocapture --test-threads=1`.
 The additional memory retained by the radix index is measured in the
 [commitment benchmark](zk_delivery_plan.md#g3-selected-state-commitment-and-publication).

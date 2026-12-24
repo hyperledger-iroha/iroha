@@ -7330,21 +7330,100 @@ mod tests {
         DEFAULT_SUMERAGI_BLOCK_MAX_TRANSACTIONS, FaultArgs, FaultToggles, IzanamiArgs,
         NexusProfile, WorkloadProfile,
     };
-    use color_eyre::eyre::{WrapErr, eyre};
+    use color_eyre::eyre::{Report, WrapErr, eyre};
     use iroha_crypto::Hash;
     use iroha_data_model::isi::SetParameter;
     use iroha_test_network::init_instruction_registry;
     use std::{env, io};
     use tokio::time::timeout;
-    fn allow_net_for_tests() -> bool {
-        std::env::var("IZANAMI_ALLOW_NET")
-            .or_else(|_| std::env::var("IROHA_ALLOW_NET"))
-            .is_ok_and(|val| {
-                matches!(
-                    val.to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on" | "y"
-                )
-            })
+    /// Same switch and values as `integration_tests::sandbox::REQUIRE_NETWORK_ENV`.
+    const REQUIRE_NETWORK_ENV: &str = "IROHA_TEST_REQUIRE_NETWORK";
+    /// Whether a test network that a sandbox refuses is a failure instead of a skip.
+    fn network_required(raw: Option<&str>) -> Result<bool> {
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(eyre!(
+                "{REQUIRE_NETWORK_ENV} must be one of 1, true, yes, on, 0, false, no, or off; got {raw:?}"
+            )),
+        }
+    }
+    /// Whether the operating system refused a loopback socket, as restricted sandboxes do.
+    fn is_refused_socket(err: &Report) -> bool {
+        err.downcast_ref::<io::Error>()
+            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::PermissionDenied)
+            || ["Operation not permitted", "permission denied"]
+                .iter()
+                .any(|text| err.to_string().contains(text))
+    }
+    /// Fail on a refused loopback socket when `required`, else report the skip.
+    ///
+    /// The report bypasses libtest's output capture: a passing test would hide it otherwise.
+    fn refused_network(refusal: Report, required: bool, report: &mut impl io::Write) -> Result<()> {
+        let context = std::thread::current()
+            .name()
+            .unwrap_or("izanami network test")
+            .to_owned();
+        if required {
+            return Err(refusal.wrap_err(format!(
+                "{context}: {REQUIRE_NETWORK_ENV}=1 forbids skipping a refused network"
+            )));
+        }
+        writeln!(
+            report,
+            "skipping {context}: loopback sockets are refused: {refusal:#}"
+        )?;
+        Ok(())
+    }
+    /// Skip a test only for a refused loopback socket, and only when the network is optional.
+    fn skip_refused_network(err: Report) -> Result<()> {
+        if !is_refused_socket(&err) {
+            return Err(err);
+        }
+        let raw = match env::var(REQUIRE_NETWORK_ENV) {
+            Ok(raw) => Some(raw),
+            Err(env::VarError::NotPresent) => None,
+            Err(invalid) => return Err(invalid).wrap_err(REQUIRE_NETWORK_ENV),
+        };
+        refused_network(err, network_required(raw.as_deref())?, &mut io::stderr())
+    }
+    #[test]
+    fn a_refused_network_is_skipped_visibly_or_fails_when_required() {
+        let refused = || Report::new(io::Error::from(io::ErrorKind::PermissionDenied));
+        let mut report = Vec::new();
+        refused_network(refused(), false, &mut report).expect("an optional network may be skipped");
+        let report = String::from_utf8(report).expect("UTF-8 report");
+        assert!(report.starts_with("skipping "), "{report}");
+        let mut report = Vec::new();
+        let err = refused_network(refused(), true, &mut report).expect_err("a required network");
+        assert!(err.to_string().contains(REQUIRE_NETWORK_ENV), "{err}");
+        assert!(report.is_empty());
+
+        assert!(is_refused_socket(&refused()));
+        assert!(is_refused_socket(&eyre!(
+            "bind: Operation not permitted (os error 1)"
+        )));
+        assert!(is_refused_socket(&eyre!("bind: permission denied")));
+        let failure = eyre!("peer 0 exited during startup");
+        assert!(!is_refused_socket(&failure));
+        let err = skip_refused_network(failure).expect_err("a failed start is never a skip");
+        assert_eq!(err.to_string(), "peer 0 exited during startup");
+
+        for (raw, required) in [
+            (None, false),
+            (Some("1"), true),
+            (Some(" On "), true),
+            (Some("0"), false),
+            (Some("off"), false),
+        ] {
+            assert_eq!(network_required(raw).expect("valid switch"), required);
+        }
+        for raw in ["", "2", "required"] {
+            assert!(network_required(Some(raw)).is_err(), "{raw:?}");
+        }
     }
     fn checked_izanami_ed25519_key_fixture() -> KeyPair {
         KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
@@ -7406,34 +7485,57 @@ mod tests {
         );
         (pool, ingress_stats)
     }
-    fn test_prepared_network_builder(config: &ChaosConfig) -> Result<NetworkBuilder> {
+    fn test_prepared_chaos(config: &ChaosConfig) -> Result<PreparedChaos> {
         let account_qty = config.peer_count.saturating_mul(3).max(6);
-        let PreparedChaos { genesis, .. } = instructions::prepare_state(
+        instructions::prepare_state(
             account_qty,
             Some(config.peer_count),
             config.nexus.as_ref(),
             config.workload_profile,
             config.allow_contract_deploy_in_stable,
-        )?;
-        make_network_builder(config, genesis)
+        )
+    }
+    fn test_prepared_network_builder(config: &ChaosConfig) -> Result<NetworkBuilder> {
+        make_network_builder(config, test_prepared_chaos(config)?.genesis)
     }
     async fn start_test_prepared_network(config: &ChaosConfig) -> Result<Option<Network>> {
-        let builder = test_prepared_network_builder(config)?;
-        match builder.start().await {
-            Ok(network) => Ok(Some(network)),
-            Err(err) => {
-                let looks_like_permission_denied = err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|io_err| io_err.kind() == io::ErrorKind::PermissionDenied)
-                    || err.to_string().contains("Operation not permitted");
-                if looks_like_permission_denied {
-                    // CI sandboxes (or restricted environments) may block binding loopback ports.
-                    // Treat this as a skipped test rather than a hard failure so other coverage runs.
-                    return Ok(None);
-                }
-                Err(err)
-            }
+        let started = start_test_network_with_user(config).await?;
+        Ok(started.map(|(network, _)| network))
+    }
+    /// Start a network and return a user of its genesis that can submit transactions.
+    async fn start_test_network_with_user(
+        config: &ChaosConfig,
+    ) -> Result<Option<(Network, AccountRecord)>> {
+        let PreparedChaos { state, genesis, .. } = test_prepared_chaos(config)?;
+        match make_network_builder(config, genesis)?.start().await {
+            Ok(network) => Ok(Some((network, state.first_user().clone()))),
+            Err(err) => skip_refused_network(err).map(|()| None),
         }
+    }
+    /// Commit at least `blocks` new blocks by applying as many transactions one after the other.
+    ///
+    /// An idle chain makes no block (`specs/sumeragi.md` section 6.10), so a test that waits for
+    /// a height has to submit the work for it. Each transaction is applied before the next one is
+    /// sent, so no two of them share a block.
+    async fn commit_blocks(network: &Network, user: &AccountRecord, blocks: u64) -> Result<()> {
+        let peer = network.peer().clone();
+        let user = user.clone();
+        tokio::task::spawn_blocking(move || {
+            let client = peer.client_for(&user.id, user.key_pair.private_key().clone());
+            for index in 1..=blocks {
+                client
+                    .submit(
+                        Log::new(Level::INFO, format!("izanami test block {index}")),
+                        iroha_data_model::transaction::FeePaymentIntent::authority(
+                            Vec::new(),
+                            None,
+                        ),
+                    )
+                    .wrap_err_with(|| format!("commit test block {index} of {blocks}"))?;
+            }
+            Ok(())
+        })
+        .await?
     }
     fn build_test_prepared_network(config: &ChaosConfig) -> Result<Option<Network>> {
         let builder = test_prepared_network_builder(config)?;
@@ -7445,8 +7547,9 @@ mod tests {
                     .cloned()
                     .or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string))
                     .unwrap_or_default();
-                if msg.contains("Operation not permitted") || msg.contains("permission denied") {
-                    return Ok(None);
+                let refusal = eyre!(msg);
+                if is_refused_socket(&refusal) {
+                    return skip_refused_network(refusal).map(|()| None);
                 }
                 std::panic::resume_unwind(payload);
             }
@@ -7704,10 +7807,6 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn npos_network_progresses() -> Result<()> {
-        if !allow_net_for_tests() {
-            // Restricted sandboxes may forbid binding loopback ports; treat this as a skipped check.
-            return Ok(());
-        }
         crate::config::init_tracing_with_filter("warn");
         init_instruction_registry();
         let nexus = NexusProfile::sora_defaults()?;
@@ -7719,9 +7818,11 @@ mod tests {
             nexus: Some(nexus),
             ..test_chaos_config()
         };
-        let Some(network) = start_test_prepared_network(&config).await? else {
+        let Some((network, user)) = start_test_network_with_user(&config).await? else {
             return Ok(());
         };
+        // Genesis is block 1.
+        commit_blocks(&network, &user, 3).await?;
         network
             .ensure_blocks_with(|height| height.total >= 4)
             .await
@@ -8625,9 +8726,6 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn nexus_status_reports_teu_metrics() -> Result<()> {
-        if !allow_net_for_tests() {
-            return Ok(());
-        }
         crate::config::init_tracing_with_filter("warn");
         init_instruction_registry();
         let nexus = NexusProfile::sora_defaults().expect("nexus profile");
@@ -8643,16 +8741,7 @@ mod tests {
         };
         let status = match network.peer().status().await {
             Ok(status) => status,
-            Err(err) => {
-                let looks_like_permission_denied = err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|io_err| io_err.kind() == io::ErrorKind::PermissionDenied)
-                    || err.to_string().contains("Operation not permitted");
-                if looks_like_permission_denied {
-                    return Ok(());
-                }
-                return Err(err);
-            }
+            Err(err) => return skip_refused_network(err),
         };
         let expected_lanes = nexus.lane_catalog.lane_count().get() as usize;
         assert!(
@@ -9917,9 +10006,6 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wait_for_target_blocks_reaches_target() -> Result<()> {
-        if !allow_net_for_tests() {
-            return Ok(());
-        }
         crate::config::init_tracing_with_filter("warn");
         init_instruction_registry();
         let config = ChaosConfig {
@@ -9929,11 +10015,11 @@ mod tests {
             fault_interval: Duration::from_secs(5)..=Duration::from_secs(5),
             ..test_chaos_config()
         };
-        let Some(network) = start_test_prepared_network(&config).await? else {
+        let Some((network, user)) = start_test_network_with_user(&config).await? else {
             return Ok(());
         };
         let run_control = RunControl::new(Instant::now() + Duration::from_secs(20));
-        let progress = wait_for_target_blocks(
+        let wait = wait_for_target_blocks(
             network.peers(),
             2,
             0,
@@ -9948,8 +10034,9 @@ mod tests {
                 fault_start_at: Instant::now(),
                 fault_end_at: Instant::now(),
             },
-        )
-        .await?;
+        );
+        // Genesis is block 1; the wait has to see the second block arrive.
+        let (progress, ()) = tokio::try_join!(wait, commit_blocks(&network, &user, 1))?;
         assert!(progress.target_reached);
         network.shutdown().await;
         Ok(())
@@ -9957,9 +10044,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wait_for_target_blocks_soft_kpi_allows_duration_completion_without_target()
     -> Result<()> {
-        if !allow_net_for_tests() {
-            return Ok(());
-        }
         crate::config::init_tracing_with_filter("warn");
         init_instruction_registry();
         let config = ChaosConfig {
@@ -10004,9 +10088,6 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wait_for_target_blocks_soft_kpi_enforces_latency_gate_at_duration_end() -> Result<()> {
-        if !allow_net_for_tests() {
-            return Ok(());
-        }
         crate::config::init_tracing_with_filter("warn");
         init_instruction_registry();
         let config = ChaosConfig {
@@ -10016,12 +10097,13 @@ mod tests {
             fault_interval: Duration::from_secs(5)..=Duration::from_secs(5),
             ..test_chaos_config()
         };
-        let Some(network) = start_test_prepared_network(&config).await? else {
+        let Some((network, user)) = start_test_network_with_user(&config).await? else {
             return Ok(());
         };
-        let run_control = RunControl::new(Instant::now() + Duration::from_secs(3));
+        // The run lasts until this deadline: long enough to measure one real block interval.
+        let run_control = RunControl::new(Instant::now() + Duration::from_secs(20));
         let target_blocks = 10_000;
-        let result = wait_for_target_blocks(
+        let wait = wait_for_target_blocks(
             network.peers(),
             target_blocks,
             0,
@@ -10036,14 +10118,17 @@ mod tests {
                 fault_start_at: Instant::now(),
                 fault_end_at: Instant::now(),
             },
-        )
-        .await;
+        );
+        // The first sample is genesis, which counts as one millisecond and passes the gate.
+        let (result, committed) = tokio::join!(wait, commit_blocks(&network, &user, 1));
         network.shutdown().await;
+        committed?;
         let err = result.expect_err(
             "soft-KPI runs should fail when the latency p95 gate is exceeded at duration end",
         );
         assert!(
             err.to_string().contains("p95 block interval")
+                && err.to_string().contains("exceeded threshold 1ms")
                 && err.to_string().contains("checkpoint duration_deadline"),
             "expected duration-end latency gate error, got: {err}"
         );
@@ -10878,9 +10963,6 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runner_respects_deadline_and_shuts_down() -> Result<()> {
-        if !allow_net_for_tests() {
-            return Ok(());
-        }
         crate::config::init_tracing_with_filter("warn");
         init_instruction_registry();
         let config = ChaosConfig {
@@ -10892,16 +10974,7 @@ mod tests {
         };
         let runner = match IzanamiRunner::new(config).await {
             Ok(runner) => runner,
-            Err(err) => {
-                let looks_like_permission_denied = err
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|io_err| io_err.kind() == io::ErrorKind::PermissionDenied)
-                    || err.to_string().contains("Operation not permitted");
-                if looks_like_permission_denied {
-                    return Ok(());
-                }
-                return Err(err);
-            }
+            Err(err) => return skip_refused_network(err),
         };
         Box::pin(timeout(Duration::from_secs(20), runner.run()))
             .await

@@ -112,8 +112,9 @@ impl Relay {
     /// The relay has no trace of the circuit, except the record that states `reason`.
     async fn assert_released(&self, reason: &str) {
         assert_eq!(self.resources.registry.active_len(), 0);
-        let rested = Instant::now() + Duration::from_millis(1);
-        let slot = self.congestion.reserve(self.remote, rested);
+        // The slot and not the cooldown between two handshakes decides here.
+        let later = Instant::now() + Duration::from_secs(1);
+        let slot = self.congestion.reserve(self.remote, later);
         slot.expect("the congestion slot is free again");
         let ended = self.records("circuit_closed").await;
         let [ended] = ended.as_slice() else {

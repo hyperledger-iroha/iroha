@@ -436,18 +436,37 @@ struct SocketAdmissionState {
     active: usize,
     active_by_ip: HashMap<IpAddr, usize>,
 }
-/// Listener-level connection admission enforced before any HTTP parsing.
+/// Admission by address, of connections before any HTTP parsing and of the streams that hold
+/// one for as long as their client wants.
 #[derive(Debug)]
 struct SocketAdmission {
     max_connections: usize,
     max_connections_per_ip: usize,
+    /// One proxy address carries many clients: it has a limit of its own, below the total.
+    max_connections_per_trusted_proxy: usize,
+    trusted_proxies: Arc<Vec<limits::IpNet>>,
     state: parking_lot::Mutex<SocketAdmissionState>,
 }
 impl SocketAdmission {
     fn new(max_connections: NonZeroUsize, max_connections_per_ip: NonZeroUsize) -> Arc<Self> {
+        Self::with_trusted_proxies(
+            max_connections,
+            max_connections_per_ip,
+            max_connections_per_ip,
+            Arc::default(),
+        )
+    }
+    fn with_trusted_proxies(
+        max_connections: NonZeroUsize,
+        max_connections_per_ip: NonZeroUsize,
+        max_connections_per_trusted_proxy: NonZeroUsize,
+        trusted_proxies: Arc<Vec<limits::IpNet>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             max_connections: max_connections.get(),
             max_connections_per_ip: max_connections_per_ip.get(),
+            max_connections_per_trusted_proxy: max_connections_per_trusted_proxy.get(),
+            trusted_proxies,
             state: parking_lot::Mutex::new(SocketAdmissionState {
                 active: 0,
                 active_by_ip: HashMap::new(),
@@ -458,7 +477,13 @@ impl SocketAdmission {
         let remote_ip = canonical_socket_ip(remote_ip);
         let mut state = self.state.lock();
         let active_for_ip = state.active_by_ip.get(&remote_ip).copied().unwrap_or(0);
-        if state.active >= self.max_connections || active_for_ip >= self.max_connections_per_ip {
+        let max_for_ip = if limits::cidr_contains(&self.trusted_proxies, remote_ip) {
+            self.max_connections_per_trusted_proxy
+        } else {
+            self.max_connections_per_ip
+        };
+        let at_capacity = state.active >= self.max_connections;
+        if at_capacity || active_for_ip >= max_for_ip {
             return None;
         }
         state.active = state
@@ -506,6 +531,30 @@ impl Drop for SocketPermit {
         if *active_for_ip == 0 {
             state.active_by_ip.remove(&self.remote_ip);
         }
+    }
+}
+/// Refused sockets since the last report. A refused socket reaches its client as a reset
+/// connection, so the log is the only place that can explain it.
+#[derive(Debug, Default)]
+struct RefusedSockets {
+    unreported: u64,
+    reported_at: Option<std::time::Instant>,
+}
+impl RefusedSockets {
+    /// Shortest time between two reports.
+    const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+    /// Count one refusal. Return the number to report now, if a report is due.
+    fn note(&mut self, now: std::time::Instant) -> Option<u64> {
+        self.unreported = self.unreported.saturating_add(1);
+        if self
+            .reported_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::REPORT_INTERVAL)
+        {
+            return None;
+        }
+        self.reported_at = Some(now);
+        Some(std::mem::take(&mut self.unreported))
     }
 }
 /// Safe Tokio-to-Hyper I/O adapter used by both accepted and proxied sockets.
@@ -891,6 +940,8 @@ async fn serve_torii_public_inner(
     https: Option<public_tls::BoundHttpsListener>,
     router: Router,
     transport: ValidatedToriiHttpTransport,
+    trusted_proxies: Arc<Vec<limits::IpNet>>,
+    telemetry: routing::MaybeTelemetry,
     shutdown_signal: ShutdownSignal,
 ) -> std::io::Result<()> {
     enum ServerEvent {
@@ -904,7 +955,13 @@ async fn serve_torii_public_inner(
 
     let config = transport.config;
     // There is exactly one pool and one task set, including incomplete TLS handshakes.
-    let admission = SocketAdmission::new(config.max_connections, config.max_connections_per_ip);
+    let admission = SocketAdmission::with_trusted_proxies(
+        config.max_connections,
+        config.max_connections_per_ip,
+        config.max_connections_per_trusted_proxy,
+        trusted_proxies,
+    );
+    let mut refused = RefusedSockets::default();
     let mut connections = JoinSet::new();
 
     loop {
@@ -937,8 +994,21 @@ async fn serve_torii_public_inner(
             ServerEvent::ConnectionFinished(None) => {}
             ServerEvent::Accepted(Ok((stream, remote)), identity) => {
                 let Some(permit) = admission.try_acquire(remote.ip()) else {
-                    iroha_logger::debug!(%remote, "Torii rejected TCP connection at listener capacity");
                     drop(stream);
+                    telemetry.with_metrics(|telemetry| {
+                        telemetry.inc_torii_pre_auth_reject("socket_cap");
+                    });
+                    if let Some(refused) = refused.note(std::time::Instant::now()) {
+                        iroha_logger::warn!(
+                            %remote,
+                            refused,
+                            max_connections = config.max_connections.get(),
+                            max_connections_per_ip = config.max_connections_per_ip.get(),
+                            max_connections_per_trusted_proxy =
+                                config.max_connections_per_trusted_proxy.get(),
+                            "Torii refused TCP connections at listener capacity"
+                        );
+                    }
                     continue;
                 };
                 let identity = identity.map(|identity| {
@@ -995,10 +1065,20 @@ async fn serve_torii_public(
     https: Option<public_tls::BoundHttpsListener>,
     router: Router,
     transport: ValidatedToriiHttpTransport,
+    trusted_proxies: Arc<Vec<limits::IpNet>>,
+    telemetry: routing::MaybeTelemetry,
     shutdown_signal: ShutdownSignal,
 ) -> std::io::Result<()> {
-    let result =
-        serve_torii_public_inner(listener, https, router, transport, shutdown_signal.clone()).await;
+    let result = serve_torii_public_inner(
+        listener,
+        https,
+        router,
+        transport,
+        trusted_proxies,
+        telemetry,
+        shutdown_signal.clone(),
+    )
+    .await;
     if result.is_err() {
         shutdown_signal.send();
     }
@@ -2622,6 +2702,8 @@ struct AppState {
     trusted_proxy_nets: Arc<Vec<limits::IpNet>>,
     norito_rpc_mtls_trusted_proxy_nets: Arc<Vec<limits::IpNet>>,
     preauth_gate: Arc<limits::PreAuthGate>,
+    /// Event streams and WebSocket sessions, counted by forwarded client address.
+    stream_admission: Arc<SocketAdmission>,
     queue: Arc<Queue>,
     pipeline_status_cache: Arc<PipelineStatusCache>,
     high_load_tx_threshold: usize,
@@ -3933,6 +4015,20 @@ impl ConnScheme {
         }
     }
 }
+/// Whether the matched route holds its connection for a stream. The route catalogue gives
+/// every long-lived route one of these two transports.
+fn request_opens_stream<B>(req: &axum::http::Request<B>) -> bool {
+    use iroha_torii_shared::route_catalog::RouteTransport;
+    req.extensions()
+        .get::<MatchedRouteMetadata>()
+        .and_then(MatchedRouteMetadata::transport)
+        .is_some_and(|transport| {
+            matches!(
+                transport,
+                RouteTransport::ServerSentEvents | RouteTransport::WebSocket
+            )
+        })
+}
 fn request_has_canonical_websocket_handshake<B>(req: &axum::http::Request<B>) -> bool {
     let websocket_route = req
         .extensions()
@@ -3998,6 +4094,8 @@ fn request_has_canonical_websocket_handshake<B>(req: &axum::http::Request<B>) ->
 /// Held admission permit and telemetry accounting for one active request or upgraded connection.
 pub(crate) struct PreAuthRequestGuard {
     _permit: limits::PreAuthPermit,
+    /// Present for a route that keeps its connection until the client or Torii ends the stream.
+    _stream: Option<SocketPermit>,
     telemetry: routing::MaybeTelemetry,
     scheme: ConnScheme,
 }
@@ -4052,12 +4150,24 @@ impl AppState {
         &self,
         ip: Option<IpAddr>,
         scheme: ConnScheme,
+        opens_stream: bool,
     ) -> Result<PreAuthRequestGuard, limits::RejectReason> {
         let permit = self.preauth_gate.acquire(ip, Some(scheme.label())).await?;
+        // The guard lives as long as the response body or the upgraded session, so the
+        // stream counts against its client and the total for exactly that time.
+        let stream = opens_stream
+            .then(|| {
+                let client = ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                self.stream_admission
+                    .try_acquire(client)
+                    .ok_or(limits::RejectReason::StreamCap)
+            })
+            .transpose()?;
         let telemetry = self.telemetry.clone();
         telemetry.with_metrics(|telemetry| telemetry.inc_torii_active_conn(scheme.label()));
         Ok(PreAuthRequestGuard {
             _permit: permit,
+            _stream: stream,
             telemetry,
             scheme,
         })
@@ -4531,7 +4641,8 @@ async fn enforce_preauth(
     // not collapse into a single pre-auth bucket keyed by the proxy itself.
     let remote_ip = limits::effective_remote_ip(req.headers(), transport_ip);
     let scheme = ConnScheme::from_request(&req);
-    match app.acquire_preauth(remote_ip, scheme).await {
+    let opens_stream = request_opens_stream(&req);
+    match app.acquire_preauth(remote_ip, scheme, opens_stream).await {
         Ok(guard) => {
             if matches!(scheme, ConnScheme::Ws) && !request_has_canonical_websocket_handshake(&req)
             {
@@ -4589,6 +4700,11 @@ async fn enforce_preauth(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "preauth_scheme_capacity",
                     "Torii pre-auth transport connection limit reached.",
+                ),
+                limits::RejectReason::StreamCap => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "preauth_stream_capacity",
+                    "Torii event stream limit reached, for this client or for all clients.",
                 ),
             };
             let payload = ErrorEnvelope::new(code, message).with_details(ErrorDetails {
@@ -7359,6 +7475,23 @@ fn negotiate_heavy_query_response_format(
     utils::negotiate_response_format(headers.get(axum::http::header::ACCEPT))
 }
 const FINALITY_HEAVY_QUERY_RATE_COST: u64 = 8;
+/// Admit one read which builds complete finality proofs: charge the caller the
+/// weighted finality cost, then take the heavy-query permit its worker retains.
+async fn admit_finality_query(
+    app: &SharedAppState,
+    headers: &axum::http::HeaderMap,
+    remote: IpAddr,
+    route: &'static str,
+) -> Result<QueryAdmissionPermit, Error> {
+    let key = rate_limit_key(
+        headers,
+        Some(remote),
+        route,
+        app.authenticated_api_token_principal(headers),
+    );
+    rate_limit_requests_with_cost(app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
+    acquire_query_admission(app.as_ref(), true).await
+}
 const BRIDGE_FINALITY_CHALLENGE_HEADER: &str = "x-iroha-finality-challenge";
 fn bridge_finality_challenge(headers: &axum::http::HeaderMap) -> Result<[u8; 32], Error> {
     let all_values = headers.get_all(BRIDGE_FINALITY_CHALLENGE_HEADER);
@@ -26016,14 +26149,13 @@ async fn handler_bridge_finality_attestation_inner(
         Err(response) => return Ok(response),
     };
     // Both selectors share one bucket so `latest` cannot widen the proof budget.
-    let key = rate_limit_key(
+    let query_permit = admit_finality_query(
+        &app,
         &headers,
-        Some(remote_ip),
+        remote_ip,
         "/v1/bridge/finality/attestation/{height}",
-        app.authenticated_api_token_principal(&headers),
-    );
-    rate_limit_requests_with_cost(&app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
-    let query_permit = acquire_query_admission(app.as_ref(), true).await?;
+    )
+    .await?;
     let build_fingerprint = iroha_crypto::Hash::new_from_chunks(&[
         app.build_status.version.as_bytes(),
         app.build_status.git_commit_sha.as_bytes(),
@@ -26083,14 +26215,13 @@ async fn handler_bridge_finality_bundle(
         Ok(format) => format,
         Err(response) => return Ok(response),
     };
-    let key = rate_limit_key(
+    let query_permit = admit_finality_query(
+        &app,
         &headers,
-        Some(remote_ip),
+        remote_ip,
         "/v1/bridge/finality/bundle/{height}",
-        app.authenticated_api_token_principal(&headers),
-    );
-    rate_limit_requests_with_cost(&app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
-    let query_permit = acquire_query_admission(app.as_ref(), true).await?;
+    )
+    .await?;
     #[cfg(feature = "telemetry")]
     if api_token_principal.is_some() {
         crate::telemetry::report_torii_api_hit(&app.telemetry, "v1/bridge/finality/bundle");
@@ -42617,6 +42748,10 @@ ingress,
                 &self.norito_rpc.mtls_trusted_proxy_cidrs,
             )),
             preauth_gate: self.preauth_gate.clone(),
+            stream_admission: SocketAdmission::new(
+                self.http_transport.max_streams,
+                self.http_transport.max_streams_per_client,
+            ),
             queue: self.queue.clone(),
             pipeline_status_cache: self.pipeline_status_cache.clone(),
             mcp: self.mcp.clone(),
@@ -43679,6 +43814,8 @@ ingress,
             https,
             api_router,
             http_transport,
+            Arc::clone(&self.trusted_proxy_nets),
+            self.telemetry.clone(),
             shutdown_signal.clone(),
         );
         let server = async {

@@ -134,6 +134,7 @@ State interval must start after H.
 ```sh
 iroha-stock taira-policy --genesis "$GENESIS" --genesis-proof "$TAIRA_HISTORY/1.norito" --genesis-sha256 "$SIGNED_GENESIS_SHA256" \
   --genesis-authority "$AUTHORITY" --network-id "$NETWORK_ID" --chain "$CHAIN" \
+  --encoding-boundary "$ENCODING_BOUNDARY" \
   --initial-validator "$B0" --initial-validator "$B1" --initial-validator "$B2" --initial-validator "$B3" \
   --activation-height "$H" --activation-result "$ACTIVATION_RESULT" \
   --schema "$SCHEMA_HEX" --first "$FIRST" --last "$LAST" --output "$TAIRA_PINS" \
@@ -143,9 +144,14 @@ iroha-stock taira-policy --genesis "$GENESIS" --genesis-proof "$TAIRA_HISTORY/1.
 
 Supply the original signed proposal in `$GENESIS` and the complete original
 height-one proof in `$TAIRA_HISTORY/1.norito`. The reconstructed proposal
-must match the signed file byte for byte. Install `taira-pins.norito` under
-`pq-finality/` and the checked proofs in `pq-finality/taira-history/` on
-each validator. Follow the [archive procedure](../../docs/source/sumeragi_pq_archive.md#taira-npos-migration-only).
+must match the signed file byte for byte. Set `$ENCODING_BOUNDARY` to the
+independently authenticated `taira-encoding.norito`, the same file each
+validator holds under `pq-finality/`. It pins the foundation checkpoint, the
+last block with the predecessor encoding and the first current one. See the
+[recovery prerequisites](../../docs/source/sumeragi_pq_archive.md#recovery-prerequisites).
+
+Install `taira-pins.norito` under `pq-finality/` and the checked proofs in
+`pq-finality/taira-history/` on each validator. Follow the [archive procedure](../../docs/source/sumeragi_pq_archive.md#taira-npos-migration-only).
 Distribute the separately tagged `policy.norito` with its authenticated digest.
 The existing history, witness, publication, stream and receipt commands use
 this same policy. Heights 2 through H use original native proofs under
@@ -1049,33 +1055,33 @@ This posts to `/v1/zk/vote/tally` and prints the snapshot-bound JSON response, e
 
 ### Governance helpers (app API convenience)
 
-Build governance transaction skeletons and query governance state via Torii app endpoints. The server does not sign or submit transactions; clients assemble and POST to `/v1/pipeline/transactions`.
+Submit governance transactions and query governance state. The CLI signs every transaction locally; Torii's app endpoints never sign or submit one.
 
-- Propose deployment of IVM bytecode via governance:
+- Propose deployment of IVM bytecode via governance. This signs and submits a
+  `ProposeDeployContract` transaction, waits for the result and prints one JSON
+  receipt with `hash`, `transaction`, `fee_quote`, `proposal_id` and
+  `contract_address`. The configured account needs `CanProposeContractDeployment`
+  for that address:
 
 ```bash
-iroha app gov deploy propose \
+iroha --fee-payer authority app gov deploy propose \
   --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw \
   --code-hash <64-lowercase-hex> --abi-hash <64-lowercase-hex> \
   --abi-version 1
 ```
 
-Responds with `{ proposal_id, tx_instructions: [{ wire_id, payload_hex }] }`.
 The certificate lifecycle and enactment height are Core-derived; this command
-accepts no referendum window or voting mode.
+accepts no referendum window or voting mode. With `--contract-alias` the
+configured node resolves the address, so check the printed address.
 
-- Submit a ballot (auto-detects referendum mode unless overridden):
-
-```bash
-iroha app gov vote --referendum-id r1 --backend halo2/ipa \
-  --envelope-b64 BASE64_ENVELOPE \
-  [--public public.json]
-```
-
-For plain (non-ZK) referenda provide the required fields explicitly:
+- Cast a plain ballot on an existing standalone referendum. This signs and
+  submits a `CastPlainBallot` transaction, waits for the result and prints the
+  transaction hash. `--owner` must be the configured account. The command fails
+  when the chain refuses the ballot, for example because the referendum does not
+  exist. Standalone ZK ballots are not supported:
 
 ```bash
-iroha app gov vote --referendum-id r1 --mode plain --owner <canonical-i105-owner> \
+iroha --fee-payer authority app gov vote --referendum-id r1 --owner <canonical-i105-owner> \
   --amount 1000 --duration-blocks 6000 --direction Aye
 ```
 
@@ -1083,9 +1089,32 @@ Proposal-backed Parliament decisions are certificate driven. The node advances
 certified attempts at their consensus-scheduled due height; the CLI does not
 expose client finalization or proposal-enactment drafts.
 
-- Apply protected namespaces on the server (admin/testing):
+- Replace or empty the list of protected contract namespaces. Each command signs
+  and submits a `SetParameter` transaction with the complete new list, waits for
+  the result and prints the transaction hash. The configured account needs
+  `CanSetParameters`:
 
-  iroha app gov protected apply --namespaces apps,system
+  iroha --fee-payer authority app gov protected set --namespaces universal
+  iroha --fee-payer authority app gov protected clear
+
+  An entry protects a contract address if it is `*`, the exact address,
+  `dataspace:<id>`, or a data space alias such as `universal`; any other entry
+  protects nothing.
+
+  **Check which contracts already run at an address before you protect it.**
+  Contract-call transactions to a protected address are refused, unless an enacted
+  deployment proposal names the contract's current code. So a contract deployed
+  before the list changed can no longer be called directly. Neither can a contract
+  that Parliament deployed, once its owner activates a new revision. No proposal can
+  restore the calls, because a deployment proposal needs an address that was never
+  used. Changing the list restores them.
+
+  Only Parliament can deploy to a protected address. In this release no supported
+  Parliament ballot can approve a contract deployment, so expect that nobody can
+  deploy there until the list changes.
+
+  Read the committed list back with `iroha app gov protected get`. Add
+  `--emit-instructions` before `app` to print the instruction without submitting it.
 
 - Build governance metadata for protected-namespace admission:
 

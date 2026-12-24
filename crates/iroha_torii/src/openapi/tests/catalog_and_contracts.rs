@@ -2122,6 +2122,18 @@ fn generated_operations_declare_tool_effects() {
             .and_then(Value::as_str),
         Some("operator")
     );
+    assert_eq!(
+        protected_namespaces
+            .get("responses")
+            .and_then(|responses| responses.get("200"))
+            .and_then(|response| response.get("content"))
+            .and_then(|content| content.get("application/json"))
+            .and_then(|media| media.get("schema"))
+            .and_then(|schema| schema.get("$ref"))
+            .and_then(Value::as_str),
+        Some("#/components/schemas/GovernanceProtectedNamespacesDraftResponseV1"),
+        "the route must document its unsubmitted draft"
+    );
     for route in RouteCatalog::new(CATALOGED_ROUTES)
         .project(
             route_catalog::CatalogProjection::OpenApi,

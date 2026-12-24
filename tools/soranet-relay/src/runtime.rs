@@ -23,8 +23,8 @@ use iroha_crypto::{
     Algorithm, KeyPair, PrivateKey,
     soranet::{
         certificate::{
-            PRIVATE_READ_ENDPOINT_TAG, RelayCertificateBundleV2, RelayEndpointV2,
-            leaf_certificate_spki_sha256, select_vpn_endpoint,
+            RelayCertificateBundleV2, leaf_certificate_spki_sha256, select_circuit_endpoint,
+            select_vpn_endpoint,
         },
         constant_rate::{
             CONSTANT_RATE_CELL_BYTES, CONSTANT_RATE_DELIVERY_WINDOW,
@@ -694,26 +694,6 @@ fn verify_signed_puzzle_ticket_binding(
             }
         })
     })
-}
-/// The signed endpoint of the general listener. The private-read service has a
-/// listener and a TLS key of its own, so its endpoints do not count.
-fn select_circuit_endpoint(endpoints: &[RelayEndpointV2]) -> Option<&RelayEndpointV2> {
-    endpoints
-        .iter()
-        .filter(|endpoint| {
-            endpoint
-                .tags
-                .iter()
-                .all(|tag| tag != PRIVATE_READ_ENDPOINT_TAG)
-        })
-        .min_by_key(|endpoint| {
-            (
-                endpoint.priority,
-                endpoint.quic_multiaddr.as_str(),
-                endpoint.tls_server_name.as_str(),
-                endpoint.tls_spki_sha256,
-            )
-        })
 }
 fn continue_after_admission<T>(
     admission: Result<(), HandshakeError>,

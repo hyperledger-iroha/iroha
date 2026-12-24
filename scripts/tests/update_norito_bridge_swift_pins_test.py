@@ -431,6 +431,24 @@ def validate(
                 self.assertEqual(self.loader.read_bytes(), preimage)
         self.assertEqual(output.read_bytes(), preimage)
 
+    def test_demo_source_drift_requires_an_explicit_non_release_allowance(self) -> None:
+        self.write_loader(self.hashes)
+        environment = os.environ.copy()
+        environment["MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG"] = str(self.temporary_root / "drift.jsonl")
+        output = self.temporary_root / "NativeBridge.demo-drift.swift"
+        digest = hashlib.sha256(self.loader.read_bytes()).hexdigest()
+        for arguments in (
+            ("--check",),
+            ("--output", str(output), "--expected-preimage-sha256", digest),
+        ):
+            with self.subTest(arguments=arguments):
+                refused = self.run_owner(*arguments, environment=environment)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("never release evidence", refused.stderr)
+                self.assertFalse(output.exists())
+                accepted = self.run_owner(*arguments, "--allow-dirty-source", environment=environment)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
     def test_dirty_source_allowance_keeps_provenance_and_preimage_guards(self) -> None:
         """A CLI allowance cannot bypass the rejecting provenance test double."""
         self.write_loader(self.hashes)

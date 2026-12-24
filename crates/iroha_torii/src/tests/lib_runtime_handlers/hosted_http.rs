@@ -293,7 +293,7 @@ impl HostedGateway {
 /// Return an affinity key that selects `slot` of the two-replica service.
 #[cfg(feature = "app_api")]
 fn hosted_affinity_for_slot(slot: u16) -> String {
-    (0..)
+    (0..1_000)
         .map(|index| format!("session-{index}"))
         .find(|key| super::HostedHttpAffinity::Declared(key.clone()).slot("web_portal", 2) == slot)
         .expect("a key for each slot")
