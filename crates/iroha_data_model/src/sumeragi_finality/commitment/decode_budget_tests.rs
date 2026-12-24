@@ -427,7 +427,8 @@ fn payload_len(value: &dyn norito::SerializePayload) -> usize {
     norito::core::encoded_payload_len(value).unwrap()
 }
 
-fn assert_rotating_result(value: &ExecutionResultCommitment, bytes: &[u8]) {
+/// Check the stored preimage `X ‖ body` of one rotating result and return it.
+fn assert_rotating_result(value: &ExecutionResultCommitment, bytes: &[u8]) -> Vec<u8> {
     let boundary = value.schedule.boundary.as_ref().unwrap();
     let header = SccpFinalityHeaderV1::from_fields(&SccpFinalityHeaderFieldsV1 {
         network_id: *value.schedule.current.network_id.as_bytes(),
@@ -451,6 +452,127 @@ fn assert_rotating_result(value: &ExecutionResultCommitment, bytes: &[u8]) {
         CertifiedResultV1::decode(&preimage, CertifiedResultScope::TairaGlobal).unwrap(),
         certified
     );
+    preimage
+}
+
+/// The Load finality envelope of the block that certifies `value`, whose result preimage is
+/// `result_preimage`, with one exact quorum of ML-DSA-65 signature widths.
+///
+/// Its hashes and signatures are filler: this is a codec fixture of the real field widths, not
+/// a certified block.
+#[cfg(feature = "pqc")]
+fn load_finality_frame(
+    value: &ExecutionResultCommitment,
+    result_preimage: Vec<u8>,
+    skipped_leaders: usize,
+    control_witness: &[u8],
+) -> crate::kagemusha::KagemushaWalletLoadFinalityV1 {
+    use iroha_sumeragi::{
+        message::{BlockHeader, Qc, VoteKind},
+        types::{
+            AggregateSignature, Bitmap, ControlWitness, EpochId, Hash32, ML_DSA_SIGNATURE_LEN,
+            PublicKey,
+        },
+    };
+    let committee = &value.schedule.current.committee;
+    let seats = committee.len();
+    let quorum = seats - (seats - 1) / 3;
+    let instance = Hash32([0x81; 32]);
+    let epoch = EpochId {
+        epoch: value.schedule.current.authorization.epoch,
+        context: Hash32([0x82; 32]),
+    };
+    let view = u64::try_from(skipped_leaders).unwrap();
+    let header = BlockHeader {
+        instance,
+        epoch,
+        height: value.height,
+        origin_view: view,
+        parent_hash: Hash32([0x83; 32]),
+        parent_result: Hash32([0x84; 32]),
+        payload_hash: Hash32([0x85; 32]),
+        availability_digest: Hash32([0x86; 32]),
+        payload_len: 1,
+        proposer: 0,
+        skipped_leaders: committee
+            .iter()
+            .take(skipped_leaders)
+            .map(|member| {
+                let (_, key) = member.validator.public_key().try_to_bytes().unwrap();
+                PublicKey::new(key.to_vec()).unwrap()
+            })
+            .collect(),
+        control_witness: ControlWitness::try_from_slice(control_witness).unwrap(),
+    };
+    let commit_qc = Qc {
+        kind: VoteKind::Commit,
+        instance,
+        epoch,
+        height: value.height,
+        view,
+        block_hash: Hash32([0x87; 32]),
+        result: Hash32([0x88; 32]),
+        signers: Bitmap::from_indices(seats, 0..u32::try_from(quorum).unwrap()).unwrap(),
+        agg_sig: AggregateSignature::from_mldsa(&vec![0x89; quorum * ML_DSA_SIGNATURE_LEN])
+            .unwrap(),
+    };
+    crate::kagemusha::KagemushaWalletLoadFinalityV1 {
+        version: 1,
+        receipt_digest: [2; 32],
+        certificate: crate::sumeragi_finality::SumeragiCommitCertificateV1 {
+            consensus_header: norito::encode_canonical(&header).unwrap(),
+            commit_qc: norito::encode_canonical(&commit_qc).unwrap(),
+            result_preimage,
+        },
+        event_proof: iroha_crypto::MerkleProof::from_audit_path(
+            u32::MAX,
+            vec![Some(HashOf::from_untyped_unchecked(Hash::new(b"Load event"))); 32],
+        ),
+    }
+}
+
+/// A Load committed in the last block of an epoch carries the certificate of that block, whose
+/// result holds three complete rosters. 16 ML-DSA-65 seats are the smallest committee for which
+/// this object exceeds 256 KiB without a skipped leader; 31 seats with every leader skipped and
+/// a full control witness are the largest.
+#[cfg(feature = "pqc")]
+#[test]
+fn load_finality_of_an_mldsa_epoch_boundary_fits_its_envelope() {
+    use crate::{
+        kagemusha::{KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1, KagemushaWalletLoadFinalityV1},
+        sumeragi_finality::{MAX_COMMIT_CERTIFICATE_BYTES_V1, SumeragiCommitCertificateV1},
+    };
+    use iroha_sumeragi::types::MAX_CONTROL_WITNESS_BYTES;
+    for (seats, skipped_leaders, witness) in [
+        (16, 0, 0),
+        (MAX_VALIDATORS, MAX_VALIDATORS, MAX_CONTROL_WITNESS_BYTES),
+    ] {
+        let value = maximal_boundary_result(seats, Algorithm::MlDsa);
+        let body = norito::encode_canonical(&value).unwrap();
+        let preimage = assert_rotating_result(&value, &body);
+        let load = load_finality_frame(&value, preimage, skipped_leaders, &vec![0x5A; witness]);
+        // Every component decodes and the certificate has a frame of its own.
+        let certificate = load.certificate.to_canonical_bytes().unwrap();
+        assert!(certificate.len() <= MAX_COMMIT_CERTIFICATE_BYTES_V1);
+        assert_eq!(
+            SumeragiCommitCertificateV1::decode_canonical(&certificate).unwrap(),
+            load.certificate
+        );
+        let bytes = load.to_canonical_bytes().unwrap();
+        println!(
+            "{seats}-seat ML-DSA boundary Load finality {} of {KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1} bytes; header {}, QC {}, result preimage {}",
+            bytes.len(),
+            load.certificate.consensus_header.len(),
+            load.certificate.commit_qc.len(),
+            load.certificate.result_preimage.len(),
+        );
+        assert!(bytes.len() > 256 * 1024);
+        assert!(bytes.len() <= KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1);
+        assert_eq!(
+            KagemushaWalletLoadFinalityV1::decode_canonical(&bytes).unwrap(),
+            load
+        );
+    }
 }
 
 #[cfg(feature = "pqc")]

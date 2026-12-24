@@ -6672,7 +6672,7 @@ impl NetworkBuilder {
     /// Set the signed immutable consensus block cadence.
     ///
     /// # Panics
-    /// - If `duration` is shorter than [`MIN_BLOCK_CADENCE_MS`] milliseconds.
+    /// - If `duration` is shorter than `MIN_BLOCK_CADENCE_MS` milliseconds.
     /// - If `duration` exceeds `u64::MAX` milliseconds (cannot be encoded in genesis parameters).
     pub fn with_block_cadence(mut self, duration: Duration) -> Self {
         let cadence_ms = duration.as_millis();

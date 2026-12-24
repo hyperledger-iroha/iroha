@@ -400,8 +400,8 @@ fn certifying_one_view_does_not_hold_up_the_other_lookups() {
     let (answered, answer) = std::sync::mpsc::channel();
     // While this lookup still reads its certificate from disk, another one is answered.
     let (view, outcome) = cache.open(|| {
-        let (cache, ledger) = (Arc::clone(&cache), ledger.clone());
-        std::thread::spawn(move || answered.send(cache.open(|| ledger).1));
+        let (cache, same_view) = (Arc::clone(&cache), ledger.clone());
+        std::thread::spawn(move || answered.send(cache.open(|| same_view).1));
         assert_eq!(
             answer.recv_timeout(Duration::from_secs(30)),
             Ok(RoutingAuthorityCacheOutcome::Hit)
@@ -897,11 +897,30 @@ fn one_pin_cannot_exceed_its_own_order_budget() {
         .collect::<Vec<_>>();
     let ledger = TestLedger::new(finalized_identity(10, 9), [&manifest], &orders);
     let reads = Arc::clone(&ledger.order_reads);
+    let view = ledger.open();
     assert_eq!(
-        ledger.open().providers_for_content(&manifest.1.root_cid),
-        Err(RoutingAuthorityError::Corrupt)
+        view.providers_for_content(&manifest.1.root_cid),
+        Err(RoutingAuthorityError::CapacityExceeded)
+    );
+    assert_eq!(
+        view.provider_retention(&[1; 32]),
+        Err(RoutingAuthorityError::CapacityExceeded)
     );
     assert_eq!(reads.load(AtomicUsizeOrdering::SeqCst), 0);
+}
+#[test]
+fn a_damaged_pin_is_reported_before_a_limit() {
+    use RoutingAuthorityError::{CapacityExceeded, Corrupt};
+    for (refusals, reported) in [
+        (vec![CapacityExceeded], CapacityExceeded),
+        (vec![CapacityExceeded, Corrupt], Corrupt),
+        (vec![Corrupt, CapacityExceeded], Corrupt),
+    ] {
+        let kept = refusals
+            .into_iter()
+            .fold(None, |known, new| Some(worse_refusal(known, new)));
+        assert_eq!(kept, Some(reported));
+    }
 }
 /// Run with `--ignored --nocapture` in a release-like profile to see the cost per block.
 #[test]

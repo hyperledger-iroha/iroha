@@ -11,7 +11,7 @@ scenario fixtures are in [`fixtures/zk/operation_v1/`](../fixtures/zk/operation_
 > **Provisional, pending plan-author review.** The plan author designed this
 > contract in the S.1/S.2 design memo, section 8. Where the memo is silent this
 > version follows the coordinator's provisional decisions of 2026-10-19,
-> [`dist/zk-delivery-handoff/claude/s1/provisional-decisions-2026-10-19.md`](../dist/zk-delivery-handoff/claude/s1/provisional-decisions-2026-10-19.md)
+> `dist/zk-delivery-handoff/claude/s1/provisional-decisions-2026-10-19.md`
 > (a local handoff record outside the tracked tree), until the plan author
 > reviews them. Every decision here is reversible in the first release, and the
 > review supersedes it. `contract.json` records the same state under `review`.

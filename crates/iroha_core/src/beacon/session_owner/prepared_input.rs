@@ -1,7 +1,9 @@
 //! Three source-owned canonical DKG input banks, prepared before a private attempt.
 //!
-//! TODO: wire these complete phase banks into the source-owned daemon attempt.
-//! Native finality journal/index preparation remains a separate open boundary.
+//! The daemon's DKG seat attempt (`irohad::beacon_bootstrap`) prepares these phase
+//! banks before any private restore or fresh claim. It prepares the raw native
+//! finality journal separately and tracks the open funding of its decoded blocks
+//! and index.
 //! There is no owned DTO fallback: generated field walks fill existing backing,
 //! and extraction follows complete framed canonical comparison only.
 

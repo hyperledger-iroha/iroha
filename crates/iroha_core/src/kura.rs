@@ -1549,7 +1549,7 @@ impl Kura {
         }
         let mut block_store =
             BlockStore::with_fsync(&blocks_root, config.fsync_mode, config.fsync_interval);
-        block_store.taira_history = taira_history.clone();
+        block_store.taira_history.clone_from(&taira_history);
         let mut fast_preflight_height = None;
         match config.init_mode {
             InitMode::Fast => {

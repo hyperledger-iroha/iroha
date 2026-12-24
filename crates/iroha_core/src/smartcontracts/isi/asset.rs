@@ -1853,7 +1853,8 @@ pub mod isi {
             ManifestVerdict::Denied(reason) => Err(InstructionExecutionError::InvariantViolation(
                 format!(
                     "dataspace policy denied asset definition {definition_id} for account {subject} in dataspace {}: {reason:?}",
-                    current_dataspace.as_u64()
+                    current_dataspace.as_u64(),
+                    reason = crate::stable_debug::Ascii(&reason),
                 )
                 .into(),
             )),

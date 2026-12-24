@@ -13,6 +13,7 @@ use crate::runtime::{
     strict_lane::StrictLanes, strict_transport::tests::quic::authenticated_records, *,
 };
 use norito::{json, json::Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const TICK: Duration = Duration::from_millis(5);
 const LANE: u64 = 7;
@@ -324,14 +325,13 @@ pub(super) async fn run(scenario: Scenario, duration: Duration, seed: u64) -> Ou
             }
         }
     };
-    let closed = async {
-        let reason = session.client.connection.closed().await;
-        (reason.to_string(), from.elapsed())
-    };
-    tokio::pin!(closed);
     let mut failure = None;
     let delivered = {
-        tokio::pin!(traffic);
+        let closed = async {
+            let reason = session.client.connection.closed().await;
+            (reason.to_string(), from.elapsed())
+        };
+        tokio::pin!(traffic, closed);
         tokio::select! {
             delivered = &mut traffic => delivered,
             reason = &mut closed => {
@@ -505,7 +505,7 @@ pub(super) async fn churn(duration: Duration, seed: u64) -> Value {
     let mut circuits = 0_u64;
     while start.elapsed() < duration {
         circuits += 1;
-        drop_circuit(seed + circuits, circuits % 2 == 0).await;
+        drop_circuit(seed + circuits, circuits.is_multiple_of(2)).await;
     }
     let settled = timeout(Duration::from_secs(5), async {
         while runtime.metrics().num_alive_tasks() > tasks {

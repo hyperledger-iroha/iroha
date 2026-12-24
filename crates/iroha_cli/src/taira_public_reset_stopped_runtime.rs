@@ -46,6 +46,11 @@ pub(super) fn reconcile(admitted: &HostAdmission, cleanup: bool) -> Result<()> {
         && !retained_owner_lock(slot)?
     {
         vacant()?;
+        // The remaining census reads this machine's own worker processes and cgroups.
+        #[cfg(all(test, unix))]
+        if simulated_guest::is_active() {
+            return Ok(());
+        }
         slot.require_no_process(deadline)?;
         iroha_inrou_owner::require_workers_absent(slot, deadline)?;
         return vacant();

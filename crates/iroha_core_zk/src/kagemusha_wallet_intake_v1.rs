@@ -12,7 +12,7 @@
 //!
 //! The account's 32-byte Ed25519 key is a foreign input of both begin and finish: an ID does
 //! not yield its key (`specs/account_id_commitment.md` section 6.5). Each call checks it in
-//! the section 6.5 order with [`bind_account_key_bytes`] before the key is retained or any
+//! the section 6.5 order with `bind_account_key_bytes` before the key is retained or any
 //! signature is verified, and finish also refuses a key other than the one begin retained.
 //!
 //! Successful original admission feeds the concrete native operation owner. The embedding

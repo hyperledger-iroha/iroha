@@ -1,7 +1,7 @@
 //! One member's side of a call: who can be reached, who speaks, and who holds which key.
 //!
 //! [`KaigiRoom`] runs the handshakes of [`KaigiMediaOffer`] and the streams of
-//! [`group`](super::group) for a whole call. It does no input or output. Feed it what the
+//! [`group`] for a whole call. It does no input or output. Feed it what the
 //! transport reports, take what it wants sent from [`KaigiRoom::next_outgoing`], and give every
 //! call the current [`KaigiMediaView`]. The transport names its sessions by numeric labels, as a
 //! Kaigi hub does.
@@ -53,7 +53,7 @@ use super::{
 /// have one without an answer. A shared limit would let silent members use up the others' turns.
 const OFFERS_PER_STEP: usize = 256;
 /// Sessions on one transport channel: every seat twice, while members reconnect.
-const MAX_LABELS: usize = KAIGI_ROUTE_MAX_SESSIONS_V1 as usize;
+pub(super) const MAX_LABELS: usize = KAIGI_ROUTE_MAX_SESSIONS_V1 as usize;
 /// Claims to a seat that this member's roster does not show yet.
 const MAX_EARLY: usize = 256;
 /// Largest handshake or key message. Media frames have their own limit.

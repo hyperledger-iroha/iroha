@@ -66,6 +66,7 @@ EXPECTED_HARNESS_STAGE_GROUPS = {
     'torii-shared': 'TORII_SHARED_STAGES',
     'torii-lifecycle': 'TORII_LIFECYCLE_STAGES',
     'daemon': 'DAEMON_STAGES',
+    'inrou-owner': 'INROU_OWNER_STAGES',
     'network': 'NETWORK_STAGES',
     'cli': 'STAGES',
 }
@@ -4313,6 +4314,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             stack.enter_context(patch.object(gate, "CORE_ZK_STAGES", ()))
             stack.enter_context(patch.object(gate, "CURRENT_CONSENSUS_STAGES", ()))
             stack.enter_context(patch.object(gate, "DAEMON_STAGES", ()))
+            stack.enter_context(patch.object(gate, "INROU_OWNER_STAGES", ()))
             stack.enter_context(patch.object(gate, "CLIENT_STAGES", ()))
             stack.enter_context(patch.object(gate, "WALLET_STAGES", ()))
             stack.enter_context(patch.object(gate, "TORII_UNIT_STAGES", ()))
@@ -4354,6 +4356,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             stack.enter_context(patch.object(gate, "CORE_ZK_STAGES", ()))
             stack.enter_context(patch.object(gate, "CURRENT_CONSENSUS_STAGES", ()))
             stack.enter_context(patch.object(gate, "DAEMON_STAGES", ()))
+            stack.enter_context(patch.object(gate, "INROU_OWNER_STAGES", ()))
             stack.enter_context(patch.object(gate, "CLIENT_STAGES", ()))
             stack.enter_context(patch.object(gate, "WALLET_STAGES", ()))
             stack.enter_context(patch.object(gate, "TORII_UNIT_STAGES", ()))
@@ -4397,6 +4400,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             stack.enter_context(patch.object(gate, "CORE_ZK_STAGES", ()))
             stack.enter_context(patch.object(gate, "CURRENT_CONSENSUS_STAGES", ()))
             stack.enter_context(patch.object(gate, "DAEMON_STAGES", ()))
+            stack.enter_context(patch.object(gate, "INROU_OWNER_STAGES", ()))
             stack.enter_context(patch.object(gate, "CLIENT_STAGES", ()))
             stack.enter_context(patch.object(gate, "WALLET_STAGES", ()))
             stack.enter_context(patch.object(gate, "TORII_UNIT_STAGES", ()))
@@ -4439,7 +4443,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
                 gate.run_checks(Path("/frozen"), qualification_scope="full", environment=env, source_commit="a" * 40, lock_fds=(77,))
         self.assertEqual(compile.call_count, 1)
         network.assert_not_called()
-        self.assertEqual(compile.call_args.kwargs, {"lock_fds": (77,), "harnesses": ("config", "proof", "proof-flows", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "network", "cli")})
+        self.assertEqual(compile.call_args.kwargs, {"lock_fds": (77,), "harnesses": ("config", "proof", "proof-flows", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "inrou-owner", "network", "cli")})
         self.assertEqual([call.args[0] for call in run.call_args_list],
                          ["/warm/core", "/warm/core", "/warm/core-zk", "/warm/torii-unit", "/warm/daemon", "/warm/cli"])
         priority_cli, _ = gate.partition_priority_stages(
@@ -4451,7 +4455,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
 
     def test_network_failure_does_not_trigger_separate_harness_builds(self):
         env = {"CARGO": "/fixed/cargo", "CARGO_HOME": "/isolated", "CARGO_TARGET_DIR": "/warm"}
-        names = ("config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "network", "cli")
+        names = ("config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "inrou-owner", "network", "cli")
         with patch.object(gate, "run_network_checks", side_effect=gate.CheckError("consensus stalled")) as network, \
              patch.object(gate, "compile_test_harnesses", return_value=FixtureCopies({
                  name: "/warm/" + name for name in names})) as batch, \
@@ -4481,7 +4485,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
 
     def test_deferred_transport_or_fixture_failure_stops_release_success(self):
         env = {"CARGO": "/fixed/cargo", "CARGO_HOME": "/isolated", "CARGO_TARGET_DIR": "/warm"}
-        names = ("config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "network", "cli")
+        names = ("config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "inrou-owner", "network", "cli")
         for failed, target in (("crypto", "crypto"), ("p2p", "p2p"),
                                ("fixture", "test-network")):
             output = io.StringIO()
@@ -4509,7 +4513,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
 
     def test_public_contract_library_failures_block_release_success(self):
         env = {"CARGO": "/fixed/cargo", "CARGO_HOME": "/isolated", "CARGO_TARGET_DIR": "/warm"}
-        names = ("config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "network", "cli")
+        names = ("config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "inrou-owner", "network", "cli")
         for failed in ("deploy", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle"):
             def run(harness, *args, **_kwargs):
                 if harness == "/warm/" + failed:
@@ -4978,7 +4982,7 @@ class EarlyConfigurationGateTests(unittest.TestCase):
 
     def test_one_batch_runs_configuration_first_after_source_audits(self):
         events = []
-        libraries = ("config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "network", "cli")
+        libraries = ("config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk", "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared", "torii-lifecycle", "daemon", "inrou-owner", "network", "cli")
 
         def run_stage(harness, root, env, stages, lock_fds, **kwargs):
             self.assertIn(harness, kwargs.pop("inventories"))
@@ -5045,7 +5049,7 @@ class EarlyConfigurationGateTests(unittest.TestCase):
             with self.subTest(config_fails=config_fails), contextlib.ExitStack() as stack:
                 for name in ("NORITO_RETAINED_SEQUENCE_STAGES", "PRIMITIVES_QUANTITY_STAGES", "PRIMITIVES_QUANTITY_ALLOCATION_STAGES", "ALLOCATION_OWNERSHIP_STAGES", "ALLOCATION_SHARED_STAGES", "MV_OWNERSHIP_STAGES", "MV_EBR_STAGES", "MV_MAP_STAGES", "MV_ADMITTED_MAP_STAGES", "CONCREAD_STAGES",
                              "CONFIG_FIXTURE_STAGES", "GENESIS_STAGES", "DEPLOY_STAGES", "CONFIG_UNIT_STAGES", "DATA_MODEL_STAGES", "SCHEMA_STAGES", "CRYPTO_STAGES", "P2P_STAGES", "CORE_STAGES", "CORE_ZK_STAGES", "CURRENT_CONSENSUS_STAGES", "TEST_NETWORK_STAGES",
-                             "CLIENT_STAGES", "WALLET_STAGES", "TORII_UNIT_STAGES", "TORII_STAGES", "TORII_SHARED_STAGES", "TORII_LIFECYCLE_STAGES", "DAEMON_STAGES",
+                             "CLIENT_STAGES", "WALLET_STAGES", "TORII_UNIT_STAGES", "TORII_STAGES", "TORII_SHARED_STAGES", "TORII_LIFECYCLE_STAGES", "DAEMON_STAGES", "INROU_OWNER_STAGES",
                              "PROOF_STAGES", "PROOF_FLOW_STAGES", "DEPLOY_STAGES"):
                     stack.enter_context(patch.object(gate, name, ()))
                 copies = FixtureCopies({name: "/warm/" + name for name in ("config", "cli", "network")})
@@ -5602,7 +5606,7 @@ class NativeTestMetadataCheckTests(unittest.TestCase):
                 "config", "norito-exact-field", "primitives-quantity", "primitives-quantity-allocations", "allocation", "allocation-shared", "mv", "mv-ebr", "mv-map", "mv-admitted-map", "concread", "config-fixtures", "config-unit", "genesis", "data-model",
                 "kagami", "deploy", "proof", "proof-flows", "crypto", "p2p", "core", "core-zk",
                 "sumeragi", "schema", "test-network", "client", "wallet", "torii-unit", "torii", "torii-shared",
-                "torii-lifecycle", "daemon", "network", "cli", "taira-launcher", "cli-bin",
+                "torii-lifecycle", "daemon", "inrou-owner", "network", "cli", "taira-launcher", "cli-bin",
                 "sorafs-bin", "attachment-sanitizer", "taira-connect", "taira-broker",
                 "sorafs-governance", "sorafs-signer",
             ))
@@ -6659,7 +6663,7 @@ class NativeArtifactIsolationTests(unittest.TestCase):
                     raise gate.CheckError("early CLI fixture failed")
                 errors = io.StringIO()
                 with contextlib.ExitStack() as stack:
-                    for name in ("ALLOCATION_OWNERSHIP_STAGES", "ALLOCATION_SHARED_STAGES", "MV_OWNERSHIP_STAGES", "MV_EBR_STAGES", "MV_MAP_STAGES", "MV_ADMITTED_MAP_STAGES", "CONCREAD_STAGES", "CRYPTO_STAGES", "P2P_STAGES", "CORE_STAGES", "CORE_ZK_STAGES", "DAEMON_STAGES", "TEST_NETWORK_STAGES", "TORII_UNIT_STAGES", "TORII_STAGES", "TORII_SHARED_STAGES", "TORII_LIFECYCLE_STAGES", "NETWORK_STAGES"):
+                    for name in ("ALLOCATION_OWNERSHIP_STAGES", "ALLOCATION_SHARED_STAGES", "MV_OWNERSHIP_STAGES", "MV_EBR_STAGES", "MV_MAP_STAGES", "MV_ADMITTED_MAP_STAGES", "CONCREAD_STAGES", "CRYPTO_STAGES", "P2P_STAGES", "CORE_STAGES", "CORE_ZK_STAGES", "DAEMON_STAGES", "INROU_OWNER_STAGES", "TEST_NETWORK_STAGES", "TORII_UNIT_STAGES", "TORII_STAGES", "TORII_SHARED_STAGES", "TORII_LIFECYCLE_STAGES", "NETWORK_STAGES"):
                         stack.enter_context(patch.object(gate, name, ()))
                     for name in ("run_lifecycle_source_checks", "run_config_checks", "check_test_harnesses"):
                         stack.enter_context(patch.object(gate, name))

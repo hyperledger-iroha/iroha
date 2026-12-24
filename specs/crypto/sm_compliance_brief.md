@@ -122,7 +122,7 @@ log or export it to PDF as required by local authorities.
 - **RFC 8998** — SM2 key exchange and signature use in TLS; cite when documenting interop with OpenSSL/Tongsuo.
 - **Cryptography Law of the People’s Republic of China (2019)**, **Cybersecurity Law (2017)**, **Data Security Law (2021)** — Legal basis for the filing workflow noted above.
 - **US EAR Category 5 Part 2** and **EU Regulation 2021/821 Annex 1 (5D002)** — Export-control regimes governing SM-enabled binaries.
-- **Iroha artefacts:** `scripts/sm_interop_matrix.sh` and `scripts/sm_openssl_smoke.sh` provide deterministic interop transcripts that auditors can replay before signing compliance reports.
+- **Iroha artefacts:** `scripts/sm_interop_matrix.sh` checks fixed SM2 and SM3 inputs against the OpenSSL and Tongsuo tools installed on the machine, and `scripts/sm_openssl_smoke.sh` compares the OpenSSL-backed SM3, SM4-GCM and SM4-CCM with the Rust implementation and exits 2 when the provider lacks one of them. Auditors can rerun both before signing compliance reports. A matrix transcript covers only the tools it names as compared and does not cover SM4 interoperability.
 
 ## References
 - `specs/crypto/sm_program.md` — technical architecture and policy.

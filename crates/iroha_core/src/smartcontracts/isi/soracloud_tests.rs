@@ -92,11 +92,11 @@ use iroha_data_model::{
         SoraNetworkAllowlistEntryV1, SoraNetworkPolicyV1, SoraPublishedInrouGuestImageArtifactV1,
         SoraResourceLimitsV1, SoraRolloutPolicyV1, SoraRolloutStageV1, SoraRouteTargetV1,
         SoraRouteVisibilityV1, SoraRuntimeDeterministicValidatorHostV1, SoraRuntimeReceiptV1,
-        SoraServiceHandlerClassV1, SoraServiceHandlerV1, SoraServiceMailboxMessageV1,
-        SoraServiceManifestV1, SoraServiceRolloutStateV1, SoraServiceRuntimeStateV1,
-        SoraStateBindingV1, SoraStateEncryptionV1, SoraStateMutabilityV1,
-        SoraStateMutationOperationV1, SoraStateScopeV1, SoraTlsModeV1,
-        encode_inrou_host_advertise_provenance_payload,
+        SoraServiceExactCurrentRevisionPreconditionV1, SoraServiceHandlerClassV1,
+        SoraServiceHandlerV1, SoraServiceMailboxMessageV1, SoraServiceManifestV1,
+        SoraServiceRolloutStateV1, SoraServiceRuntimeStateV1, SoraStateBindingV1,
+        SoraStateEncryptionV1, SoraStateMutabilityV1, SoraStateMutationOperationV1,
+        SoraStateScopeV1, SoraTlsModeV1, encode_inrou_host_advertise_provenance_payload,
     },
     sorafs::pin_registry::ManifestDigest,
 };
@@ -21399,9 +21399,11 @@ fn rollout_step_requires_branch_specific_explicit_promotion_target() -> Result<(
     }
     .execute(&ALICE_ID, &mut stx)?;
     let service_name: iroha_model_base::name::Name = "portal".parse().expect("valid");
-    let rollout_handle = latest_service_audit_event(&stx, &service_name)
-        .and_then(|event| event.rollout_state.map(|rollout| rollout.rollout_handle))
-        .expect("rollout handle");
+    assert!(
+        latest_service_audit_event(&stx, &service_name)
+            .is_some_and(|event| event.rollout_state.is_some()),
+        "the upgrade records its rollout"
+    );
     let governance_tx_hash = Hash::new(b"gov-hash");
 
     for (healthy, promote_to_percent, expected) in [
@@ -21456,9 +21458,11 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
     .execute(&ALICE_ID, &mut stx)?;
     let service_name: iroha_model_base::name::Name = "portal".parse().expect("valid");
     publish_healthy_service(&mut stx, &upgrade_bundle)?;
-    let rollout_handle = latest_service_audit_event(&stx, &service_name)
-        .and_then(|event| event.rollout_state.map(|rollout| rollout.rollout_handle))
-        .expect("rollout handle");
+    assert!(
+        latest_service_audit_event(&stx, &service_name)
+            .is_some_and(|event| event.rollout_state.is_some()),
+        "the upgrade records its rollout"
+    );
     let governance_tx_hash = Hash::new(b"gov-hash");
     next_rollout_step(&stx, &service_name, false, None, governance_tx_hash)
         .execute(&ALICE_ID, &mut stx)?;

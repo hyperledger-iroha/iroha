@@ -56,7 +56,8 @@ pub(crate) fn ensure_staking_custody_stays_enabled(
     definition: &AssetDefinitionId,
     account: &AccountId,
 ) -> Result<(), Error> {
-    if asset_uid_enrollment::enrollment(tx.world(), definition)?.is_some()
+    if asset_uid_enrollment::enrollment_with_owner(tx.world(), definition, Some(tx.world()))?
+        .is_some()
         && staking_custody(tx, definition).any(|custody| custody == account)
     {
         return Err(asset_fi::reject(
@@ -75,8 +76,10 @@ impl Execute for SetAssetUidSystemAccountV1 {
         let value = self.account;
         owner(tx, &value.asset_definition_id, authority)?;
         tx.world.account(&value.account_id)?;
-        if asset_uid::binding(tx.world(), &value.asset_definition_id, &value.account_id)?.is_some()
-            || asset_fi::fi(tx.world(), &value.asset_definition_id, &value.account_id)?.is_some()
+        let (world, owner) = (tx.world(), Some(tx.world()));
+        let (definition, account) = (&value.asset_definition_id, &value.account_id);
+        if asset_uid::binding_with_owner(world, definition, account, owner)?.is_some()
+            || asset_fi::fi_with_owner(world, definition, account, owner)?.is_some()
             || tx
                 .world
                 .asset_escrows
@@ -87,11 +90,7 @@ impl Execute for SetAssetUidSystemAccountV1 {
                 "system enrollment cannot overlap retail, FI or native custody",
             ));
         }
-        let old = asset_uid_enrollment::system(
-            tx.world(),
-            &value.asset_definition_id,
-            &value.account_id,
-        )?;
+        let old = asset_uid_enrollment::system_with_owner(world, definition, account, owner)?;
         if old.map_or(Some(1), |old| old.revision.checked_add(1)) != Some(value.revision) {
             return Err(asset_fi::reject(
                 "system enrollment revision must advance exactly once",
@@ -120,16 +119,18 @@ impl Execute for ActivateAssetUidEnrollmentV1 {
         tx: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         owner(tx, &self.asset_definition_id, authority)?;
-        if asset_uid_enrollment::enrollment(tx.world(), &self.asset_definition_id)?.is_some() {
+        let (world, owner) = (tx.world(), Some(tx.world()));
+        let definition = &self.asset_definition_id;
+        if asset_uid_enrollment::enrollment_with_owner(world, definition, owner)?.is_some() {
             return Err(asset_fi::reject(
                 "mandatory asset enrollment is already active",
             ));
         }
-        asset_uid_enrollment::validate_reconciliation(tx.world(), &self.asset_definition_id)?;
-        for account in staking_custody(tx, &self.asset_definition_id) {
+        asset_uid_enrollment::validate_reconciliation(world, definition, owner)?;
+        for account in staking_custody(tx, definition) {
             use asset_uid_enrollment::BeneficialEnrollment::{Fi, Retail, System};
             if !matches!(
-                asset_uid_enrollment::beneficial(tx.world(), &self.asset_definition_id, account)?,
+                asset_uid_enrollment::beneficial_with_owner(world, definition, account, owner)?,
                 Some(Retail | Fi { enabled: true } | System { enabled: true })
             ) {
                 return Err(asset_fi::reject(

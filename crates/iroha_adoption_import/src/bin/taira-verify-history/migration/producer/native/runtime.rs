@@ -180,10 +180,10 @@ fn check_update(old: &ChangeSetRecordV1, new: &ChangeSetRecordV1, height: u64) -
     }
     for prior in &old.attestations {
         let a = &prior.attestation;
+        let retained = (a.valid_until, a.tested_checkpoint);
         if !new.attestations.iter().any(|entry| {
             let b = &entry.attestation;
-            b.validator == a.validator
-                && (b.valid_until, b.tested_checkpoint) >= (a.valid_until, a.tested_checkpoint)
+            b.validator == a.validator && (b.valid_until, b.tested_checkpoint) >= retained
         }) {
             return Err(1219);
         }
@@ -415,7 +415,10 @@ mod tests {
         .unwrap()
     }
 
-    fn encode(record: ChangeSetRecordV1, undo: Option<Option<ChangeSetRecordV1>>) -> String {
+    fn encode(
+        record: ChangeSetRecordV1,
+        undo: impl IntoIterator<Item = Option<ChangeSetRecordV1>>,
+    ) -> String {
         let key = record.change_set.id().unwrap().0;
         json::to_json(&History {
             revert: undo

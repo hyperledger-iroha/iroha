@@ -4,7 +4,9 @@ use futures::future::BoxFuture;
 use iroha_crypto::{
     Algorithm, PublicKey,
     soranet::{
-        certificate::{RelayCertificateV2, RelayEndpointV2, is_public_relay_ip},
+        certificate::{
+            RelayCertificateV2, RelayEndpointV2, is_public_relay_ip, select_circuit_endpoint,
+        },
         directory::AuthenticatedGuardDirectoryRelayV2,
         handshake::{
             DEFAULT_CLIENT_CAPABILITIES, RelayAuthenticationVerifierV1, RuntimeParams,
@@ -87,8 +89,8 @@ pub struct RelayTarget {
 impl RelayTarget {
     /// Use a relay from an authenticated guard-directory snapshot.
     ///
-    /// The relay must be an exit with the Kaigi bridge. Its endpoint with the lowest priority
-    /// number is dialled.
+    /// The relay must be an exit with the Kaigi bridge. Its general endpoint with the lowest
+    /// priority number is dialled; private reads have a listener of their own.
     ///
     /// # Errors
     /// Rejects a relay without the bridge, unusable keys and a suite list this crate cannot
@@ -102,11 +104,8 @@ impl RelayTarget {
         if !certificate.roles.exit || !certificate.capability_flags.supports_kaigi_bridge() {
             return Err(RouteError::Relay("it is not a Kaigi exit".to_owned()));
         }
-        let endpoint = certificate
-            .endpoints
-            .iter()
-            .min_by_key(|endpoint| (endpoint.priority, &endpoint.quic_multiaddr))
-            .ok_or_else(|| RouteError::Relay("it has no endpoint".to_owned()))?
+        let endpoint = select_circuit_endpoint(&certificate.endpoints)
+            .ok_or_else(|| RouteError::Relay("it has no endpoint for circuits".to_owned()))?
             .clone();
         let key = |algorithm, bytes: &[u8]| {
             PublicKey::from_bytes(algorithm, bytes).map_err(|error| unusable(&error))
@@ -323,6 +322,29 @@ mod tests {
         let target = RelayTarget::new(&directory, RelayAdmission::Puzzle(puzzle_parameters()))
             .expect("target");
         assert_eq!(target.endpoint(), &second);
+    }
+
+    #[test]
+    fn a_private_read_endpoint_is_never_dialled() {
+        let mut directory = TestRelay::identity().directory();
+        let endpoints = &mut directory.relay.certificate.endpoints;
+        let general = endpoints[0].clone();
+        // It sorts first, by address alone and by priority.
+        let mut reads = general.clone();
+        reads.quic_multiaddr = "/dns/a.test/udp/9442/quic".to_owned();
+        reads.tags = vec!["private-read".to_owned()];
+        endpoints.push(reads);
+        for priority in [general.priority, 0] {
+            directory.relay.certificate.endpoints[1].priority = priority;
+            let target = RelayTarget::new(&directory, RelayAdmission::Puzzle(puzzle_parameters()))
+                .expect("target");
+            assert_eq!(target.endpoint(), &general);
+        }
+        directory.relay.certificate.endpoints.remove(0);
+        assert!(matches!(
+            RelayTarget::new(&directory, RelayAdmission::Puzzle(puzzle_parameters())),
+            Err(RouteError::Relay(_))
+        ));
     }
 
     #[tokio::test]

@@ -999,7 +999,7 @@ async fn discovery_and_retrieval_continue_through_a_council_pause_and_resume() {
         if resumed {
             native.set_council_paused(false);
         }
-        let refusal = native.discover().err().expect("a revoked provider");
+        let refusal = native.discover().expect_err("a revoked provider");
         assert!(refusal.0.contains("revoked"), "{refusal}");
     }
     assert_eq!(server.finish().await, (3 * per_fetch, 0));

@@ -10,7 +10,6 @@ mod tests {
         config::VpnConfig,
         constant_rate,
         privacy::{PrivacyAggregator, PrivacyConfig, ProxyPolicyEventBuffer},
-        vpn::VpnSession,
     };
     use ed25519_dalek::SigningKey;
     use iroha_crypto::{
@@ -34,30 +33,24 @@ mod tests {
             privacy_metrics::{
                 SoranetPowFailureReasonV1, SoranetPrivacyModeV1, SoranetPrivacyThrottleScopeV1,
             },
-            vpn::{
-                VPN_CELL_LEN, VpnCellFlagsV1, VpnCellV1, VpnUsageVoucherBodyV1, VpnUsageVoucherV1,
-            },
+            vpn::{VpnCellFlagsV1, VpnFlowLabelV1},
         },
     };
 
     #[cfg(windows)]
     use crate::tests::PrivateTestDir as TempDir;
-    use iroha_primitives::numeric::Numeric;
-    use norito::codec::Encode;
     use rand::{SeedableRng, rngs::StdRng};
     use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
     use std::{
         io::ErrorKind,
         num::NonZeroU32,
         path::Path,
-        sync::Arc,
+        sync::{Arc, atomic::Ordering},
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
     use tempfile::NamedTempFile;
     #[cfg(not(windows))]
     use tempfile::TempDir;
-    #[cfg(unix)]
-    use tokio::net::UnixListener;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, duplex},
         net::TcpStream,
@@ -142,15 +135,6 @@ mod tests {
         #[cfg(not(windows))]
         crate::tests::private_test_tempdir_in(
             std::env::current_dir().expect("current test directory"),
-        )
-    }
-    /// A directory for a Unix socket endpoint. A socket path must fit `sockaddr_un` (104
-    /// bytes on macOS), which a deep checkout's current directory can exceed, so the endpoint
-    /// lives under the canonical system temporary directory instead.
-    #[cfg(unix)]
-    fn socket_test_tempdir() -> TempDir {
-        crate::tests::private_test_tempdir_in(
-            std::fs::canonicalize(std::env::temp_dir()).expect("canonical temporary directory"),
         )
     }
     #[test]
@@ -788,12 +772,18 @@ mod tests {
             .into_parts();
         assert_eq!(sample_account(0x21), AccountId::new(public_key));
     }
+    /// Key of the compliance log in hexadecimal. A repeated byte is no valid key.
+    pub(super) const COMPLIANCE_KEY_HEX: &str =
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     /// A compliance log in `directory`, which must be owner-private, and the path of its file.
     pub(super) fn compliance_log_in(directory: &Path) -> (Arc<ComplianceLogger>, PathBuf) {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
         let key = directory.join("compliance.key");
         #[cfg(windows)]
         drop(iroha_fs::RetainedFile::create_new_private(&key).expect("create key file"));
-        std::fs::write(&key, hex::encode([0x55; 32])).expect("write key file");
+        std::fs::write(&key, COMPLIANCE_KEY_HEX).expect("write key file");
         #[cfg(unix)]
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))
             .expect("protect key file");
@@ -1328,7 +1318,7 @@ mod tests {
             let cell = overlay
                 .data_cell(
                     [0xB6; 16],
-                    vpn_flow_label_from_session_id([0xB6; 16]),
+                    VpnFlowLabelV1::for_session(&[0xB6; 16]),
                     0,
                     0,
                     VpnCellFlagsV1::new(false, false, false, false),
@@ -1864,10 +1854,6 @@ mod tests {
         let expected_pair =
             KeyPair::from_private_key(expected_private).expect("configured keypair derive");
         assert_eq!(
-            context.identity_key.public_key(),
-            expected_pair.public_key()
-        );
-        assert_eq!(
             context.relay_authentication_signer.ed25519_public_key(),
             expected_pair.public_key()
         );
@@ -2004,7 +1990,7 @@ mod tests {
         let expected_pair =
             KeyPair::from_private_key(expected_private).expect("manifest keypair derive");
         assert_eq!(
-            context.identity_key.public_key(),
+            context.relay_authentication_signer.ed25519_public_key(),
             expected_pair.public_key()
         );
     }

@@ -47,6 +47,7 @@ default-filter = '''
     | package(iroha_schema_gen)
     | package(iroha_sumeragi)
     | package(iroha_deploy)
+    | package(iroha_inrou_owner)
     | package(iroha_managed_ipc)
     | package(iroha_config)
     | package(iroha_torii_shared)

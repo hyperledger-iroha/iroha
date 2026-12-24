@@ -61,7 +61,7 @@
 //! Public refresh APIs are mode-gated as `RefreshOnlyV1`, while
 //! governed `FullBootstrapV1` material is admitted and executed through explicit artifact-aware
 //! entry points so encrypted-zero refresh masks cannot be mixed into full-bootstrap jobs.
-use crate::{Algorithm, Hash, PrivateKey, PublicKey, SignatureOf};
+use crate::{Algorithm, Hash, LocalCodecRefusal, PrivateKey, PublicKey, SignatureOf};
 use blake2::{Blake2b, digest::consts::U32};
 use digest::Digest as _;
 use fastpq_isi::{GoldilocksDigestDomainV1, hash_bytes_384_v1};
@@ -5520,7 +5520,7 @@ impl BfvEvaluationKeyBundle {
         self.validate(params)?;
         validate_evaluation_key_bundle_digest_refresh_material_v1(self)?;
         let bytes = norito::encode_canonical(self)
-            .map_err(|err| invalid!("evaluation key encoding failed: {err}"))?;
+            .map_err(|err| digest_encoding_error("evaluation key encoding failed", &err))?;
         Ok(Hash::new_from_chunks(&[
             BFV_EVALUATION_KEY_DIGEST_DOMAIN,
             bytes.as_slice(),
@@ -6069,6 +6069,13 @@ pub fn registered_bfv_centered_scale_round_source_chain_digest(
         bytes.as_slice(),
     ]))
 }
+/// Keep a digest encoding this node did not finish apart from a value without one.
+fn digest_encoding_error(context: &str, err: &norito::Error) -> BfvError {
+    LocalCodecRefusal::of_encode(err).map_or_else(
+        || invalid!("{context}: {err}"),
+        BfvError::EncodingUnfinished,
+    )
+}
 /// Return the stable digest for a registered BFV parameter set.
 ///
 /// # Errors
@@ -6076,7 +6083,7 @@ pub fn registered_bfv_centered_scale_round_source_chain_digest(
 pub fn registered_bfv_parameter_digest(params: &BfvParameters) -> Result<Hash, BfvError> {
     validate_registered_bfv_parameters(params)?;
     let bytes = norito::encode_canonical(params)
-        .map_err(|err| invalid!("parameter encoding failed: {err}"))?;
+        .map_err(|err| digest_encoding_error("parameter encoding failed", &err))?;
     Ok(Hash::new_from_chunks(&[
         BFV_PARAMETER_DIGEST_DOMAIN,
         bytes.as_slice(),
@@ -6098,7 +6105,7 @@ pub fn bfv_public_key_digest(
         public_key: public_key.clone(),
     };
     let bytes = norito::encode_canonical(&material)
-        .map_err(|err| invalid!("public key digest encoding failed: {err}"))?;
+        .map_err(|err| digest_encoding_error("public key digest encoding failed", &err))?;
     Ok(Hash::new_from_chunks(&[
         BFV_PUBLIC_KEY_DIGEST_DOMAIN,
         bytes.as_slice(),
@@ -7882,6 +7889,9 @@ pub enum BfvError {
     /// Eight-party decryption has no sound public verifier for the secret-share and decryption-share relations.
     #[error("BFV eight-party decryption share relation proof verifier is unavailable")]
     EightPartyShareRelationProofUnavailable,
+    /// This process did not finish encoding digest material. It says nothing about the material.
+    #[error("BFV digest encoding did not finish: {0}")]
+    EncodingUnfinished(LocalCodecRefusal),
     /// The parameter set is invalid.
     #[error("invalid BFV parameters: {0}")]
     InvalidParameters(String),

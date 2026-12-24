@@ -785,7 +785,7 @@ pub(crate) fn kura_read_attempt_error<E>(
 
 /// Classify original JSON decoding before a diagnostic can discard local retry identity.
 ///
-/// JSON resource refusals follow the one Norito rule, [`norito_decode_attempt_error`]: an
+/// JSON resource refusals follow the one Norito rule, `norito_decode_attempt_error`: an
 /// allocator refusal is local, and a limit is local only while the scope that set it is still
 /// live here (a scoped refusal must belong to the current observer; an unscoped one must name a
 /// live layer's exact ceiling). A limit that a nested decoder derived from its own input and

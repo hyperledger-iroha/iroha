@@ -433,6 +433,10 @@ fn release_with_signals_once_after_callback_returns_or_unwinds() {
     for unwind in [false, true] {
         let source = ReleaseNotification::default();
         let observation = source.observe();
+        #[expect(
+            clippy::mutex_integer,
+            reason = "exercise the physical guard and its original value through release"
+        )]
         let physical = Mutex::new(7_u32);
         let guard = source.poisoning_guard(physical.lock().unwrap());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

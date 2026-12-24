@@ -181,7 +181,7 @@ record_step() {
 
 # The step runs in a session of its own. When it takes too long, or when this runner is told to stop,
 # its process group gets the signal and STEP_CLEANUP_SECONDS to clean up, and is then killed.
-# Further signals do not shorten that time.
+# Further signals do not shorten that time. The next step starts when the whole group has ended.
 supervise_step() {
   cd "$ROOT_DIR" || exit 1
   exec python3 - "$STEP_TIMEOUT_SECONDS" "$STEP_CLEANUP_SECONDS" "$1" <<'PY'
@@ -212,11 +212,20 @@ while True:
         break
 
 
-def signal_group(number):
-    try:
-        os.killpg(process.pid, number)
-    except ProcessLookupError:
-        pass
+def group_ends_within(seconds, number):
+    """Send `number` to the step's process group until it is empty, for at most `seconds`."""
+    deadline = time.monotonic() + seconds
+    while True:
+        process.poll()
+        try:
+            os.killpg(process.pid, number)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass  # macOS reports this while only exited members are left.
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 print(
@@ -224,12 +233,14 @@ print(
     file=sys.stderr,
     flush=True,
 )
-signal_group(number)
 try:
-    process.wait(timeout=cleanup_seconds)
-except subprocess.TimeoutExpired:
-    signal_group(signal.SIGKILL)
-    process.wait()
+    os.killpg(process.pid, number)
+except (ProcessLookupError, PermissionError):
+    pass
+# The step's shell can end while a descendant that ignores the signal still holds a build lock
+# or a port that the next step needs. Wait for the whole group, not only for the shell.
+if not group_ends_within(cleanup_seconds, 0) and not group_ends_within(10, signal.SIGKILL):
+    print("ERROR: a process of the stopped step may still be running", file=sys.stderr)
 raise SystemExit(status)
 PY
 }

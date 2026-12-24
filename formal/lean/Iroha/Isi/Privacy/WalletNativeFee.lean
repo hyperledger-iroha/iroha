@@ -1,10 +1,13 @@
-import Iroha.Isi.Privacy.WalletRedemption
 import Iroha.Isi.Privacy.WalletNativePayout
 
 /-! `ClaimFee` relays a committed Payment and pays the fee of its credit to the beneficiary that
 the receiver's signed fee schedule fixes. The receiver's Request and the payer's credential come
 from the ledger's own records, by the digests the Payment binds. Anybody may relay a claim. The
-successor dispatch does not exclude it once Spartan programs exist. -/
+successor dispatch does not exclude it once Spartan programs exist.
+
+The stored redemption rows (outstanding principal, positive count and payout attribution) are not
+part of the model state. On a producer that indexes them, `redemption.rs::stage` can refuse a claim
+that this model accepts. -/
 namespace Iroha.Isi.Privacy.Wallet.Native.Fees
 open WorldChecks
 
@@ -222,17 +225,6 @@ theorem paid_once (h : (exec c selected a scheme b d).run w = .ok ((),v))
   subst hnone
   exact (settled_retry hset).trans rfl
 
-/-- The indexed producer publishes the movement and accounting atomically.
-A successful attempt identifies its precise plan. The additional stage may
-refuse, and every accepted stage preserves principal and the root count. -/
-theorem indexed_principal (h : (exec c selected a s b d).run w = .ok ((),v)) :
-    ∃ u, admitted c s b d w = some u ∧ ∃ p,
-      Spartan.plan (payoutCodec c true) (projected w true) u.registration u.claim = .ok p ∧
-      Settled c true a (charged w u.package) v p ∧
-      Redemption.Conserves false (p.map fun row => row.payout.amount) := by
-  obtain ⟨_,u,hu,p,hp,settled⟩ := (ok_iff ..).1 h
-  exact ⟨u,hu,p,hp,settled,Redemption.conserves _ _⟩
-
 isi "iroha.kagemusha.wallet.ledger.v1" / "ClaimFee" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for KagemushaWalletLedgerV1",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn execute_with_verifier(",
@@ -253,7 +245,7 @@ isi "iroha.kagemusha.wallet.ledger.v1" / "ClaimFee" where
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  conservation := [indexed_principal,conservation]
+  conservation := [conservation]
   invariant := [paid_once]
   property := [verified]
 

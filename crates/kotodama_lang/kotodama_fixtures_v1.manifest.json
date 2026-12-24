@@ -4493,6 +4493,7 @@
         "each_settlement_accepts_full_u64_and_refuses_overflowing_literals",
         "each_settlement_is_effectful_and_keeps_revision_types_nominal",
         "runtime_obligation_named_host_requires_explicit_policy_and_binds_artifact_manifest",
+        "generic_carrier_rejects_contract_and_test_compilation_before_emission",
         "target_profile_follows_the_host_policy",
         "default_compiler_writes_the_c10_header_and_zk_trace_bound",
         "production_mode_rejects_test_functions_instead_of_stripping_them",
@@ -4523,7 +4524,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "8fe957180b4d5bf4d685da8e993be7068c86c867d6f1c6c1c43334c93f258e1f"
+      "test_names_sha256": "5c271d0205b21b66c2058d65a65fa453825a0f7a6c17b43349ae5761112a23cf"
     },
     {
       "external_fixtures": [],
@@ -4941,5 +4942,5 @@
       "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "6ebc4ddfec8284b2475111b1eabc3f6e744a7133bb946f65c9f512cb68c5e243"
+  "test_inventory_sha256": "d48d61cee5d1f73e21560decaccc8fbce98109c0f78bbf9516457ef4c7642bbe"
 }

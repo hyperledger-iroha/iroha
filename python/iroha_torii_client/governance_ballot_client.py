@@ -41,7 +41,7 @@ def create_governance_ballot_client_mixin(
         _require_exact_i105_account_id: Callable[..., str]
         _require_governance_selector_v1: Callable[..., str]
 
-        def submit_plain_ballot(
+        def draft_plain_ballot(
             self,
             *,
             authority: str,
@@ -91,7 +91,7 @@ def create_governance_ballot_client_mixin(
             )
             return self._parse_governance_ballot_draft(body, context="plain ballot response")
 
-        def submit_zk_ballot_v1(
+        def draft_zk_ballot_v1(
             self,
             *,
             authority: str,

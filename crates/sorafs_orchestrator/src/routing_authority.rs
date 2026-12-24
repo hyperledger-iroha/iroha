@@ -224,8 +224,20 @@ pub struct ContentGrants {
     /// Each provider and the exclusive Unix-second expiry of its grant. Recheck local time
     /// before use, because the certified tip can stay unchanged past it.
     pub providers: BTreeMap<[u8; 32], u64>,
-    /// Pins of this content that granted nothing because their records are inconsistent.
+    /// Pins of this content that granted nothing because their records are inconsistent or exceed
+    /// the limits of one pin.
     pub refused_pins: usize,
+}
+/// The error of a lookup that no pin answered. Inconsistent records are reported before a limit,
+/// because only they mean that the ledger is damaged.
+const fn worse_refusal(
+    known: Option<RoutingAuthorityError>,
+    new: RoutingAuthorityError,
+) -> RoutingAuthorityError {
+    match (known, new) {
+        (Some(known), RoutingAuthorityError::CapacityExceeded) => known,
+        (_, new) => new,
+    }
 }
 /// One certified view of the pin registry together with its index.
 #[derive(Debug)]
@@ -243,51 +255,54 @@ impl<L: RoutingLedger> RoutingView<L> {
     ///
     /// # Errors
     ///
-    /// Returns [`RoutingAuthorityError::Corrupt`] when no pin grants a route and the records of
-    /// at least one are inconsistent. Unknown content is an empty grant.
+    /// When no pin grants a route, returns [`RoutingAuthorityError::Corrupt`] if the records of at
+    /// least one are inconsistent, and [`RoutingAuthorityError::CapacityExceeded`] if pins were
+    /// refused only because they exceed their limits. Unknown content is an empty grant.
     pub fn providers_for_content(
         &self,
         content: &ManifestRootCid,
     ) -> Result<ContentGrants, RoutingAuthorityError> {
         let mut grants = ContentGrants::default();
+        let mut refusal = None;
         for (retention, digest) in pins_of(&self.index.contents, content) {
-            let Ok(providers) = self.providers_of_pin(&digest) else {
-                grants.refused_pins += 1;
-                continue;
+            let providers = match self.providers_of_pin(&digest) {
+                Ok(providers) => providers,
+                Err(error) => {
+                    grants.refused_pins += 1;
+                    refusal = Some(worse_refusal(refusal, error));
+                    continue;
+                }
             };
             for provider in providers {
                 let until = grants.providers.entry(provider).or_default();
                 *until = (*until).max(retention);
             }
         }
-        if grants.providers.is_empty() && grants.refused_pins > 0 {
-            return Err(RoutingAuthorityError::Corrupt);
+        match refusal {
+            Some(error) if grants.providers.is_empty() => Err(error),
+            _ => Ok(grants),
         }
-        Ok(grants)
     }
     /// The latest exclusive expiry among the copies this provider is granted, for peer lookup.
     /// Content lookup requires a grant for the exact content address.
     ///
     /// # Errors
     ///
-    /// Returns [`RoutingAuthorityError::Corrupt`] when it is granted none and the records of at
-    /// least one of its pins are inconsistent.
+    /// When it is granted none, returns the error of its refused pins as
+    /// [`Self::providers_for_content`] does.
     pub fn provider_retention(
         &self,
         provider: &[u8; 32],
     ) -> Result<Option<u64>, RoutingAuthorityError> {
-        let mut refused = false;
+        let mut refusal = None;
         for (retention, digest) in pins_of(&self.index.holders, provider) {
             match self.providers_of_pin(&digest) {
                 Ok(providers) if providers.contains(provider) => return Ok(Some(retention)),
                 Ok(_) => {}
-                Err(_) => refused = true,
+                Err(error) => refusal = Some(worse_refusal(refusal, error)),
             }
         }
-        if refused {
-            return Err(RoutingAuthorityError::Corrupt);
-        }
-        Ok(None)
+        refusal.map_or(Ok(None), Err)
     }
     /// Check every order of one live pin and return the providers that hold a current copy.
     fn providers_of_pin(

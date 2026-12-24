@@ -102,7 +102,9 @@ internal class KagemushaWalletLoadOriginalInputV1(
         require(encodedPayer.remaining() <= 1024) { "payer exceeds its UTF-8 byte bound" }
         account = ByteArray(encodedPayer.remaining()).also { encodedPayer.get(it) }
         require(receipt.isNotEmpty() && receipt.size <= 512) { "canonical receipt bound exceeded" }
-        require(finality.isNotEmpty() && finality.size <= 256 * 1024) { "canonical finality bound exceeded" }
+        require(finality.isNotEmpty() && finality.size <= ToriiKagemushaWalletLoadSelectionV1.FINALITY_MAXIMUM_BYTES) {
+            "canonical finality bound exceeded"
+        }
         retainedReceipt = receipt.copyOf()
         retainedFinality = finality.copyOf()
     }

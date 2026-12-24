@@ -369,7 +369,7 @@ fn local_ca_residues_charge_both_fixed_selectors_before_division() {
     let restored = (CA_TERMINAL_DEGREE_BOUND_V1 + 1) << ZK_X509_CA_FRI_ROUNDS_V1;
     let committed = CaDegrees([1, 1, honest, restored]);
     let selector = CaDegrees([0, 1, rows - 1, rows - 1]);
-    let base = [committed; ZK_X509_CA_ACCUMULATOR_BASE_WIDTH_V1];
+    let base = vec![committed; ZK_X509_CA_ACCUMULATOR_BASE_WIDTH_V1];
     let aux = [committed; ZK_X509_CA_ACCUMULATOR_AUX_WIDTH_V1];
     let fixed = [selector; ZK_X509_CA_ACCUMULATOR_FIXED_WIDTH_V1];
     let (public, _) = public_and_claims();

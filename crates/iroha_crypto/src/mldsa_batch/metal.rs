@@ -364,9 +364,9 @@ mod tests {
                 assert_eq!(gpu.check(suite, &messages, &sigs, &keys), Some(true));
 
                 let extend = |i: usize| i % cases.len();
-                let msgs: Vec<_> = (0..MAX + 1).map(|i| messages[extend(i)]).collect();
-                let pks: Vec<_> = (0..MAX + 1).map(|i| keys[extend(i)]).collect();
-                let mut signatures: Vec<_> = (0..MAX + 1).map(|i| sigs[extend(i)]).collect();
+                let msgs: Vec<_> = (0..=MAX).map(|i| messages[extend(i)]).collect();
+                let pks: Vec<_> = (0..=MAX).map(|i| keys[extend(i)]).collect();
+                let mut signatures: Vec<_> = (0..=MAX).map(|i| sigs[extend(i)]).collect();
                 assert_eq!(
                     verify_prefix(suite, &msgs, &signatures, &pks, 0..MAX + 1),
                     MAX..MAX + 1

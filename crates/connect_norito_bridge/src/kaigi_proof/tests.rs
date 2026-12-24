@@ -38,7 +38,7 @@ fn taken(call: impl FnOnce(*mut *mut u8, *mut usize) -> c_int) -> (c_int, Vec<u8
         return (code, Vec::new());
     }
     let bytes = unsafe { slice::from_raw_parts(out, len) }.to_vec();
-    unsafe { crate::connect_norito_free(out) };
+    crate::connect_norito_free(out);
     (code, bytes)
 }
 

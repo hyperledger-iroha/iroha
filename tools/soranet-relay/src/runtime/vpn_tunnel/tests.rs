@@ -1339,7 +1339,8 @@ async fn simultaneous_circuits_of_one_ticket_open_one_session() {
 async fn a_failed_record_ends_the_service_and_admits_nobody_else() {
     let mut relay = Relay::start();
     let ticket = ticket(now_ms());
-    let (circuit, client, ..) = relay.connect(&ticket, 1, 1, GENEROUS).await;
+    // Without its backend the circuit would end for another reason.
+    let (circuit, client, _, _backend) = relay.connect(&ticket, 1, 1, GENEROUS).await;
     relay.service.store.poison_for_test();
     tokio::time::pause();
     let started = tokio::time::Instant::now();

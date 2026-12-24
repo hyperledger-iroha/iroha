@@ -4,7 +4,6 @@ pub mod authorization;
 pub mod participation;
 /// Exact canonical Pasta field encodings used by Kaigi authorization.
 pub mod scalar;
-/// Typed ledger state and usage vouchers of the governed session module.
 pub mod session;
 use crate::account::AccountId;
 use derive_more::Display;

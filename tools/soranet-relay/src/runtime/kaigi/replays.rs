@@ -135,12 +135,15 @@ mod tests {
         session: u8,
         open_before_ms: u64,
     ) -> KaigiRouteTicketV1 {
+        // An issuer names every session once, whatever its channel.
+        let mut session_id = [session; 32];
+        session_id[0] = grant.channel_id[0];
         KaigiRouteTicketV1 {
             body: KaigiRouteTicketBodyV1 {
                 channel_id: grant.channel_id,
                 relay_id: RELAY,
                 route_id: [0x44; 32],
-                session_id: [session; 32],
+                session_id,
                 renews: None,
                 holder_public_key: [4; 32],
                 generation: 0,

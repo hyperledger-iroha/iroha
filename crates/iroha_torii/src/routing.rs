@@ -25,9 +25,9 @@ pub mod explorer_transaction_proof;
 mod kaigi_session_views;
 #[cfg(feature = "app_api")]
 mod public_lane_rewards;
-use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
 #[cfg(feature = "app_api")]
 use iroha_data_model::kaigi::session::{KaigiDepositV1, KaigiTariffV1};
+use iroha_executor_data_model::isi::multisig::{MultisigProposalId, MultisigProposalNonce};
 #[cfg(feature = "app_api")]
 use kaigi_session_views::{KaigiCallFacts, KaigiSignalRoster, StoredKaigiCall};
 #[cfg(feature = "app_api")]
@@ -51985,10 +51985,10 @@ vec![
         assert_eq!(fixture, expected);
     }
 
-    routing_test! { sync print_prepared_transaction_signature_fixture
-        if std::env::var_os("IROHA_PRINT_PREPARED_TRANSACTION_SIGNATURE_FIXTURE").is_none() {
-            return;
-        }
+    /// Prints the JSON that `prepared_transaction_signature_fixture_is_current` checks.
+    #[test]
+    #[ignore = "prints the prepared-transaction signature fixture for regeneration"]
+    fn print_prepared_transaction_signature_fixture() {
         println!(
             "{}",
             norito::json::to_string_pretty(&build_fixture())
@@ -56328,12 +56328,15 @@ fn explorer_blocks_walk_start(
 /// before the row could be read.
 enum ExplorerFeedRow {
     Row(crate::explorer_history::HistoryBlockRow),
-    BudgetSpent(Error),
+    /// The refusal, and the row that names the block without reading it. The row is absent
+    /// when the refusal is transient, so another attempt can read the block.
+    BudgetSpent(Error, Option<crate::explorer_history::HistoryBlockRow>),
 }
 
 /// Read one block-feed row. A summary cached by an earlier read serves it
-/// without a body read; a cold read fills the cache. A spent (not permanently
-/// exceeded) read budget is reported so the walk can end its page early.
+/// without a body read; a cold read fills the cache. A spent read budget is
+/// reported so the walk can end its page early. A block that is itself larger than
+/// the read's owner is listed by its committed identity, with unknown time and counts.
 fn explorer_feed_block_row(
     state: &CoreState,
     height: NonZeroUsize,
@@ -56356,8 +56359,13 @@ fn explorer_feed_block_row(
         let block = state.read_canonical_history_block(height, &owner.canonical_history_budget())?;
         // An append or source change during decoding disables retention for
         // this read; only equal before/after source images can warm the cache.
-        if let Some(token) = source_token
-            && state.canonical_history_summary_source_token(height)? == Some(token) {
+        let unchanged = match state.canonical_history_summary_source_token(height) {
+            Ok(token) => token == source_token,
+            // The row is read already. Without room to check its source again it stays uncached.
+            Err(ExecutionAttemptError::Deferred(_)) => false,
+            Err(error) => return Err(error),
+        };
+        if let Some(token) = source_token && unchanged {
                 let summary = summaries.insert(crate::explorer_history::ExplorerBlockSummary::from_block(
                     &block, visibility, token,
                 ));
@@ -56372,12 +56380,20 @@ fn explorer_feed_block_row(
         Err(ExecutionAttemptError::Rejected(QueryExecutionFail::CanonicalHistory(
             CanonicalHistoryError::BodyUnavailable { .. },
         ))) => explorer_hash_only_block_row(state, height_u64).map(ExplorerFeedRow::Row),
-        Err(ExecutionAttemptError::Deferred(deferred))
-            if crate::canonical_history::permanent_refusal(&deferred).is_none() =>
-        {
-            Ok(ExplorerFeedRow::BudgetSpent(crate::canonical_history::query_attempt_error(
+        Err(ExecutionAttemptError::Deferred(deferred)) => {
+            let too_large_alone = crate::canonical_history::permanent_refusal(&deferred).is_some();
+            // Mark this owner first: an admitted request is served again with a larger one,
+            // so only the node's largest owner answers with an unread row.
+            let error = crate::canonical_history::single_block_error(
                 ExecutionAttemptError::Deferred(deferred),
-            )))
+            );
+            if too_large_alone {
+                return explorer_hash_only_block_row(state, height_u64).map(ExplorerFeedRow::Row);
+            }
+            let unread = matches!(error, Error::HistoryReadExceedsBudget { .. })
+                .then(|| explorer_hash_only_block_row(state, height_u64))
+                .transpose()?;
+            Ok(ExplorerFeedRow::BudgetSpent(error, unread))
         }
         Err(error) => Err(crate::canonical_history::query_attempt_error(error)),
     }
@@ -56386,7 +56402,9 @@ fn explorer_feed_block_row(
 /// Walk the block feed newest first from `start` down to `lowest`, filling
 /// `items` up to `limit` rows within the scan cap. A spent read budget ends a
 /// page that already holds rows; the returned continuation then names the
-/// unread height, so the next page resumes exactly there.
+/// unread height, so the next page resumes exactly there. A page's first block
+/// had the whole budget: if that cannot read it, the page lists it unread and
+/// goes on below it, because no later request could pass it either.
 fn walk_block_feed(
     start: Option<crate::explorer::ExplorerHistoryPosition>,
     (limit, lowest): (usize, u64),
@@ -56407,8 +56425,9 @@ fn walk_block_feed(
             .ok_or_else(|| conversion_error("block height must be at least 1".into()))?;
         match read(nonzero_height)? {
             ExplorerFeedRow::Row(row) => items.push(row),
-            ExplorerFeedRow::BudgetSpent(_) if !items.is_empty() => break,
-            ExplorerFeedRow::BudgetSpent(error) => return Err(error),
+            ExplorerFeedRow::BudgetSpent(..) if !items.is_empty() => break,
+            ExplorerFeedRow::BudgetSpent(_, Some(unread)) => items.push(unread),
+            ExplorerFeedRow::BudgetSpent(error, None) => return Err(error),
         }
         scanned = scanned.saturating_add(1);
         next_position = position
@@ -56442,14 +56461,29 @@ pub fn handle_v1_explorer_blocks_sync(
             )
         })?;
         let mut items = owner.selected(scope.limit)?;
-        let response_reserve = owner.block_feed_output_reserve()?;
-        let source = owner.source_allocation_context(response_reserve)?;
-        let next_position = source.with(|| owner.scope(|| walk_block_feed(
+        // The first row may spend everything a one-row page does not need for its own
+        // output, so a block larger than a full page's source share is a one-row page
+        // with a continuation.
+        let first = owner.source_allocation_context(owner.block_feed_first_row_reserve()?)?;
+        let mut next_position = first.with(|| owner.scope(|| walk_block_feed(
             explorer_blocks_walk_start(scope.resume, scope.snapshot_height, heights),
-            (scope.limit, heights.0),
+            (1, heights.0),
             &mut items,
             |height| explorer_feed_block_row(state.as_ref(), height, visibility, summaries),
         )))?;
+        // The remaining rows leave the complete output reserve of a full page. When the
+        // first row already spent into it, the owner is marked and the page ends here.
+        if items.len() < scope.limit
+            && next_position.is_some()
+            && let Ok(source) = owner.source_allocation_context(owner.block_feed_output_reserve()?)
+        {
+            next_position = source.with(|| owner.scope(|| walk_block_feed(
+                next_position,
+                (scope.limit, heights.0),
+                &mut items,
+                |height| explorer_feed_block_row(state.as_ref(), height, visibility, summaries),
+            )))?;
+        }
         let pagination_meta = owner.scope(|| explorer_history_meta(
             collection,
             pagination,
@@ -56745,7 +56779,7 @@ routing_test! { sync explorer_block_walk_ends_a_page_early_when_the_read_budget_
             height, hash, None,
         )))
     };
-    let spent = || Ok(ExplorerFeedRow::BudgetSpent(explorer_not_found()));
+    let spent = || Ok(ExplorerFeedRow::BudgetSpent(explorer_not_found(), None));
     let heights = |items: &[crate::explorer_history::HistoryBlockRow]| {
         items.iter().map(|item| item.height).collect::<Vec<u64>>()
     };
@@ -56762,6 +56796,14 @@ routing_test! { sync explorer_block_walk_ends_a_page_early_when_the_read_budget_
     // A budget spent before any row is the request's failure, never an empty page.
     let mut items = Vec::new();
     assert!(walk_block_feed(at(100), (30, 1), &mut items, |_| spent()).is_err());
+    // A first block that the whole budget cannot read is listed unread; a later one ends the page.
+    let next = walk_block_feed(at(100), (30, 1), &mut items, |height| {
+        let Ok(ExplorerFeedRow::Row(unread)) = row(height) else { unreachable!("fixture row") };
+        Ok(ExplorerFeedRow::BudgetSpent(explorer_not_found(), Some(unread)))
+    })
+    .expect("a page passes its first block");
+    assert_eq!((items.len(), next), (1, at(99)));
+    items.clear();
 
     // Otherwise a page stops at its limit, at the range's bottom, or at genesis.
     let mut items = Vec::new();
@@ -59762,6 +59804,104 @@ mod explorer_body_read_tests {
             )))
         ));
     }
+
+    #[tokio::test]
+    async fn a_block_beyond_the_whole_owner_is_listed_unread_and_refused_for_good_alone() {
+        use crate::history_producer::HistoryProducerOwner;
+        use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        chain.commit(Vec::new());
+        let state = Arc::clone(chain.state());
+        let height = NonZeroUsize::new(2).unwrap();
+        let visibility = DataspaceReadVisibility::all_for_tests();
+        // Room for the source check and half of the block.
+        let measured = HistoryProducerOwner::for_test();
+        let spent = || {
+            usize::try_from(measured.allocation_context().consumed_allocated_bytes()).unwrap()
+        };
+        measured.scope(|| state.canonical_history_summary_source_token(height)).unwrap();
+        let check = spent();
+        measured
+            .scope(|| {
+                state.read_canonical_history_block(height, &measured.canonical_history_budget())
+            })
+            .unwrap();
+        let source = check + (spent() - check) / 2;
+        let owner_with_room_for = |bytes: fn(&HistoryProducerOwner) -> usize| {
+            let reservation = crate::QueryFanoutMemoryReservation::from_admitted_fanout(
+                Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().unwrap(),
+                crate::QueryFanoutMemoryEnvelope::for_body_admission(48_000_000).unwrap(),
+                7,
+            )
+            .unwrap();
+            let owner = HistoryProducerOwner::from_reservation(&reservation).unwrap();
+            let burn = owner.allocation_limit_for_test() - bytes(&owner) - source;
+            owner.scope(|| norito::core::reserve_decode_allocation(burn)).unwrap();
+            (reservation, owner)
+        };
+
+        // The listing names the block, says that its time and counts are unknown, and goes on.
+        let (reservation, owner) = owner_with_room_for(|owner| {
+            owner.block_feed_first_row_reserve().unwrap()
+                + std::alloc::Layout::array::<crate::explorer_history::HistoryBlockRow>(1)
+                    .unwrap()
+                    .size()
+        });
+        let page = owner
+            .physical_scope(|| {
+                handle_v1_explorer_blocks_sync(
+                    &state,
+                    &MaybeTelemetry::disabled(),
+                    &visibility,
+                    &crate::explorer::ExplorerCursorQuery { cursor: None, limit: 1 },
+                    (
+                        EXPLORER_BLOCK_HEIGHTS_ALL,
+                        &crate::explorer_history::ExplorerBlockSummaryCache::new(16),
+                    ),
+                )
+            })
+            .expect("a page passes its first block");
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(reservation.owner_limit_refused(), "a larger owner is tried first");
+        let bytes = axum::body::to_bytes(page.into_body(), usize::MAX).await.unwrap();
+        let page: Value = norito::json::from_slice(&bytes).unwrap();
+        let row = &page["items"][0];
+        assert_eq!(row["height"].as_u64(), Some(2));
+        assert_eq!(
+            row["hash"],
+            norito::json::to_value(&state.committed_block_hash_at_height(2).unwrap()).unwrap()
+        );
+        // The wire form of an unknown time is the empty string.
+        assert_eq!(row["created_at"].as_str(), Some(""));
+        assert!(row["transactions_hash"].is_null());
+        assert!(page["pagination"]["next_cursor"].as_str().is_some());
+
+        // The block's own route answers with the typed 413, not with a retryable 429.
+        let (reservation, owner) = owner_with_room_for(|_| 0);
+        let error = owner
+            .physical_scope(|| {
+                handle_v1_explorer_block_detail_sync(
+                    &state,
+                    &MaybeTelemetry::disabled(),
+                    &visibility,
+                    "2",
+                )
+            })
+            .expect_err("half of the block's bytes cannot read it");
+        assert!(reservation.owner_limit_refused(), "a larger owner is tried first");
+        let Error::HistoryReadExceedsBudget { resource, required, limit } = &error else {
+            panic!("the refusal is typed: {error:?}");
+        };
+        let envelope =
+            crate::canonical_history::history_read_budget_envelope(resource, *required, *limit);
+        assert_eq!(envelope.code, "history_read_exceeds_request_budget");
+        assert!(envelope.message.ends_with("retrying the same request cannot succeed."));
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!response.headers().contains_key(axum::http::header::RETRY_AFTER));
+    }
 }
 enum ExplorerBlockIdentifier {
     Height(NonZeroUsize),
@@ -59780,11 +59920,12 @@ fn explorer_history_block_row(
         Err(ExecutionAttemptError::Rejected(QueryExecutionFail::CanonicalHistory(CanonicalHistoryError::BodyUnavailable { .. }))) => {
             explorer_hash_only_block_row(state, height.get() as u64)
         }
-        Err(error) => Err(crate::canonical_history::query_attempt_error(error)),
+        Err(error) => Err(crate::canonical_history::single_block_error(error)),
     }
 }
-/// Report only the committed journal's identity for a block whose body is unavailable;
-/// its time and counts stay unknown, never zero activity.
+/// Report only the committed journal's identity for a block whose body is unavailable, or
+/// too large for a listing to read. An absent time says that the counts are unknown, never
+/// zero activity. The block's own route names the reason: such a row again, or the typed 413.
 fn explorer_hash_only_block_row(
     state: &CoreState,
     height: u64,

@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -812,6 +813,58 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             validator.validate(**arguments)
         with mock.patch.object(validator, "_validate_repository_provenance"):
             validator.validate(**arguments, allow_dirty_source=True)
+
+    def test_demo_source_drift_is_refused_for_release_validation_only(self) -> None:
+        log = Path(self.temporary.name).resolve() / "drift.jsonl"
+        arguments = {
+            "root": ROOT,
+            "lockfile_path": self.lockfile,
+            "xcframework": self.xcframework,
+            "manifest_path": self.manifest,
+            "manifest_link": self.manifest_link,
+            "expected_link_target": (
+                "NoritoBridge.xcframework/NoritoBridge.artifacts.json"
+            ),
+            "swift_loader": self.loader,
+            "verify_repository_provenance": True,
+        }
+        name = "MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG"
+        with mock.patch.object(validator, "_validate_repository_provenance") as provenance:
+            with mock.patch.dict(os.environ, {name: str(log)}):
+                with self.assertRaisesRegex(validator.ValidationError, "never release evidence"):
+                    validator.validate(**arguments)
+                provenance.assert_not_called()
+                validator.validate(**arguments, allow_dirty_source=True)
+            # The scripts forward an unset variable as an empty string.
+            with mock.patch.dict(os.environ, {name: ""}):
+                validator.validate(**arguments)
+        self.assertEqual(provenance.call_count, 2)
+        self.assertFalse(log.exists())
+
+    def test_demo_source_drift_is_still_recorded_for_a_demo_artifact(self) -> None:
+        log = Path(self.temporary.name).resolve() / "drift.jsonl"
+        owner = validator._load_swift_pin_owner(ROOT)
+        source_seal = types.SimpleNamespace(
+            snapshot=lambda _root, _platform, _lock: {
+                "source_commit": self.payload["source_commit"],
+                "source_fingerprint_sha256": "4" * 64, "source_tree_dirty": True,
+            },
+            record_demo_source_drift=owner.record_demo_source_drift,
+        )
+        pin_commit = types.SimpleNamespace(
+            validate_pin_relationship=lambda _root, _commit: "direct",
+            embedded_source_commit=lambda _root, commit: commit,
+        )
+        with (
+            mock.patch.object(validator, "_load_repository_module", side_effect=(source_seal, pin_commit)),
+            mock.patch.object(validator, "_validate_tool_provenance"),
+            mock.patch.dict(os.environ, MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG=str(log)),
+        ):
+            validator._validate_repository_provenance(ROOT, self.payload, ROOT / "Cargo.lock")
+        self.assertEqual(
+            [json.loads(row)["phase"] for row in log.read_text(encoding="utf-8").splitlines()],
+            ["Apple artifact selected dirty state", "Apple artifact selected fingerprint"],
+        )
 
     def test_dirty_allowance_requires_provenance_verification(self) -> None:
         with self.assertRaisesRegex(

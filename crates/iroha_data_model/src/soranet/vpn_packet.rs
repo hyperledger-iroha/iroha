@@ -38,9 +38,8 @@ pub const VPN_PROTECTED_IPV6_DESTINATIONS_V1: &[&str] = &[
     "64:ff9b::/96",
     "64:ff9b:1::/48",
     "100::/64",
-    "2001:2::/48",
-    "2001:10::/28",
-    "2001:20::/28",
+    // IETF protocol assignments. Teredo (2001::/32) embeds an IPv4 destination.
+    "2001::/23",
     "2001:db8::/32",
     "2002::/16",
     "3fff::/20",
@@ -619,7 +618,11 @@ mod tests {
             "64:ff9b::a01:203".parse().expect("well-known NAT64"),
             "64:ff9b:1::1".parse().expect("local-use NAT64"),
             "100::1".parse().expect("discard-only IPv6"),
+            "2001:0:a01:203::1".parse().expect("Teredo server"),
+            "2001::ffff:a01:203".parse().expect("Teredo client"),
             "2001:2::1".parse().expect("benchmark IPv6"),
+            "2001:10::1".parse().expect("ORCHID"),
+            "2001:2f::1".parse().expect("ORCHIDv2"),
             "2001:db8::1".parse().expect("documentation IPv6"),
             "3fff::1".parse().expect("documentation IPv6"),
             "fc00::1".parse().expect("unique-local IPv6"),
@@ -639,17 +642,17 @@ mod tests {
             VpnPacketDirectionV1::FromClient,
         )
         .expect("globally routed IPv4 destination");
-        validate_vpn_packet_v1(
-            &ipv6_packet(
-                assigned.ipv6,
-                "2606:4700:4700::1111"
-                    .parse()
-                    .expect("globally routed IPv6"),
-            ),
-            assigned,
-            VpnPacketDirectionV1::FromClient,
-        )
-        .expect("globally routed IPv6 destination");
+        for destination in ["2606:4700:4700::1111", "2001:200::1"] {
+            validate_vpn_packet_v1(
+                &ipv6_packet(
+                    assigned.ipv6,
+                    destination.parse().expect("globally routed IPv6"),
+                ),
+                assigned,
+                VpnPacketDirectionV1::FromClient,
+            )
+            .expect("globally routed IPv6 destination");
+        }
     }
     #[test]
     fn protected_destination_lookup_matches_cidr_membership_at_every_boundary() {

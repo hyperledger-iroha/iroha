@@ -112,44 +112,44 @@ public final class ZkAssetInstructionsTest {
     final byte[] proofBytes = new byte[] {0x40, 0x41};
     final ProofAttachment attachment =
         new ProofAttachment(
-            "halo2/ipa",
+            "pipa-r/pasta",
             proofBytes,
-            new ProofVerifierKeyRef("halo2/ipa", "unshield-v3"),
+            new ProofVerifierKeyRef("pipa-r/pasta", "unshield-v3"),
             fill(0x55, 32),
             IrohaHash.prehash(proofBytes));
     final String json = attachment.toNativeJson();
-    assert json.contains("\"backend\":\"halo2/ipa\"");
+    assert json.contains("\"backend\":\"pipa-r/pasta\"");
     assert json.contains("\"proof_b64\":\"QEE=\"");
-    assert json.contains("\"vk_ref\":{\"backend\":\"halo2/ipa\",\"name\":\"unshield-v3\"}");
+    assert json.contains("\"vk_ref\":{\"backend\":\"pipa-r/pasta\",\"name\":\"unshield-v3\"}");
     assert json.contains(
         "\"envelope_hash_hex\":\"99108c58a4d312fe46d8e0d5d36340d62413cd2ffb4b1c4ec8d78ea40b8679a1\"");
     assert !json.contains("vk_inline");
     assert new ProofAttachment(
-            "halo2/ipa",
+            "pipa-r/pasta",
             proofBytes,
-            new ProofVerifierKeyRef("halo2/ipa", "unshield-v3"))
+            new ProofVerifierKeyRef("pipa-r/pasta", "unshield-v3"))
         .toNativeJson()
         .contains(
             "\"envelope_hash_hex\":\"99108c58a4d312fe46d8e0d5d36340d62413cd2ffb4b1c4ec8d78ea40b8679a1\"");
 
     expectThrows(
         () -> new ProofAttachment(
-            "halo2/ipa", new byte[0], new ProofVerifierKeyRef("halo2/ipa", "vk")));
+            "pipa-r/pasta", new byte[0], new ProofVerifierKeyRef("pipa-r/pasta", "vk")));
     expectThrows(
         () -> new ProofAttachment(
-            "halo2/ipa", new byte[] {1}, new ProofVerifierKeyRef("stark/fri", "vk")));
+            "pipa-r/pasta", new byte[] {1}, new ProofVerifierKeyRef("stark/fri", "vk")));
     expectThrows(
         () -> new ProofAttachment(
-            "halo2/ipa",
+            "pipa-r/pasta",
             new byte[] {1},
-            new ProofVerifierKeyRef("halo2/ipa", "vk"),
+            new ProofVerifierKeyRef("pipa-r/pasta", "vk"),
             new byte[32],
             null));
     expectThrows(
         () -> new ProofAttachment(
-            "halo2/ipa",
+            "pipa-r/pasta",
             proofBytes,
-            new ProofVerifierKeyRef("halo2/ipa", "vk"),
+            new ProofVerifierKeyRef("pipa-r/pasta", "vk"),
             null,
             fill(0x66, 32)));
     expectThrows(() -> ProofVerifierKeyRef.fromWireId("missing-separator"));
@@ -178,10 +178,10 @@ public final class ZkAssetInstructionsTest {
     final RegisterZkAssetInstruction instruction =
         RegisterZkAssetInstruction.builder()
             .setAsset("rose#wonderland")
-            .setUnshieldVerifyingKey("halo2/ipa:unshield-v3")
+            .setUnshieldVerifyingKey("pipa-r/pasta:unshield-v3")
             .build();
     assert instruction.kind() == InstructionKind.REGISTER;
-    assert "halo2/ipa:unshield-v3".equals(instruction.toArguments().get("vk_unshield"));
+    assert "pipa-r/pasta:unshield-v3".equals(instruction.toArguments().get("vk_unshield"));
     assert !instruction.toArguments().containsKey("vk_shield");
 
     final LinkedHashMap<String, String> retiredArguments =
@@ -189,13 +189,13 @@ public final class ZkAssetInstructionsTest {
     retiredArguments.put("mode", "Hybrid");
     expectThrows(() -> RegisterZkAssetInstruction.fromArguments(retiredArguments));
     retiredArguments.remove("mode");
-    retiredArguments.put("vk_transfer", "halo2/ipa:transfer-v2");
+    retiredArguments.put("vk_transfer", "pipa-r/pasta:transfer-v2");
     expectThrows(() -> RegisterZkAssetInstruction.fromArguments(retiredArguments));
     retiredArguments.remove("vk_transfer");
     retiredArguments.put("allow_shield", "true");
     expectThrows(() -> RegisterZkAssetInstruction.fromArguments(retiredArguments));
     retiredArguments.remove("allow_shield");
-    retiredArguments.put("vk_shield", "halo2/ipa:shield-v3");
+    retiredArguments.put("vk_shield", "pipa-r/pasta:shield-v3");
     expectThrows(() -> RegisterZkAssetInstruction.fromArguments(retiredArguments));
   }
 

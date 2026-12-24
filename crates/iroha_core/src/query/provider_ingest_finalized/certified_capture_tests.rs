@@ -323,6 +323,95 @@ fn provider_recovery_restores_each_missing_certified_height_after_restart() {
         .unwrap();
 }
 
+/// A call whose budget is already spent reports neither a failed authentication nor lost work:
+/// the replay it started stays, and later calls finish that one. Real refusals keep their kind.
+#[test]
+fn provider_recovery_keeps_its_replay_when_a_call_has_no_budget_left() {
+    use std::time::{Duration, Instant};
+
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let directory = physical_tempdir().unwrap();
+            let (mut chain, mut seeds, _) =
+                crate::sumeragi::node::isolated_replay_source_fixture_for_test(2);
+            let archive =
+                ProviderIngestFinalizedArchiveV1::try_open(archive_root(&directory), bounds())
+                    .unwrap();
+            archive.capture_for_executor(&chain.state().view()).unwrap();
+            let last = chain.height();
+            chain.commit_at(1_200, Vec::new());
+            chain.commit_at(1_300, Vec::new());
+            let through = chain.height();
+            let network = chain.network_id();
+            let archived = || archive.read_index().unwrap().tip_height(&network);
+            let mut recovery = ProviderIngestArchiveRecoveryV1::new(seeds.pop().unwrap());
+            // The first call starts the replay, the second reaches its next step.
+            for _ in 0..2 {
+                let spent = Instant::now();
+                recovery
+                    .restore_suffix(&archive, chain.state(), last, through, spent)
+                    .unwrap();
+                assert!(recovery.replay.is_some());
+                assert_eq!(archived(), Some(last));
+            }
+            let ample = Instant::now() + Duration::from_secs(3_600);
+            recovery
+                .restore_suffix(&archive, chain.state(), last, through, ample)
+                .unwrap();
+            assert_eq!(archived(), Some(through - 1));
+
+            // A later block moves the target. A spent call keeps the height the replay reached,
+            // and the next one continues from there instead of from genesis.
+            chain.commit_at(1_400, Vec::new());
+            let reached = through - 1;
+            let through = chain.height();
+            let replayed = |recovery: &ProviderIngestArchiveRecoveryV1| {
+                let (replay, target) = recovery.replay.as_deref().unwrap();
+                (
+                    u64::try_from(replay.provider_archive_view().height()).unwrap(),
+                    target.committed().height(),
+                )
+            };
+            let spent = Instant::now();
+            recovery
+                .restore_suffix(&archive, chain.state(), reached, through, spent)
+                .unwrap();
+            assert_eq!(replayed(&recovery), (reached, through));
+            assert_eq!(archived(), Some(reached));
+            recovery
+                .restore_suffix(&archive, chain.state(), reached, through, ample)
+                .unwrap();
+            assert_eq!(replayed(&recovery), (reached + 1, through));
+            assert_eq!(archived(), Some(through - 1));
+
+            chain
+                .kura()
+                .record_history_boundary(&crate::state::upgrade_checkpoint::UpgradeCheckpointV1 {
+                    height: 1,
+                    block_hash: chain.genesis().hash(),
+                })
+                .unwrap();
+            let mut refused = ProviderIngestArchiveRecoveryV1::new(seeds.pop().unwrap());
+            let spent = Instant::now();
+            let error = refused
+                .restore_suffix(&archive, chain.state(), last, through, spent)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    ProviderIngestFinalizedArchiveErrorV1::KuraAuthentication { detail, .. }
+                        if detail.contains("runtime history boundary 1")
+                ),
+                "{error}"
+            );
+            assert!(refused.replay.is_none());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn provider_projection_charges_all_assignments_and_rejects_overflow() {
     let maximum = bounds().max_record_bytes();

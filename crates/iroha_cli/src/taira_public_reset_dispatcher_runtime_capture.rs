@@ -274,7 +274,7 @@ fn capture_validator(slug: &str, observed: &mut Observed) -> Result<ValidatorAdm
         ],
         artifacts,
         service_state: super::super::super::super::PriorValidatorServiceStateV1::Stopped(
-            super::super::super::super::StoppedValidatorStateV1 {
+            super::super::super::super::ValidatorStateIdentityV1 {
                 device: metadata.dev(),
                 inode: metadata.ino(),
             },

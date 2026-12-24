@@ -14,14 +14,13 @@ use iroha_data_model::{
             KaigiCallV1, KaigiLiveSeatV1, KaigiMediaKeyIdV1, KaigiRosterPageV1, kaigi_instance_v1,
         },
     },
-    metadata::Metadata,
     soranet::kaigi_route::route_public_key,
 };
 use iroha_kaigi_route::{
     client::{RelayTarget, Retry, RouteLimits, SessionConfig},
     hub::GrantTerms,
 };
-use iroha_model_base::domain::DomainId;
+use iroha_model_base::{domain::DomainId, metadata::Metadata};
 use std::time::Duration;
 
 pub(crate) fn random_key() -> KeyPair {

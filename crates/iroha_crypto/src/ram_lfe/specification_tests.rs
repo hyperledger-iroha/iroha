@@ -16,7 +16,7 @@ use super::{RamLfeBackend, RamLfeError};
 use std::path::PathBuf;
 
 const MARKER: &str = "<!-- ram-lfe-current-paths -->";
-/// Stable refusal code of the SDK input-encryption helpers.
+/// Stable code with which an SDK input-encryption helper refuses.
 const REFUSAL_CODE: &str = "ram_lfe_encryption_unavailable";
 
 /// A tracked text file with Unix line endings, whatever the checkout wrote.
@@ -263,7 +263,6 @@ fn every_inventory_symbol_exists_in_its_cited_file() {
         "crates/iroha_torii/",
         "IrohaSwift/",
         "kotlin/",
-        "java/",
         "javascript/",
         "python/",
         "csharp/",
@@ -408,20 +407,34 @@ fn sdk_refusals_are_what_the_inventory_states() {
             .find(|row| row.file.starts_with(prefix))
             .unwrap_or_else(|| panic!("inventory has no row under {prefix}"))
     };
-    // Swift, Kotlin, Java and JavaScript refuse input encryption.
-    for prefix in ["kotlin/", "java/", "javascript/"] {
+    // JavaScript is the one SDK with an input-encryption helper. The helper
+    // refuses as its only statement, so it reads no argument.
+    let row = sdk_row("javascript/");
+    assert!(row.statement.contains("input-encryption helper throws"));
+    let javascript = repository_file(row.file);
+    assert!(
+        javascript.contains(&format!("this.code = \"{REFUSAL_CODE}\";")),
+        "{} no longer refuses with {REFUSAL_CODE}",
+        row.file
+    );
+    assert!(
+        javascript.contains(
+            "export function encryptIdentifierInputForPolicy(_policySummary, _input) {\n  \
+             throw new RamLfeEncryptionUnavailableError();\n}\n"
+        ),
+        "{} no longer refuses before it reads an argument",
+        row.file
+    );
+    // Swift, Kotlin, Python and C# carry request, receipt and policy models
+    // and no encryption helper, so the files the inventory cites carry no
+    // refusal either.
+    for prefix in ["IrohaSwift/", "kotlin/", "python/", "csharp/"] {
         let row = sdk_row(prefix);
         assert!(
-            repository_file(row.file).contains(REFUSAL_CODE),
-            "{} no longer refuses with {REFUSAL_CODE}",
+            row.statement.contains("no input-encryption helper"),
+            "the inventory row of {} must say that the SDK has no helper",
             row.file
         );
-    }
-    assert!(repository_file(sdk_row("IrohaSwift/").file).contains("ramLfeEncryptionUnavailable"));
-    // Python and C# carry receipt and policy models and no encryption helper,
-    // so the files the inventory cites carry no refusal either.
-    for prefix in ["python/", "csharp/"] {
-        let row = sdk_row(prefix);
         assert!(
             !repository_file(row.file).contains(REFUSAL_CODE),
             "{} gained an input-encryption refusal; update the inventory",

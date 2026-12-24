@@ -29,6 +29,9 @@ const VPN_SETTLEMENT_TEMP_PREFIX_V1: &str = ".vpn-settlement-tmp-";
 const VPN_SETTLEMENT_STAGING_DIR_V1: &str = ".vpn-settlement-staging";
 const VPN_SETTLEMENT_OWNER_LOCK_V1: &str = ".vpn-settlement-owner.lock";
 
+/// Name and content of every file that a spool directory held when it was opened.
+pub(super) type SpoolFiles = Vec<(String, Vec<u8>)>;
+
 /// Exclusively owned spool directory.
 #[derive(Debug)]
 pub(super) struct SettlementSpool {
@@ -459,10 +462,7 @@ impl SettlementSpool {
     /// Take ownership of the directory and return its files that start with `prefix`.
     ///
     /// Interrupted temporary files are removed first.
-    pub(super) fn open(
-        spool_dir: &Path,
-        prefix: &str,
-    ) -> Result<(Self, Vec<(String, Vec<u8>)>), String> {
+    pub(super) fn open(spool_dir: &Path, prefix: &str) -> Result<(Self, SpoolFiles), String> {
         let spool = Self::acquire_owner(spool_dir)?;
         let mut names = Vec::new();
         for entry in fs::read_dir(&spool.directory_path)

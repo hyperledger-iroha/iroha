@@ -68,7 +68,9 @@ def children(monkeypatch):
         _assert_reaped(process)
 
 
-def send(url, *, duration=2, session=None, max_body=256 * 1024, deadline_ns=None):
+def send(url, *, duration=30, session=None, max_body=256 * 1024, deadline_ns=None):
+    # The budget covers the start of a new interpreter, which takes seconds on a
+    # busy host. Tests of the deadline itself pass an explicit duration.
     if deadline_ns is None:
         deadline_ns = time.monotonic_ns() + int(duration * 1e9)
     if session is None:

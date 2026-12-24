@@ -1,6 +1,5 @@
 //! Tests for `ZK_ROOTS_GET` respecting request max and configured cap.
 
-#![cfg(feature = "zk-tests")]
 use iroha_config::parameters::{actual as cfg, defaults};
 use iroha_core::{
     kura::Kura,
@@ -39,10 +38,6 @@ fn zk_roots_get_fixture_uses_checked_randomness() {
 }
 #[test]
 fn zk_roots_get_respects_cap_and_max() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!("Skipping: zk roots get cap test gated. Set IROHA_RUN_IGNORED=1 to run.");
-        return;
-    }
     // Build state with small roots cap
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();

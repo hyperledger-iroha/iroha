@@ -1604,8 +1604,31 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertEqual(command[command.index("--peers") + 1], "4")
         self.assertEqual(command[command.index("--out-dir") + 1], str(target))
         self.assertNotIn("--seed", command)
-        # A network on the plain baseline keeps Inrou hosting fenced.
-        self.assertEqual(command[command.index("--runtime-foundation") + 1], "soracloud-hosting")
+        self.assertLessEqual(self.selected_foundations(" ".join(command)), self.compiled_foundations())
+
+    @staticmethod
+    def compiled_foundations() -> set[str]:
+        """The names that Kagami's argument parser derives from its own enum."""
+        source = (module.REPO_ROOT / "crates/iroha_kagami/src/genesis/generate.rs").read_text()
+        body = re.search(r"enum RuntimeFoundationArg \{(.*?)\n\}", source, re.DOTALL)[1]
+        names = re.findall(r"^    ([A-Z]\w*),$", body, re.MULTILINE)
+        return {re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower() for name in names}
+
+    @staticmethod
+    def selected_foundations(text: str) -> set[str]:
+        return set(re.findall(r"--runtime-foundation[ =]([a-z][a-z0-9-]*)", text))
+
+    def test_commands_and_guides_select_only_foundations_that_kagami_compiles(self) -> None:
+        compiled = self.compiled_foundations()
+        self.assertIn("private-swap", compiled)
+        self.assertEqual(self.selected_foundations("--runtime-foundation private-swap"), {"private-swap"})
+        for guide in (
+            "configs/soranexus/taira/README.md",
+            "specs/soracloud/cli_local_control_plane.md",
+        ):
+            with self.subTest(guide=guide):
+                text = (module.REPO_ROOT / guide).read_text()
+                self.assertLessEqual(self.selected_foundations(text), compiled)
 
     def test_parallel_map_runs_bounded_work_concurrently_and_retains_order(self) -> None:
         barrier = threading.Barrier(module.PEER_COUNT)

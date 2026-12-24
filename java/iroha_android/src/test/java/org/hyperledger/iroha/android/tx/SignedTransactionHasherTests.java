@@ -14,8 +14,6 @@ import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoException;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
-import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
-import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
@@ -143,7 +141,7 @@ public final class SignedTransactionHasherTests {
         new SignedTransaction(
             new byte[] {0x01, 0x02, 0x03},
             new byte[64],
-            AuthorityWitness.single(SigningAlgorithm.ED25519, new byte[32]),
+            TestAccountIds.ed25519Witness(0x2C),
             "iroha.android.transaction.Payload.v1");
     try {
       SignedTransactionHasher.hashHex(invalid);
@@ -368,12 +366,10 @@ public final class SignedTransactionHasherTests {
     final byte[] encodedPayload = codec.encodeTransaction(payload);
     final byte[] signature = new byte[64];
     Arrays.fill(signature, (byte) (seed + 2));
-    final byte[] publicKey = new byte[32];
-    Arrays.fill(publicKey, (byte) (seed + 3));
     return new SignedTransaction(
         encodedPayload,
         signature,
-        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        TestAccountIds.ed25519Witness(0x2C),
         codec.schemaName(),
         "alias-" + seed);
   }

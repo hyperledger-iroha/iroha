@@ -472,6 +472,7 @@ impl<R: AsyncRead + Unpin> CellReader<R> {
             .read_exact(frame.as_mut())
             .await
             .map_err(CircuitError::Stream)?;
+        let frame: &'a VpnPaddedCellV1 = frame;
         let cell = VpnCellViewV1::parse(frame.as_ref(), VpnFlowLabelV1::MAX_BITS)?;
         if cell.header.circuit_id != self.identity.session_id
             || cell.header.flow_label != self.identity.flow_label
@@ -686,11 +687,12 @@ mod tests {
             // A packet of 19 bytes has no complete IP header.
             (identity(), VpnCellClassV1::Data, b"\0\x13"),
         ] {
-            let (result, _relay) = run(&device, &status, async |mut relay, _stop| {
+            // Keep `stop` until the circuit has ended, because its loss would stop the circuit.
+            let (result, _kept) = run(&device, &status, async |mut relay, stop| {
                 relay.expect_attach_and_send(&terms()).await;
                 relay.expect_voucher().await;
                 relay.send_cell(identity, class, payload).await;
-                relay
+                (relay, stop)
             })
             .await;
             let error = result.expect_err("the cell is outside the protocol");

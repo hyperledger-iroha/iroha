@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ CATALOG_ROOT = Path("/srv/bpng-poc/network-candidates")
 CATALOG_SEATS = (2, 4, 3, 1)
 PROC = Path("/proc")
 CATALOG_UNITS = tuple(f"taira-public-catalog8-validator-{index}.service" for index in range(1, 5))
+CATALOG_BASE_PORT = 18880
 JOURNALS = ("storage/blocks/canonical/blocks.hashes", "storage/kura/blocks/canonical/blocks.hashes")
 ORIGIN = "https://taira.sora.org"
 # OVH routes these public listeners to peer0 through peer3 in this order.
@@ -175,29 +177,145 @@ def catalog8_peer(index, name):
                "Catalog8 retained genesis differs")
     guest.public_identity(index, expected_commit=release[1])
     guest.need(catalog8_unit(name) == props, "Catalog8 process changed during observation")
-    return base, release[0], pid, props["InvocationID"]
+    return [str(base), release[0], pid, props["InvocationID"]]
 
 
 def retained_catalog8():
-    """Prove the complete original network runs apart from the native seats, or that it is absent."""
-    if not any(os.path.lexists(UNITS / name) for name in CATALOG_UNITS):
-        require_catalog8_absent()
-        return None
+    """Prove that the complete original network runs apart from the native seats."""
+    missing = [name for name in CATALOG_UNITS if not os.path.lexists(UNITS / name)]
+    guest.need(not missing, "the original BPNG network must keep running, but its unit files are missing: "
+               + ", ".join(missing))
     catalog8_mounts(PROC / "self")
     # The probe and Kura readers normally use the native deployment's coordinates.
     names = ("ROLES", "PORTS", "NETWORK", "STATE_ROOT", "KURA_HASH_JOURNAL")
     saved = {name: getattr(guest, name, None) for name in names}
     try:
         guest.ROLES = tuple(f"peer{i}" for i in range(4))
-        guest.PORTS, guest.NETWORK = tuple(api_ports(18880)), guest.ORIGINAL_TAIRA
+        guest.PORTS, guest.NETWORK = tuple(api_ports(CATALOG_BASE_PORT)), guest.ORIGINAL_TAIRA
         guest.KURA_HASH_JOURNAL = "blocks/canonical/blocks.hashes"
         rows = [catalog8_peer(i, name) for i, name in enumerate(CATALOG_UNITS)]
     finally:
         for name, value in saved.items():
             setattr(guest, name, value)
-    guest.need(len({row[:2] for row in rows}) == 1 and len({row[2] for row in rows}) == 4,
+    guest.need(len({tuple(row[:2]) for row in rows}) == 1 and len({row[2] for row in rows}) == 4,
                "inconsistent Catalog8 cohort")
     return rows
+
+
+def nginx_statements(raw):
+    """Parse nginx syntax into (words, children) rows. Comments, white space and quotes carry no meaning."""
+    token = re.compile(r"""\s+|\#[^\n]*|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]"""
+                       r"""|(?!["'])(?:\$\{\w+\}|\\.|[^\s{};\\])+)""", re.DOTALL)
+    text, position, words = raw.decode(), 0, ()
+    stack = [[]]
+    while position < len(text):
+        match = token.match(text, position)
+        guest.need(match, "unreadable public nginx configuration")
+        position, word = match.end(), match[1]
+        if word == "{":
+            stack.append([])
+            stack[-2].append((words, stack[-1]))
+        elif word == "}":
+            guest.need(len(stack) > 1 and not words, "unbalanced public nginx configuration")
+            stack.pop()
+        elif word == ";":
+            stack[-1].append((words, None))
+        elif word is not None:
+            words += (word[1:-1] if word[0] in "\"'" else word,)
+            continue
+        else:
+            continue
+        words = ()
+    guest.need(len(stack) == 1 and not words, "incomplete public nginx configuration")
+    return stack[0]
+
+
+def nginx_words(statement):
+    words, children = statement
+    yield from words
+    for child in children or ():
+        yield from nginx_words(child)
+
+
+def nginx_routes(statements, ports):
+    """Select every statement that leads to a port, also through a named upstream or variable."""
+    patterns, found = [rf":{port}(?!\d)" for port in ports], []
+    while more := [row for row in statements if row not in found
+                   and any(re.search("|".join(patterns), word) for word in nginx_words(row))]:
+        found.extend(more)
+        for words, _ in more:
+            if words[0] == "upstream":
+                patterns.append(rf"(?<![\w.-]){re.escape(words[1])}(?![\w.-])")
+            elif words[0] != "server" and words[-1].startswith("$"):
+                patterns.append(rf"\$\{{?{re.escape(words[-1][1:])}(?!\w)")
+    return found
+
+
+def nginx_server(statement):
+    """Name the listeners of one server block with their parameters, and the host names that it answers."""
+    rows = [words for words, nested in statement[1] if nested is None]
+    return (sorted(words[1:] for words in rows if words[0] == "listen"),
+            sorted(name for words in rows if words[0] == "server_name" for name in words[1:]))
+
+
+def nginx_server_ports(statement):
+    """Ports of one server block. Without a `listen` line or a port, nginx uses port 80."""
+    result = set()
+    for words in nginx_server(statement)[0] or [("80",)]:
+        port = re.search(r"(?:^|:)(\d+)$", words[0])
+        result.add(words[0] if words[0].startswith("unix:") else port[1] if port else "80")
+    return result
+
+
+def nginx_includes(statements):
+    """Every `include` at any depth. The included file is not part of the comparison."""
+    for words, children in statements:
+        if words[:1] == ("include",):
+            yield words
+        yield from nginx_includes(children or ())
+
+
+def require_retained_routes(capability, custody):
+    """Reject an edge configuration whose cutover could change a public route of the original network.
+
+    The cutover replaces one published nginx file. The candidate must keep
+
+    - each statement of that file which leads to the original network,
+    - the server blocks in their order, each with its listeners and host names. For one address nginx
+      takes the first server with the requested name, and without a match its default server,
+    - each setting outside the server and upstream blocks, because it applies to every site,
+    - each setting outside the locations of a server that shares a port with the original network,
+      because nginx takes connection settings such as the TLS protocols from the default server,
+    - the included files, because this check does not read them.
+
+    So a cutover can change upstreams, and the contents of servers that belong to Taira alone.
+
+    TODO: Only a request through the public listeners can prove that the original network is
+    reachable, and only the complete nginx configuration names a route in another file. The native
+    edge owner keeps that configuration private. Let its publication helper compare the routes in
+    `nginx -T` before and after the cutover, and report the result in the edge receipt.
+    """
+    import taira_retry as native
+
+    published = capability["incumbent"]["claims"]["owned_publication"]["publication"]
+    before = nginx_statements(native.public_record(published["file"]["path"], published["sha256"], limit=1024**2,
+                                                   owner=published["file"]["identity"]["uid"]))
+    after = nginx_statements(native.public_record(custody / "taira.conf", owner=0, limit=1024**2))
+    routes = nginx_routes(before, api_ports(CATALOG_BASE_PORT))
+    guest.need(all(row in after for row in routes),
+               "the candidate edge configuration drops or changes a route of the original BPNG network")
+    servers, candidates = ([row for row in rows if row[0] == ("server",)] for rows in (before, after))
+    guest.need([nginx_server(row) for row in servers] == [nginx_server(row) for row in candidates],
+               "the candidate edge configuration does not have the servers of the published one, in the same order "
+               "with the same listeners and host names. Publish that change separately")
+    shared = [[row for row in rows if row[0][:1] not in (("server",), ("upstream",))] for rows in (before, after)]
+    ports = set().union(*(nginx_server_ports(row) for row in servers if row in routes))
+    settings = [[[row for row in statement[1] if row[0][:1] != ("location",)] for statement in rows
+                 if nginx_server_ports(statement) & ports] for rows in (servers, candidates)]
+    guest.need(shared[0] == shared[1] and settings[0] == settings[1]
+               and list(nginx_includes(before)) == list(nginx_includes(after)),
+               "the candidate edge configuration changes an nginx setting or an included file that also applies to "
+               "other sites. Publish that change separately")
 
 
 def vacant():
@@ -441,12 +559,14 @@ def verify_running(network_id, ports, renderer_sha256, commit, digests):
             directory = RUNTIME / f"release-{commit}-{plan['operation']}" / "bin"
             directories = [directory]
             executables = [directory / "iroha3d_taira"] * 4
+            operation = plan["operation"]
         else:
             guest.need(observed["action"] == "adopt", "validators disappeared during deployment")
             deployment = observed["deployment"]
             guest.need(deployment["current"]["commit"] == commit, "release changed during deployment")
             directories = [CONFIG / role / "releases" / commit / "bin" for role in ROLES]
             executables = [directory / "iroha3d_taira" for directory in directories]
+            operation = None
         guest.need(set(digests) == {name for name, _ in guest.UPDATE_BINARIES}, "incomplete release")
         for directory in directories:
             for name, digest in digests.items():
@@ -459,6 +579,7 @@ def verify_running(network_id, ports, renderer_sha256, commit, digests):
             guest.need(state["ActiveState"] == "active" and state["SubState"] == "running"
                        and os.readlink(f"/proc/{int(state['MainPID'])}/exe") == str(executables[i]),
                        f"{role} is not running the selected executable")
+            guest.require_inrou_label(role, int(state["MainPID"]), commit, operation)
             guest.public_identity(i, expected_commit=commit, minimum_height=deployment["replay_floor"])
             guest.public_probe(i, "/readyz")
             guest.need(state == guest.systemd(unit), f"{role} changed during verification")
@@ -536,8 +657,8 @@ def incompatible_installation(commit, result_sha, digests, decision):
 def approved_predecessor(replacement, ports, renderer_sha256):
     """Identify the one network the owner agreed to replace, from host evidence alone.
 
-    Both cohorts must be healthy. The native coordinator archives the four complete
-    state directories and restores the predecessor if the new network does not start.
+    Both cohorts must be healthy. The native coordinator archives the four complete state
+    directories. It restores the predecessor if a step up to the edge check fails.
     """
     guest.need(replacement["network_id"] == guest.REPLACEABLE_TAIRA,
                "the owner approved an empty genesis for one other Taira network only")
@@ -565,6 +686,65 @@ def approved_predecessor(replacement, ports, renderer_sha256):
             tips.append(dict(role=role, kura_tip=dict(height=height, hash=guest.native_kura_hash(role, height))))
     decision = dict(schema="taira.owner-replacement.v1", decision="approved", tips=tips, **replacement)
     return deployment, decision, neighbors
+
+
+def attempt_runs(output):
+    """Tell whether the process that started this attempt still holds the lock on its log."""
+    try:
+        log = (output / "deployment.log").open("rb")
+    except FileNotFoundError:
+        return False
+    with log:
+        try:
+            fcntl.flock(log, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def replacement_outcome(operation, replacement, ports, renderer_sha256):
+    """Report whether an earlier replacement completed, for the controller that lost its connection.
+
+    The controller names the random operation that it started. The answer rests on the native
+    completion receipt, the four running validators, the retained owner decision and the archived
+    histories. A failed, rolled back or never started operation reports only that it did not complete.
+    One that still runs is refused, so that no second attempt is prepared next to it.
+    """
+    import taira_deploy_history as history
+    import taira_retry as native
+
+    guest.need(re.fullmatch("cutover-[0-9a-f]{32}", operation), "invalid replacement operation")
+    output = RUNTIME / operation
+    with guest.deployment_locks({"deployment": {"provider": "ovh", "runtime_root": str(RUNTIME)}}):
+        if (not os.path.lexists(output / "apply-started.json")
+                or native.completed_attempt({"runtime_root": str(RUNTIME)}, output) is None):
+            guest.need(not attempt_runs(output), f"the earlier replacement {operation} still runs on the host. "
+                       "Wait until it ends, then run the same command again")
+            return {"completed": False}
+        observed = installation(None, ports, renderer_sha256)
+        guest.need(observed["action"] in ("adopt", "resume"), "the completed replacement is not installed")
+        deployment = observed["deployment"] if observed["action"] == "adopt" else observed["plan"]["deployment"]
+        proof = observed["commissioning"]
+        started, capture = (native.decode(native.public_record(output / name, owner=0, private=True))
+                            for name in ("owner-decision.json", "bpng-capture.json"))
+        decision, neighbors = started["decision"], started["catalog8"]
+        guest.need(deployment["genesis_manifest"] == str(output / "network/genesis.json")
+                   and proof["commit"] == replacement["commit"]
+                   and all(decision.get(key) == value for key, value in replacement.items())
+                   and capture["previous_network_id"] == replacement["network_id"] != proof["network_id"],
+                   "the running Taira network does not come from this replacement")
+        archive = history.verify_archive(output, capture, proof["network_id"])
+    return dict(completed=True, commit=proof["commit"], network_id=proof["network_id"],
+                qualification_scope="full_inrou", decision=decision, bpng_archive=archive,
+                catalog8_undisturbed=catalog8_undisturbed(neighbors))
+
+
+def catalog8_undisturbed(neighbors):
+    """Completion is already durable. Report a disturbed neighbor instead of hiding the new network."""
+    try:
+        return retained_catalog8() == neighbors
+    except (OSError, RuntimeError, ValueError, LookupError, subprocess.SubprocessError):
+        return False
 
 
 def initialize(commit, result_sha, operation, digests, decision=None, base_port=OVH_BASE_PORT,
@@ -607,16 +787,23 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
         check_vacant(custody)
     else:
         from taira_deploy_history import capture, verify_archive
+        from taira_retry import write_public
         renderer = hashlib.sha256((source / "scripts/taira_validator_unit.py").read_bytes()).hexdigest()
         deployment, decision, neighbors = approved_predecessor(replacement, ports, renderer)
         guest.need(commit != deployment["current"]["commit"], "this release already runs on Taira")
-        check_occupied(custody, deployment)
+        capability, *_ = check_occupied(custody, deployment)
+        require_retained_routes(capability, custody)
     output.mkdir(mode=0o700)
+    if replacement is not None:
+        # The controller asks for this operation again if its connection ends early.
+        write_public(output / "owner-decision.json", dict(decision=decision, catalog8=neighbors))
     manifest = output / "source-manifest.json"
-    with manifest.open("xb") as out, (output / "source-manifest.stderr").open("xb") as err:
-        subprocess.run([bins / "iroha", "taira", "public-reset", "source-manifest", "--source-root", source],
-                       cwd=source, stdin=subprocess.DEVNULL, stdout=out, stderr=err, check=True)
     with (output / "deployment.log").open("x") as log, contextlib.redirect_stdout(log):
+        # The kernel drops this lock with the process. `replacement_outcome` asks for it.
+        fcntl.flock(log, fcntl.LOCK_EX)
+        with manifest.open("xb") as out, (output / "source-manifest.stderr").open("xb") as err:
+            subprocess.run([bins / "iroha", "taira", "public-reset", "source-manifest", "--source-root", source],
+                           cwd=source, stdin=subprocess.DEVNULL, stdout=out, stderr=err, check=True)
         genesis = prepare_genesis(output, bins, commit, Path("/private/runtime/taira-inrou-canary"), manifest,
                                   base_port=base_port, public_origins=origins,
                                   **({} if replacement is None else {"sccp_operator": replacement["sccp_operator"]}))
@@ -629,6 +816,7 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
             guest.need(genesis["network_id"] != deployment["network_id"], "genesis identity did not change")
             retained = capture(output, deployment, decision)
             guest.need(retained_catalog8() == neighbors, "Catalog8 changed before the replacement")
+            require_retained_routes(capability, custody)
             report = deploy_reset(output, bins, commit, genesis, manifest, custody, apply=True, deployment=deployment)
     guest.need(report.get("previous_network_id") == (deployment and deployment["network_id"])
                and "bpng_archive" not in report
@@ -637,11 +825,6 @@ def initialize(commit, result_sha, operation, digests, decision=None, base_port=
                "native coordinator did not prove full Taira deployment")
     result = {key: report[key] for key in ("completed", "commit", "network_id", "qualification_scope")}
     if deployment is not None:
-        # Completion is already durable. Report a disturbed neighbor instead of hiding the new network.
-        try:
-            undisturbed = retained_catalog8() == neighbors
-        except (OSError, RuntimeError):
-            undisturbed = False
-        result.update(decision=decision, catalog8_undisturbed=undisturbed,
+        result.update(decision=decision, catalog8_undisturbed=catalog8_undisturbed(neighbors),
                       bpng_archive=verify_archive(output, retained, report["network_id"]))
     return result

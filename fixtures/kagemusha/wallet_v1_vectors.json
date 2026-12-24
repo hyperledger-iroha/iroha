@@ -1331,13 +1331,13 @@
     {
       "frame_hash_hex": "f2ec043446ab606cd7a52942eb912a5d",
       "frame_name": "iroha_data_model::kagemusha::kagemusha_wallet_v1::KagemushaWalletRecoveryBodyV1",
-      "max_bytes": 524288,
+      "max_bytes": 1327104,
       "type": "KagemushaWalletRecoveryBodyV1"
     },
     {
       "frame_hash_hex": "60847dae46c1ff95e84115ec2472c3d0",
       "frame_name": "iroha_data_model::kagemusha::kagemusha_wallet_v1::KagemushaWalletRecoveryCapsuleV1",
-      "max_bytes": 524288,
+      "max_bytes": 1327104,
       "type": "KagemushaWalletRecoveryCapsuleV1"
     },
     {
@@ -1361,7 +1361,7 @@
     {
       "frame_hash_hex": "759b6c2bc7b54a858461711782e20b47",
       "frame_name": "iroha_data_model::kagemusha::kagemusha_wallet_v1::KagemushaWalletLoadFinalityV1",
-      "max_bytes": 262144,
+      "max_bytes": 1064960,
       "type": "KagemushaWalletLoadFinalityV1"
     },
     {

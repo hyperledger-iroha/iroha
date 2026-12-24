@@ -2051,6 +2051,10 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    `register_private_settlement_prepare_and_wait_v1` coordinator API waits for
    the exact signed transaction to reach global, state-resolved `Applied`
    finality; block-height advancement or cache-only status is not sufficient.
+   A wait that ends without a final answer returns
+   `TransactionDispatchOutcomeUnknownError` with the transaction hash. The
+   sponsor then reconciles that transaction: a second call signs a new one,
+   which pays its own fee.
    Registration and finalization are two separately admitted ordinary
    transactions, so an enabled fee schedule may charge both. The designated
    reimbursement leg's private amount and terms commitment binds the exact

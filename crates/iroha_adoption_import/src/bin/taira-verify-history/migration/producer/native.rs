@@ -648,7 +648,7 @@ fn publish_components(path: &Path, mut manifest: Components, files: Files) -> Re
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     let dir = PrivateDirectory::open(parent)?;
     let name = path.file_name().ok_or("missing destination")?;
     if files.is_empty()

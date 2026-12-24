@@ -39,7 +39,7 @@ fn internal_error(message: impl Into<String>) -> Error {
     ))
 }
 
-fn load(app: &AppState, height: u64) -> Result<StateFinalityResponse, Error> {
+fn load(state: &CoreState, height: u64) -> Result<StateFinalityResponse, Error> {
     let height_nz = NonZeroU64::new(height)
         .ok_or_else(|| conversion_error("height must be at least 1".to_owned()))?;
     // A signed genesis body does not authenticate its execution R. This closed
@@ -59,7 +59,7 @@ fn load(app: &AppState, height: u64) -> Result<StateFinalityResponse, Error> {
     // A single immutable State generation selects the committed hash journal.
     // The native builder verifies durable frames, the complete authenticated
     // prefix and application attestations before returning this exact proof.
-    let view = app.state.view();
+    let view = state.view();
     let block_hash = view
         .block_hashes()
         .get(height_usize.get() - 1)
@@ -98,17 +98,7 @@ fn load(app: &AppState, height: u64) -> Result<StateFinalityResponse, Error> {
     })
 }
 
-fn response(
-    app: &AppState,
-    height: u64,
-    headers: &axum::http::HeaderMap,
-) -> Result<Response, Error> {
-    let accept = headers.get(axum::http::header::ACCEPT);
-    let format = match crate::utils::negotiate_response_format(accept) {
-        Ok(format) => format,
-        Err(response) => return Ok(response),
-    };
-    let payload = load(app, height)?;
+fn encode(payload: StateFinalityResponse, format: ResponseFormat) -> Result<Response, Error> {
     match format {
         ResponseFormat::Norito => Ok(NoritoBody(payload).into_response()),
         ResponseFormat::Json => {
@@ -127,13 +117,41 @@ fn response(
     }
 }
 
+/// Both routes return a complete finality proof, so they pay for it as the bridge
+/// finality routes do: weighted rate cost, heavy-query permit and exact egress.
+async fn response(
+    app: SharedAppState,
+    height: u64,
+    headers: &axum::http::HeaderMap,
+    remote: IpAddr,
+    route: &'static str,
+) -> Result<Response, Error> {
+    validate_api_token(app.as_ref(), headers)?;
+    let format = match negotiate_heavy_query_response_format(headers) {
+        Ok(format) => format,
+        Err(response) => return Ok(response),
+    };
+    let admission = admit_finality_query(&app, headers, remote, route).await?;
+    let state = app.state.clone();
+    let response = routing::run_admitted_blocking(
+        admission,
+        "ledger state finality worker failed",
+        move || encode(load(&state, height)?, format),
+    )
+    .await?;
+    proof_response_with_exact_egress(app.as_ref(), headers, Some(remote), route, response, true)
+        .await
+}
+
 /// Serve the authenticated ledger state-root route.
 pub async fn handler_ledger_state_root(
     State(app): State<SharedAppState>,
     axum::extract::Path(height): axum::extract::Path<u64>,
     headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<Response, Error> {
-    response(app.as_ref(), height, &headers)
+    let route = iroha_torii_shared::route_catalog::core::LEDGER_STATE_ROOT.path();
+    response(app, height, &headers, remote.ip(), route).await
 }
 
 /// Serve the authenticated ledger state-proof route.
@@ -141,6 +159,8 @@ pub async fn handler_ledger_state_proof(
     State(app): State<SharedAppState>,
     axum::extract::Path(height): axum::extract::Path<u64>,
     headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<Response, Error> {
-    response(app.as_ref(), height, &headers)
+    let route = iroha_torii_shared::route_catalog::core::LEDGER_STATE_PROOF.path();
+    response(app, height, &headers, remote.ip(), route).await
 }

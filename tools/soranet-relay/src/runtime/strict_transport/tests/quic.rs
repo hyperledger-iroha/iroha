@@ -3,9 +3,12 @@
 
 use super::*;
 use crate::runtime::tests::{strict_test_quic_pair, strict_test_quic_pair_with_client};
-use iroha_crypto::soranet::handshake::{
-    DEFAULT_CLIENT_CAPABILITIES, RelayAuthenticationVerifierV1, build_client_hello,
-    client_handle_relay_hello,
+use iroha_crypto::{
+    PublicKey,
+    soranet::handshake::{
+        DEFAULT_CLIENT_CAPABILITIES, RelayAuthenticationVerifierV1, build_client_hello,
+        client_handle_relay_hello,
+    },
 };
 
 mod loss;

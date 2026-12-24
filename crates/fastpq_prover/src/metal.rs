@@ -4403,14 +4403,22 @@ pub fn bn254_poseidon_hash_words_async(
 }
 struct MetalBufferBackingRetention {
     backing: Mutex<Option<Arc<PooledBufferBacking>>>,
+    // Metal may run the final release on its own thread. Credit the erasure to
+    // the test that staged the words.
+    #[cfg(test)]
+    observer: crate::gpu_secret::ErasureObserver,
 }
 impl MetalBufferBackingRetention {
     fn new(backing: Arc<PooledBufferBacking>) -> Self {
         Self {
             backing: Mutex::new(Some(backing)),
+            #[cfg(test)]
+            observer: crate::gpu_secret::ErasureObserver::current(),
         }
     }
     fn release(&self) {
+        #[cfg(test)]
+        let _observed = self.observer.enter();
         match self.backing.lock() {
             Ok(mut backing) => {
                 let _ = backing.take();

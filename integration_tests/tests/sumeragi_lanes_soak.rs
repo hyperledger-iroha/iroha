@@ -341,7 +341,10 @@ fn restart_fits(remaining: Duration, longest_restart: Option<Duration>) -> bool 
 
 #[test]
 fn restart_schedule_accounts_for_measured_startup_and_ingress_drain() {
-    assert!(restart_fits(MIN_DURATION - CHECK_WINDOW, None));
+    assert!(restart_fits(
+        MIN_DURATION.checked_sub(CHECK_WINDOW).unwrap(),
+        None
+    ));
     assert!(!restart_fits(DOWNTIME + CHECK_WINDOW, None));
     // The fifth stop and startup took 90.669 s. With only 98 s left,
     // the next restart would run past the workload before replay began.

@@ -2127,6 +2127,10 @@ impl Default for WorldData {
 impl<'world, K: MvKey, V: MvValue> StorageField<'world, K, V> {
     // Keep the unchanged-pair probe in the aggregate. The first probe after
     // an edit still goes through the out-of-line MV checkpoint checks.
+    #[expect(
+        clippy::inline_always,
+        reason = "the unchanged-pair probe belongs in the aggregate"
+    )]
     #[inline(always)]
     fn world_transaction(&mut self) -> WorldMap<'_, 'world, K, V> {
         self.deferred_transaction()
@@ -30876,9 +30880,6 @@ impl State {
                     iroha_config::parameters::actual::ParliamentTimedOvn::default(),
                 parliament_tle_key_lifecycle:
                     iroha_config::parameters::actual::ParliamentTleKeyLifecycle::default(),
-                parliament_tle_partial_release_signer_provider_handle: None,
-                parliament_tle_partial_release_signer_provider_revision: None,
-                parliament_tle_partial_release_signer_provider_policy_digest: None,
                 rules_committee_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
                 agenda_council_size:
@@ -42378,7 +42379,7 @@ impl<'state> StateBlock<'state> {
         allow(dead_code, reason = "TODO: wire native state publication")
     )]
     /// Stage fixture metadata without publishing State or granting finality.
-    /// Production callers use [`Self::apply_without_execution_with_sumeragi_commit`].
+    /// Production callers use `Self::apply_without_execution_with_sumeragi_commit`.
     #[cfg(any(test, feature = "iroha-core-tests"))]
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_pass_by_value)]

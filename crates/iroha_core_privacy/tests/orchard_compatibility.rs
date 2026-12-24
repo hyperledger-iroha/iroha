@@ -72,7 +72,8 @@ fn orchard_compatibility_v1_catalog_row_preserves_profile_identity() {
             "2141dd88d579b2460cfb0f79f230bfb2f71663364d8700c8e7e6b3e8f57c5a2a",
             "5c12a884e7c02e6441576b0d08e6560d3b8524f491237eddf8854a12302a4ae1",
         ],
-        "existing Orchard profile identities must remain byte-for-byte unchanged",
+        "the compiled Orchard profile identities must equal the pinned values; re-pin one only \
+         for a deliberate change and state its reason above",
     );
     assert_eq!(
         profile.proof_system_id,

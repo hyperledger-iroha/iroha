@@ -268,7 +268,7 @@ impl Call {
     }
 
     /// Carry events between sessions and rooms until `done`. Nothing takes this long on success.
-    async fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+    async fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool + Send + Sync) {
         let carried = async {
             while !done(self) {
                 let next = self

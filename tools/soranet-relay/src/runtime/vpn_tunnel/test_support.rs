@@ -157,11 +157,12 @@ pub(super) fn client_cell(
             VpnFlowLabelV1::for_session(&ticket.session_id),
             sequence,
             0,
-            VpnCellFlagsV1::new(class == VpnCellClassV1::Cover, false, false, false),
+            VpnCellFlagsV1::new(false, false, false, false),
             payload.to_vec(),
         )
         .expect("client cell");
     cell.header.class = class;
+    cell.header.flags = VpnCellFlagsV1::new(class == VpnCellClassV1::Cover, false, false, false);
     cell.into_padded_frame().expect("padded cell")
 }
 

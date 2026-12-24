@@ -283,6 +283,25 @@ impl HistoryProducerOwner {
         .ok_or_else(|| self.owner_capacity())
     }
 
+    /// The same four output phases for a page of one block row. One row and its
+    /// continuation stay far below 64 KiB in every phase, so the rest of the grant can
+    /// decode that row's block.
+    #[cfg(feature = "app_api")]
+    pub(crate) fn block_feed_first_row_reserve(&self) -> Result<usize, Error> {
+        const ONE_ROW_PHASE_BYTES: usize = 64 * 1024;
+        let envelope = self.budget.envelope;
+        [
+            envelope.route_body_bytes.min(ONE_ROW_PHASE_BYTES),
+            envelope.accumulator_retained_bytes.min(ONE_ROW_PHASE_BYTES),
+            envelope.candidate_allocation_bytes.min(ONE_ROW_PHASE_BYTES),
+            envelope.route_body_bytes.min(ONE_ROW_PHASE_BYTES),
+            crate::explorer::EXPLORER_HISTORY_RESPONSE_METADATA_BYTES,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or_else(|| self.owner_capacity())
+    }
+
     #[cfg(test)]
     pub(crate) fn allocation_limit_for_test(&self) -> usize {
         self.budget.allocation_limits.max_total_allocated_bytes()

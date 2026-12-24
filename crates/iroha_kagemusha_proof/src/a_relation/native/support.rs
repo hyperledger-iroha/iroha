@@ -46,7 +46,32 @@ pub(super) fn mode_words(mode: IncomingMode) -> [Fp; 3] {
     }
 }
 
-/// Select an obligation without dropping its original challenges and fully decide it.
+/// Select an obligation without dropping its original challenges.
+fn selection<C: PastaCurve>(
+    params: &PinnedParams<C>,
+    original: &FoldInput<C>,
+    mode: IncomingMode,
+    correction: C::AffineExt,
+    budget: MemoryBudget,
+    cancellation: Option<&iroha_pasta::CancellationToken>,
+) -> Result<FoldInput<C>, Error> {
+    iroha_pasta::CancellationToken::checkpoint(cancellation)?;
+    Ok(match mode {
+        IncomingMode::Accept => original.clone(),
+        IncomingMode::Trivial => {
+            AccumulatorT::trivial_cancellable(params, budget, cancellation)?.as_input()
+        }
+        IncomingMode::Corrected => {
+            if correction == *original.g() {
+                return Err(Error::Input);
+            }
+            FoldInput::from_normalized(correction, original.source_k(), *original.challenges())
+                .map_err(|_| Error::Input)?
+        }
+    })
+}
+
+/// Select an obligation, fully decide it and return it for the fold that consumes it.
 ///
 /// # Errors
 /// A correction equal to the original, an undecidable selection, or cancellation
@@ -59,22 +84,29 @@ pub(super) fn decided_selection<C: PastaCurve>(
     budget: MemoryBudget,
     cancellation: Option<&iroha_pasta::CancellationToken>,
 ) -> Result<FoldInput<C>, Error> {
-    iroha_pasta::CancellationToken::checkpoint(cancellation)?;
-    let selected = match mode {
-        IncomingMode::Accept => original.clone(),
-        IncomingMode::Trivial => {
-            AccumulatorT::trivial_cancellable(params, budget, cancellation)?.as_input()
-        }
-        IncomingMode::Corrected => {
-            if correction == *original.g() {
-                return Err(Error::Input);
-            }
-            FoldInput::from_normalized(correction, original.source_k(), *original.challenges())
-                .map_err(|_| Error::Input)?
-        }
-    };
+    let selected = selection(params, original, mode, correction, budget, cancellation)?;
     selected.decide_cancellable(params, budget, cancellation)?;
     Ok(selected)
+}
+
+/// Fully decide the selection of an obligation that no fold of this chain consumes.
+///
+/// The terminal exports the original claim with its mode and correction instead, and Omega
+/// selects and folds it. This decision only refuses an unusable witness before any proof work.
+///
+/// # Errors
+/// As [`decided_selection`].
+pub(super) fn decide_exported_selection<C: PastaCurve>(
+    params: &PinnedParams<C>,
+    original: &FoldInput<C>,
+    mode: IncomingMode,
+    correction: C::AffineExt,
+    budget: MemoryBudget,
+    cancellation: Option<&iroha_pasta::CancellationToken>,
+) -> Result<(), Error> {
+    selection(params, original, mode, correction, budget, cancellation)?
+        .decide_cancellable(params, budget, cancellation)
+        .map_err(Error::from)
 }
 
 /// Decode the exact plan-shaped Q accumulator export; the caller verifies Q first.

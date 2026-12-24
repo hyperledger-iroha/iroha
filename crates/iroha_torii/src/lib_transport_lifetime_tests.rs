@@ -274,6 +274,51 @@ mod preauth_connection_lifetime_tests {
         drop((first, second, same_client));
     }
     #[tokio::test]
+    async fn streams_are_limited_by_forwarded_client_and_in_total() {
+        let mut app = app_with_per_ip_cap();
+        let state = Arc::get_mut(&mut app).expect("unique test app");
+        state.preauth_gate = Arc::new(limits::PreAuthGate::disabled());
+        state.stream_admission =
+            SocketAdmission::new(NonZeroUsize::new(3).unwrap(), NonZeroUsize::new(2).unwrap());
+        let router = per_ip_preauth_router(app);
+        let open = |client: &str, descriptor: Option<route_catalog::RouteDescriptor>| {
+            let mut request = request_with_remote("127.0.0.1", client);
+            if let Some(descriptor) = descriptor {
+                request
+                    .extensions_mut()
+                    .insert(MatchedRouteMetadata::from_descriptor(descriptor));
+            }
+            let router = router.clone();
+            async move { router.oneshot(request).await.expect("response") }
+        };
+        let stream = Some(route_catalog::application_api::EXPLORER_BLOCKS_STREAM_GET);
+        // The response body stands for the open stream: its guard lives as long.
+        let first = open("203.0.113.10", stream).await;
+        let second = open("203.0.113.10", stream).await;
+        assert_eq!(
+            (first.status(), second.status()),
+            (StatusCode::OK, StatusCode::OK)
+        );
+        let refused = open("203.0.113.10", stream).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(refused.headers().contains_key(header::RETRY_AFTER));
+        let body = refused.into_body().collect().await.unwrap().to_bytes();
+        let envelope: ErrorEnvelope = norito::json::from_slice(&body).unwrap();
+        assert_eq!(envelope.code, "preauth_stream_capacity");
+        // An ordinary request of the same client, and another client's stream, are served.
+        assert_eq!(open("203.0.113.10", None).await.status(), StatusCode::OK);
+        let other = open("203.0.113.11", stream).await;
+        assert_eq!(other.status(), StatusCode::OK);
+        assert_eq!(
+            open("203.0.113.12", stream).await.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the total binds a client that holds nothing"
+        );
+        drop(first);
+        assert_eq!(open("203.0.113.12", stream).await.status(), StatusCode::OK);
+        drop((second, other));
+    }
+    #[tokio::test]
     async fn preauth_rejects_untrusted_forwarded_ip_spoofing() {
         let router = per_ip_preauth_router(app_with_per_ip_cap());
         let first = router
@@ -865,7 +910,7 @@ mod preauth_connection_lifetime_tests {
     async fn aborted_upgrade_task_releases_handoff_capacity() {
         let app = app_with_scheme_cap("ws");
         let guard = app
-            .acquire_preauth(None, ConnScheme::Ws)
+            .acquire_preauth(None, ConnScheme::Ws, false)
             .await
             .expect("upgrade guard");
         let handoff = PreAuthGuardHandoff::new(guard);
@@ -898,7 +943,7 @@ mod preauth_connection_lifetime_tests {
     async fn guarded_response_preserves_data_and_trailer_frames() {
         let app = app_with_scheme_cap("http");
         let guard = app
-            .acquire_preauth(None, ConnScheme::Http)
+            .acquire_preauth(None, ConnScheme::Http, false)
             .await
             .expect("guard");
         let mut trailers = HeaderMap::new();
@@ -941,7 +986,7 @@ mod preauth_connection_lifetime_tests {
         state.require_api_token = true;
         state.api_token_digests = Arc::new(limits::ApiTokenDigestSet::from_tokens(["valid-token"]));
         let occupying_guard = app
-            .acquire_preauth(None, ConnScheme::Http)
+            .acquire_preauth(None, ConnScheme::Http, false)
             .await
             .expect("occupying guard");
         let router = Router::new()
@@ -1292,7 +1337,7 @@ mod preauth_connection_lifetime_tests {
                 request
             };
         let occupying_guard = app
-            .acquire_preauth(None, ConnScheme::NoritoRpc)
+            .acquire_preauth(None, ConnScheme::NoritoRpc, false)
             .await
             .expect("occupy the transaction pre-auth slot");
         let at_capacity = router

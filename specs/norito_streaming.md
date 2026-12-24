@@ -703,7 +703,8 @@ Operators enable bundled mode in four repeatable steps:
    `bundled_gpu_handle_rejects_cpu_viewers`
    (`integration_tests/tests/streaming/mod.rs`) keep the multi-viewer normalization story
    honest—run them when changing capability bits to ensure CPU-only and GPU-only publishers still
-   treat each viewer independently.
+   treat each viewer independently. The tests that need a GPU publisher are ignored by default;
+   run them with `--features norito/codec-gpu-metal` (or `norito/codec-gpu-cuda`) and `-- --ignored`.
 3. **Fleet rollout.** Roll the config through the remaining nodes, watching the
    `bundle_tables_checksum` metric and `streaming_encode_*` / `streaming_decode_*`
    counters for regressions. Update the operator runbook with the selected

@@ -21002,6 +21002,65 @@
         "pattern": "^[0-9a-f]{64}$",
         "type": "string"
       },
+      "GovernanceProtectedNamespacesDraftResponseV1": {
+        "additionalProperties": false,
+        "description": "Unsigned draft of one SetParameter instruction for gov_protected_namespaces. The committed policy is unchanged.",
+        "properties": {
+          "namespace_count": {
+            "description": "Number of namespaces in the drafted list.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "signable_transaction_b64": {
+            "description": "Canonical unsigned transaction payload in padded base64, or null when the request names no authority.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "submitted": {
+            "const": false,
+            "description": "The node never submits this draft.",
+            "type": "boolean"
+          },
+          "tx_instructions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "payload_hex": {
+                  "description": "Non-empty canonical lowercase hexadecimal Norito instruction payload.",
+                  "pattern": "^(?:[0-9a-f]{2})+$",
+                  "type": "string"
+                },
+                "wire_id": {
+                  "const": "iroha.set_parameter",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "wire_id",
+                "payload_hex"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "namespace_count",
+          "submitted",
+          "tx_instructions",
+          "signable_transaction_b64"
+        ],
+        "type": "object"
+      },
       "GovernanceProtectedNamespacesRequestV1": {
         "additionalProperties": false,
         "properties": {
@@ -88467,7 +88526,7 @@
         "x-iroha-tool-effect": "read"
       },
       "post": {
-        "description": "Submit protected namespace updates.",
+        "description": "Build the unsigned transaction that replaces the complete protected contract namespace list. The route does not submit or mutate ledger state: an account that holds CanSetParameters must sign and submit the returned instruction.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -88483,7 +88542,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/JsonValue"
+                  "$ref": "#/components/schemas/GovernanceProtectedNamespacesDraftResponseV1"
                 }
               }
             },
@@ -88508,7 +88567,7 @@
             "IrohaOperatorTimestampMs": []
           }
         ],
-        "summary": "Update protected namespaces.",
+        "summary": "Draft a protected-namespace update.",
         "tags": [
           "Governance"
         ],
@@ -92830,7 +92889,7 @@
               "application/x-norito": {
                 "schema": {
                   "format": "binary",
-                  "maxLength": 262144,
+                  "maxLength": 1064960,
                   "minLength": 1,
                   "type": "string"
                 }
@@ -93006,7 +93065,7 @@
         "tags": [
           "Contracts"
         ],
-        "x-iroha-max-response-bytes": 262144,
+        "x-iroha-max-response-bytes": 1064960,
         "x-iroha-route-auth": {
           "admission": "authenticated_account",
           "authentication": "canonical_account_signature",
@@ -134076,7 +134135,7 @@
                 }
               }
             },
-            "description": "Canonical ProviderSourceResponseV1 metadata or one verified chunk, matching the exact request selector; private and non-cacheable.",
+            "description": "Canonical ProviderSourceResponseV1: the metadata, or the requested chunk and the verified chunks that directly follow it (at most 64 chunks and 4 MiB of payload), matching the exact request selector; private and non-cacheable.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",

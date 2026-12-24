@@ -4,6 +4,12 @@ All notable changes to `IrohaSwift` are documented in this file.
 
 ## [Unreleased]
 
+- Methods that only return an unsigned governance draft now say so. `submitGovernancePlainBallot`,
+  `submitGovernanceZkBallotV1`, `submitGovernanceZkBallotProofV1` and
+  `submitGovernanceDeployContractProposal` are `draftGovernancePlainBallot`,
+  `draftGovernanceZkBallotV1`, `draftGovernanceZkBallotProofV1` and
+  `draftGovernanceDeployContractProposal`. The old names are gone.
+
 - Petal Stream format 6 (`0x60`) places a checked beacon in a rotating field
   sector on every frame. Receivers can synchronize with the rings obscured,
   including in mirrored captures. `PetalScanOutcome.phase` reports acquisition,

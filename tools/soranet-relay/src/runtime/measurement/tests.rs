@@ -12,7 +12,8 @@ use iroha_data_model::{
     account::AccountId,
     soranet::incentives::{BandwidthConfidenceV1, RelayBandwidthProofPayloadV1},
 };
-use std::{any::Any, collections::BTreeSet};
+use norito::codec::Encode;
+use std::{any::Any, collections::BTreeSet, fs};
 
 /// Longer than any test should take, so only a hang reaches it.
 const HANG: Duration = Duration::from_secs(120);
@@ -34,10 +35,10 @@ fn key_pair(seed: u8) -> KeyPair {
 pub(in crate::runtime) struct Claim {
     pub(in crate::runtime) network: NetworkId,
     pub(in crate::runtime) relay_id: RelayId,
-    verifier: u8,
+    pub(in crate::runtime) verifier: u8,
     pub(in crate::runtime) epoch: u32,
     pub(in crate::runtime) measurement: u8,
-    bytes: u128,
+    pub(in crate::runtime) bytes: u128,
 }
 impl Default for Claim {
     fn default() -> Self {

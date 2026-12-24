@@ -219,6 +219,48 @@ fn corrected_vesta_retains_challenges_and_requires_a_distinct_deciding_point() {
     assert_eq!(trivial, good);
 }
 
+/// The original claim leaves with the terminal, so preparation only decides the selection that
+/// Omega later folds.
+#[test]
+fn an_exported_vesta_selection_must_decide_in_every_mode() {
+    let params = PinnedParams::derive(16).unwrap();
+    let good = incoming().vesta.as_input();
+    let (x, y) = Option::<(Fq, Fq)>::from(good.g().coordinates()).unwrap();
+    let wrong = Option::<EqAffine>::from(EqAffine::from_xy(x, -y)).unwrap();
+    let undecidable = FoldInput::from_normalized(wrong, 16, *good.challenges()).unwrap();
+    for (original, mode, correction, expected) in [
+        (&good, IncomingMode::Accept, wrong, Ok(())),
+        (
+            &undecidable,
+            IncomingMode::Accept,
+            *good.g(),
+            Err(Error::Proof),
+        ),
+        (&undecidable, IncomingMode::Trivial, wrong, Ok(())),
+        (&undecidable, IncomingMode::Corrected, *good.g(), Ok(())),
+        (
+            &undecidable,
+            IncomingMode::Corrected,
+            wrong,
+            Err(Error::Input),
+        ),
+        (&good, IncomingMode::Corrected, wrong, Err(Error::Proof)),
+    ] {
+        assert_eq!(
+            decide_exported_selection(
+                &params,
+                original,
+                mode,
+                correction,
+                MemoryBudget::DEFAULT,
+                None,
+            ),
+            expected,
+            "{mode:?}"
+        );
+    }
+}
+
 #[test]
 fn exact_original_digest_distinguishes_lengths_tails_and_every_signed_limb() {
     let specs =

@@ -3501,7 +3501,7 @@ fn validate_automatic_replication_capacity_state(
 pub(super) fn validate_ram_lfe_program_policies(
     policies: &Storage<RamLfeProgramId, RamLfeProgramPolicy>,
     chain_id: Option<&ChainId>,
-) -> Result<(), json::Error> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<json::Error>> {
     for (program_id, policy) in policies.view().iter() {
         if program_id != &policy.program_id {
             return Err(json::Error::InvalidField {
@@ -3510,16 +3510,19 @@ pub(super) fn validate_ram_lfe_program_policies(
                     "RAM-LFE program policy key {program_id} does not match embedded program id {}",
                     policy.program_id
                 ),
-            });
+            }
+            .into());
         }
         use crate::smartcontracts::isi::ram_lfe;
         match chain_id {
             Some(id) => ram_lfe::validate_program_policy_for_chain(policy, id),
-            None => ram_lfe::validate_program_policy(policy),
+            None => ram_lfe::validate_program_policy(policy).map_err(Into::into),
         }
-        .map_err(|err| json::Error::InvalidField {
-            field: format!("world.ram_lfe_program_policies.{program_id}"),
-            message: err.to_string(),
+        .map_err(|error| {
+            error.map_rejection(|err| json::Error::InvalidField {
+                field: format!("world.ram_lfe_program_policies.{program_id}"),
+                message: err.to_string(),
+            })
         })?;
     }
     Ok(())

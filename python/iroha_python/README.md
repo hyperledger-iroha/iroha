@@ -2336,8 +2336,11 @@ and cursor iteration (see [Collection queries](#collection-queries) and
 
 ## Governance helpers
 
-Protected-namespace admission flows can be orchestrated directly from the SDK. Setter
-endpoints require the Torii API token if the node enforces one.
+`draft_protected_namespaces` returns an unsigned draft of the transaction that
+replaces the protected contract namespaces. It requires the client's immutable
+`OperatorSigningContext`, changes nothing on the chain and refuses a draft that
+carries another list. Sign and submit the returned `iroha.set_parameter`
+instruction with an account that holds `CanSetParameters`.
 
 ```python
 from iroha_python import (
@@ -2349,8 +2352,7 @@ from iroha_python import (
 
 client = create_torii_client(
     "http://127.0.0.1:8080",
-    auth_token="admin-token",
-    api_token="torii-token",
+    operator_signing_context=operator_signing_context,
 )
 canonical_auth = ToriiCanonicalRequestAuth(
     network_id=exact_network_id,
@@ -2359,9 +2361,12 @@ canonical_auth = ToriiCanonicalRequestAuth(
     public_key=wallet.public_key,
 )
 
-client.set_protected_namespaces(["apps", "system"])
+draft = client.draft_protected_namespaces(["universal"])
+assert draft.submitted is False
+print("Instruction to check, sign and submit:", draft.tx_instructions[0])
 # Namespace labels are exact printable-ASCII tokens; whitespace and non-ASCII
 # aliases are rejected before dispatch rather than trimmed.
+# This reads the committed policy, not the draft.
 protected = client.get_protected_namespaces(canonical_auth=canonical_auth)
 governed_contract = client.get_governance_contract_typed(
     "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
@@ -3376,6 +3381,11 @@ The `validator_staking` module exposes immutable `StakingMonetaryPlanV1`,
 compact layout uses the existing Norito codec and mandatory native identity
 validation. Monetary preconditions are typed; `fee_claim` binds one mandatory
 automatic entitlement, its custody, beneficiary revision, and replay sequence.
+A generation holds one voting suite, all BLS-normal or all ML-DSA-65 keys. The
+`beacon` of an authorization is `None` before the initial ceremony is installed,
+a `StakingInstalledBeaconV1`, or a `StakingPqBeaconV1`; its version is 2 only for
+the activation that hands voting from BLS-normal to ML-DSA-65, at epoch 3 or
+later. Both values apply the checks of the Rust `validate` methods.
 Amounts use `KotodamaQuantity`. Monetary plans require a positive activation
 height and a slash amount no greater than the declared exposure. These
 codecs do not authenticate preparation observations, the network's pinned XOR,

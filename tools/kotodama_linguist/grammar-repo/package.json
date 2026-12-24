@@ -19,7 +19,7 @@
   "activationEvents": ["onLanguage:kotodama", "onCommand:kotodama.restart"],
   "capabilities": { "untrustedWorkspaces": { "supported": false } },
   "scripts": {
-    "test": "node --test client/config.test.cjs client/extension.test.cjs client/grammar.test.cjs",
+    "test": "node --test client/config.test.cjs && node --test client/extension.test.cjs && node --test client/grammar.test.cjs",
     "package": "vsce package --out kotodama.vsix"
   },
   "dependencies": { "vscode-languageclient": "11.0.0" },

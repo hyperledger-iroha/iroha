@@ -753,8 +753,10 @@ pub(crate) fn packet(from: Ipv4Addr, to: Ipv4Addr, length: u16, number: u32) -> 
     packet[16..20].copy_from_slice(&to.octets());
     packet[20..24].copy_from_slice(&number.to_be_bytes());
     let sum: u32 = packet[..20]
-        .chunks_exact(2)
-        .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|word| u32::from(u16::from_be_bytes(*word)))
         .sum();
     let folded = (sum & 0xFFFF) + (sum >> 16);
     let folded = (folded & 0xFFFF) + (folded >> 16);

@@ -2686,12 +2686,6 @@ pub struct Governance {
     pub parliament_timed_ovn: ParliamentTimedOvn,
     /// Consensus-critical activation, expiry, and fresh-use policy for TLE keys.
     pub parliament_tle_key_lifecycle: ParliamentTleKeyLifecycle,
-    /// Public deployment binding for the runtime-only Parliament TLE release-share signer.
-    pub parliament_tle_partial_release_signer_provider_handle: Option<String>,
-    /// Exact non-zero provider contract revision paired with the TLE signer handle.
-    pub parliament_tle_partial_release_signer_provider_revision: Option<u64>,
-    /// Exact non-zero public policy commitment paired with the TLE signer binding.
-    pub parliament_tle_partial_release_signer_provider_policy_digest: Option<[u8; 32]>,
     /// Rules Committee size.
     pub rules_committee_size: usize,
     /// Agenda Council size.
@@ -2773,9 +2767,6 @@ impl_default!(Governance => {
                 defaults::governance::PARLIAMENT_PUBLIC_FINDING_PHASE_BLOCKS,
             parliament_timed_ovn: ParliamentTimedOvn::default(),
             parliament_tle_key_lifecycle: ParliamentTleKeyLifecycle::default(),
-            parliament_tle_partial_release_signer_provider_handle: None,
-            parliament_tle_partial_release_signer_provider_revision: None,
-            parliament_tle_partial_release_signer_provider_policy_digest: None,
             rules_committee_size: defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
             agenda_council_size: defaults::governance::PARLIAMENT_AGENDA_COUNCIL_SIZE,
             interest_panel_size: defaults::governance::PARLIAMENT_INTEREST_PANEL_SIZE,
@@ -4114,6 +4105,23 @@ impl ExecutionPolicyFieldsV1 {
         );
     }
 
+    /// Keep the three signed V1 slots of the deleted Parliament TLE signer binding at the
+    /// absent value that a node without that signer always committed.
+    fn push_frozen_parliament_tle_signer_binding_v1(&mut self) {
+        self.push(
+            "governance.parliament_tle_partial_release_signer_provider_handle",
+            &None::<String>,
+        );
+        self.push(
+            "governance.parliament_tle_partial_release_signer_provider_revision",
+            &None::<u64>,
+        );
+        self.push(
+            "governance.parliament_tle_partial_release_signer_provider_policy_digest",
+            &None::<[u8; 32]>,
+        );
+    }
+
     /// Bind the quarantine lane's per-transaction budget under its signed V1 slot name.
     /// The budget is now a gas cap, but every genesis signed before that rename, Taira's
     /// included, binds it as `pipeline.quarantine_tx_max_cycles`; the value keeps its u64
@@ -4666,8 +4674,6 @@ pub fn execution_policy_digest_v1(
         "governance.parliament_timed_ovn.max_corpus_entries",
         &timed_ovn.max_corpus_entries,
     );
-    // The public signer-provider binding is part of the governance projection,
-    // including the absence of a provider. Private signing material stays local.
     policy.push(
         "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
         &governance
@@ -4680,18 +4686,7 @@ pub fn execution_policy_digest_v1(
             .parliament_tle_key_lifecycle
             .max_fresh_ballots_per_session,
     );
-    policy.push(
-        "governance.parliament_tle_partial_release_signer_provider_handle",
-        &governance.parliament_tle_partial_release_signer_provider_handle,
-    );
-    policy.push(
-        "governance.parliament_tle_partial_release_signer_provider_revision",
-        &governance.parliament_tle_partial_release_signer_provider_revision,
-    );
-    policy.push(
-        "governance.parliament_tle_partial_release_signer_provider_policy_digest",
-        &governance.parliament_tle_partial_release_signer_provider_policy_digest,
-    );
+    policy.push_frozen_parliament_tle_signer_binding_v1();
     for (name, size) in [
         (
             "governance.rules_committee_size",

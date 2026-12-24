@@ -726,7 +726,7 @@ def waitForWork (req : UInt64) (ready tooLarge : Bool) (r : RequestIn) (wake : U
 structure TickIn where
   now : UInt64
   request : RequestIn
-  /-- `wait_for_work`'s `until`: `now.saturating_add(cfg.chain.idle_wait)`. -/
+  /-- `wait_for_work`'s `until`: `now.saturating_add(cfg.params.payload_retry_interval)`. -/
   wake : UInt64
 
 /-- `build_tick`: a due `Scheduled` or `IdleWait` requests a build; a due finite

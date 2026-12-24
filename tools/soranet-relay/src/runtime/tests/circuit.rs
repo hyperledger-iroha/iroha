@@ -228,7 +228,7 @@ impl Identity {
             "compliance": {
                 "enable": true,
                 "log_path": (path("compliance.jsonl")),
-                "hash_salt_path": (file("compliance.key", hex::encode([0x55; 32]).as_bytes())),
+                "hash_salt_path": (file("compliance.key", super::COMPLIANCE_KEY_HEX.as_bytes())),
             },
         });
         let config = norito::json::to_json(&config).expect("relay configuration");

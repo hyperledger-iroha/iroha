@@ -11,10 +11,10 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import org.bouncycastle.crypto.params.MLDSAParameters
-import org.bouncycastle.crypto.params.MLDSAPrivateKeyParameters
-import org.bouncycastle.crypto.signers.MLDSASigner
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.norito.CRC64
+import org.hyperledger.iroha.sdk.testing.MlDsa65TestVectors
 
 /** Real detached signatures over transport test vectors. Monetary acceptance belongs to Native. */
 class IrohaPeerSpartanPqV1Test {
@@ -66,6 +66,58 @@ class IrohaPeerSpartanPqV1Test {
         for (bad in listOf(quoteSig.changed(1), quoteSig.copyOf(3_308), quoteSig + 0.toByte(), ByteArray(3_309))) {
             rejected { exchange.verify(bad, request) }
         }
+    }
+
+    @Test
+    fun independentSignaturesVerifyAndEveryAlteredPartIsRejected() {
+        val quote = MlDsa65TestVectors.signature("request")
+        val paid = MlDsa65TestVectors.signature("payment")
+        val credited = MlDsa65TestVectors.signature("status")
+        exchange.verify(quote, request)
+        exchange.verify(paid, request, payment)
+        exchange.verify(credited, request, payment, status)
+        // A genuine signature for one stage never stands for another.
+        rejected { exchange.verify(paid, request) }
+        rejected { exchange.verify(quote, request, payment) }
+        rejected { exchange.verify(quote, request, payment, status) }
+        // First and last bytes of the 48-byte challenge, the 3,200-byte response, and the hint's
+        // 55 indices and six row ends.
+        for (offset in listOf(0, 47, 48, 3_247, 3_248, 3_302, 3_303, 3_308)) {
+            rejected { exchange.verify(paid.changed(offset), request, payment) }
+        }
+        for (length in listOf(0, 1, 3_308, 3_310, 4_627)) {
+            rejected { exchange.verify(paid.copyOf(length), request, payment) }
+        }
+        // The payer's genuine signature over this exact digest, but under a nonempty context.
+        rejected { exchange.verify(MlDsa65TestVectors.signature("paymentWithContext"), request, payment) }
+    }
+
+    /** The native verifier refuses two inputs that no public call can pass to it. */
+    @Test
+    fun allZeroKeysAndEmptyMessagesAreRefusedByTheCallersAndByTheVerifier() {
+        fun refused(reason: String, key: ByteArray, message: ByteArray, signature: ByteArray) {
+            val direct = assertFailsWith<IllegalArgumentException> {
+                NativeSignerBridge.verifyDetached(SigningAlgorithm.ML_DSA, key, message, signature)
+            }
+            assertEquals(reason, direct.message)
+            val shared = assertFailsWith<IllegalArgumentException> {
+                verifySpartanPqSignatureV1(key, signature) { message }
+            }
+            assertEquals(reason, shared.message)
+        }
+        // Anyone can satisfy the verification equation under an all-zero key. This signature does.
+        val zero = ByteArray(1_952)
+        rejected { IrohaPeerSpartanPqPinV1(payerCredential, zero) }
+        rejected { IrohaPeerSpartanPqAuthorityV1(parameters, policy, zero) }
+        refused("invalid public key bytes", zero, exchange.digest(request),
+            MlDsa65TestVectors.signature("allZeroKeyForgery"))
+
+        // Every transcript is a 48-byte digest, so the genuine signature over zero bytes has no use.
+        for (digest in listOf(
+            exchange.digest(request), exchange.digest(request, payment), exchange.digest(request, payment, status),
+        )) assertEquals(48, digest.size)
+        refused("message must not be empty", payerKey.publicKey, ByteArray(0),
+            MlDsa65TestVectors.signature("emptyMessage"))
     }
 
     @Test
@@ -205,7 +257,7 @@ class IrohaPeerSpartanPqV1Test {
         }
         val first = transfer(request, sign(receiverKey, exchange.digest(request)))
         exchange.verify(first.signature(), first.message)
-        val second = transfer(payment, sign(payerKey, exchange.digest(first.message, payment)))
+        val second = transfer(payment, MlDsa65TestVectors.signature("payment"))
         exchange.verify(second.signature(), first.message, second.message)
         val third = transfer(status, sign(receiverKey, exchange.digest(first.message, second.message, status)))
         exchange.verify(third.signature(), first.message, second.message, third.message)
@@ -273,13 +325,9 @@ class IrohaPeerSpartanPqV1Test {
         const val TWO_G = "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978" +
             "07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"
 
-        fun privateKey(seed: Int) = MLDSAPrivateKeyParameters(MLDSAParameters.ml_dsa_65, ByteArray(32) { seed.toByte() })
+        fun privateKey(seed: Int) = MlDsa65TestVectors.key(seed)
 
-        fun sign(key: MLDSAPrivateKeyParameters, bytes: ByteArray): ByteArray = MLDSASigner().run {
-            init(true, key)
-            update(bytes, 0, bytes.size)
-            generateSignature()
-        }
+        fun sign(key: MlDsa65TestVectors.Key, bytes: ByteArray): ByteArray = key.sign(bytes)
 
         fun hex(value: String): ByteArray = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 

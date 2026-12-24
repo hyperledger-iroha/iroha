@@ -162,6 +162,8 @@ def extract(text, pattern, what, choices):
 # ---------------------------------------------------------------------------
 # Inventories over the whole reducer
 
+WHOLE = ("Core", "SafetyRecord", "FreshBuild")
+
 def _short(full):
     return re.sub(r"^[\w:]*<impl at ([\w/.]+):\d+:\d+: \d+:\d+>::",
                   lambda m: m[1].rsplit("/", 1)[-1] + "::", full)
@@ -178,10 +180,15 @@ def high_tc_writers(mir):
                 field = re.search(r"\bhigh_tc: (move|copy|const) ([^,}]+)", row)
                 require(field, f"Core aggregate without high_tc in {_short(full)}")
                 out.append(f"{_short(full)} | Core {{ high_tc: {field[1]} {re.sub(r'_[0-9]+', '_', field[2])} }}")
-            if m := re.match(r"\(\*(_\d+)\) = ", row):
-                typ = types.get(m[1], "")
-                require(not re.search(r"\b(?:Core|SafetyRecord|FreshBuild)\b", typ),
-                        f"whole store of {typ} in {_short(full)}")
+            if row.startswith("("):
+                place, _ = learn.access(row, 0)
+                typ = _place_type(place, types) or place
+                # A field of type Option<SafetyRecord> or Option<FreshBuild> is a `state_writers`
+                # row. Behind a pointer such an option is a store that no field names.
+                whole = _struct(typ) in WHOLE
+                if place.startswith("(*"):
+                    whole = re.search(rf"\b(?:{'|'.join(WHOLE)})\b", typ)
+                require(not whole, f"whole store of {typ} in {_short(full)}")
     out.extend(f"entry | {row}" for row in learn.call_sites(mir) if " | on_verified_tc | " in row)
     return out
 
@@ -204,36 +211,76 @@ def call_sites(mir):
     return sorted(out)
 
 
+def _place_type(place, types):
+    """Declared type of a MIR place, or None for an enum payload or an unknown element."""
+    if re.fullmatch(r"_\d+", place):
+        require(place in types, f"undeclared local {place}")
+        return types[place]
+    if place.startswith("(*") and common._balanced(place, 0) == len(place):
+        inner = _place_type(place[2:-1], types)
+        return inner and re.sub(r"^(?:&(?:mut )?|\*(?:mut|const) )", "", inner)
+    if place.endswith("]"):
+        array = re.fullmatch(r"\[(.+?)(?:; [^;]+)?\]", _place_type(place[:place.rindex("[")], types) or "")
+        return array and array[1]
+    if m := re.fullmatch(r"\((.+)\.\d+: (.+)\)", place):
+        return m[2]
+    require(re.fullmatch(r"\(.+ as (?:variant#)?\w+\)", place), f"unknown place {place}")
+    return None
+
+
+def _struct(typ):
+    """`&mut machine::Core` -> `Core`; references, boxes and generic arguments are dropped."""
+    typ = signing._writer_type(typ)
+    while typ != (inner := re.sub(r"^(?:&(?:mut )?|\*(?:mut|const) |(?:std::boxed::)?Box<(?=.*>$))", "", typ)):
+        typ = inner
+    return re.sub(r"[<>].*$", "", typ).rsplit("::", 1)[-1]
+
+
 def _field_writers(mir, typ, aggregate, fields):
-    """Every statement that assigns, drops or mutably borrows the named fields of `typ`."""
+    """Every statement that assigns, drops or mutably borrows the named fields of `typ`.
+
+    A write must name the field itself, through one local or one reference to its owner.
+    A write inside the field, through a longer path to the owner, or to an element of
+    unknown type is unsupported."""
     layout = common.layout(mir, aggregate)
     require(layout is not None and set(fields) <= layout.keys(), f"{aggregate} layout")
     index = {str(layout[f]): f for f in fields}
-    head = re.compile(r"\(\(\*(_\d+)\)\.(\d+): |\((_\d+)\.(\d+): ")
+    head = re.compile(r"\.(" + "|".join(index) + r"): ")
     out = []
     for full, ps, ret, body in common.functions(mir):
         types, _, _ = common.parse(ps, body, full)
+        types.setdefault("_0", ret)
         for line in body.splitlines():
             row = line.strip()
             if row.startswith(("let ", "debug ", "scope ")):
                 continue
             for m in head.finditer(row):
-                owner = signing._writer_type(types.get(m[1] or m[3], ""))
-                owner = re.sub(r"^(?:&(?:mut )?)", "", owner)
-                owner = re.sub(r"<.*$", "", owner).rsplit("::", 1)[-1]
-                if owner != typ or (m[2] or m[4]) not in index:
+                start = _enclosing(row, m.start())
+                base = row[start + 1:m.start()]
+                owner = _place_type(base, types)
+                if _struct(owner or "") != typ and (owner is not None or not base.endswith("]")):
                     continue
-                start = m.start()
-                place = row[start:common._balanced(row, start)]
-                written = start == 0 and row.startswith(place + " = ")
-                borrowed = row[:start].endswith("&mut ")
-                dropped = row.startswith("drop(" + place + ")")
-                if written or borrowed or dropped:
-                    shown = row.replace(place, f"{typ}.{index[m[2] or m[4]]}")
-                    shown = re.sub(r"_\d+", "_", shown)
-                    shown = re.sub(r" -> \[return: bb\d+, unwind(?: continue|: bb\d+)\];", ";", shown)
-                    out.append(f"{_short(full)} | {shown}")
+                place, use = learn.access(row, start)
+                if use == "read":
+                    continue
+                require(owner is not None and place == row[start:common._balanced(row, start)]
+                        and re.fullmatch(r"_\d+|\(\*_\d+\)", base),
+                        f"write through a nested projection in {_short(full)}: {row}")
+                shown = row.replace(place, f"{typ}.{index[m[1]]}")
+                shown = re.sub(r"_\d+", "_", shown)
+                shown = re.sub(r" -> \[return: bb\d+, unwind(?: continue|: bb\d+)\];", ";", shown)
+                out.append(f"{_short(full)} | {shown}")
     return out
+
+
+def _enclosing(text, end):
+    """Index of the innermost parenthesis open at text[end]."""
+    depth = 0
+    for i in range(end - 1, -1, -1):
+        depth += {")": 1, "(": -1}.get(text[i], 0)
+        if depth < 0:
+            return i
+    raise Unsupported(f"own-proposal MIR: projection without a base in {text}")
 
 
 def state_writers(mir):

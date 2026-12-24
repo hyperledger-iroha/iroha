@@ -3857,8 +3857,9 @@ impl Queue {
         };
         let observation_time_ms = self.nexus_fee_admission_observation_time_ms(tx);
         // Every policy step of one quote reads the same immutable root metadata of `world`.
+        let mut single_read = IngressFeeReads::default();
         let quote = fee_reads
-            .unwrap_or(&mut IngressFeeReads::default())
+            .unwrap_or(&mut single_read)
             .quote(|| {
                 quote_external_nexus_fee_admission(
                     world,

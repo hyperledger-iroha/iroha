@@ -348,8 +348,11 @@ pub(crate) fn ensure_alias_can_change_recovery_binding(
         .is_some_and(iroha_data_model::account::AccountRecoveryRequest::is_pending)
     {
         return Err(InstructionExecutionError::InvariantViolation(
-            format!("cannot change primary account alias {label:?}: a recovery request is pending")
-                .into(),
+            format!(
+                "cannot change primary account alias {label:?}: a recovery request is pending",
+                label = crate::stable_debug::Ascii(&label)
+            )
+            .into(),
         ));
     }
     if state_transaction
@@ -360,7 +363,8 @@ pub(crate) fn ensure_alias_can_change_recovery_binding(
     {
         return Err(InstructionExecutionError::InvariantViolation(
                 format!(
-                    "cannot change primary account alias {label:?}: clear the account recovery policy first"
+                    "cannot change primary account alias {label:?}: clear the account recovery policy first",
+                    label = crate::stable_debug::Ascii(&label),
                 )
                 .into(),
             ));
@@ -2073,7 +2077,8 @@ impl Execute for Unregister<Account> {
         {
             return Err(InstructionExecutionError::InvariantViolation(
                     format!(
-                        "cannot unregister account {account_id}: it has active oracle observation window state ({observation_key:?}); clear observation state first"
+                        "cannot unregister account {account_id}: it has active oracle observation window state ({observation_key:?}); clear observation state first",
+                        observation_key = crate::stable_debug::Ascii(&observation_key),
                     )
                     .into(),
                 ));

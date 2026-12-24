@@ -714,7 +714,7 @@ function encodeInstruction(instruction, networkPrefix, nativeRuntime, options = 
       // can also be lexically valid base64, so decoder probing is ambiguous.
       let frame;
       if (instruction.startsWith("0x")) {
-        if (!/^0x(?:[0-9a-f]{2})+$/u.test(instruction)) {
+        if (!/^0x(?:[0-9a-f]{2})+$/.test(instruction)) {
           rejectType("instruction frame must be exact lowercase 0x-prefixed hex");
         }
         frame = Buffer.from(instruction.slice(2), HEX_ENCODING);

@@ -98,9 +98,13 @@ from iroha_torii_client.client import (
     canonical_query_string,
     canonical_request_message,
     inspect_i105_network_prefix,
+    protected_namespace_list,
 )
 from iroha_torii_client.client import (
     ElectionTally as ElectionTally,
+)
+from iroha_torii_client.client import (
+    ProtectedNamespacesDraft as ProtectedNamespacesDraft,
 )
 from iroha_torii_client.client import (
     ToriiClient as _BaseToriiClient,
@@ -18952,14 +18956,14 @@ class ToriiClient(
         record = payload.get("record") if isinstance(payload, Mapping) else None
         return isinstance(record, Mapping) and record.get("status") == "Active"
 
-    def submit_zk_verifying_key_registration(
+    def request_zk_verifying_key_registration_draft(
         self,
         payload: Mapping[str, Any],
     ) -> requests.Response:
         """Send the low-level unsigned registration-draft request."""
 
         request = _normalize_zk_verifying_key_registration_payload(payload)
-        self._require_local_signing_context("submit_zk_verifying_key_registration")
+        self._require_local_signing_context("request_zk_verifying_key_registration_draft")
         return self._request(
             "POST",
             "/v1/zk/vk/register",
@@ -18995,14 +18999,14 @@ class ToriiClient(
             request=request,
         )
 
-    def submit_zk_verifying_key_update(
+    def request_zk_verifying_key_update_draft(
         self,
         payload: Mapping[str, Any],
     ) -> requests.Response:
         """Send the low-level unsigned update-draft request."""
 
         request = _normalize_zk_verifying_key_update_payload(payload)
-        self._require_local_signing_context("submit_zk_verifying_key_update")
+        self._require_local_signing_context("request_zk_verifying_key_update_draft")
         return self._request(
             "POST",
             "/v1/zk/vk/update",
@@ -20136,24 +20140,35 @@ class ToriiClient(
     # ------------------------------------------------------------------
     # Governance API
     # ------------------------------------------------------------------
-    def set_protected_namespaces(self, namespaces: Sequence[str]) -> Optional[Any]:
-        """Apply the `gov_protected_namespaces` parameter via `POST /v1/gov/protected-namespaces`."""
+    def draft_protected_namespaces(
+        self,
+        namespaces: Sequence[str],
+        *,
+        authority: Optional[str] = None,
+    ) -> ProtectedNamespacesDraft:
+        """Draft the transaction that replaces the protected contract namespaces.
 
-        if isinstance(namespaces, str):
-            raw_values: Sequence[Any] = [namespaces]
-        else:
-            raw_values = namespaces
-        values = []
-        for index, value in enumerate(raw_values):
-            namespace = _require_exact_token_string(value, f"namespaces[{index}]")
-            if not namespace.isascii():
-                raise ValueError(f"namespaces[{index}] must contain only ASCII characters")
-            values.append(namespace)
-        return self.request_json(
-            "POST",
+        ``namespaces`` is the complete new list. The request is signed with the
+        client's ``operator_signing_context`` and changes nothing on the chain.
+        A draft that carries any other change is refused. Sign and submit the
+        returned one with an account that holds ``CanSetParameters``.
+        ``signable_transaction_b64`` is ``None`` unless ``authority`` names that
+        account.
+        """
+
+        request: Dict[str, Any] = {"namespaces": protected_namespace_list(namespaces)}
+        if authority is not None:
+            request["authority"] = authority
+        response = self._operator_post(
             "/v1/gov/protected-namespaces",
-            json_body={"namespaces": values},
-            expected_status=(200,),
+            json.dumps(request, separators=(",", ":")).encode("utf-8"),
+            context="draft_protected_namespaces",
+        )
+        self._expect_status(response, (200,))
+        return ProtectedNamespacesDraft.from_payload(
+            self._maybe_json(response),
+            request,
+            network_id=self.operator_signing_context.network_id.to_bytes(),
         )
 
     def get_protected_namespaces(

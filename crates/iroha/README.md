@@ -604,8 +604,8 @@ HTTPS uses the ordinary transport; explicit HTTP is restricted to direct loopbac
 The example retains the request and a dispatch record before its one POST, then
 the canonical response and closed outcome. Missing completion after dispatch
 remains unknown. It neither retries automatically nor replaces enrollment/key
-identity. Build and test it with `cargo iroha-fast -- build -p iroha --example
-kagemusha_enrollment_once` and `cargo iroha-fast -- test -p iroha --example
+identity. Build and test it with `scripts/cargo_fast.sh -- build -p iroha --example
+kagemusha_enrollment_once` and `scripts/cargo_fast.sh -- test -p iroha --example
 kagemusha_enrollment_once`; `--help` lists the six explicit arguments.
 
 We highly recommend looking at the sample [`iroha_cli`](../iroha_cli) binary

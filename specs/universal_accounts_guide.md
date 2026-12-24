@@ -177,8 +177,9 @@ device, Kagemusha monetary authority or release admission.
 
 SDK policy/receipt decoders accept only the exact compiled backend names and
 `signed`/`proof` metadata. Metadata decoding is not proof verification or feature
-activation. Local plaintext-encryption helpers refuse with
-`ram_lfe_encryption_unavailable`; caller-supplied seed overrides and shipped
+activation. The JavaScript plaintext-encryption helper refuses with
+`ram_lfe_encryption_unavailable`, and the Swift, Kotlin, Python and C# SDKs have
+no such helper; caller-supplied seed overrides and shipped
 exact-lift encryption implementations are being retired. Retired encrypted-input request DTOs are rejected. Current SDK callers of those
 retired methods require a coordinated source port; no fallback decoder remains.
 

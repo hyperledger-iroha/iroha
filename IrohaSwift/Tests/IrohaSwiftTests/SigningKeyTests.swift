@@ -26,6 +26,33 @@ private struct Ed25519PublicKeyAdmissionFixture: Decodable {
 }
 
 final class SigningKeyTests: XCTestCase {
+    #if canImport(Darwin)
+    /// The bytes are read at the release call, while the allocation is still live.
+    func testNativePrivateKeyBufferIsErasedBeforeRelease() {
+        let count = 64
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: count)
+        buffer.initialize(repeating: 0xA5, count: count)
+        var releases: [Data] = []
+        NoritoNativeBridge.eraseAndRelease(buffer, count: count) { released in
+            guard let released else { return XCTFail("the buffer itself must be released") }
+            XCTAssertEqual(released, buffer)
+            releases.append(Data(bytes: released, count: count))
+            released.deallocate()
+        }
+        XCTAssertEqual(releases, [Data(repeating: 0, count: count)])
+    }
+
+    func testNativeSecretArrayIsErasedInPlaceAndItsCopyIsKept() {
+        var secret = [UInt8](repeating: 0xA5, count: 32)
+        let storage = secret.withUnsafeBytes { $0.baseAddress }
+        let copy = Data(secret)
+        NoritoNativeBridge.erase(&secret)
+        XCTAssertEqual(secret, [UInt8](repeating: 0, count: 32))
+        XCTAssertEqual(secret.withUnsafeBytes { $0.baseAddress }, storage)
+        XCTAssertEqual(copy, Data(repeating: 0xA5, count: 32))
+    }
+    #endif
+
     func testAigisSig2Sm3SigningAndPublicKeyInteroperability() throws {
         let fixtureURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()

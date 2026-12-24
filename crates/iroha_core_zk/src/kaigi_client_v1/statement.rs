@@ -288,7 +288,7 @@ impl KaigiStatementV1 {
 impl KaigiStatementOutputsV1 {
     /// Concatenate the commitment, the nullifier and the pre-state digest.
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; KAIGI_OUTPUTS_BYTES_V1] {
+    pub fn to_bytes(self) -> [u8; KAIGI_OUTPUTS_BYTES_V1] {
         let mut bytes = [0; KAIGI_OUTPUTS_BYTES_V1];
         bytes[..32].copy_from_slice(self.commitment.as_bytes());
         bytes[32..64].copy_from_slice(self.nullifier.as_bytes());

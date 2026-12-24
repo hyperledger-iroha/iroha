@@ -27,8 +27,9 @@ test, and documentation commands for the resulting package sets, then exposes
 one required aggregate result.
 
 Run `scripts/ci_check_shielded_merkle.sh` for the shielded commitment vectors
-and membership proofs, or `scripts/sm_interop_matrix.sh` for SM interoperability
-with available OpenSSL and Tongsuo tools. Both select modules in the shared
+and membership proofs, or `scripts/sm_interop_matrix.sh` for SM2 and SM3
+interoperability with available OpenSSL and Tongsuo tools; it fails when no tool
+was compared for either algorithm. Both select modules in the shared
 `iroha_crypto_group_01` test binary and accept extra Cargo test arguments.
 
 Binary-free execution packages run in separate data-model, IVM/Kotodama,

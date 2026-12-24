@@ -2608,11 +2608,17 @@ fn token_config_merges_inline_and_file_revocations() {
         .expect("build policy")
         .expect("policy enabled");
     assert_eq!(policy.revocations, [[0x33; 32]]);
-    let listed = policy.revocation_file.expect("revocation file").token_ids();
+    let listed = policy
+        .revocation_file
+        .as_ref()
+        .expect("revocation file")
+        .token_ids();
     assert_eq!(listed, [[0x11; 32], [0x22; 32]]);
     let expected_fp = compute_issuer_fingerprint(keypair.public_key());
     assert_eq!(policy.verifier.issuer_fingerprint(), &expected_fp);
 
+    // A policy holds the exclusive lock on its replay store.
+    drop(policy);
     cfg.revocation_list_path = Some(directory.path().join("absent.json"));
     let error = cfg
         .build_policy()

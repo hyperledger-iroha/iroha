@@ -15,6 +15,7 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 import deploy_taira as deploy
+import render_taira_edge_nginx_conf as edge
 import taira_deploy_host as host
 import taira_validator_unit as units
 
@@ -380,6 +381,11 @@ class Controller(unittest.TestCase):
         def remote(route, attempt, name, function, *args):
             if name == "inspection":
                 return dict(action="adopt", deployment=installation() | dict(ports=args[1]), commissioning=PROOF)
+            if name == "verify":
+                # The new anchor comes first, so a failed check can be repeated.
+                self.assertEqual((function, args[0], args[3:]), ("verify_running", NEXT, (REV, DIGESTS)))
+                self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NEXT})
+                return dict(commit=REV, network_id=NEXT, verified=True)
             self.assertEqual((name, function), ("replacement", "initialize"))
             self.assertEqual(args[-3:], (None, 28880, dict(network_id=NETWORK, sccp_operator=OPERATOR, commit=REV)))
             self.assertEqual(deploy.read(self.state / "network.json")["network_id"], NETWORK)
@@ -391,6 +397,32 @@ class Controller(unittest.TestCase):
         attempt, = self.state.glob("attempt-*")
         self.assertTrue(deploy.read(attempt / "completed.json")["fresh_genesis"])
         self.assertEqual(deploy.read(attempt / "bpng-archive.json")["previous_network_id"], NETWORK)
+
+    def test_unconfined_validator_after_the_replacement_fails_with_the_new_anchor_and_can_be_repeated(self):
+        self.approve_exception()
+        inspected, unconfined = self.remote.return_value, True
+        def remote(route, attempt, name, function, *args):
+            if name == "inspection":
+                return inspected
+            if name == "verify":
+                if unconfined:
+                    raise RuntimeError("taira-validator-2 runs under AppArmor label 'unconfined'")
+                return dict(commit=REV, network_id=NEXT, verified=True)
+            return self.replaced(args)
+        self.remote.side_effect = remote
+        with self.assertRaisesRegex(RuntimeError, "unconfined"):
+            deploy.deploy(self.args)
+        self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NEXT})
+        self.assertFalse(list(self.state.glob("attempt-*/completed.json")))
+        # The next run needs no exception: it finds the new network and checks the labels again.
+        self.args.replace_network = self.args.sccp_operator_public_key = None
+        running = json.loads(json.dumps(installation() | dict(network_id=NEXT)).replace(OLD, REV))
+        inspected = dict(action="adopt", deployment=running)
+        with self.assertRaisesRegex(RuntimeError, "unconfined"):
+            deploy.deploy(self.args)
+        unconfined = False
+        deploy.deploy(self.args)
+        self.assertEqual(len(list(self.state.glob("attempt-*/completed.json"))), 1)
 
     def test_owner_exception_rejects_other_networks_missing_operators_and_reuse(self):
         for network, key, reason in ((NEXT, OPERATOR, "one other Taira network"), (NETWORK, None, "Ed25519"),
@@ -424,6 +456,8 @@ class Controller(unittest.TestCase):
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream), patch.object(sys, "argv", [*argv, host.guest.REPLACEABLE_TAIRA]):
             deploy.main()
+        self.assertIn("full_inrou on fresh genesis", stream.getvalue())
+        self.assertNotIn("compatible update", stream.getvalue())
         self.assertIn(f"Replace {host.guest.REPLACEABLE_TAIRA} with an empty genesis", stream.getvalue())
         self.assertIn(OPERATOR, stream.getvalue())
         for other in (NETWORK, NEXT):
@@ -438,6 +472,8 @@ class Controller(unittest.TestCase):
                dict(decision={"network_id": NETWORK, "sccp_operator": "ed0120" + "B"*64, "commit": REV}))
         for change in (None, *bad):
             def remote(route, attempt, name, function, *args):
+                if function == "replacement_outcome":
+                    return {"completed": False}
                 if name == "inspection":
                     return inspected
                 if change is None:
@@ -448,6 +484,77 @@ class Controller(unittest.TestCase):
                 deploy.deploy(self.args)
             self.assertEqual(deploy.read(self.state / "network.json")["network_id"], NETWORK)
         self.assertFalse(list(self.state.glob("attempt-*/completed.json")))
+
+    def lose_the_connection(self, **changes):
+        """Complete the replacement on the host, drop its answer, and serve the new network afterwards."""
+        self.approve_exception()
+        self.lost = None
+        running = json.loads(json.dumps(installation() | dict(network_id=NEXT)).replace(OLD, REV))
+        def remote(route, attempt, name, function, *args):
+            if function == "initialize":
+                self.lost = args[2], args[-1], self.replaced(args) | changes
+                raise RuntimeError("replacement failed. Check the retained host attempt")
+            if function == "replacement_outcome":
+                operation, replacement, result = self.lost
+                self.assertEqual(args, (operation, replacement, PORTS, RENDERER))
+                return result
+            if function == "verify_running":
+                self.assertEqual(args[0], NEXT)
+                return dict(commit=REV, network_id=NEXT, verified=True)
+            if self.lost is None:
+                return dict(action="adopt", deployment=installation(), commissioning=PROOF)
+            if args[0] != NEXT:
+                raise RuntimeError("live NetworkId or validator identity changed")
+            return dict(action="adopt", deployment=running)
+        self.remote.side_effect = remote
+        with self.assertRaisesRegex(RuntimeError, "replacement failed"):
+            deploy.deploy(self.args)
+        self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NETWORK})
+
+    def test_replacement_that_completed_after_the_connection_was_lost_is_finished_by_the_next_run(self):
+        for repeated in (True, False):
+            with self.subTest(repeated=repeated):
+                self.lose_the_connection()
+                if not repeated:
+                    self.args.replace_network = self.args.sccp_operator_public_key = None
+                deploy.deploy(self.args)
+                self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NEXT})
+                self.assertEqual([call.args[3] for call in self.remote.call_args_list].count("initialize"), 1)
+                archive, = self.state.glob("attempt-*/bpng-archive.json")
+                self.assertEqual(deploy.read(archive)["previous_network_id"], NETWORK)
+                self.assertTrue((archive.parent / "completed.json").is_file())
+                # The anchor moved once. Later runs do not ask again.
+                self.remote.reset_mock()
+                deploy.deploy(self.args) if not repeated else None
+                self.assertNotIn("replacement_outcome", [call.args[3] for call in self.remote.call_args_list])
+            for path in (*self.state.glob("attempt-*/*.json"), self.state / "network.json"):
+                path.unlink()
+
+    def test_recovery_never_follows_an_unproved_or_unrelated_network(self):
+        foreign = dict(network_id=NETWORK, sccp_operator="ed0120" + "B"*64, commit=REV)
+        for change in (dict(completed=True, extra=1), dict(commit=OLD), dict(network_id=NETWORK),
+                       dict(decision=foreign), dict(bpng_archive={"status": "unverified"}),
+                       dict(qualification_scope="core_testnet")):
+            with self.subTest(change=change):
+                self.lose_the_connection(**change)
+                with self.assertRaises(RuntimeError):
+                    deploy.deploy(self.args)
+                self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NETWORK})
+            for path in (*self.state.glob("attempt-*/*.json"), self.state / "network.json"):
+                path.unlink()
+        # The host proves nothing: the pin stays and the live network is refused as before.
+        self.lose_the_connection()
+        self.lost = (*self.lost[:2], {"completed": False})
+        with self.assertRaisesRegex(RuntimeError, "live NetworkId"):
+            deploy.deploy(self.args)
+        # Without this controller's own record the host is not asked at all.
+        for path in self.state.glob("attempt-*/replacement.json"):
+            path.unlink()
+        self.remote.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "live NetworkId"):
+            deploy.deploy(self.args)
+        self.assertEqual([call.args[3] for call in self.remote.call_args_list], ["inspect_host"])
+        self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NETWORK})
 
     def test_first_install_rejects_replacement_receipts_before_pinning_a_network(self):
         result = dict(completed=True, commit=REV, qualification_scope="full_inrou", network_id=NEXT)
@@ -480,6 +587,7 @@ class Controller(unittest.TestCase):
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream), patch.object(sys, "argv", ["deploy", "--plan-only"]):
             deploy.main()
+        self.assertIn("compatible update or full_inrou on vacant seats", stream.getvalue())
         for name in DIGESTS:
             self.assertIn(name, stream.getvalue())
         command = deploy.release.build_command(deploy.ROOT, deploy.ROOT / "target", "cargo", deploy.release.TARGET)
@@ -519,7 +627,10 @@ class Controller(unittest.TestCase):
                         b'    if args[0] is None:\n'
                         b'        from taira_retry import completed_attempt\n'
                         b'        from taira_constants import canonical_network_id\n'
-                        b'    return {"values": list(args)}\n')
+                        b'    return {"values": list(args)}\n'
+                        b'def replacement_outcome(*args):\n'
+                        b'    from taira_deploy_history import verify_archive\n'
+                        b'    return {"archive": verify_archive.__name__}\n')
             return raw
         with patch.object(deploy.retry, "validate_ovh_guest", return_value=[sys.executable, "-I", "-"]), \
              patch.object(deploy.retry, "public_record", side_effect=source):
@@ -527,6 +638,8 @@ class Controller(unittest.TestCase):
                              {"values": [NETWORK, PORTS]})
             self.assertEqual(REMOTE({"guest_ssh": {}}, self.state, "unpinned", "inspect_host", None, PORTS),
                              {"values": [None, PORTS]})
+            self.assertEqual(REMOTE({"guest_ssh": {}}, self.state, "outcome", "replacement_outcome", "cutover", {}),
+                             {"archive": "verify_archive"})
             with self.assertRaisesRegex(RuntimeError, "unfinished signed reset") as error:
                 REMOTE({"guest_ssh": {}}, self.state, "pending", "inspect_host", "pending", PORTS)
             self.assertNotIn("private details", str(error.exception))
@@ -886,7 +999,8 @@ class Host(unittest.TestCase):
         return dict(installation(), network_id=NEXT, ports=ports)
 
     def test_retained_catalog8_requires_its_complete_live_cohort(self):
-        self.assertIsNone(host.retained_catalog8())
+        with self.assertRaisesRegex(RuntimeError, "must keep running, but its unit files are missing"):
+            host.retained_catalog8()
         self.catalog8()
         rows = host.retained_catalog8()
         self.assertEqual(len(rows), 4)
@@ -898,8 +1012,94 @@ class Host(unittest.TestCase):
             host.retained_catalog8()
         self.assertEqual(host.guest.NETWORK, None)
         (host.UNITS / host.CATALOG_UNITS[3]).unlink()
-        with self.assertRaises((OSError, RuntimeError)):
+        with self.assertRaisesRegex(RuntimeError, "missing: " + host.CATALOG_UNITS[3]):
             host.retained_catalog8()
+
+    def edge_configuration(self, name, base, ports, extra=""):
+        rows = [edge.EdgeValidator(f"{name}-{i}", f"{name}_{i}".replace("-", "_"), "taira.sora.org",
+                                   f"127.0.0.1:{base + i}", port) for i, port in enumerate(ports, 1)]
+        return edge.render_validator_listeners_conf(
+            rows, listen_addresses=["203.0.113.10"], tls_certificate="/var/tls/fullchain.pem",
+            tls_certificate_key="/var/tls/privkey.pem") + extra
+
+    def edge_check(self):
+        """A check of a candidate against a published file, and the two sets of public listeners."""
+        read = deploy.retry.public_record
+        self.enterContext(patch.object(deploy.retry, "public_record", side_effect=lambda path, *args, owner, **kw:
+                                       read(path, *args, owner=os.getuid(), **kw)))
+        published, candidate = self.root / "listeners.conf", self.root / "taira.conf"
+        def check(before, after):
+            published.write_text(before)
+            candidate.write_text(after)
+            host.require_retained_routes(dict(incumbent=dict(claims=dict(owned_publication=dict(publication=dict(
+                sha256=hashlib.sha256(before.encode()).hexdigest(),
+                file=dict(path=str(published), identity=dict(uid=1000))))))), self.root)
+        return (check, self.edge_configuration("taira-validator", 28879, (9442, 9444, 9443, 9441)),
+                self.edge_configuration("catalog8", 18879, (19441, 19442, 19443, 19444)))
+
+    def test_edge_candidate_keeps_the_routes_of_the_original_network(self):
+        check, taira, original = self.edge_check()
+        # An unchanged set of listeners passes with new limits, comments and upstream settings.
+        for before in (taira, taira + original):
+            after = before.replace("# Generated", "#").replace("keepalive", " keepalive")
+            check(before, after)
+            check(before, before.replace("28880", "38880"))
+        shadow = taira.replace("28880", "38880").replace("taira-validator", "taira-other").replace(
+            "taira_validator", "taira_other")
+        named = "map $http_upgrade $connection_upgrade { default upgrade; '' close; }\n"
+        routed = ("map $host $legacy { default 127.0.0.1:18881; }\n"
+                  "server { listen 203.0.113.10:9450 ssl; location / { proxy_pass http://${legacy}/a; } }\n")
+        for before, after, reason in (
+                (taira + original, taira, "drops or changes a route"),
+                (taira + original, (taira + original).replace("127.0.0.1:18882", "127.0.0.1:28882"), "drops or changes"),
+                # Only the server block changed. It leads to the original network through its upstream.
+                (taira + original, (taira + original).replace("server_name taira.sora.org;\n", "", 8), "drops or"),
+                (taira + routed, taira + routed.replace("/a;", "/b;"), "drops or changes"),
+                (taira, taira + original, "listeners and host names"),
+                (taira, shadow.replace("203.0.113.10:9441 ssl", "203.0.113.10:19441 ssl"), "listeners and host names"),
+                (taira, taira.replace("listen 203.0.113.10:9441 ssl", "listen 203.0.113.10:9441 ssl default_server"),
+                 "listeners and host names"),
+                (taira, taira.replace("server_name taira.sora.org", "server_name taira.sora.org other.sora.org"),
+                 "listeners and host names"),
+                (taira, taira + "proxy_read_timeout 1s;\n", "nginx setting"), (taira, taira + named, "nginx setting")):
+            with self.subTest(reason=reason, after=after[-60:]), self.assertRaisesRegex(RuntimeError, reason):
+                check(before, after)
+        for broken in (taira + "}", taira + "server {", taira + "listen 1", taira + "a 'b;"):
+            with self.subTest(broken=broken[-9:]), self.assertRaisesRegex(RuntimeError, "public nginx"):
+                check(taira, broken)
+
+    def test_edge_candidate_cannot_hide_a_route_or_change_what_other_sites_share(self):
+        check, taira, original = self.edge_check()
+        both, tls = taira + original, "ssl_protocols TLSv1.3;\n"
+        # Another Taira site on a listener of the original network.
+        neighbor = ("server { listen 203.0.113.10:19441 ssl; server_name other.sora.org; ssl_protocols TLSv1.3; "
+                    "location / { proxy_pass http://127.0.0.1:28880; } }\n")
+        hiding = "server { listen 203.0.113.10:19441 ssl; server_name taira.sora.org; return 200; }\n"
+        refused = {
+            # Without a `listen` line nginx answers on port 80, and without a name for every host.
+            "no listener": (both, both + "server { server_name other.sora.org; return 200; }\n", "listeners and"),
+            "nothing": (both, both + "server { return 200; }\n", "listeners and host names"),
+            "lost listener": (both, both.replace("listen 203.0.113.10:9441 ssl;", "", 1), "listeners and host names"),
+            # nginx takes the first server with the listener and the name, and the first one by default.
+            "hidden route": (both, hiding + both, "listeners and host names"),
+            "other default": (both, original + taira, "listeners and host names"),
+            "lost Taira servers": (both, original, "listeners and host names"),
+            "quoted listener": (both, both.replace("ssl;", "ssl; 'listen' 203.0.113.10:19441 ssl;", 1), "listeners and"),
+            "lost setting": (tls + both, both, "nginx setting"),
+            "repeated setting": (tls + both, tls + tls + both, "nginx setting"),
+            "changed setting": (tls + both, tls.replace("1.3", "1.2") + both, "nginx setting"),
+            "new include": (both, both.replace("server_name", "include /etc/nginx/a.conf; server_name", 1), "included"),
+            "shared TLS": (both + neighbor, both + neighbor.replace("TLSv1.3", "TLSv1.2"), "nginx setting"),
+        }
+        for name, (before, after, reason) in refused.items():
+            with self.subTest(name), self.assertRaisesRegex(RuntimeError, reason):
+                check(before, after)
+        for name, before, after in (("neighbor", both + neighbor, both + neighbor.replace("28880", "38880")),
+                                    ("setting", tls + both, tls + both.replace("28880", "38880")),
+                                    ("own TLS", both, both.replace("9441 ssl;", "9441 ssl; ssl_protocols TLSv1.2;", 1)),
+                                    ("quotes", tls + both, tls.replace("TLSv1.3", "'TLSv1.3'") + both)):
+            with self.subTest(name):
+                check(before, after)
 
     def test_catalog8_guard_rejects_unit_overrides_mount_aliases_and_lost_kura_custody(self):
         self.catalog8()
@@ -947,6 +1147,52 @@ class Host(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Catalog8 service binding"):
             host.approved_predecessor(request, deployment["ports"], RENDERER)
 
+    def test_outcome_of_a_lost_replacement_rests_on_its_own_host_evidence(self):
+        import taira_deploy_history as history
+
+        attempt = self.commission()
+        operation = attempt.name
+        replacement = dict(network_id=NETWORK, sccp_operator=OPERATOR, commit=OLD)
+        started = dict(decision=dict(replacement, decision="approved"), catalog8=[["base", "release", 7, "f"*32]])
+        capture = dict(previous_network_id=NETWORK, commit=OLD)
+        deploy.retry.write_public(attempt / "owner-decision.json", started)
+        deploy.retry.write_public(attempt / "bpng-capture.json", capture)
+        def outcome(name=operation, request=replacement):
+            return host.replacement_outcome(name, request, PORTS, RENDERER)
+        archive = self.enterContext(patch.object(history, "verify_archive", return_value="archive"))
+        neighbors = self.enterContext(patch.object(host, "retained_catalog8", return_value=started["catalog8"]))
+        found = dict(completed=True, commit=OLD, network_id=NEXT, qualification_scope="full_inrou",
+                     decision=started["decision"], bpng_archive="archive", catalog8_undisturbed=True)
+        self.assertEqual(outcome(), found)
+        archive.assert_called_once_with(attempt, capture, NEXT)
+        self.locks.assert_called_once()
+        self.assertEqual(self.probe.call_count, 4)
+        for failure in (RuntimeError("stopped"), host.subprocess.TimeoutExpired("systemctl", 15), ValueError("pid"),
+                        IndexError("parents"), KeyError("MainPID")):
+            neighbors.side_effect = failure
+            with self.subTest(failure=failure):
+                self.assertEqual(outcome(), dict(found, catalog8_undisturbed=False))
+        # Another operation, owner decision or release is not this controller's replacement.
+        self.assertEqual(outcome("cutover-" + "9"*32), {"completed": False})
+        with self.assertRaisesRegex(RuntimeError, "invalid replacement operation"):
+            outcome("../authority")
+        for change in (dict(network_id=THIRD), dict(sccp_operator="ed0120" + "B"*64), dict(commit=REV)):
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "does not come from this"):
+                outcome(request=replacement | change)
+        # The pending or rolled back operation has no completed receipt.
+        self.terminal.rename(self.terminal.with_suffix(".held"))
+        self.assertEqual(outcome(), {"completed": False})
+        # Its process can still prepare or apply it after the controller lost the connection.
+        with (attempt / "deployment.log").open("x") as log:
+            host.fcntl.flock(log, host.fcntl.LOCK_EX)
+            with self.assertRaisesRegex(RuntimeError, "still runs on the host. Wait"):
+                outcome()
+        self.assertEqual(outcome(), {"completed": False})
+        self.terminal.with_suffix(".held").rename(self.terminal)
+        self.identity.side_effect = RuntimeError("foreign live network")
+        with self.assertRaisesRegex(RuntimeError, "foreign live"):
+            outcome()
+
     def test_approved_predecessor_accepts_a_completed_routine_update(self):
         ports = host.api_ports(28880)
         self.commission(updated=True, ports=ports)
@@ -954,8 +1200,11 @@ class Host(unittest.TestCase):
         for role in host.ROLES:
             (host.STATE / role / host.JOURNALS[0]).write_bytes(b"h" * 64)
         request = dict(network_id=NEXT, sccp_operator=OPERATOR, commit="c"*40)
-        found, decision, neighbors = host.approved_predecessor(request, ports, RENDERER)
-        self.assertIsNone(neighbors)
+        with self.assertRaisesRegex(RuntimeError, "original BPNG network must keep running"):
+            host.approved_predecessor(request, ports, RENDERER)
+        with patch.object(host, "retained_catalog8", return_value=["original"]):
+            found, decision, neighbors = host.approved_predecessor(request, ports, RENDERER)
+        self.assertEqual(neighbors, ["original"])
         self.assertEqual(found["current"]["kind"], "completed-update")
         self.assertEqual((found["config_release"], found["current"]["commit"]), (OLD, REV))
         self.assertEqual(found["current"]["local_plan_sha256"], hashlib.sha256(
@@ -1043,9 +1292,16 @@ class Host(unittest.TestCase):
             return {"MainPID":unit[-9], "SubState":"running", "ActiveState":"active"}
         with patch.object(host.os, "readlink", side_effect=readlink), \
              patch.object(host.guest, "public_probe", return_value=b"Ready") as probe, \
+             patch.object(host.guest, "require_inrou_label") as label, \
              patch.object(host.guest, "systemd", side_effect=state):
             self.assertTrue(host.verify_running(NETWORK, PORTS, RENDERER, OLD, DIGESTS)["verified"])
             self.assertEqual(probe.call_count, 4)
+            self.assertEqual([call.args for call in label.call_args_list],
+                             [(role, i + 1, OLD, None) for i, role in enumerate(host.ROLES)])
+            label.side_effect = RuntimeError("runs under AppArmor label 'unconfined'")
+            with self.assertRaisesRegex(RuntimeError, "unconfined"):
+                host.verify_running(NETWORK, PORTS, RENDERER, OLD, DIGESTS)
+            label.side_effect = None
             with self.assertRaisesRegex(RuntimeError, "installed attachment_sanitizer"):
                 host.verify_running(NETWORK, PORTS, RENDERER, OLD, dict(DIGESTS, attachment_sanitizer="0"*64))
 
@@ -1104,9 +1360,11 @@ class Host(unittest.TestCase):
         deployment = dict(installation(), ports=ports)
         replacement = dict(network_id=NETWORK, sccp_operator=OPERATOR, commit=REV)
         decision = {"approved": True}
+        capability = object()
         events = []
-        def apply(*args, **kwargs):
+        def apply(output, *args, **kwargs):
             self.assertEqual(kwargs, dict(apply=True, deployment=deployment))
+            self.assertTrue(host.attempt_runs(output))
             events.append("apply")
             return dict(completed=True, commit=REV, network_id=NEXT, previous_network_id=NETWORK,
                         qualification_scope="full_inrou")
@@ -1118,13 +1376,16 @@ class Host(unittest.TestCase):
         with patch.object(host.guest, "require_ovh_host"), patch.object(sys, "path", sys.path.copy()), \
              contextlib.chdir(self.root), patch.object(host.subprocess, "run"), \
              patch.object(host, "approved_predecessor", return_value=(deployment, decision, "same")) as approved, \
-             patch.object(reset, "check_vacant") as vacant, patch.object(reset, "check_occupied") as occupied, \
+             patch.object(reset, "check_vacant") as vacant, \
+             patch.object(reset, "check_occupied", return_value=(capability, [], [])) as occupied, \
+             patch.object(host, "require_retained_routes") as routes, \
              patch.object(generator, "prepare_genesis", return_value={"network_id": NEXT}) as prepare, \
              patch.object(history, "capture", side_effect=lambda *a: events.append("capture") or {"old": True}), \
              patch.object(reset, "deploy_reset", side_effect=apply), \
              patch.object(history, "verify_archive", side_effect=lambda *a: events.append("verify") or "archive"):
             report = run("1")
             self.assertEqual(events, ["capture", "apply", "verify"])
+            self.assertFalse(host.attempt_runs(host.RUNTIME / ("cutover-" + "1"*32)))
             self.assertEqual((report["decision"], report["bpng_archive"], report["catalog8_undisturbed"]),
                              (decision, "archive", True))
             approved.assert_called_once_with(replacement, ports, RENDERER)
@@ -1132,6 +1393,17 @@ class Host(unittest.TestCase):
             vacant.assert_not_called()
             self.bind.assert_not_called()
             self.assertEqual(prepare.call_args.kwargs["sccp_operator"], OPERATOR)
+            self.assertEqual([call.args for call in routes.call_args_list],
+                             [(capability, host.RUNTIME / "authority")] * 2)
+            self.assertEqual(deploy.read(host.RUNTIME / ("cutover-" + "1"*32) / "owner-decision.json"),
+                             dict(decision=decision, catalog8="same"))
+            # A public route of the original network that would change stops the replacement twice.
+            for effects, stage in (([RuntimeError("route")], "7"), ([None, RuntimeError("route")], "8")):
+                routes.side_effect = effects
+                with self.assertRaisesRegex(RuntimeError, "route"):
+                    run(stage)
+                self.assertNotIn("apply", events)
+            routes.side_effect = None
             # A changed neighbor stops the replacement beforehand and is reported afterwards.
             with self.assertRaisesRegex(RuntimeError, "before the replacement"):
                 run("3", ("same", "other"))

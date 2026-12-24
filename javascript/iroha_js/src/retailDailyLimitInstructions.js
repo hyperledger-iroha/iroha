@@ -214,7 +214,7 @@ export function buildBindRetailIdentityV1InstructionJson(options) {
   }
   exactObject(body.identity, ["digest"], "retail identity binding.attestation.body.identity");
   const signature = exactText(attestation.signature, "retail identity binding.attestation.signature");
-  if (!/^(?:[0-9A-F]{2})+$/u.test(signature)) {
+  if (!/^(?:[0-9A-F]{2})+$/.test(signature)) {
     throw new TypeError("retail identity signature must be canonical uppercase hex");
   }
   return instructionJson("BindRetailIdentityV1", {

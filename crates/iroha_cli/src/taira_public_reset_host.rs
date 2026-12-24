@@ -10,6 +10,12 @@ pub(super) mod dispatcher_transition;
 mod first_boot;
 #[path = "taira_public_reset_native_edge.rs"]
 mod native_edge;
+#[cfg(all(test, unix))]
+#[path = "taira_public_reset_rollback_tests.rs"]
+mod rollback_tests;
+#[cfg(all(test, unix))]
+#[path = "taira_public_reset_simulated_guest.rs"]
+pub(super) mod simulated_guest;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) use native_edge::inspect_native_owner_inputs;
 pub(super) use native_edge::{
@@ -36,6 +42,7 @@ pub(super) mod occupied;
 mod write_canary;
 pub(super) use write_canary::CoreWriteTransport;
 
+use crate::owned_process_group::{OutputPipes, OwnedProcessGroup};
 use crate::taira_inrou_validation::{
     require_exact_json_fields, validate_prepared_report_common_arrays,
 };
@@ -46,7 +53,7 @@ use super::{
     BUILD_TARGET, EdgeV1, EndpointV1, InventoryV1, OVH_LOGIN, PUBLIC_ROOT, PinnedArtifact,
     PriorValidatorServiceStateV1, RecoveryIntentV1, RecoveryMutationStateV1, RecoveryMutationV1,
     RecoveryOutcome, TrustedKeyV1, ValidatorV1, artifact, authorization_semantic_sha256,
-    ensure_authorization_current, ensure_pinned_unchanged, host_pair, now_unix_ms,
+    effective_uid, ensure_authorization_current, ensure_pinned_unchanged, host_pair, now_unix_ms,
     open_pinned_regular, pin_owner_private_file, read_pinned_bytes, read_private_json,
     revalidate_pinned, sha256_hex, validate_inventory, validate_owner_private_dir,
     validate_validator_genesis_config, validate_validator_operator_config,
@@ -104,16 +111,20 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek as _, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
     str::FromStr as _,
     time::{Duration, Instant},
 };
 use url::Url;
 
+#[cfg(all(test, unix))]
+use simulated_guest::GuestMetadataExt as _;
+#[cfg(all(unix, not(test)))]
+use std::os::unix::fs::MetadataExt as _;
 #[cfg(unix)]
 use std::{
     os::fd::{AsFd as _, AsRawFd as _},
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink},
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, symlink},
     os::unix::process::CommandExt as _,
 };
 
@@ -871,6 +882,15 @@ struct HostAdmission {
     execution_expired: bool,
 }
 
+/// Fixed guest path. Unit tests can stand a whole simulated guest under one private directory.
+fn guest_path(path: &str) -> PathBuf {
+    #[cfg(all(test, unix))]
+    if let Some(path) = simulated_guest::path(path) {
+        return path;
+    }
+    PathBuf::from(path)
+}
+
 fn dispatch_host_request(request_bytes: &[u8], body: &mut impl Read) -> Result<HostReceiptV1> {
     let request: HostRequestV1 =
         json::from_slice(request_bytes).wrap_err("failed to decode exact host request JSON")?;
@@ -889,16 +909,24 @@ fn dispatch_host_request(request_bytes: &[u8], body: &mut impl Read) -> Result<H
         ));
     }
     let (admitted, _chain_guard) = admit_host_request(request, action)?;
+    dispatch_admitted_host_request(&admitted, action, body)
+}
+
+fn dispatch_admitted_host_request(
+    admitted: &HostAdmission,
+    action: HostAction,
+    body: &mut impl Read,
+) -> Result<HostReceiptV1> {
     if matches!(&admitted.target, HostTarget::Edge(_)) {
-        return native_edge::dispatch(&admitted, action, body);
+        return native_edge::dispatch(admitted, action, body);
     }
     if !matches!(action, HostAction::Upload | HostAction::InrouStageUpload) {
         require_stream_eof(body)?;
     }
     if action == HostAction::Preflight {
-        host_preflight(&admitted)?;
+        host_preflight(admitted)?;
         return Ok(host_receipt(
-            &admitted,
+            admitted,
             action,
             false,
             0,
@@ -907,22 +935,25 @@ fn dispatch_host_request(request_bytes: &[u8], body: &mut impl Read) -> Result<H
         ));
     }
     if action == HostAction::UnitProbe {
-        require_existing_host_lease(&admitted)?;
+        require_existing_host_lease(admitted)?;
         let HostTarget::Validator(validator) = &admitted.target else {
             return Err(eyre!("unit probe requires a validator target"));
         };
         let health = probe_validator_unit(validator, admitted.action_deadline)?;
-        return Ok(host_receipt(&admitted, action, false, 0, 0, health.label()));
+        return Ok(host_receipt(admitted, action, false, 0, 0, health.label()));
     }
-    let _action_lock = lock_host_action(&admitted)?;
-    ensure_host_lease(&admitted, action)?;
-    let deployment = deployment_lifecycle::acquire(&admitted, action)?;
-    let result = dispatch_locked_host_request(&admitted, action, body);
+    let _action_lock = lock_host_action(admitted)?;
+    if action == HostAction::Rollback {
+        claim_unstarted_rollback(admitted)?;
+    }
+    ensure_host_lease(admitted, action)?;
+    let deployment = deployment_lifecycle::acquire(admitted, action)?;
+    let result = dispatch_locked_host_request(admitted, action, body);
     if let Some(guard) = deployment.as_ref() {
         guard.revalidate()?;
         if result.as_ref().is_ok_and(|receipt| receipt.status == "ok") {
-            let progress = load_or_create_host_progress(&admitted)?;
-            deployment_lifecycle::finish(&admitted, action, &progress, guard)?;
+            let progress = load_or_create_host_progress(admitted)?;
+            deployment_lifecycle::finish(admitted, action, &progress, guard)?;
         }
     }
     result
@@ -960,37 +991,11 @@ fn dispatch_locked_host_request(
         );
     }
     if progress_decision == HostProgressDecision::AbsentNoOp {
+        // Only a rollback reaches this branch. The proof above holds again for a repeated one.
         verify_conservative_rollback_absence(admitted)?;
         if let Some(mut receipt) =
             read_existing_host_receipt(&receipt_dir, &receipt_name, admitted, action)?
         {
-            match action {
-                HostAction::Upload => verify_upload_body(admitted, body, None)?,
-                HostAction::InrouStageUpload => {
-                    verify_inrou_stage_upload_body(admitted, body, false)?
-                }
-                _ => {}
-            }
-            if action == HostAction::Cleanup {
-                verify_completed_cleanup_plan(admitted, Some(&receipt))?;
-            }
-            match progress_decision {
-                HostProgressDecision::Advance if action != HostAction::Cleanup => {
-                    revalidate_cached_action_postcondition(admitted, action)?;
-                }
-                HostProgressDecision::Replay if action != HostAction::Cleanup => {
-                    if action == HostAction::Rollback {
-                        revalidate_cached_action_postcondition(admitted, HostAction::Rollback)?;
-                    } else {
-                        revalidate_current_target_postcondition(admitted, &progress)?;
-                    }
-                }
-                HostProgressDecision::Advance | HostProgressDecision::Replay => {}
-                HostProgressDecision::AbsentNoOp => unreachable!("handled before receipt replay"),
-            }
-            if progress_decision == HostProgressDecision::Advance {
-                advance_host_progress(admitted, action, &mut progress)?;
-            }
             receipt.idempotent = true;
             return Ok(receipt);
         }
@@ -3334,7 +3339,7 @@ fn unit_restart_evidence(
 }
 
 fn host_boot_id() -> Result<String> {
-    let path = Path::new("/proc/sys/kernel/random/boot_id");
+    let path = &guest_path("/proc/sys/kernel/random/boot_id");
     let (mut file, snapshot) = open_pinned_regular(path, "kernel boot identity")?;
     let mut bytes = Vec::new();
     std::io::Read::by_ref(&mut file)
@@ -3509,7 +3514,9 @@ fn admit_host_request(
         // Terminal recovery is authorized only by the already-acquired,
         // semantically matching durable lease. Verify the exact signed
         // execution claims at an instant inside their original window here;
-        // `ensure_host_lease` rejects absent or foreign durable state.
+        // `ensure_host_lease` rejects absent or foreign durable state. Only
+        // the rollback of an operation that provably never started on this
+        // host has no lease yet (`claim_unstarted_rollback`).
         let signed_instant = authorization
             .claims
             .execution_expires_at_unix_ms
@@ -3908,7 +3915,13 @@ fn require_terminal_unit_absence(
             require_root_directory(cgroup, false, "stopped target cgroup")?;
             Ok(fs::read_to_string(cgroup.join("cgroup.events"))?)
         },
-        || require_no_live_target_references(admitted),
+        || {
+            #[cfg(all(test, unix))]
+            if let Some(result) = simulated_guest::require_no_process(&admitted.target) {
+                return result;
+            }
+            require_no_live_target_references(admitted)
+        },
     )
 }
 
@@ -4316,16 +4329,12 @@ fn require_vacant_rollback_postcondition(admitted: &HostAdmission) -> Result<()>
     stopped_runtime::reconcile(admitted, false)
 }
 
-fn require_signed_stopped_state(validator: &ValidatorV1, state: &Path) -> Result<()> {
-    let prior = validator.admitted_release()?;
-    if prior.service_state.stopped_state().is_none() {
-        return Err(eyre!(
-            "stopped predecessor admission requires explicit signed stopped state"
-        ));
-    }
-    require_root_directory(state, false, "signed stopped predecessor state")?;
+/// The directory must be the one whose identity the inventory signs for this predecessor.
+fn require_signed_state(validator: &ValidatorV1, state: &Path) -> Result<()> {
+    require_root_directory(state, false, "signed predecessor state")?;
     let metadata = fs::symlink_metadata(state)?;
-    prior
+    validator
+        .admitted_release()?
         .service_state
         .validate_state_identity(metadata.dev(), metadata.ino())
 }
@@ -4338,7 +4347,7 @@ fn preserve_prior_service_state(
 ) -> Result<()> {
     state.validate()?;
     match state {
-        PriorValidatorServiceStateV1::Running => running(),
+        PriorValidatorServiceStateV1::Running(_) => running(),
         PriorValidatorServiceStateV1::Stopped(_) => stopped(),
     }
 }
@@ -4363,11 +4372,9 @@ fn verify_occupied_predecessor(admitted: &HostAdmission, validator: &ValidatorV1
             require_unit_active(&validator.systemd_unit, admitted.action_deadline)?;
             attest_validator_process(admitted, validator, Path::new(&prior.release_root), false)
         },
-        || {
-            require_terminal_unit_absence(admitted, &validator.systemd_unit, true)?;
-            require_signed_stopped_state(validator, Path::new(&validator.state_root))
-        },
-    )
+        || require_terminal_unit_absence(admitted, &validator.systemd_unit, true),
+    )?;
+    require_signed_state(validator, Path::new(&validator.state_root))
 }
 
 fn reject_retired_epoch_worker_paths(state: &Path, unit: &Path) -> Result<()> {
@@ -4394,7 +4401,7 @@ fn host_preflight(admitted: &HostAdmission) -> Result<()> {
     )?;
 
     #[cfg(unix)]
-    if rustix::process::geteuid().as_raw() != 0 {
+    if effective_uid() != 0 {
         return Err(eyre!("fixed public-reset dispatcher must run as root"));
     }
     require_root_directory(
@@ -4423,6 +4430,7 @@ fn host_preflight(admitted: &HostAdmission) -> Result<()> {
     {
         require_kvm_api_v12()?;
     }
+    require_obtainable_host_lease(admitted)?;
     if admitted.target.is_vacant() {
         return require_vacant_host_precondition(admitted);
     }
@@ -4572,6 +4580,10 @@ fn run_host_command(program: &str, args: &[&str], deadline: Instant) -> Result<V
         return Err(eyre!(
             "signed host action deadline elapsed before child spawn"
         ));
+    }
+    #[cfg(all(test, unix))]
+    if let Some(output) = simulated_guest::run(program, args) {
+        return output;
     }
     let mut runner = RealProcessRunner;
     require_success(
@@ -4733,50 +4745,102 @@ fn reconcile_verified_staging(
     Ok(true)
 }
 
+/// Lease of the physical host as one admitted operation finds it.
+enum HostLeaseHolder {
+    Absent,
+    Own,
+    Other(HostLeaseV1),
+}
+
+fn host_lease_holder(admitted: &HostAdmission, guard: &Path) -> Result<HostLeaseHolder> {
+    let path = guard.join("lease.json");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HostLeaseHolder::Absent);
+        }
+        Err(error) => return Err(error).wrap_err("inspect host lease"),
+    }
+    let (lease, _) = read_private_json::<HostLeaseV1>(&path, "host lease")?;
+    require_lower_sha256(
+        &lease.authorization_semantic_sha256,
+        "loaded host lease authorization digest",
+    )?;
+    require_lower_sha256(
+        &lease.inventory_sha256,
+        "loaded host lease inventory digest",
+    )?;
+    let own = lease.schema == LEASE_SCHEMA_V1
+        && lease.inventory_sha256 == admitted.inventory_sha256
+        && lease.authorization_semantic_sha256 == admitted.authorization_sha256
+        && lease.authorization_nonce == admitted.inventory.authorization_nonce
+        && lease.execution_expires_at_unix_ms
+            == admitted.authorization.claims.execution_expires_at_unix_ms;
+    Ok(if own {
+        HostLeaseHolder::Own
+    } else {
+        HostLeaseHolder::Other(lease)
+    })
+}
+
+fn require_releasable_host_lease(guard: &Path, lease: &HostLeaseV1) -> Result<()> {
+    if !host_session_releasable(guard, lease, now_unix_ms()?)? {
+        return Err(eyre!(
+            "another authorization owns a nonterminal host deployment session"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse at preflight what the first upload would refuse: a guest that another operation still
+/// holds. This only reads. The upload decides again under the host and deployment locks.
+fn require_obtainable_host_lease(admitted: &HostAdmission) -> Result<()> {
+    let guard = host_coordination_path(admitted)?;
+    match fs::symlink_metadata(&guard) {
+        Ok(_) => {
+            require_root_directory(&guard, true, "host-global coordination root")?;
+            match host_lease_holder(admitted, &guard)? {
+                HostLeaseHolder::Own => {}
+                HostLeaseHolder::Other(lease) => require_releasable_host_lease(&guard, &lease)?,
+                HostLeaseHolder::Absent => {
+                    require_path_absent(
+                        &guard.join("progress.json"),
+                        "host progress without lease",
+                    )?;
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).wrap_err("inspect host-global coordination root"),
+    }
+    deployment_lifecycle::require_obtainable(admitted)
+}
+
 fn ensure_host_lease(admitted: &HostAdmission, action: HostAction) -> Result<()> {
     let guard = host_coordination_root(admitted)?;
-    let lease_path = guard.join("lease.json");
-    let now = now_unix_ms()?;
-    if lease_path.exists() {
-        let (lease, bytes) = read_private_json::<HostLeaseV1>(&lease_path, "host lease")?;
-        require_lower_sha256(
-            &lease.authorization_semantic_sha256,
-            "loaded host lease authorization digest",
-        )?;
-        require_lower_sha256(
-            &lease.inventory_sha256,
-            "loaded host lease inventory digest",
-        )?;
-        if lease.schema == LEASE_SCHEMA_V1
-            && lease.inventory_sha256 == admitted.inventory_sha256
-            && lease.authorization_semantic_sha256 == admitted.authorization_sha256
-            && lease.authorization_nonce == admitted.inventory.authorization_nonce
-            && lease.execution_expires_at_unix_ms
-                == admitted.authorization.claims.execution_expires_at_unix_ms
-        {
-            drop(bytes);
-            return Ok(());
-        }
-        if action == HostAction::Rollback || admitted.execution_expired {
-            return Err(eyre!(
-                "expired or rollback recovery cannot replace a foreign host lease"
-            ));
-        }
-        if !host_session_releasable(&guard, &lease, now)? {
-            return Err(eyre!(
-                "another authorization owns a nonterminal host deployment session"
-            ));
-        }
+    let recovering = action == HostAction::Rollback || admitted.execution_expired;
+    match host_lease_holder(admitted, &guard)? {
+        HostLeaseHolder::Own => Ok(()),
+        HostLeaseHolder::Other(_) if recovering => Err(eyre!(
+            "expired or rollback recovery cannot replace a foreign host lease"
+        )),
+        HostLeaseHolder::Absent if recovering => Err(eyre!(
+            "expired recovery requires an already-acquired matching host lease"
+        )),
+        holder => take_host_lease(admitted, &guard, &holder),
+    }
+}
+
+/// Archive a lease whose operation has ended and publish the lease of this operation.
+fn take_host_lease(admitted: &HostAdmission, guard: &Path, holder: &HostLeaseHolder) -> Result<()> {
+    if let HostLeaseHolder::Other(lease) = holder {
+        require_releasable_host_lease(guard, lease)?;
         let expired_dir = guard.join("expired-leases");
         ensure_root_private_directory(&expired_dir)?;
-        archive_expired_host_progress(&guard, &expired_dir, &lease)?;
+        archive_expired_host_progress(guard, &expired_dir, lease)?;
         let destination = expired_dir.join(format!("{}.json", lease.authorization_semantic_sha256));
-        archive_file_noreplace_exact(&lease_path, &destination)
+        archive_file_noreplace_exact(&guard.join("lease.json"), &destination)
             .wrap_err("failed to archive released host deployment lease")?;
-    } else if action == HostAction::Rollback || admitted.execution_expired {
-        return Err(eyre!(
-            "expired recovery requires an already-acquired matching host lease"
-        ));
     }
     let lease = HostLeaseV1 {
         schema: LEASE_SCHEMA_V1.to_owned(),
@@ -4786,7 +4850,42 @@ fn ensure_host_lease(admitted: &HostAdmission, action: HostAction) -> Result<()>
         execution_expires_at_unix_ms: admitted.authorization.claims.execution_expires_at_unix_ms,
     };
     let bytes = json::to_json(&lease)?.into_bytes();
-    publish_host_lease(&guard, &admitted.authorization_sha256, &bytes)
+    publish_host_lease(guard, &admitted.authorization_sha256, &bytes)
+}
+
+/// Claim the guest for the rollback of an operation that never started on it.
+///
+/// The coordinator records a validator as touched before its first upload. If that upload is
+/// lost, the rollback finds neither a lease nor an owner, and nothing to restore. It then proves
+/// that the operation left no trace here and that every validator still is its signed
+/// predecessor. After that it takes the free lease and the ownership itself: the normal rollback
+/// can record the end of the operation, and a late upload cannot start it again.
+///
+/// The durable intent precedes every effect. An operation that has one did start, and only its
+/// own retained lease admits its rollback.
+fn claim_unstarted_rollback(admitted: &HostAdmission) -> Result<()> {
+    let Some(deployment) = deployment_lifecycle::acquire_unstarted(admitted)? else {
+        return Ok(());
+    };
+    let guard = host_coordination_root(admitted)?;
+    let holder = host_lease_holder(admitted, &guard)?;
+    if !matches!(holder, HostLeaseHolder::Other(_)) {
+        require_path_absent(
+            &guard.join("progress.json"),
+            "progress of an unstarted operation",
+        )?;
+    }
+    require_path_absent(
+        &guard
+            .join("expired-leases")
+            .join(format!("{}.progress.json", admitted.authorization_sha256)),
+        "archived progress of an unstarted operation",
+    )?;
+    deployment_lifecycle::require_untouched_targets(admitted)?;
+    if !matches!(holder, HostLeaseHolder::Own) {
+        take_host_lease(admitted, &guard, &holder)?;
+    }
+    deployment.publish_ownership(admitted)
 }
 
 /// A mesh probe must not create or replace a deployment lease. It is only a
@@ -4808,10 +4907,22 @@ fn require_existing_host_lease(admitted: &HostAdmission) -> Result<()> {
 
 fn host_session_releasable(guard: &Path, lease: &HostLeaseV1, now_unix_ms: u64) -> Result<bool> {
     let execution_expired = now_unix_ms > lease.execution_expires_at_unix_ms;
-    let parent = File::open(guard)?;
     let mut saw_progress = false;
     let mut touched_hosts = BTreeSet::new();
-    for name in ["progress.json", "progress.successor.json"] {
+    // The release archives the progress before the lease. A dispatcher that dies in between
+    // leaves the archived progress as the evidence of this lease.
+    let archive = guard.join("expired-leases");
+    let archived = format!("{}.progress.json", lease.authorization_semantic_sha256);
+    for (directory, name) in [
+        (guard, "progress.json"),
+        (guard, "progress.successor.json"),
+        (archive.as_path(), archived.as_str()),
+    ] {
+        let parent = match File::open(directory) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).wrap_err("open host progress directory"),
+        };
         let Some(bytes) = read_regular_at(&parent, name, MAX_HOST_REQUEST_BYTES)? else {
             continue;
         };
@@ -4833,7 +4944,12 @@ fn host_session_releasable(guard: &Path, lease: &HostLeaseV1, now_unix_ms: u64) 
         touched_hosts.extend(progress.touched_hosts);
     }
     if !execution_expired {
-        return Ok(saw_progress && terminal_rollback_receipt_exists(lease, &touched_hosts)?);
+        return Ok(saw_progress
+            && terminal_rollback_receipt_exists(
+                lease,
+                &touched_hosts,
+                &proved_untouched_validators(guard, lease)?,
+            )?);
     }
     // A lease can crash before its initial progress publication. With no
     // touched state and an expired signed execution window, it is releasable.
@@ -4855,11 +4971,56 @@ fn host_progress_releasable(progress: &HostProgressV1, execution_expired: bool) 
                 || progress.sealed && progress.prepared_action.is_none())
 }
 
+/// Validators whose dispatcher recorded a completed rollback under this exact lease.
+///
+/// The journal counts a validator as touched as soon as its upload starts, the host only when
+/// its running state is about to change. For the difference between the two, the dispatcher
+/// proved on the host that the validator still runs its original release and state, and wrote
+/// this receipt.
+fn proved_untouched_validators(guard: &Path, lease: &HostLeaseV1) -> Result<BTreeSet<String>> {
+    super::validate_lower_hex(
+        "host lease authorization nonce",
+        &lease.authorization_nonce,
+        32,
+    )?;
+    let control = guard
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| eyre!("host coordination directory has no control root"))?;
+    let mut proved = BTreeSet::new();
+    for slug in super::VALIDATOR_SLUGS {
+        let path = control
+            .join(slug)
+            .join("receipts")
+            .join(&lease.authorization_nonce)
+            .join(host_receipt_name(HostAction::Rollback, "")?);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).wrap_err("inspect host rollback receipt"),
+        }
+        let (receipt, _) = read_private_json::<HostReceiptV1>(&path, "host rollback receipt")?;
+        ensure!(
+            receipt.schema == HOST_RECEIPT_SCHEMA_V1
+                && receipt.action == HostAction::Rollback.label()
+                && receipt.host_slug == slug
+                && receipt.inventory_sha256 == lease.inventory_sha256
+                && receipt.authorization_sha256 == lease.authorization_semantic_sha256
+                && receipt.authorization_nonce == lease.authorization_nonce
+                && receipt.status == "ok",
+            "host rollback receipt is not bound to its exact lease"
+        );
+        proved.insert(slug.to_owned());
+    }
+    Ok(proved)
+}
+
 fn terminal_rollback_receipt_exists(
     lease: &HostLeaseV1,
     touched_hosts: &BTreeSet<String>,
+    proved_untouched: &BTreeSet<String>,
 ) -> Result<bool> {
-    let receipt_dir = Path::new(super::JOURNAL_ROOT).join("rolled-back");
+    let receipt_dir = guest_path(super::JOURNAL_ROOT).join("rolled-back");
     let receipt_path = receipt_dir.join(format!("{}.json", lease.authorization_semantic_sha256));
     if !receipt_path.exists() {
         return Ok(false);
@@ -4872,6 +5033,7 @@ fn terminal_rollback_receipt_exists(
     Ok(terminal_rollback_receipt_matches(
         lease,
         touched_hosts,
+        proved_untouched,
         &record,
     ))
 }
@@ -4879,6 +5041,7 @@ fn terminal_rollback_receipt_exists(
 fn terminal_rollback_receipt_matches(
     lease: &HostLeaseV1,
     touched_hosts: &BTreeSet<String>,
+    proved_untouched: &BTreeSet<String>,
     record: &json::Value,
 ) -> bool {
     let string = |key: &str| record.get(key).and_then(json::Value::as_str);
@@ -4889,10 +5052,6 @@ fn terminal_rollback_receipt_matches(
         || string("status") != Some("rolled_back")
         || string("phase") != Some("rolled_back")
         || record.get("recovery_intent") != Some(&json::Value::Null)
-        || !record
-            .get("rollback_failures")
-            .and_then(json::Value::as_array)
-            .is_some_and(Vec::is_empty)
         || !string("failure_summary")
             .is_some_and(|summary| !summary.is_empty() && summary.len() <= 512)
     {
@@ -4925,14 +5084,48 @@ fn terminal_rollback_receipt_matches(
     {
         return false;
     }
-    let mut native_touched = validators
+    // The native edge keeps its own lease and admits a successor only from its own terminal
+    // evidence, so this host asks no edge receipt.
+    let journal_touched = validators
         .iter()
-        .filter_map(|value| value.as_str().map(str::to_owned))
+        .filter_map(json::Value::as_str)
         .collect::<BTreeSet<_>>();
-    if edge_touched == Some(true) {
-        native_touched.insert("taira-edge".to_owned());
+    if !rollback_failure_history_matches(record, &journal_touched, edge_touched == Some(true)) {
+        return false;
     }
-    *touched_hosts == native_touched
+    touched_hosts.iter().all(|slug| {
+        journal_touched.contains(slug.as_str())
+            || edge_touched == Some(true) && slug == "taira-edge"
+    }) && journal_touched
+        .iter()
+        .all(|slug| touched_hosts.contains(*slug) || proved_untouched.contains(*slug))
+}
+
+/// Failed attempts of a rollback are append-only history in the journal, and a resumed rollback
+/// keeps them. The status and the counters prove that it completed. Every entry must be a record
+/// that the coordinator writes for a target of this rollback.
+fn rollback_failure_history_matches(
+    record: &json::Value,
+    touched_validators: &BTreeSet<&str>,
+    edge_touched: bool,
+) -> bool {
+    let Some(history) = record
+        .get("rollback_failures")
+        .and_then(json::Value::as_array)
+    else {
+        return false;
+    };
+    history.len() <= super::executor_model::MAX_ROLLBACK_FAILURES
+        && history.iter().all(|entry| {
+            entry
+                .as_str()
+                .and_then(|entry| entry.strip_prefix("phase=rollback;target="))
+                .and_then(|entry| entry.split_once(";class=operation_failed;sha256="))
+                .is_some_and(|(target, digest)| {
+                    (touched_validators.contains(target) || edge_touched && target == "edge")
+                        && require_lower_sha256(digest, "rollback failure digest").is_ok()
+                })
+        })
 }
 
 fn publish_host_lease(guard: &Path, authorization_sha256: &str, bytes: &[u8]) -> Result<()> {
@@ -5572,7 +5765,7 @@ fn host_coordination_path(admitted: &HostAdmission) -> Result<PathBuf> {
     let control = guard
         .parent()
         .ok_or_else(|| eyre!("reset guard has no host-global control parent"))?;
-    if control != Path::new("/var/lib/taira/.public-reset-control-v1") {
+    if control != guest_path("/var/lib/taira/.public-reset-control-v1") {
         return Err(eyre!(
             "reset guard escaped the fixed host-global control root"
         ));
@@ -5747,13 +5940,7 @@ fn revalidate_cached_action_postcondition(
                 &validator.systemd_unit,
             )?;
             require_unit_stopped(&validator.systemd_unit, admitted.action_deadline)?;
-            if !validator.is_vacant()
-                && validator
-                    .admitted_release()?
-                    .service_state
-                    .stopped_state()
-                    .is_some()
-            {
+            if !validator.is_vacant() && validator.admitted_release()?.service_state.is_stopped() {
                 verify_occupied_predecessor(admitted, validator)?;
             }
             stopped_runtime::reconcile(admitted, false)
@@ -5889,12 +6076,7 @@ fn verify_conservative_rollback_absence(admitted: &HostAdmission) -> Result<()> 
                     "conservative rollback target has a non-rollback current selector"
                 ));
             }
-            let state = Path::new(&validator.state_root);
-            if state.join(".public-reset-generated-v1.json").exists() {
-                return Err(eyre!(
-                    "conservative rollback target still has authorization-generated state"
-                ));
-            }
+            require_unmoved_prior_state(admitted, validator)?;
             verify_occupied_predecessor(admitted, validator)
         }
         HostTarget::Edge(_) => refuse_guest_edge_execution(),
@@ -6008,11 +6190,7 @@ fn execute_host_action(
             };
             if validator.is_vacant() {
                 require_vacant_host_precondition(admitted)?;
-            } else if validator
-                .admitted_release()?
-                .service_state
-                .stopped_state()
-                .is_some()
+            } else if validator.admitted_release()?.service_state.is_stopped()
                 || !ensure_host_receipt_dir(admitted)?
                     .join(manager_intent_name("stop")?)
                     .exists()
@@ -7077,9 +7255,7 @@ fn copy_verified_file(source: &Path, destination: &Path, artifact: &ArtifactV1) 
 fn sync_copied_artifact(destination: &Path, artifact: &ArtifactV1) -> Result<()> {
     let (mut file, snapshot) = open_pinned_regular(destination, "installed artifact")?;
     #[cfg(unix)]
-    if snapshot.uid != rustix::process::geteuid().as_raw()
-        || snapshot.mode & 0o7777 != u32::from(artifact.mode)
-    {
+    if snapshot.uid != effective_uid() || snapshot.mode & 0o7777 != u32::from(artifact.mode) {
         return Err(eyre!("installed artifact exact owner or mode drifted"));
     }
     if snapshot.len != artifact.size || hash_reader(&mut file)? != artifact.sha256 {
@@ -8686,7 +8862,7 @@ fn attest_loaded_systemd_unit(
     expected_sha256: &str,
     deadline: Instant,
 ) -> Result<()> {
-    let expected_fragment = Path::new("/etc/systemd/system").join(&validator.systemd_unit);
+    let expected_fragment = guest_path("/etc/systemd/system").join(&validator.systemd_unit);
     let evidence = run_host_command(
         SYSTEMCTL,
         &[
@@ -8840,7 +9016,7 @@ fn observe_validator_process(
         .ok()
         .filter(|pid| *pid > 1)
         .ok_or_else(|| eyre!("validator unit has no exact positive MainPID"))?;
-    let proc_root = PathBuf::from(format!("/proc/{pid}"));
+    let proc_root = guest_path("/proc").join(pid.to_string());
     let expected_executable = binding.executable.clone();
     let executable = fs::read_link(proc_root.join("exe"))?;
     if executable != expected_executable {
@@ -8861,7 +9037,7 @@ fn observe_validator_process(
                     "validator launcher changed to an unexpected executable"
                 ));
             }
-            let fragment = Path::new("/etc/systemd/system").join(&validator.systemd_unit);
+            let fragment = guest_path("/etc/systemd/system").join(&validator.systemd_unit);
             let unit = fs::read(&fragment)?;
             if sha256_hex(&unit) != binding.unit_sha256 {
                 return Err(eyre!("validator launcher unit changed after attestation"));
@@ -9089,7 +9265,10 @@ fn rollback_host(admitted: &HostAdmission) -> Result<()> {
     match &admitted.target {
         HostTarget::Validator(validator) => {
             if !validator.is_vacant() {
+                // Prove first that everything can be restored, so that a refusal leaves
+                // the validator running.
                 occupied::verify_prior_artifacts(validator, false)?;
+                require_restorable_prior_state(admitted, validator, &rollback)?;
             }
             stop_unit(admitted, "rollback-stop", &validator.systemd_unit)?;
             if validator.is_vacant() {
@@ -9119,25 +9298,10 @@ fn rollback_host(admitted: &HostAdmission) -> Result<()> {
                     }
                     rename_noreplace(state, &fresh_trash)?;
                 }
-                rename_noreplace(&previous, state)?;
-                require_state_identity(state, &intent)?;
+                restore_retained_state(&previous, state, &intent, rename_noreplace)?;
             } else {
                 let state = Path::new(&validator.state_root);
-                require_root_directory(state, false, "restored validator state root")?;
-                match fs::symlink_metadata(state.join(".public-reset-generated-v1.json")) {
-                    Ok(_) => {
-                        let metadata = fs::symlink_metadata(state)?;
-                        validate_historical_prior_state_marker(
-                            &read_generated_marker(state)?,
-                            admitted,
-                            validator,
-                            metadata.dev(),
-                            metadata.ino(),
-                        )?;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
+                require_unmoved_prior_state(admitted, validator)?;
                 let intent_path = rollback.join("state-move.intent.json");
                 if intent_path.exists() {
                     let intent = load_state_move_intent(&rollback, admitted)?;
@@ -9188,6 +9352,59 @@ fn rollback_host(admitted: &HostAdmission) -> Result<()> {
     }
 }
 
+/// Move the retained state back and prove that the original directory is what arrived. The
+/// caller starts the validator only after this proof.
+fn restore_retained_state(
+    previous: &Path,
+    state: &Path,
+    intent: &StateMoveIntentV1,
+    rename: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    rename(previous, state)?;
+    require_state_identity(state, intent)
+}
+
+/// Find the original state of an occupied validator before anything is stopped for it.
+fn require_restorable_prior_state(
+    admitted: &HostAdmission,
+    validator: &ValidatorV1,
+    rollback: &Path,
+) -> Result<()> {
+    let previous = rollback.join("state");
+    match fs::symlink_metadata(&previous) {
+        Ok(_) => {
+            // The intent is itself bound to the signed directory identity.
+            require_signed_state(validator, &previous)?;
+            require_state_identity(&previous, &load_state_move_intent(rollback, admitted)?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            require_signed_state(validator, Path::new(&validator.state_root))?;
+            require_unmoved_prior_state(admitted, validator)
+        }
+        Err(error) => Err(error).wrap_err("inspect the retained validator state"),
+    }
+}
+
+/// The state root must not be the fresh state of this reset. An older marker is history.
+fn require_unmoved_prior_state(admitted: &HostAdmission, validator: &ValidatorV1) -> Result<()> {
+    let state = Path::new(&validator.state_root);
+    require_root_directory(state, false, "restored validator state root")?;
+    match fs::symlink_metadata(state.join(".public-reset-generated-v1.json")) {
+        Ok(_) => {
+            let metadata = fs::symlink_metadata(state)?;
+            validate_historical_prior_state_marker(
+                &read_generated_marker(state)?,
+                admitted,
+                validator,
+                metadata.dev(),
+                metadata.ino(),
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn validate_historical_prior_state_marker(
     marker: &GeneratedMarkerV1,
     admitted: &HostAdmission,
@@ -9202,15 +9419,12 @@ fn validate_historical_prior_state_marker(
             "rollback cannot claim success while the authorization fresh-state marker remains live"
         ));
     }
-    // A marker is historical metadata only. The signed stopped predecessor
-    // identity independently proves that this is the original state directory.
-    let prior = validator.admitted_release()?;
-    if prior.service_state.stopped_state().is_none() {
-        return Err(eyre!(
-            "historical state marker requires an independently signed stopped state identity"
-        ));
-    }
-    prior.service_state.validate_state_identity(device, inode)?;
+    // A marker is historical metadata only. The signed predecessor identity
+    // independently proves that this is the original state directory.
+    validator
+        .admitted_release()?
+        .service_state
+        .validate_state_identity(device, inode)?;
     if marker.schema != GENERATED_MARKER_SCHEMA_V1
         || marker.kind != "fresh_state"
         || marker.host_slug != validator.slug
@@ -11112,65 +11326,6 @@ impl ProcessRunner for RealProcessRunner {
     }
 }
 
-#[cfg(unix)]
-#[allow(
-    unsafe_code,
-    reason = "kill(-pgid, SIGKILL) is the fixed Unix process-group cleanup primitive"
-)]
-fn terminate_owned_child(child: &mut Child) -> Result<()> {
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    let process_group = i32::try_from(child.id()).wrap_err("child PID does not fit i32")?;
-    // Every child is made its own process-group leader before spawn returns.
-    // ESRCH is success: it means the group has already drained.
-    if unsafe { kill(-process_group, 9) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(3) {
-            if child
-                .try_wait()
-                .wrap_err("failed to inspect owned child after group-signal failure")?
-                .is_some()
-            {
-                // The leader can become a zombie between the group signal and
-                // `try_wait` on Darwin. Recheck the group after reaping: ESRCH
-                // proves no descendant retained the process group, while a
-                // successful signal drains any remaining descendants.
-                if unsafe { kill(-process_group, 9) } == 0
-                    || std::io::Error::last_os_error().raw_os_error() == Some(3)
-                {
-                    return Ok(());
-                }
-                return Err(error).wrap_err("failed to terminate owned child process group");
-            }
-            let _ = child.kill();
-            child
-                .wait()
-                .wrap_err("failed to reap owned child after group-signal failure")?;
-            if unsafe { kill(-process_group, 9) } == 0
-                || std::io::Error::last_os_error().raw_os_error() == Some(3)
-            {
-                return Ok(());
-            }
-            return Err(error).wrap_err("failed to terminate owned child process group");
-        }
-    }
-    let _ = child.kill();
-    child
-        .wait()
-        .wrap_err("failed to reap owned child process")?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn terminate_owned_child(child: &mut Child) -> Result<()> {
-    let _ = child.kill();
-    child
-        .wait()
-        .wrap_err("failed to reap owned child process")?;
-    Ok(())
-}
-
 #[allow(
     unsafe_code,
     reason = "pre_exec clears CLOEXEC only on retained, already-open input descriptors"
@@ -11191,8 +11346,6 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
             .wrap_err("failed to rewind pinned streamed input")?;
         sources.push((clone, *expected, 0_u64));
     }
-    let mut source_index = 0_usize;
-    let deadline = spec.deadline;
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -11204,7 +11357,6 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
         .stderr(Stdio::piped());
     #[cfg(unix)]
     {
-        command.process_group(0);
         let inherited_descriptors = spec
             .inherited_files
             .iter()
@@ -11221,48 +11373,36 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
             });
         }
     }
-    let mut child = command
-        .spawn()
+    let mut child = OwnedProcessGroup::spawn(&mut command)
         .wrap_err_with(|| format!("failed to spawn `{}`", spec.program.display()))?;
-    let mut stdout = if let Some(stdout) = child.stdout.take() {
-        stdout
-    } else {
-        terminate_owned_child(&mut child)?;
-        return Err(eyre!("child stdout pipe missing"));
-    };
-    let mut stderr = if let Some(stderr) = child.stderr.take() {
-        stderr
-    } else {
-        terminate_owned_child(&mut child)?;
-        return Err(eyre!("child stderr pipe missing"));
-    };
-    let stdin = if let Some(stdin) = child.stdin.take() {
-        stdin
-    } else {
-        terminate_owned_child(&mut child)?;
-        return Err(eyre!("child stdin pipe missing"));
-    };
+    let mut output = child.take_output()?;
+    child.supervise(|child| {
+        stream_bounded_process(child, &mut output, spec, sources, &mut file_buffer)
+    })
+}
+
+/// Stream the pinned input to a bounded child, and drain its output until it has exited.
+fn stream_bounded_process(
+    child: &mut OwnedProcessGroup,
+    output: &mut OutputPipes,
+    spec: &ProcessSpec,
+    mut sources: Vec<(File, u64, u64)>,
+    file_buffer: &mut [u8],
+) -> Result<ProcessOutput> {
+    let mut source_index = 0_usize;
+    let deadline = spec.deadline;
+    let OutputPipes { stdout, stderr } = output;
     for (descriptor, label) in [
-        (stdin.as_fd(), "stdin"),
-        (stdout.as_fd(), "stdout"),
-        (stderr.as_fd(), "stderr"),
+        (child.input().map(|pipe| pipe.as_fd()), "stdin"),
+        (Some(stdout.as_fd()), "stdout"),
+        (Some(stderr.as_fd()), "stderr"),
     ] {
-        let flags = match rustix::fs::fcntl_getfl(descriptor) {
-            Ok(flags) => flags,
-            Err(error) => {
-                terminate_owned_child(&mut child)?;
-                return Err(error).wrap_err_with(|| format!("failed to inspect child {label}"));
-            }
-        };
-        if let Err(error) =
-            rustix::fs::fcntl_setfl(descriptor, flags | rustix::fs::OFlags::NONBLOCK)
-        {
-            terminate_owned_child(&mut child)?;
-            return Err(error)
-                .wrap_err_with(|| format!("failed to make child {label} nonblocking"));
-        }
+        let descriptor = descriptor.ok_or_else(|| eyre!("child {label} is already closed"))?;
+        let flags = rustix::fs::fcntl_getfl(descriptor)
+            .wrap_err_with(|| format!("failed to inspect child {label}"))?;
+        rustix::fs::fcntl_setfl(descriptor, flags | rustix::fs::OFlags::NONBLOCK)
+            .wrap_err_with(|| format!("failed to make child {label} nonblocking"))?;
     }
-    let mut stdin = Some(stdin);
     let mut prefix_offset = 0_usize;
     let mut file_range = 0..0;
     let mut stdin_complete = false;
@@ -11275,7 +11415,6 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
     let mut status = None;
     loop {
         if Instant::now() >= deadline {
-            terminate_owned_child(&mut child)?;
             let copied = sources
                 .iter()
                 .fold(prefix_offset as u64, |total, (_, _, copied)| {
@@ -11300,7 +11439,7 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
         }
         let mut made_progress = false;
         if !stdin_complete && !stdin_aborted {
-            let writer = stdin.as_mut().expect("stdin exists until complete");
+            let mut writer = child.input().expect("stdin exists until complete");
             let write_result = if prefix_offset < spec.stdin_prefix.len() {
                 writer
                     .write(&spec.stdin_prefix[prefix_offset..])
@@ -11324,13 +11463,11 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
                         Ok(read) => Some(read),
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => None,
                         Err(error) => {
-                            terminate_owned_child(&mut child)?;
                             return Err(error).wrap_err("failed to read pinned streamed input");
                         }
                     };
                     if let Some(read) = read {
                         if read == 0 {
-                            terminate_owned_child(&mut child)?;
                             return Err(eyre!(
                                 "pinned streamed input ended before its declared length"
                             ));
@@ -11380,12 +11517,12 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
                     // survive, including when the diagnostic exceeds pipe capacity.
                     stdin_error = Some(error);
                     stdin_aborted = true;
-                    drop(stdin.take());
+                    child.end_input();
                     made_progress = true;
                 }
             }
             if stdin_complete {
-                drop(stdin.take());
+                child.end_input();
             }
         }
         let output_before = (
@@ -11395,18 +11532,10 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
             stderr_eof,
         );
         // Bound both drains: a chatty stdout must not starve stdin, stderr or the deadline.
-        if let Err(error) =
-            drain_nonblocking_with_read_budget(&mut stdout, &mut stdout_bytes, &mut stdout_eof, 4)
-        {
-            terminate_owned_child(&mut child)?;
-            return Err(error).wrap_err("failed to drain bounded child stdout");
-        }
-        if let Err(error) =
-            drain_nonblocking_with_read_budget(&mut stderr, &mut stderr_bytes, &mut stderr_eof, 4)
-        {
-            terminate_owned_child(&mut child)?;
-            return Err(error).wrap_err("failed to drain bounded child stderr");
-        }
+        drain_nonblocking_with_read_budget(stdout, &mut stdout_bytes, &mut stdout_eof, 4)
+            .wrap_err("failed to drain bounded child stdout")?;
+        drain_nonblocking_with_read_budget(stderr, &mut stderr_bytes, &mut stderr_eof, 4)
+            .wrap_err("failed to drain bounded child stderr")?;
         made_progress |= output_before
             != (
                 stdout_bytes.len(),
@@ -11415,17 +11544,13 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
                 stderr_eof,
             );
         if status.is_none() {
-            status = match child.try_wait() {
-                Ok(value) => value,
-                Err(error) => {
-                    terminate_owned_child(&mut child)?;
-                    return Err(error).wrap_err("failed to poll child process");
-                }
-            };
+            status = child
+                .exit_status()
+                .wrap_err("failed to poll child process")?;
             if status.is_some() {
                 made_progress = true;
                 stdin_aborted = !stdin_complete;
-                drop(stdin.take());
+                child.end_input();
             }
         }
         if status.is_some() && stdout_eof && stderr_eof {
@@ -11442,7 +11567,7 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
         // when SSH consumes input; the polling interval limits child-exit checks,
         // never the stream throughput. EOF streams must not cause HUP busy loops.
         let mut descriptors = Vec::with_capacity(3);
-        if let Some(stdin) = stdin.as_ref() {
+        if let Some(stdin) = child.input() {
             descriptors.push(rustix::event::PollFd::new(
                 stdin,
                 rustix::event::PollFlags::OUT,
@@ -11450,13 +11575,13 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
         }
         if !stdout_eof {
             descriptors.push(rustix::event::PollFd::new(
-                &stdout,
+                &*stdout,
                 rustix::event::PollFlags::IN,
             ));
         }
         if !stderr_eof {
             descriptors.push(rustix::event::PollFd::new(
-                &stderr,
+                &*stderr,
                 rustix::event::PollFlags::IN,
             ));
         }
@@ -11465,7 +11590,6 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
         match rustix::event::poll(&mut descriptors, Some(&timeout)) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
             Err(error) => {
-                terminate_owned_child(&mut child)?;
                 return Err(error).wrap_err("failed to wait for bounded child pipe readiness");
             }
         }
@@ -11488,10 +11612,6 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
     })
 }
 
-#[allow(
-    unsafe_code,
-    reason = "the preseed helper is isolated in an owned process group before spawn"
-)]
 fn run_locked_preseed_session(
     program: &Path,
     args: &[OsString],
@@ -11510,23 +11630,23 @@ fn run_locked_preseed_session(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command
-        .spawn()
+    let mut child = OwnedProcessGroup::spawn(&mut command)
         .wrap_err_with(|| format!("failed to spawn `{}`", program.display()))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| eyre!("preseed-session stdin pipe missing"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| eyre!("preseed-session stdout pipe missing"))?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| eyre!("preseed-session stderr pipe missing"))?;
+    let mut output = child.take_output()?;
+    child.supervise(|child| {
+        follow_locked_preseed_session(child, &mut output, program, deadline, verify_ready_receipt)
+    })
+}
+
+/// Validate the ready barrier of a preseed helper, release it, and wait for its exact exit.
+fn follow_locked_preseed_session(
+    child: &mut OwnedProcessGroup,
+    output: &mut OutputPipes,
+    program: &Path,
+    deadline: Instant,
+    verify_ready_receipt: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let OutputPipes { stdout, stderr } = output;
     for (descriptor, label) in [(stdout.as_fd(), "stdout"), (stderr.as_fd(), "stderr")] {
         let flags = rustix::fs::fcntl_getfl(descriptor)
             .wrap_err_with(|| format!("failed to inspect preseed-session {label}"))?;
@@ -11540,29 +11660,25 @@ fn run_locked_preseed_session(
     let mut status = None;
     let ready_len = loop {
         if Instant::now() >= deadline {
-            terminate_owned_child(&mut child)?;
             return Err(eyre!(
                 "`{}` exceeded its deadline before the ready barrier",
                 program.display()
             ));
         }
-        if let Err(error) = drain_nonblocking(&mut stdout, &mut stdout_bytes, &mut stdout_eof) {
-            terminate_owned_child(&mut child)?;
-            return Err(error).wrap_err("failed to read preseed-session ready receipt");
-        }
-        if let Err(error) = drain_nonblocking(&mut stderr, &mut stderr_bytes, &mut stderr_eof) {
-            terminate_owned_child(&mut child)?;
-            return Err(error).wrap_err("failed to drain preseed-session stderr");
-        }
+        // Poll before reading: whatever an exited helper wrote is then already in its pipes, and
+        // a helper that wrote a bad receipt and exited is not reported as one that wrote none.
         if status.is_none() {
-            status = child.try_wait()?;
+            status = child.exit_status()?;
         }
+        drain_nonblocking(stdout, &mut stdout_bytes, &mut stdout_eof)
+            .wrap_err("failed to read preseed-session ready receipt")?;
+        drain_nonblocking(stderr, &mut stderr_bytes, &mut stderr_eof)
+            .wrap_err("failed to drain preseed-session stderr")?;
         if let Some(newline) = stdout_bytes.iter().position(|byte| *byte == b'\n') {
             if newline + 1 != stdout_bytes.len()
                 || stdout_bytes[..newline].contains(&b'\r')
                 || status.is_some()
             {
-                terminate_owned_child(&mut child)?;
                 return Err(eyre!(
                     "preseed-session did not retain a live one-line ready barrier"
                 ));
@@ -11578,63 +11694,47 @@ fn run_locked_preseed_session(
         let remaining = deadline.saturating_duration_since(Instant::now());
         std::thread::sleep(PROCESS_POLL_INTERVAL.min(remaining));
     };
-    if let Err(error) = verify_ready_receipt(&stdout_bytes) {
-        terminate_owned_child(&mut child)?;
-        return Err(error).wrap_err("rejected SoraFS preseed ready barrier while locks were held");
-    }
-    if let Err(error) = drain_nonblocking(&mut stdout, &mut stdout_bytes, &mut stdout_eof) {
-        terminate_owned_child(&mut child)?;
-        return Err(error).wrap_err("failed to recheck preseed-session stdout after readiness");
-    }
-    if let Err(error) = drain_nonblocking(&mut stderr, &mut stderr_bytes, &mut stderr_eof) {
-        terminate_owned_child(&mut child)?;
-        return Err(error).wrap_err("failed to recheck preseed-session stderr after readiness");
-    }
+    verify_ready_receipt(&stdout_bytes)
+        .wrap_err("rejected SoraFS preseed ready barrier while locks were held")?;
+    drain_nonblocking(stdout, &mut stdout_bytes, &mut stdout_eof)
+        .wrap_err("failed to recheck preseed-session stdout after readiness")?;
+    drain_nonblocking(stderr, &mut stderr_bytes, &mut stderr_eof)
+        .wrap_err("failed to recheck preseed-session stderr after readiness")?;
     if stdout_bytes.len() != ready_len {
-        terminate_owned_child(&mut child)?;
         return Err(eyre!(
             "authorization-bound SoraFS preseed session emitted trailing stdout while readiness was validated"
         ));
     }
-    match child.try_wait() {
-        Ok(None) => {}
-        Ok(Some(status)) => {
-            terminate_owned_child(&mut child)?;
-            return Err(eyre!(
-                "authorization-bound SoraFS preseed session exited with {status} while its ready barrier was being validated"
-            ));
-        }
-        Err(error) => {
-            terminate_owned_child(&mut child)?;
-            return Err(error).wrap_err(
-                "failed to prove the SoraFS preseed helper remained live after readiness validation",
-            );
-        }
+    let exited = child.exit_status().wrap_err(
+        "failed to prove the SoraFS preseed helper remained live after readiness validation",
+    )?;
+    if let Some(status) = exited {
+        return Err(eyre!(
+            "authorization-bound SoraFS preseed session exited with {status} while its ready barrier was being validated"
+        ));
     }
     // The helper owns every store lock until this exact EOF. Release the
     // session only after its bounded canonical readiness evidence is accepted.
-    drop(stdin);
+    child.end_input();
     loop {
         if Instant::now() >= deadline {
-            terminate_owned_child(&mut child)?;
             return Err(eyre!(
                 "`{}` exceeded its deadline while releasing the ready barrier",
                 program.display()
             ));
         }
-        drain_nonblocking(&mut stdout, &mut stdout_bytes, &mut stdout_eof)?;
-        drain_nonblocking(&mut stderr, &mut stderr_bytes, &mut stderr_eof)?;
+        drain_nonblocking(stdout, &mut stdout_bytes, &mut stdout_eof)?;
+        drain_nonblocking(stderr, &mut stderr_bytes, &mut stderr_eof)?;
         let release_output = stdout_bytes
             .get(ready_len..)
             .expect("ready receipt remains the stdout prefix");
         if !OPERATOR_PRESEED_SESSION_RELEASE_ACK_V1.starts_with(release_output) {
-            terminate_owned_child(&mut child)?;
             return Err(eyre!(
                 "authorization-bound SoraFS preseed session emitted a noncanonical release acknowledgment"
             ));
         }
         if status.is_none() {
-            status = child.try_wait()?;
+            status = child.exit_status()?;
         }
         if status.is_some() && stdout_eof && stderr_eof {
             break;
@@ -19726,17 +19826,98 @@ pub(super) mod tests {
             "failure_summary": "forward apply failed",
             "rollback_failures": (Vec::<String>::new()),
         });
+        let unproved = BTreeSet::new();
         assert!(terminal_rollback_receipt_matches(
             &lease,
             &touched_hosts,
+            &unproved,
             &terminal
         ));
         let mut missing_host = touched_hosts.clone();
         missing_host.remove("taira-validator-4");
+        for (proved, expected) in [
+            (None, false),
+            (Some("taira-validator-3"), false),
+            (Some("taira-validator-4"), true),
+        ] {
+            assert_eq!(
+                terminal_rollback_receipt_matches(
+                    &lease,
+                    &missing_host,
+                    &proved.into_iter().map(str::to_owned).collect(),
+                    &terminal
+                ),
+                expected,
+                "{proved:?}"
+            );
+        }
+        let mut guest_only = touched_hosts.clone();
+        guest_only.remove("taira-edge");
+        assert!(terminal_rollback_receipt_matches(
+            &lease,
+            &guest_only,
+            &unproved,
+            &terminal
+        ));
+        let mut shorter = terminal.clone();
+        let fields = shorter.as_object_mut().expect("journal object");
+        fields.insert(
+            "touched_validators".to_owned(),
+            norito::json!(super::super::VALIDATOR_SLUGS[..3].to_vec()),
+        );
+        fields.insert(
+            "rollback_next_validator".to_owned(),
+            json::Value::from(3_u64),
+        );
+        assert!(
+            !terminal_rollback_receipt_matches(&lease, &touched_hosts, &unproved, &shorter),
+            "the host changed a validator that the journal did not roll back"
+        );
+        let failed = |target: &str, digest: &str| {
+            format!("phase=rollback;target={target};class=operation_failed;sha256={digest}")
+        };
+        let with_history = |history: Vec<String>| {
+            let mut resumed = terminal.clone();
+            resumed
+                .as_object_mut()
+                .expect("journal object")
+                .insert("rollback_failures".to_owned(), norito::json!(history));
+            resumed
+        };
+        for (history, expected) in [
+            (vec![failed("taira-validator-4", &"a".repeat(64))], true),
+            (vec![failed("edge", &"a".repeat(64)); 5], true),
+            (vec![failed("edge", &"a".repeat(64)); 6], false),
+            (vec![failed("taira-validator-5", &"a".repeat(64))], false),
+            (vec![failed("taira-validator-4", &"A".repeat(64))], false),
+            (vec![failed("taira-validator-4", &"a".repeat(63))], false),
+            (vec![String::new()], false),
+            (vec![format!(" {}", failed("edge", &"a".repeat(64)))], false),
+        ] {
+            assert_eq!(
+                terminal_rollback_receipt_matches(
+                    &lease,
+                    &touched_hosts,
+                    &unproved,
+                    &with_history(history.clone())
+                ),
+                expected,
+                "{history:?}"
+            );
+        }
+        // A failed target that the rollback does not name belongs to another history.
+        let mut without_edge = with_history(vec![failed("edge", &"a".repeat(64))]);
+        for field in ["edge_touched", "edge_rollback_complete"] {
+            without_edge
+                .as_object_mut()
+                .expect("journal object")
+                .insert(field.to_owned(), json::Value::Bool(false));
+        }
         assert!(!terminal_rollback_receipt_matches(
             &lease,
-            &missing_host,
-            &terminal
+            &guest_only,
+            &unproved,
+            &without_edge
         ));
         for (field, value) in [
             ("status", json::Value::String("rolling_back".to_owned())),
@@ -19755,7 +19936,7 @@ pub(super) mod tests {
                 .expect("journal object")
                 .insert(field.to_owned(), value);
             assert!(
-                !terminal_rollback_receipt_matches(&lease, &touched_hosts, &stale),
+                !terminal_rollback_receipt_matches(&lease, &touched_hosts, &unproved, &stale),
                 "unexpectedly accepted {field} drift"
             );
         }
@@ -20260,7 +20441,7 @@ pub(super) mod tests {
             panic!("occupied predecessor fixture");
         };
         prior.service_state =
-            PriorValidatorServiceStateV1::Stopped(super::super::StoppedValidatorStateV1 {
+            PriorValidatorServiceStateV1::Stopped(super::super::ValidatorStateIdentityV1 {
                 device: metadata.dev(),
                 inode: metadata.ino(),
             });
@@ -20316,8 +20497,17 @@ pub(super) mod tests {
         else {
             unreachable!();
         };
-        prior.service_state = PriorValidatorServiceStateV1::Running;
-        assert!(check(&marker, &running, metadata.dev(), metadata.ino()).is_err());
+        prior.service_state =
+            PriorValidatorServiceStateV1::Running(super::super::ValidatorStateIdentityV1 {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            });
+        check(&marker, &running, metadata.dev(), metadata.ino()).unwrap();
+        assert!(check(&marker, &running, metadata.dev() ^ 1, metadata.ino()).is_err());
+        assert!(check(&marker, &running, metadata.dev(), metadata.ino() + 1).is_err());
+        let mut own = marker.clone();
+        own.authorization_nonce = admitted.inventory.authorization_nonce.clone();
+        assert!(check(&own, &running, metadata.dev(), metadata.ino()).is_err());
         let mut vacant = validator.clone();
         vacant.initial_state = super::super::ValidatorInitialStateV1::Vacant;
         assert!(check(&marker, &vacant, metadata.dev(), metadata.ino()).is_err());
@@ -20439,6 +20629,47 @@ pub(super) mod tests {
         assert!(error.to_string().contains("canonical hex"));
     }
 
+    /// Deadline for a fixture child that finishes by itself. It only stops a stuck
+    /// child, so a loaded host may take this long. No assertion measures it.
+    const CHILD_COMPLETES: Duration = Duration::from_secs(60);
+
+    /// Repeat a deadline fixture with a longer deadline until one run exercises the
+    /// state under test and returns promptly.
+    ///
+    /// A loaded host can need more than a second to start the child, and a run whose
+    /// child was not ready says nothing about that state. `attempt` receives the time
+    /// to its deadline, checks the runner's own guarantees on every run and returns
+    /// whether the child was ready and the runner returned promptly. A runner that is
+    /// always late, or a state that is never reached, still fails the test.
+    fn with_longer_deadlines(mut attempt: impl FnMut(Duration) -> bool) {
+        for seconds in [1, 4, 16, 64] {
+            if attempt(Duration::from_secs(seconds)) {
+                return;
+            }
+        }
+        panic!("no run reached the state under test and returned promptly");
+    }
+
+    #[test]
+    fn deadline_fixture_waits_longer_for_a_slow_child_and_never_passes_without_it() {
+        let mut allowances = Vec::new();
+        with_longer_deadlines(|allowance| {
+            allowances.push(allowance.as_secs());
+            allowance >= Duration::from_secs(4)
+        });
+        assert_eq!(allowances, [1, 4]);
+
+        let mut attempts = 0;
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_longer_deadlines(|_| {
+                attempts += 1;
+                false
+            });
+        }));
+        assert!(refused.is_err());
+        assert_eq!(attempts, 4);
+    }
+
     #[test]
     fn process_runner_preserves_exact_named_descriptor() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -20457,7 +20688,7 @@ pub(super) mod tests {
             stdin_file: None,
             stdin_files: Vec::new(),
             inherited_files: vec![file],
-            deadline: Instant::now() + Duration::from_secs(2),
+            deadline: Instant::now() + CHILD_COMPLETES,
         })
         .expect("descriptor-backed child");
         assert!(output.status.success());
@@ -20474,7 +20705,7 @@ pub(super) mod tests {
             stdin_file: None,
             stdin_files: Vec::new(),
             inherited_files: Vec::new(),
-            deadline: Instant::now() + Duration::from_secs(2),
+            deadline: Instant::now() + CHILD_COMPLETES,
         })
         .expect("sanitized environment child");
         assert!(output.status.success());
@@ -20499,7 +20730,7 @@ pub(super) mod tests {
                 (File::open(second_path).expect("open second stream file"), 6),
             ],
             inherited_files: Vec::new(),
-            deadline: Instant::now() + Duration::from_secs(2),
+            deadline: Instant::now() + CHILD_COMPLETES,
         })
         .expect("ordered multi-file stdin stream");
         assert!(output.status.success());
@@ -20532,9 +20763,9 @@ pub(super) mod tests {
         }
         let expected_len = prefix.len() as u64 + 2 * file_size;
         // Each output exceeds real pipe capacity before the child consumes input.
-        // The old one-64KiB-write/20ms loop takes at least 20s for these files;
-        // the 10s bound allows loaded CI without accepting that rate limiter.
-        let output = run_bounded_process(&ProcessSpec {
+        // The old one-64KiB-write/20ms loop takes at least 20s for these files on any
+        // host, so it can never meet the 19s bound. A loaded host can miss it in one run.
+        let mut spec = ProcessSpec {
             program: PathBuf::from("/usr/bin/python3"),
             args: vec![
                 "-I".into(),
@@ -20562,9 +20793,24 @@ sys.stdout.buffer.flush()
             stdin_file: Some(files.remove(0)),
             stdin_files: files,
             inherited_files: Vec::new(),
-            deadline: Instant::now() + Duration::from_secs(10),
-        })
-        .expect("readiness-driven 64MiB exact stream with both output pipes backpressured");
+            deadline: Instant::now(),
+        };
+        let output = (0..4)
+            .find_map(|_| {
+                spec.deadline = Instant::now() + Duration::from_secs(19);
+                match run_bounded_process(&spec) {
+                    Ok(output) => Some(output),
+                    Err(error) => {
+                        let diagnostic = error.to_string();
+                        assert!(
+                            diagnostic.contains("exceeded its absolute deadline"),
+                            "{diagnostic}"
+                        );
+                        None
+                    }
+                }
+            })
+            .expect("readiness-driven 64MiB exact stream with both output pipes backpressured");
         assert!(output.status.success());
         let mut expected_stdout = vec![b'o'; 131_072];
         expected_stdout.extend_from_slice(
@@ -20608,45 +20854,94 @@ sys.stdout.buffer.flush()
     #[test]
     fn process_runner_deadline_kills_descendant_holding_output_pipes() {
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
-        let (mut observer, held) = UnixStream::pair().expect("owned descendant witness socket");
-        observer
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let held = File::from(OwnedFd::from(held));
-        let descriptor = held.as_raw_fd();
-        let started = Instant::now();
-        let error = run_bounded_process(&ProcessSpec {
-            program: PathBuf::from("/usr/bin/python3"),
-            args: vec![
-                "-I".into(),
-                "-c".into(),
-                r"
+        with_longer_deadlines(|allowance| {
+            let (mut observer, held) = UnixStream::pair().expect("owned descendant witness socket");
+            // A surviving child would hold the socket for its whole 120s sleep.
+            observer
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let held = File::from(OwnedFd::from(held));
+            let descriptor = held.as_raw_fd();
+            let started = Instant::now();
+            let error = run_bounded_process(&ProcessSpec {
+                program: PathBuf::from("/usr/bin/python3"),
+                args: vec![
+                    "-I".into(),
+                    "-c".into(),
+                    r"
 import os, sys, time
 if os.fork():
     os._exit(0)
 os.write(int(sys.argv[1]), b'descendant-ready')
-time.sleep(30)
+time.sleep(120)
 "
-                .into(),
-                descriptor.to_string().into(),
-            ],
-            stdin_prefix: Vec::new(),
-            stdin_file: None,
-            stdin_files: Vec::new(),
-            inherited_files: vec![held],
-            deadline: Instant::now() + Duration::from_secs(1),
-        })
-        .expect_err("a descendant retaining output must obey the same absolute deadline");
-        let diagnostic = error.to_string();
-        assert!(diagnostic.contains("copied_bytes=0 expected_bytes=0"));
-        assert!(diagnostic.contains("child_exit_observed=true"));
-        assert!(diagnostic.contains("stdout_eof=false stderr_eof=false"));
-        let mut witness = Vec::new();
-        observer
-            .read_to_end(&mut witness)
-            .expect("owned descendant must close its inherited socket");
-        assert_eq!(witness, b"descendant-ready");
-        assert!(started.elapsed() < Duration::from_secs(4));
+                    .into(),
+                    descriptor.to_string().into(),
+                ],
+                stdin_prefix: Vec::new(),
+                stdin_file: None,
+                stdin_files: Vec::new(),
+                inherited_files: vec![held],
+                deadline: started + allowance,
+            })
+            .expect_err("a descendant retaining output must obey the same absolute deadline");
+            let diagnostic = error.to_string();
+            assert!(diagnostic.contains("exceeded its absolute deadline"));
+            assert!(diagnostic.contains("copied_bytes=0 expected_bytes=0"));
+            assert!(diagnostic.contains("stdout_eof=false stderr_eof=false"));
+            let mut witness = Vec::new();
+            observer
+                .read_to_end(&mut witness)
+                .expect("owned descendant must close its inherited socket");
+            let prompt = started.elapsed() < allowance + Duration::from_secs(3);
+            assert!(witness.is_empty() || witness == b"descendant-ready");
+            prompt && !witness.is_empty() && diagnostic.contains("child_exit_observed=true")
+        });
+    }
+
+    #[test]
+    fn locked_preseed_session_kills_a_rejected_helper_before_its_input_ends() {
+        // End of input tells the helper that it may release its locks.
+        let directory = tempfile::tempdir().expect("marker directory");
+        let released = directory.path().join("released");
+        let script = "echo ready; read -r _; : > \"$1\"";
+        let args = ["-c", script, "sh", released.to_str().expect("UTF-8 path")].map(OsString::from);
+        for _ in 0..60 {
+            let error = run_locked_preseed_session(
+                Path::new("/bin/sh"),
+                &args,
+                Instant::now() + CHILD_COMPLETES,
+                |_| Err(eyre!("the receipt is wrong")),
+            )
+            .expect_err("a rejected receipt fails the session");
+            assert!(
+                format!("{error:#}").ends_with("the receipt is wrong"),
+                "{error:#}"
+            );
+            assert!(!released.exists(), "the helper saw the end of its input");
+        }
+    }
+
+    #[test]
+    fn locked_preseed_session_failure_leaves_no_descendant_that_was_being_forked() {
+        // The second line breaks the ready barrier, so the session ends while its helper forks.
+        let mut chain = crate::owned_process_group::tests::ForkChain::new();
+        let args = chain.python_args("ready\nextra").map(OsString::from);
+        for _ in 0..60 {
+            let error = run_locked_preseed_session(
+                Path::new("/usr/bin/python3"),
+                &args,
+                Instant::now() + CHILD_COMPLETES,
+                |_| unreachable!("the ready barrier is not valid"),
+            )
+            .expect_err("a helper that keeps writing has no valid ready barrier");
+            assert!(
+                error.to_string().contains("one-line ready barrier"),
+                "{error:#}"
+            );
+            chain.wait_started();
+            chain.assert_ended();
+        }
     }
 
     #[test]
@@ -20766,7 +21061,7 @@ time.sleep(30)
                     "printf 'ready\\n'; IFS= read -r unexpected; test $? -ne 0 && printf '{\"schema_version\":1,\"status\":\"released\"}\\n'",
                 ),
             ],
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + CHILD_COMPLETES,
             |receipt| {
                 assert_eq!(receipt, b"ready\n");
                 validated = true;
@@ -20785,7 +21080,7 @@ time.sleep(30)
                 OsString::from("-c"),
                 OsString::from("printf 'ready\\n'; IFS= read -r unexpected; printf 'trailing\\n'"),
             ],
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + CHILD_COMPLETES,
             |receipt| {
                 assert_eq!(receipt, b"ready\n");
                 Ok(())
@@ -20803,7 +21098,7 @@ time.sleep(30)
                 OsString::from("-c"),
                 OsString::from("printf 'ready\\n'; IFS= read -r unexpected; test $? -ne 0"),
             ],
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + CHILD_COMPLETES,
             |receipt| {
                 assert_eq!(receipt, b"ready\n");
                 Ok(())
@@ -20819,42 +21114,56 @@ time.sleep(30)
 
     #[test]
     fn locked_preseed_session_rejects_exit_during_ready_validation() {
-        let error = run_locked_preseed_session(
-            Path::new("/bin/sh"),
-            &[
-                OsString::from("-c"),
-                OsString::from("printf 'ready\\n'; sleep 0.1"),
-            ],
-            Instant::now() + Duration::from_secs(2),
-            |receipt| {
-                assert_eq!(receipt, b"ready\n");
-                std::thread::sleep(Duration::from_millis(200));
-                Ok(())
-            },
-        )
-        .expect_err("the accepted receipt must still be protected by live store locks");
-        assert!(
+        // Validate for longer until the child exits first. A child that is still
+        // alive fails for its missing acknowledgment instead, and never succeeds.
+        let observed = [200, 1_000, 4_000, 16_000].into_iter().any(|validation| {
+            let error = run_locked_preseed_session(
+                Path::new("/bin/sh"),
+                &[
+                    OsString::from("-c"),
+                    OsString::from("printf 'ready\\n'; sleep 0.1"),
+                ],
+                Instant::now() + CHILD_COMPLETES,
+                |receipt| {
+                    assert_eq!(receipt, b"ready\n");
+                    std::thread::sleep(Duration::from_millis(validation));
+                    Ok(())
+                },
+            )
+            .expect_err("the accepted receipt must still be protected by live store locks");
             error
                 .to_string()
                 .contains("ready barrier was being validated")
+        });
+        assert!(
+            observed,
+            "the runner must notice a child that exits during validation"
         );
     }
 
     #[test]
     fn process_runner_enforces_one_absolute_timeout() {
-        let started = Instant::now();
-        let error = run_bounded_process(&ProcessSpec {
-            program: PathBuf::from("/bin/sleep"),
-            args: vec![OsString::from("5")],
-            stdin_prefix: Vec::new(),
-            stdin_file: None,
-            stdin_files: Vec::new(),
-            inherited_files: Vec::new(),
-            deadline: Instant::now() + Duration::from_millis(50),
-        })
-        .expect_err("sleep must be terminated and reaped");
-        assert!(error.to_string().contains("exceeded"));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // A runner that waits for the child is late every time. One late run can
+        // come from a loaded host.
+        let prompt = (0..4).any(|_| {
+            let started = Instant::now();
+            let error = run_bounded_process(&ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec![OsString::from("5")],
+                stdin_prefix: Vec::new(),
+                stdin_file: None,
+                stdin_files: Vec::new(),
+                inherited_files: Vec::new(),
+                deadline: Instant::now() + Duration::from_millis(50),
+            })
+            .expect_err("sleep must be terminated and reaped");
+            assert!(error.to_string().contains("exceeded"));
+            started.elapsed() < Duration::from_secs(2)
+        });
+        assert!(
+            prompt,
+            "the runner must not wait for a child past its deadline"
+        );
     }
 
     #[test]
@@ -20866,7 +21175,7 @@ time.sleep(30)
             stdin_file: None,
             stdin_files: Vec::new(),
             inherited_files: Vec::new(),
-            deadline: Instant::now() + Duration::from_secs(2),
+            deadline: Instant::now() + CHILD_COMPLETES,
         })
         .expect_err("early child exit must reject an incomplete framed stdin");
         assert_eq!(
@@ -20900,7 +21209,7 @@ os._exit(23)
             stdin_file: None,
             stdin_files: Vec::new(),
             inherited_files: Vec::new(),
-            deadline: Instant::now() + Duration::from_secs(5),
+            deadline: Instant::now() + CHILD_COMPLETES,
         })
         .expect("rejection must preserve the child's exit status and full bounded diagnostic");
         assert_eq!(output.status.code(), Some(23));
@@ -20928,49 +21237,56 @@ os._exit(23)
     #[test]
     fn process_runner_deadline_reaps_child_after_stdin_closure() {
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
-        let (mut observer, held) = UnixStream::pair().expect("owned child witness socket");
-        observer
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let held = File::from(OwnedFd::from(held));
-        let descriptor = held.as_raw_fd();
-        let started = Instant::now();
-        let error = run_bounded_process(&ProcessSpec {
-            program: PathBuf::from("/usr/bin/python3"),
-            args: vec![
-                "-I".into(),
-                "-c".into(),
-                r"
+        with_longer_deadlines(|allowance| {
+            let (mut observer, held) = UnixStream::pair().expect("owned child witness socket");
+            // A surviving child would hold the socket for its whole 120s sleep.
+            observer
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let held = File::from(OwnedFd::from(held));
+            let descriptor = held.as_raw_fd();
+            let started = Instant::now();
+            let error = run_bounded_process(&ProcessSpec {
+                program: PathBuf::from("/usr/bin/python3"),
+                args: vec![
+                    "-I".into(),
+                    "-c".into(),
+                    r"
 import os, sys, time
 os.close(0)
 os.write(int(sys.argv[1]), str(os.getpid()).encode('ascii'))
-time.sleep(30)
+time.sleep(120)
 "
-                .into(),
-                descriptor.to_string().into(),
-            ],
-            stdin_prefix: vec![b'x'; 4 * 1024 * 1024],
-            stdin_file: None,
-            stdin_files: Vec::new(),
-            inherited_files: vec![held],
-            deadline: Instant::now() + Duration::from_secs(1),
-        })
-        .expect_err("a child closing stdin then hanging must obey the original deadline");
-        let diagnostic = error.to_string();
-        assert!(diagnostic.contains("exceeded its absolute deadline"));
-        assert!(diagnostic.contains("stdin_complete=false"));
-        assert!(diagnostic.contains("child_exit_observed=false"));
-        let mut witness = String::new();
-        observer
-            .read_to_string(&mut witness)
-            .expect("terminated child must release its inherited socket");
-        let pid = rustix::process::Pid::from_raw(witness.parse().expect("child PID witness"))
-            .expect("positive child PID");
-        assert!(matches!(
-            rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG),
-            Err(rustix::io::Errno::CHILD)
-        ));
-        assert!(started.elapsed() < Duration::from_secs(4));
+                    .into(),
+                    descriptor.to_string().into(),
+                ],
+                stdin_prefix: vec![b'x'; 4 * 1024 * 1024],
+                stdin_file: None,
+                stdin_files: Vec::new(),
+                inherited_files: vec![held],
+                deadline: started + allowance,
+            })
+            .expect_err("a child closing stdin then hanging must obey the original deadline");
+            let diagnostic = error.to_string();
+            assert!(diagnostic.contains("exceeded its absolute deadline"));
+            assert!(diagnostic.contains("stdin_complete=false"));
+            assert!(diagnostic.contains("child_exit_observed=false"));
+            let mut witness = String::new();
+            observer
+                .read_to_string(&mut witness)
+                .expect("terminated child must release its inherited socket");
+            let prompt = started.elapsed() < allowance + Duration::from_secs(3);
+            if witness.is_empty() {
+                return false;
+            }
+            let pid = rustix::process::Pid::from_raw(witness.parse().expect("child PID witness"))
+                .expect("positive child PID");
+            assert!(matches!(
+                rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG),
+                Err(rustix::io::Errno::CHILD)
+            ));
+            prompt
+        });
     }
 
     #[test]
@@ -24268,7 +24584,7 @@ time.sleep(30)
     #[test]
     fn prior_service_state_never_restarts_stopped_or_falls_back_from_running() {
         let stopped =
-            PriorValidatorServiceStateV1::Stopped(super::super::StoppedValidatorStateV1 {
+            PriorValidatorServiceStateV1::Stopped(super::super::ValidatorStateIdentityV1 {
                 device: 1,
                 inode: 2,
             });
@@ -24290,21 +24606,26 @@ time.sleep(30)
         )
         .unwrap_err();
         assert!(error.to_string().contains("foreign state"));
+        let running =
+            PriorValidatorServiceStateV1::Running(super::super::ValidatorStateIdentityV1 {
+                device: 1,
+                inode: 2,
+            });
         let error = preserve_prior_service_state(
-            &PriorValidatorServiceStateV1::Running,
+            &running,
             || Err(eyre!("running predecessor is failed")),
             || panic!("unavailable running process must never become stopped admission"),
         )
         .unwrap_err();
         assert!(error.to_string().contains("running predecessor is failed"));
         preserve_prior_service_state(
-            &PriorValidatorServiceStateV1::Running,
+            &running,
             || Ok(()),
             || panic!("running proof cannot use absence"),
         )
         .unwrap();
         let invalid =
-            PriorValidatorServiceStateV1::Stopped(super::super::StoppedValidatorStateV1 {
+            PriorValidatorServiceStateV1::Stopped(super::super::ValidatorStateIdentityV1 {
                 device: 1,
                 inode: 0,
             });

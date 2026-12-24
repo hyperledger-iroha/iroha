@@ -61,6 +61,7 @@ on:
       - "java/iroha_android/**"
       - "java/norito_java/**"
       - "csharp/**"
+      - "fixtures/kagemusha/**"
       - "fixtures/sorafs_manifest/appeal_finance/**"
       - "fixtures/sorafs_manifest/**"
       - "fixtures/sorafs_manifest/reference_sdk/**"
@@ -181,7 +182,12 @@ jobs:
           cache: npm
           cache-dependency-path: javascript/iroha_js/package-lock.json
       - name: Verify fixed JavaScript child-custody ownership
-        run: node --test scripts/tests/sorafs_javascript_test_events_test.mjs scripts/tests/sorafs_javascript_child_files_test.mjs scripts/tests/sorafs_javascript_child_input_test.mjs scripts/tests/sorafs_javascript_child_loads_test.mjs scripts/tests/sorafs_javascript_child_session_test.mjs
+        run: |
+          node --test scripts/tests/sorafs_javascript_test_events_test.mjs
+          node --test scripts/tests/sorafs_javascript_child_files_test.mjs
+          node --test scripts/tests/sorafs_javascript_child_input_test.mjs
+          node --test scripts/tests/sorafs_javascript_child_loads_test.mjs
+          node --test scripts/tests/sorafs_javascript_child_session_test.mjs
       - name: Install Apple Rust targets
         run: |
           resolve_mobile_tool() {
@@ -357,7 +363,12 @@ jobs:
           cargo build --locked --offline --release -p kotlin-fixture-gen \
             --features dev-tools --bin kotlin-fixture-gen \
             --target "$target" --target-dir "$native_root/cargo-target"
-          native_dir="$native_root/cargo-target/$target/release"
+          # Cargo hard-links its outputs into deps/, and the ABI checker accepts
+          # only a file with one link, so authenticate and consume private copies.
+          built_dir="$native_root/cargo-target/$target/release"
+          native_dir="$native_root/consumed"
+          mkdir -m 0700 "$native_dir"
+          cp "$built_dir/libconnect_norito_bridge.so" "$built_dir/kotlin-fixture-gen" "$native_dir/"
           artifact="$native_dir/libconnect_norito_bridge.so"
           manifest="$native_root/native-sdk-abi.json"
           python3 -I scripts/check_native_sdk_artifact.py record \
@@ -389,7 +400,8 @@ jobs:
             :core-jvm:test :tools:test \
             :client-android:testDebugUnitTest \
             :client-android:testDebugHostNative \
-            :kagemusha-wallet-android:testDebugUnitTest --console=plain
+            :kagemusha-wallet-android:testDebugUnitTest \
+            :kagemusha-wallet-android:testDebugHostNative --console=plain
       - name: Validate every mobile parity test lane
         shell: bash
         run: |

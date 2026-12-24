@@ -407,6 +407,43 @@ async fn a_refused_reader_a_closed_call_and_a_new_key_end_the_media() {
     assert!(call.host.gateway.0.lock().unwrap().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_hub_cannot_name_more_sessions_than_a_call_has() {
+    let mut call = Call::start("labels").await;
+    let live = &mut call.host.live;
+    // Without a view the room hears nothing, and only the session itself keeps the labels.
+    live.attached = false;
+    let refused = live.refused;
+    let first = 1_000;
+    let known = live.session.as_ref().unwrap().1.len();
+    let extra = 5;
+    for label in first..first + u32::try_from(MAX_LABELS + extra).unwrap() {
+        live.channel_event(KaigiChannelEvent::PeerJoined(label));
+    }
+    let peers = |live: &KaigiLive<Wire>| live.session.as_ref().unwrap().1.len();
+    assert_eq!(peers(live), MAX_LABELS);
+    assert_eq!(
+        live.refused - refused,
+        u64::try_from(known + extra).unwrap()
+    );
+    // A known label is no new session, and one that leaves makes room for another.
+    live.channel_event(KaigiChannelEvent::PeerJoined(first));
+    live.channel_event(KaigiChannelEvent::PeerLeft(first));
+    live.channel_event(KaigiChannelEvent::PeerJoined(u32::MAX));
+    assert_eq!(peers(live), MAX_LABELS);
+    assert_eq!(
+        live.refused - refused,
+        u64::try_from(known + extra).unwrap()
+    );
+    // The call is full again, so the next new label is refused.
+    live.channel_event(KaigiChannelEvent::PeerJoined(u32::MAX - 1));
+    assert_eq!(peers(live), MAX_LABELS);
+    assert_eq!(
+        live.refused - refused,
+        u64::try_from(known + extra + 1).unwrap()
+    );
+}
+
 #[test]
 fn a_slow_transport_loses_the_oldest_media_and_keeps_the_order() {
     let payload = |media, number: usize| KaigiOutgoing {

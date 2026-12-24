@@ -5,7 +5,12 @@ use quinn::{
     AsyncUdpSocket, Runtime, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
-use std::{io::IoSliceMut, net::Ipv4Addr, task::ready};
+use std::{
+    io::IoSliceMut,
+    net::Ipv4Addr,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 use tokio::sync::oneshot;
 
 #[derive(Debug)]

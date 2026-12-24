@@ -1667,8 +1667,8 @@ pub mod core {
     .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
-    /// Complete resource-name originals; the handler additionally requires the
-    /// native genesis-issued full-ledger read permission.
+    /// Complete resource-name originals; the handler additionally requires
+    /// `CanReadCertifiedOriginals` or `CanReadAllLedgerData`.
     pub const RESOURCE_NAMES_STATE: RouteDescriptor = RouteDescriptor::new(
         "ledger.resource_names_state",
         HttpMethod::Get,
@@ -1681,7 +1681,8 @@ pub mod core {
     .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
-    /// Scoped account/fee originals for an existing native full-ledger read holder.
+    /// Scoped account/fee originals; the handler additionally requires
+    /// `CanReadCertifiedOriginals` or `CanReadAllLedgerData`.
     pub const AUTHORITY_ORIGINALS: RouteDescriptor = RouteDescriptor::new(
         "ledger.authority_originals",
         HttpMethod::Post,

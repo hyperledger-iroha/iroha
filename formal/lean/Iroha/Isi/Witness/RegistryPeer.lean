@@ -39,7 +39,7 @@ def peerWorld2 : World Iroha.Isi.Registry.Peer.State :=
     peers := [100], keys := fun j => if j = 100 then some ⟨100, 100, some [1, 2, 3], 7, none, none, .pending⟩ else none,
     byPk := fun p => if p = 100 then some [100] else none}}
 
-theorem unregister_peer_succeeds : (unregister peerCrypto alice 100).succeeds peerWorld2 = true := by
+theorem unregister_peer_succeeds : (unregister alice 100).succeeds peerWorld2 = true := by
   decide +kernel
 
 witness "iroha.register" / "Peer" := register_peer_succeeds

@@ -182,7 +182,7 @@ async fn a_path_that_stalls_for_eleven_seconds_keeps_its_circuit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_with_little_credit_receives_every_packet_in_order() {
     const PACKETS: u32 = 640;
-    let mut site = Site::start().await;
+    let site = Site::start().await;
     let ticket = site.ticket(LONG);
     let client = ticket.addresses().ipv4;
     let (device, mut computer) = tun();

@@ -41,7 +41,7 @@ use super::{
     certified::{
         CallRows, CertifiedKaigiMediaRoster, CertifiedRosterError, READ_TIME, ReadGuard, Snapshot,
     },
-    room::{KaigiHeard, KaigiOutgoing, KaigiRoom},
+    room::{KaigiHeard, KaigiOutgoing, KaigiRoom, MAX_LABELS},
     *,
 };
 use iroha_data_model::sumeragi_finality::{SelectedStateSchemaV1, VerifiedSumeragiBlock};
@@ -86,10 +86,11 @@ pub enum KaigiChannelEvent<E> {
 /// The transport between the members of one call.
 ///
 /// It names sessions by numbers and carries opaque payloads. `KaigiRelayChannel` (feature
-/// `kaigi-soranet`) is the one over a `SoraNet` relay and a Kaigi hub.
-pub trait KaigiChannel {
+/// `kaigi-soranet`) is the one over a `SoraNet` relay and a Kaigi hub. A call can run in a spawned
+/// task, so the channel must be usable from any thread.
+pub trait KaigiChannel: Send + Sync {
     /// Why a connection or the channel ended.
-    type Error: std::error::Error;
+    type Error: std::error::Error + Send;
 
     /// Wait for the next event. Nothing follows [`KaigiChannelEvent::Ended`]. Must be cancel-safe.
     fn recv(&self) -> impl Future<Output = Option<KaigiChannelEvent<Self::Error>>> + Send;
@@ -409,6 +410,12 @@ impl<C: KaigiChannel> KaigiLive<C> {
             }
             KaigiChannelEvent::PeerJoined(peer) => {
                 if let Some((_, peers)) = &mut self.session {
+                    // No call has more sessions, so the hub is at fault. The room refuses the
+                    // label too, but only while it is attached.
+                    if peers.len() >= MAX_LABELS && !peers.contains(&peer) {
+                        self.refused = self.refused.saturating_add(1);
+                        return;
+                    }
                     peers.insert(peer);
                 }
                 self.in_room(|room, view| room.peer_joined(view, peer));

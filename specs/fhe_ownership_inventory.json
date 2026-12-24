@@ -183,21 +183,17 @@
   },
   {
    "id": "sdk_input_encryption_unavailable",
-   "claim": "Torii and the Swift, Kotlin, Java and JavaScript SDKs refuse input encryption with ram_lfe_encryption_unavailable. Python and C# expose no encryption helper. The Rust crypto crate can encode public test inputs for Taira only.",
+   "claim": "Torii and the JavaScript SDK refuse input encryption with ram_lfe_encryption_unavailable. Swift, Kotlin, Python and C# expose no encryption helper. The Rust crypto crate can encode public test inputs for Taira only.",
    "evidence": [
     {"path": "crates/iroha_torii/src/lib.rs", "literal": "ram_lfe_encryption_unavailable"},
-    {"path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift", "literal": "ram_lfe_encryption_unavailable"},
-    {
-     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeEncryptionUnavailableException.kt",
-     "literal": "ram_lfe_encryption_unavailable"
-    },
-    {
-     "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierPolicySummary.java",
-     "literal": "ram_lfe_encryption_unavailable"
-    },
     {"path": "javascript/iroha_js/src/toriiClient.js", "literal": "ram_lfe_encryption_unavailable"}
    ],
-   "absent": [{"prefix": "python/", "literal": "ram_lfe_encryption_unavailable"}, {"prefix": "csharp/", "literal": "ram_lfe_encryption_unavailable"}]
+   "absent": [
+    {"prefix": "IrohaSwift/", "literal": "ram_lfe_encryption_unavailable"},
+    {"prefix": "kotlin/", "literal": "ram_lfe_encryption_unavailable"},
+    {"prefix": "python/", "literal": "ram_lfe_encryption_unavailable"},
+    {"prefix": "csharp/", "literal": "ram_lfe_encryption_unavailable"}
+   ]
   }
  ],
  "arithmetic_scopes": [
@@ -2892,28 +2888,34 @@
    "reason": "FIPS 204 ML-DSA polynomial arithmetic modulo 8380417 with the standard's zeta table, Montgomery form and rounding decomposition. The signature algorithm specifies it; it keeps its algorithm-specific owner.",
    "symbols": [
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "montgomery_reduce"},
-    {
-     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
-     "symbol": "scalar_ntt",
-     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
-    },
-    {
-     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
-     "symbol": "scalar_invntt_tomont",
-     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
-    },
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_pointwise_montgomery"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_add"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_sub"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_ntt"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_invntt_tomont"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "decompose"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_decompose"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_ntt"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "reduce32"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_reduce"},
     {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "ntt"},
-    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "invntt_tomont"}
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "invntt_tomont"},
+    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "scaled_ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs", "symbol": "ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs", "symbol": "finish_verification_ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs", "symbol": "invntt_tomont"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs", "symbol": "invntt_for_verification"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "finish_verification_ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "verification_ntt"}
+   ]
+  },
+  {
+   "id": "mldsa.fips204_metal",
+   "owner": {"crate": "iroha_crypto", "path": "crates/iroha_crypto/src/mldsa_batch/verify.metal"},
+   "tasks": [],
+   "reason": "FIPS 204 ML-DSA verification arithmetic modulo 8380417 for the Apple-GPU batch path: reduction, the forward transform, the row products with their inverse transform, and the hint decomposition. The host rechecks every status and commitment. The signature algorithm specifies it; it is not an FHE ring kernel.",
+   "symbols": [
+    {"path": "crates/iroha_crypto/src/mldsa_batch/verify.metal", "symbol": "ml_reduce"},
+    {"path": "crates/iroha_crypto/src/mldsa_batch/verify.metal", "symbol": "ml_product"},
+    {"path": "crates/iroha_crypto/src/mldsa_batch/verify.metal", "symbol": "mldsa_ntt"},
+    {"path": "crates/iroha_crypto/src/mldsa_batch/verify.metal", "symbol": "ml_high"},
+    {"path": "crates/iroha_crypto/src/mldsa_batch/verify.metal", "symbol": "mldsa_rows"}
    ]
   },
   {
@@ -12363,17 +12365,6 @@
      "test_only": true
     },
     {
-     "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierReceiptCanonicalEncoder.java",
-     "kind": "wire_tag",
-     "literals": ["hkdf-sha3-512-prf-v1"]
-    },
-    {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/HttpClientTransportTests.java",
-     "kind": "test",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "test_only": true
-    },
-    {
      "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/model/instructions/ClaimIdentifierWirePayloadEncoderTests.java",
      "kind": "test",
      "literals": ["hkdf-sha3-512-prf-v1"],
@@ -12535,6 +12526,12 @@
      "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/core/model/instructions/ClaimIdentifierWirePayloadEncoder.kt",
      "kind": "wire_tag",
      "literals": ["ClaimIdentifier requires current signed HKDF receipt metadata"]
+    },
+    {
+     "path": "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/client/IdentifierJavaConsumerTest.java",
+     "kind": "test",
+     "literals": ["hkdf-sha3-512-prf-v1"],
+     "test_only": true
     },
     {
      "path": "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteJavaConsumerTest.java",
@@ -12699,7 +12696,6 @@
     {"path": "crates/iroha_crypto/src/soranet/handshake/forward_secure_tail_tests.rs", "purpose": "SoraNet handshake, record and blinding keys."},
     {"path": "crates/iroha_crypto/src/soranet/record.rs", "purpose": "SoraNet handshake, record and blinding keys."},
     {"path": "crates/iroha_crypto/src/threshold_bls.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
-    {"path": "crates/iroha_crypto/src/threshold_bls/aggregate_checkpoint.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
     {"path": "crates/iroha_crypto/src/threshold_bls/checkpoint.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
     {"path": "crates/iroha_crypto/src/threshold_bls/tests/message_borrow.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
     {"path": "crates/iroha_crypto/src/tle.rs", "purpose": "Timelock encryption data-encapsulation key."},
@@ -12966,7 +12962,15 @@
     },
     {"path": "javascript/iroha_js/src/crypto.browser.js", "purpose": "JavaScript SDK ML-DSA key-generation seed expansion with HKDF-SHA-512."},
     {"path": "specs/makoto_crate_coverage.json", "purpose": "Makoto coverage evidence that names its HKDF-SHA-256 library port."},
-    {"path": "specs/makoto_crate_inventory.tsv", "purpose": "Makoto crate inventory rows of the hkdf crate."}
+    {"path": "specs/makoto_crate_inventory.tsv", "purpose": "Makoto crate inventory rows of the hkdf crate."},
+    {
+     "path": "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs",
+     "purpose": "Post-quantum beacon row encryption keys, derived from an ML-KEM-768 shared secret."
+    },
+    {
+     "path": "experiments/kagemusha-pq/Cargo.lock",
+     "purpose": "Lock entry of the hkdf crate in the standalone post-quantum KAGEMUSHA experiment's lockfile."
+    }
    ]
   },
   "other_derivations": []
@@ -13082,6 +13086,13 @@
    "path": "crates/iroha_crypto/tests/fixtures/ram_lfe_initializer_v1_xof.hex",
    "kind": "fixture",
    "evidence": {"path": "crates/iroha_crypto/src/ram_lfe/initialization_tests.rs", "literal": "ram_lfe_initializer_v1_xof.hex"}
+  },
+  {
+   "path": "crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs",
+   "kind": "generated_inventory",
+   "registered": true,
+   "purpose": "Instruction list of the iroha-makoto typed-payload example, written by that repository's generator from the wire identifiers. It names the RAM-LFE and SoraCloud FHE instruction types and holds no arithmetic.",
+   "evidence": {"path": "generated-files.toml", "literal": "crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs"}
   },
   {
    "path": "crates/iroha_data_model/src/soracloud/tests/fixtures/proof_schema_expectations.v1.json",
@@ -13390,7 +13401,7 @@
    "component": "workspace",
    "role": "unrelated_hkdf",
    "tasks": [],
-   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, threshold BLS, timelock encryption, ML-DSA, Aigis-Sig2 and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export, peer-nearby transcripts and Makoto library coverage evidence. Preserve.",
+   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, threshold BLS, post-quantum beacon row transport, timelock encryption, ML-DSA, Aigis-Sig2 and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export, peer-nearby transcripts and Makoto library coverage evidence. Preserve.",
    "files": [
     {"path": "IrohaSwift/Sources/IrohaSwift/Confidential.swift", "patterns": ["hkdf"]},
     {"path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift", "patterns": ["hkdf"]},
@@ -13415,7 +13426,6 @@
     },
     {"path": "crates/iroha_crypto/src/soranet/record.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/threshold_bls.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\""]},
-    {"path": "crates/iroha_crypto/src/threshold_bls/aggregate_checkpoint.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\"", "feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/threshold_bls/checkpoint.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\"", "feature = \"pqc\""]},
     {
      "path": "crates/iroha_crypto/src/threshold_bls/tests/message_borrow.rs",
@@ -13452,7 +13462,8 @@
     },
     {"path": "xtask/src/taikai.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_crypto/src/signature/aigis.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
-    {"path": "specs/makoto_crate_coverage.json", "patterns": ["hkdf"]}
+    {"path": "specs/makoto_crate_coverage.json", "patterns": ["hkdf"]},
+    {"path": "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs", "patterns": ["hkdf"]}
    ]
   },
   {
@@ -15432,17 +15443,56 @@
    "component": "soranet_pq",
    "role": "distinct_arithmetic",
    "tasks": [],
-   "summary": "FIPS 204 ML-DSA polynomial arithmetic and the verifier and prepared public-key paths that call its transforms. With the simd feature on aarch64 NEON the NEON source supplies the forward and inverse transforms; elsewhere the scalar transforms of mldsa_primitives.rs do.",
+   "summary": "FIPS 204 ML-DSA polynomial arithmetic and the verifier and prepared public-key paths that call its transforms. With the simd feature on aarch64 NEON the NEON source supplies the forward and inverse transforms; elsewhere the scalar transforms of mldsa_ntt_scalar.rs do. The fractional files are a test-only CPU partition experiment over the same verifier arithmetic.",
    "files": [
     {"path": "crates/soranet_pq/src/mldsa_backend.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["negacyclic", "ntt"], "cfg": ["feature = \"pqc\""]},
     {
      "path": "crates/soranet_pq/src/mldsa_ntt_neon.rs",
      "patterns": ["ntt"],
      "cfg": ["all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")", "feature = \"pqc\""]
     },
     {"path": "crates/soranet_pq/src/mldsa/prepared.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
-    {"path": "crates/soranet_pq/src/mldsa_verify.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]}
+    {"path": "crates/soranet_pq/src/mldsa_verify.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {
+     "path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs",
+     "patterns": ["ntt"],
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))", "feature = \"pqc\""]
+    },
+    {
+     "path": "crates/soranet_pq/src/mldsa_fractional.rs",
+     "patterns": ["ntt"],
+     "cfg": [
+      "all(test, feature = \"rayon\", feature = \"simd\", target_arch = \"aarch64\", target_os = \"macos\", target_endian = \"little\", target_feature = \"neon\", target_pointer_width = \"64\", not(target_abi = \"softfloat\"))",
+      "feature = \"pqc\""
+     ],
+     "test_only": true
+    },
+    {
+     "path": "crates/soranet_pq/src/mldsa_fractional_matrix.rs",
+     "patterns": ["ntt"],
+     "cfg": [
+      "all(feature = \"simd\", target_arch = \"aarch64\")",
+      "all(test, feature = \"rayon\", feature = \"simd\", target_arch = \"aarch64\", target_os = \"macos\", target_endian = \"little\", target_feature = \"neon\", target_pointer_width = \"64\", not(target_abi = \"softfloat\"))",
+      "feature = \"pqc\""
+     ],
+     "test_only": true
+    }
+   ]
+  },
+  {
+   "id": "pq.mldsa_metal",
+   "component": "iroha_crypto",
+   "role": "distinct_arithmetic",
+   "tasks": [],
+   "summary": "Apple-GPU batch verification of the FIPS 204 ML-DSA equations: the Metal kernels, which hold their own forward and inverse transforms modulo 8380417, and the host module that dispatches them behind the mldsa-metal feature. Signature-scheme arithmetic, not FHE ring arithmetic.",
+   "files": [
+    {
+     "path": "crates/iroha_crypto/src/mldsa_batch/metal.rs",
+     "patterns": ["ntt"],
+     "cfg": ["all(feature = \"mldsa-metal\", target_os = \"macos\", target_arch = \"aarch64\")", "feature = \"pqc\""]
+    },
+    {"path": "crates/iroha_crypto/src/mldsa_batch/verify.metal", "patterns": ["ntt"]}
    ]
   },
   {
@@ -15533,6 +15583,17 @@
    "tasks": [],
    "summary": "The Pasta prime-field macro, listed only because a comment on its always-inlined CIOS multiply names the NTT loops that call it. The file owns Pasta proof-field arithmetic, which this inventory does not track (see guide.scan_scope); it holds no transform or FHE ring kernel.",
    "files": [{"path": "crates/iroha_pasta/src/field/mod.rs", "patterns": ["ntt"], "evidence": "out-of-line call in the NTT"}]
+  },
+  {
+   "id": "fixtures.petal_luma",
+   "component": "fixtures",
+   "role": "incidental",
+   "tasks": [],
+   "summary": "Raw 8-bit luma frames of the Petal decoder tests, listed only because a few neighboring pixel values spell NTT or FHE as ASCII letters. They hold camera pixels and no code, name or key material.",
+   "files": [
+    {"path": "fixtures/petal/narrow_320_android.y", "patterns": ["ntt"], "test_only": true, "evidence": "]_NTT`["},
+    {"path": "fixtures/petal/narrow_320_spatial.y", "patterns": ["fhe", "ntt"], "test_only": true, "evidence": "hf\\fhe_Zh"}
+   ]
   },
   {
    "id": "execution_proofs.race_profile_sources",
@@ -15681,10 +15742,10 @@
   },
   {
    "id": "core.ram_lfe_identifier",
-   "component": "iroha_core",
+   "component": "iroha_core and iroha_world_tables",
    "role": "consumer",
    "tasks": ["R.6", "R.4"],
-   "summary": "Core RAM-LFE policy and receipt validation, identifier claims, State storage and the tests that register RAM-LFE policies.",
+   "summary": "Core RAM-LFE policy and receipt validation, identifier claims, State storage, the World table declaration and offline Taira restoration of the policy table, and the tests that register RAM-LFE policies.",
    "files": [
     {"path": "crates/iroha_core/Cargo.toml", "patterns": ["bfv"]},
     {"path": "crates/iroha_core/src/executor_initial_permission_authority.rs", "patterns": ["fhe", "ram_lfe"]},
@@ -15729,7 +15790,9 @@
      "cfg": ["test"],
      "test_only": true
     },
-    {"path": "crates/iroha_core/src/state/view_projection_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true}
+    {"path": "crates/iroha_core/src/state/view_projection_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core/src/state/taira_successor/cold/reader.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_world_tables/src/tables.rs", "patterns": ["ram_lfe"]}
    ]
   },
   {
@@ -16060,7 +16123,6 @@
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/IdentifierResolveRequest.kt", "patterns": ["ram_lfe"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/PhoneRetailCanonicalityV1.kt", "patterns": ["ram_lfe"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamFheProfile.kt", "patterns": ["fhe", "ram_lfe"]},
-    {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeEncryptionUnavailableException.kt", "patterns": ["bfv", "ram_lfe"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteConsistencyV1.kt", "patterns": ["ram_lfe"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteRequest.kt", "patterns": ["ram_lfe"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteResponse.kt", "patterns": ["hkdf", "ram_lfe"]},
@@ -16080,6 +16142,11 @@
      "patterns": ["hkdf"]
     },
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "patterns": ["fhe", "ram_lfe"]},
+    {
+     "path": "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/client/IdentifierJavaConsumerTest.java",
+     "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
+     "test_only": true
+    },
     {
      "path": "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/client/RamLfeExecuteJavaConsumerTest.java",
      "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"],
@@ -16144,65 +16211,6 @@
    "tasks": ["R.6", "S.3"],
    "summary": "Duplicate Java Android implementation awaiting migration into Kotlin-owned modules.",
    "files": [
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/HttpClientTransport.java", "patterns": ["bfv", "ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierBfvPublicParameters.java", "patterns": ["bfv"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierJsonParser.java", "patterns": ["bfv", "ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierPolicySummary.java", "patterns": ["bfv", "ram_lfe"]},
-    {
-     "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierReceiptCanonicalEncoder.java",
-     "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]
-    },
-    {
-     "path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierResolutionExecutionPayload.java",
-     "patterns": ["ram_lfe"]
-    },
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierResolutionPayload.java", "patterns": ["ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/IdentifierResolveRequest.java", "patterns": ["bfv", "ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeExecuteRequest.java", "patterns": ["ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeExecuteResponse.java", "patterns": ["ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeJsonParser.java", "patterns": ["bfv", "ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeOutputOpening.java", "patterns": ["ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeOutputOpeningPayload.java", "patterns": ["ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProgramPolicyListResponse.java", "patterns": ["ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProgramPolicySummary.java", "patterns": ["bfv", "ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProofVerifierMetadata.java", "patterns": ["ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeReceiptVerifyRequest.java", "patterns": ["ram_lfe"]},
-    {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeReceiptVerifyResponse.java", "patterns": ["ram_lfe"]},
-    {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/DiagnosticIdentifierBfvEnvelopeBuilder.java",
-     "patterns": ["bfv", "fhe", "ram_lfe"],
-     "test_only": true
-    },
-    {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/HttpClientTransportApplicationPostAuthTests.java",
-     "patterns": ["ram_lfe"],
-     "test_only": true
-    },
-    {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/HttpClientTransportRamLfeTestSupport.java",
-     "patterns": ["bfv", "ram_lfe"],
-     "test_only": true
-    },
-    {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/HttpClientTransportTests.java",
-     "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "negacyclic", "ram_lfe", "rns"],
-     "test_only": true
-    },
-    {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/IdentifierReceiptCanonicalEncoderTests.java",
-     "patterns": ["bfv", "ram_lfe"],
-     "test_only": true
-    },
-    {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/Java8CompatibilitySurfaceTests.java",
-     "patterns": ["bfv", "ram_lfe"],
-     "test_only": true
-    },
-    {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/JsonParserStringTypeTests.java",
-     "patterns": ["bfv", "ram_lfe"],
-     "test_only": true
-    },
     {
      "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/model/instructions/ClaimIdentifierWirePayloadEncoderTests.java",
      "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"],
@@ -16350,7 +16358,8 @@
     {"path": "crates/iroha_core_privacy/Cargo.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_fhe/Cargo.toml", "patterns": ["bfv", "bgv", "fhe", "ntt", "rns"]},
     {"path": "crates/iroha_zkp_halo2/Cargo.toml", "patterns": ["fhe"]},
-    {"path": "experiments/kagemusha-spartan/device/runtime/Cargo.lock", "patterns": ["fhe", "hkdf"]}
+    {"path": "experiments/kagemusha-spartan/device/runtime/Cargo.lock", "patterns": ["fhe", "hkdf"]},
+    {"path": "experiments/kagemusha-pq/Cargo.lock", "patterns": ["hkdf"]}
    ]
   },
   {

@@ -488,8 +488,7 @@ mod tests {
         let path = directory.path().join("spent.norito");
         fs::write(&path, b"not a replay ledger").expect("damaged ledger");
         let error = load_spent_tickets(&path, &[0x33; 32], 16, 600, now_ms())
-            .err()
-            .expect("a relay that forgot its spent tickets must not start");
+            .expect_err("a relay that forgot its spent tickets must not start");
         assert!(error.contains("replay ledger"), "{error}");
     }
 

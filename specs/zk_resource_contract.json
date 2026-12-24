@@ -2046,7 +2046,12 @@
         {
           "stage": "proposer",
           "path": "crates/iroha_core/src/sumeragi/lanes/global.rs",
-          "contains": "merge_budget.frame_cost(count, lane_payload_bound(next, count)) > fresh_capacity"
+          "contains": "let target = fresh_capacity.min(merge_budget.capacity.saturating_sub(direct));"
+        },
+        {
+          "stage": "proposer",
+          "path": "crates/iroha_core/src/sumeragi/lanes/global.rs",
+          "contains": "merge_budget.frame_cost(count, lane_payload_bound(next, count)) > allowed"
         }
       ],
       "tests": [
@@ -10998,7 +11003,7 @@
           "path": "crates/iroha_core/tests/zk_roots_get_cap.rs",
           "name": "zk_roots_get_respects_cap_and_max",
           "features": [
-            "zk-tests"
+            "iroha-core-tests"
           ]
         },
         {
@@ -15910,7 +15915,7 @@
       "function": "execution_policy_digest_v1",
       "field_form": "policy_push",
       "source": "committed",
-      "what": "The typed catalog behind the execution-policy digest committed with State, outside [zk] and [nexus]: the function hashes each field. The code is authoritative; this view records which of its fields are resource bounds of the transaction and proof path and why every other field is not. The listed bounds are the execution limits of the pipeline. Their values come from the committed custom parameter pipeline_validity_policy_v1 (iroha_data_model::pipeline_validity_policy::PipelineValidityPolicyV1, applied by iroha_core::pipeline_validity_policy), set by an authorized SetParameter in genesis or later and effective from the next block, or from the protocol default when a chain commits none; the node configuration schema has no key for them. Gas fees have a separate validated committed projection in iroha_core::pipeline_gas_policy. The validity census records the remaining node-configured governance and oracle settings. Content and settlement-router limits use protocol defaults until the root selects their governed parameters. The retired crypto.default_hash, crypto.allowed_signing, crypto.sm2_distid_default and crypto.allowed_curve_ids entries are not fields of this digest. Ordinary signing and account-controller admission has the separately authenticated committed CryptoAdmissionPolicyV1 owner; this catalog removal does not qualify its consumers. Fraud admission is the exact committed FraudAdmissionPolicyV1 value, classified separately by fraud_admission_policy_v1; node endpoints and deadlines are excluded from the commitment. Two fields are digests of the other two policy catalogs (`digests`), whose fields are classified there. The checker reads the ordinary runtime field list from the function, including names a loop takes from a literal table, and fails on a field that is neither or on a field it cannot name. The separate push_frozen_runtime_provenance_v1 helper emits five immutable V1 signing slots (mode, require_sbom, require_slsa, trusted_signers, signature_threshold under governance.runtime_upgrade_provenance); they are not current runtime settings or resource bounds. Their original names, order, types and baseline values are pinned by the independent literal golden frozen_runtime_provenance_v1_matches_original_commitment_bytes; the scanner expands the recorded helper in source order and includes all five slots in the 163-field census. The quarantine budget helper forwards pipeline.quarantine_tx_max_gas into its signed slot. The scanner verifies that forwarding and classifies the current gas field.",
+      "what": "The typed catalog behind the execution-policy digest committed with State, outside [zk] and [nexus]: the function hashes each field. The code is authoritative; this view records which of its fields are resource bounds of the transaction and proof path and why every other field is not. The listed bounds are the execution limits of the pipeline. Their values come from the committed custom parameter pipeline_validity_policy_v1 (iroha_data_model::pipeline_validity_policy::PipelineValidityPolicyV1, applied by iroha_core::pipeline_validity_policy), set by an authorized SetParameter in genesis or later and effective from the next block, or from the protocol default when a chain commits none; the node configuration schema has no key for them. Gas fees have a separate validated committed projection in iroha_core::pipeline_gas_policy. The validity census records the remaining node-configured governance and oracle settings. Content and settlement-router limits use protocol defaults until the root selects their governed parameters. The retired crypto.default_hash, crypto.allowed_signing, crypto.sm2_distid_default and crypto.allowed_curve_ids entries are not fields of this digest. Ordinary signing and account-controller admission has the separately authenticated committed CryptoAdmissionPolicyV1 owner; this catalog removal does not qualify its consumers. Fraud admission is the exact committed FraudAdmissionPolicyV1 value, classified separately by fraud_admission_policy_v1; node endpoints and deadlines are excluded from the commitment. Two fields are digests of the other two policy catalogs (`digests`), whose fields are classified there. The checker reads the ordinary runtime field list from the function, including names a loop takes from a literal table, and fails on a field that is neither or on a field it cannot name. The separate push_frozen_runtime_provenance_v1 helper emits five immutable V1 signing slots (mode, require_sbom, require_slsa, trusted_signers, signature_threshold under governance.runtime_upgrade_provenance); they are not current runtime settings or resource bounds. Their original names, order, types and baseline values are pinned by the independent literal golden frozen_runtime_provenance_v1_matches_original_commitment_bytes; the scanner expands the recorded helper in source order and includes all five slots in the 163-field census. The push_frozen_parliament_tle_signer_binding_v1 helper emits three immutable absent slots (handle, revision and policy digest of the deleted Parliament TLE signer binding), pinned by frozen_parliament_tle_signer_binding_v1_keeps_its_absent_signed_slots; the 163 fields include them. The quarantine budget helper forwards pipeline.quarantine_tx_max_gas into its signed slot. The scanner verifies that forwarding and classifies the current gas field.",
       "fields": {
         "pipeline.overlay_max_instructions": "queued_effects.config_overlay_max_instructions",
         "pipeline.overlay_max_bytes": "queued_effects.config_overlay_max_bytes",
@@ -16061,9 +16066,6 @@
             "governance.parliament_timed_ovn.max_corpus_entries",
             "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
             "governance.parliament_tle_key_lifecycle.max_fresh_ballots_per_session",
-            "governance.parliament_tle_partial_release_signer_provider_handle",
-            "governance.parliament_tle_partial_release_signer_provider_revision",
-            "governance.parliament_tle_partial_release_signer_provider_policy_digest",
             "governance.rules_committee_size",
             "governance.agenda_council_size",
             "governance.interest_panel_size",
@@ -16111,6 +16113,14 @@
           ]
         },
         {
+          "reason": "Frozen V1 slots of the deleted Parliament TLE signer binding. No setting feeds them: the helper writes three absent options, the value every node without that signer committed, so the signed digest keeps its bytes.",
+          "fields": [
+            "governance.parliament_tle_partial_release_signer_provider_handle",
+            "governance.parliament_tle_partial_release_signer_provider_revision",
+            "governance.parliament_tle_partial_release_signer_provider_policy_digest"
+          ]
+        },
+        {
           "reason": "Five signed V1 baseline provenance slots remain in the preimage with frozen values after removal of their former node-local authority. The explicitly scanned builder helper emits mode 1, false SBOM and SLSA flags, an empty signer vector and threshold zero. Current release provenance is governed by the committed runtime provenance policy; these retained signed-identity fields are not resource limits or configurable provenance authority.",
           "fields": [
             "governance.runtime_upgrade_provenance.mode",
@@ -16127,6 +16137,7 @@
       },
       "policy_helpers": {
         "push_frozen_runtime_provenance_v1": "ExecutionPolicyFieldsV1",
+        "push_frozen_parliament_tle_signer_binding_v1": "ExecutionPolicyFieldsV1",
         "push_frozen_quarantine_tx_budget_v1": "ExecutionPolicyFieldsV1"
       }
     },
@@ -19255,17 +19266,8 @@
         ]
       },
       {
-        "reason": "Input, output and evidence ceilings of command-line tools in src/bin (the KAGEMUSHA certificate, context and receipt codecs, the private signer process, the exact-12 privacy action driver and the validation-fee evidence verifier) and of the fixture generator exposed only under `test` or the `test-fixtures` feature. An operator or a test runs them; no transaction, proof or block meets them.",
+        "reason": "Input, output and evidence ceilings of command-line tools in src/bin (the KAGEMUSHA certificate, context and receipt codecs, the exact-12 privacy action driver and the validation-fee evidence verifier) and of the fixture generator exposed only under `test` or the `test-fixtures` feature. An operator or a test runs them; no transaction, proof or block meets them.",
         "files": [
-          {
-            "path": "crates/iroha_data_model/src/bin/private_signer_process.rs",
-            "symbols": [
-              "MAX_FDS"
-            ],
-            "exprs": {
-              "MAX_FDS": "1024"
-            }
-          },
           {
             "path": "crates/iroha_data_model/src/testing/cancel_asset_lock.rs",
             "symbols": [
@@ -21478,7 +21480,7 @@
         ]
       },
       {
-        "reason": "Parliament anonymous-ballot wire-schema caps and the still-unavailable node verifier budget: the canonical envelope of one anonymous input (E_max, 262,144 bytes) and its complete entrypoint wire reservation (E_wire, 263,168 bytes), the authenticated ballot context and published sealed list (C_max, 163,840 bytes), the verifier input charged to one verification (E_max + C_max = 425,984 bytes), the structural ceilings of the committed per-block ballot verification budgets (8 reservations, 3,407,872 verifier-input bytes) the governance block-start row caps (256 KiB, 1 KiB and 16 KiB) and their partition (1,048,576 complete row bytes in 256 rows, at most two rows per positioned item and sixteen prelude rows). These are fixed product schema bounds, not local scheduling allowances. TransactionEntrypoint now carries the canonical anonymous input, whose data-model codec enforces its structure and byte cap. Governance block-start rows are ExecutionOutputV1::GovernanceBlockStart, bounded by their own partition and row caps on the complete row frame. Core and Torii recognize these carriers but defer anonymous-ballot admission and execution because the authenticated State/context adapter is unavailable; no node depends on the standalone iroha_parliament_ballot crate or executes its verifier budget. The declared item proof.anonymous_ballot_verifier_budget owns full node integration and classification of each verifier and output budget with its enforcement sites and boundary tests. The stored board record (the context cap, 512 bytes per sealed seat and an 8 KiB allowance) and the credential registration input frame (164 KiB) are product schema caps of the same kind.",
+        "reason": "Parliament anonymous-ballot wire-schema caps and the ceilings of the node verifier budget: the canonical envelope of one anonymous input (E_max, 262,144 bytes) and its complete entrypoint wire reservation (E_wire, 263,168 bytes), the authenticated ballot context and published sealed list (C_max, 163,840 bytes), the verifier input charged to one verification (E_max + C_max = 425,984 bytes), the structural ceilings of the committed per-block ballot verification budgets (8 reservations, 3,407,872 verifier-input bytes) the governance block-start row caps (256 KiB, 1 KiB and 16 KiB) and their partition (1,048,576 complete row bytes in 256 rows, at most two rows per positioned item and sixteen prelude rows). These are fixed product schema bounds, not local scheduling allowances. TransactionEntrypoint now carries the canonical anonymous input, whose data-model codec enforces its structure and byte cap. Governance block-start rows are ExecutionOutputV1::GovernanceBlockStart, bounded by their own partition and row caps on the complete row frame. Core depends on the iroha_parliament_ballot crate. On a root whose committed selection installs the anonymous Parliament family, the queue's ballot partition and block execution verify each ballot, and block validation charges it against the per-block budget the parent block commits. The declared item proof.anonymous_ballot_verifier_budget owns the classification of each verifier and output budget with its enforcement sites and boundary tests. The stored board record (the context cap, 512 bytes per sealed seat and an 8 KiB allowance) and the credential registration input frame (164 KiB) are product schema caps of the same kind.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/governance/anonymous_ballot.rs",
@@ -24693,15 +24695,6 @@
             }
           },
           {
-            "path": "crates/iroha_data_model/src/bin/private_signer_process.rs",
-            "symbols": [
-              "PACKET_LEN"
-            ],
-            "exprs": {
-              "PACKET_LEN": "24"
-            }
-          },
-          {
             "path": "crates/iroha_data_model/src/confidential.rs",
             "symbols": [
               "CONFIDENTIAL_MEMO_XCHACHA_TAG_BYTES_V1"
@@ -27200,7 +27193,7 @@
               "KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1"
             ],
             "exprs": {
-              "KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1": "256 * 1024"
+              "KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1": "MAX_COMMIT_CERTIFICATE_BYTES_V1 + KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1"
             }
           },
           {
@@ -28440,7 +28433,8 @@
             },
             "term_of": {
               "KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1": [
-                "crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/ledger_finality.rs: KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1"
+                "crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/ledger_finality.rs: KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1",
+                "crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/load_finality.rs: KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1"
               ]
             }
           }
@@ -29050,6 +29044,16 @@
         ],
         "exprs": {
           "MAX_LOTS": "64"
+        }
+      },
+      {
+        "path": "crates/iroha_torii/src/history_producer.rs",
+        "reason": "Output room that an Explorer block-list page keeps while it decodes its first block: each of the four output phases of a one-row page, or the owner's own ceiling when that is smaller. Subtracting less than a full page's reserve lets one large block be read; the output itself still allocates from the same admitted owner, so an estimate that is too small ends that read with a capacity refusal. It is node-local read-response accounting, not a transaction, proof or block-validity limit.",
+        "symbols": [
+          "ONE_ROW_PHASE_BYTES"
+        ],
+        "exprs": {
+          "ONE_ROW_PHASE_BYTES": "64 * 1024"
         }
       },
       {
@@ -30171,6 +30175,34 @@
             ],
             "exprs": {
               "RESERVES": "\"public_lane_stake_reserves\""
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Test only: how many times in total the Core unit-test harness launches one disposable child of its own test image while macOS refuses the launch with ESRCH. The module unit_test_support is declared under #[cfg(test)], so no node contains the constant.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/unit_test_support.rs",
+            "symbols": [
+              "MAX_TEST_CHILD_LAUNCHES"
+            ],
+            "exprs": {
+              "MAX_TEST_CHILD_LAUNCHES": "8"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "CAPACITY_OWNER names the metadata entry that holds the owner account of a stored SoraFS capacity declaration. The offline Taira restoration finds and rewrites that one entry when the owner receives a new account identifier. Its value is a metadata key.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/state/taira_successor/encoding.rs",
+            "symbols": [
+              "CAPACITY_OWNER"
+            ],
+            "exprs": {
+              "CAPACITY_OWNER": "\"sorafs.owner_account_id\""
             }
           }
         ]
@@ -33969,7 +34001,7 @@
               "sites": {
                 "count >= 2 * HISTORY": 1,
                 "self.samples[(self.next + HISTORY - 2) % HISTORY].1 < budget": 1,
-                "t < budget - budget / 4": 1
+                "t < budget.saturating_sub(budget / 4)": 1
               }
             }
           ]
@@ -35097,6 +35129,40 @@
               "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability.rs",
               "sites": {
                 "u64::from_str_radix(deadline, 16).map_err(|_| invalid())? >= now": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The offline Taira restoration maps the name of a rejected World field to a diagnostic category. This comparison selects the store label printed with that category. The refusal is already decided, and the label bounds no size, count or work.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/taira_successor/cold.rs",
+              "sites": {
+                "category >= 279": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The offline Taira genesis rehearsal accepts a stopped cut only while at least two more heights of the founding epoch remain, together with no pending boundary and equal parameters of the next two epochs. The comparison selects a height inside one epoch and bounds no size, count or work.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/snapshot/taira_genesis.rs",
+              "sites": {
+                "schedule.height.saturating_add(2) > schedule.current.authorization.last_height": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The local packing hint of the Global and lane proposers for a block in which ordinary inputs and certified lanes share the slots. A block of one slot has nothing to share, and the extra routing scan covers at most four block widths, under the listed queue scan ceiling. The hint only lowers what one proposer selects: it authorizes no execution and moves no queue cursor, and peers validate the proposal independently.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/lanes/merge.rs",
+              "sites": {
+                ".min( std::num::NonZeroUsize::new(self.capacity.saturating_mul(4)) .unwrap_or(std::num::NonZeroUsize::MIN), )": 1,
+                "self.capacity < 2": 1
               }
             }
           ]

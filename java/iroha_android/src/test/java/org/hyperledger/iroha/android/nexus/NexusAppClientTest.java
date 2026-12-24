@@ -227,7 +227,8 @@ public final class NexusAppClientTest {
             .setEncodedPayload(draft.signable().payloadBytes())
             .setSignature(fixtureSignature)
             .setAuthorityWitness(
-                AuthorityWitness.single(SigningAlgorithm.ED25519, signingPublicKey))
+                AuthorityWitness.single(
+                    SigningAlgorithm.fromAlgorithmName(algorithm), signingPublicKey))
             .setSchemaName(new NoritoJavaCodecAdapter(chainDiscriminant).schemaName())
             .build();
 
@@ -510,8 +511,7 @@ public final class NexusAppClientTest {
         }
         continue;
       }
-      final byte[] canonical = hexToBytes(string(entry, "canonical_address_hex"));
-      final byte[] key = Arrays.copyOfRange(canonical, canonical[1] == 2 ? 5 : 4, canonical.length);
+      final byte[] key = hexToBytes(string(entry, "public_key_hex"));
       final NexusAppClient client = new NexusAppClient(config,
           new ApprovalConnect(new NexusApprovedAccount(account, key)), null, null);
       assertArrayEquals(string(entry, "name"), key, client.awaitApproval(session).signingPublicKey());

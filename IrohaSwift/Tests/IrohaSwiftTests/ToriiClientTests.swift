@@ -252,9 +252,9 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertThrowsError(try JSONEncoder().encode(forged))
     }
 
-    func testRamLfeEncryptionRefusalDoesNotImplyUncertainAssetTransferSubmission() {
+    func testLocalRefusalDoesNotImplyUncertainAssetTransferSubmission() {
         XCTAssertNil(ToriiClient.uncertainDetachedAssetTransferPostCause(
-            ToriiClientError.ramLfeEncryptionUnavailable
+            ToriiClientError.invalidURL("/v1/transactions")
         ))
     }
 
@@ -17033,7 +17033,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         }
     }
 
-    func testSubmitGovernanceDeployContractProposalEncodesAliasSelector() {
+    func testDraftGovernanceDeployContractProposalEncodesAliasSelector() {
         let expectation = expectation(description: "governance proposal")
         let proposalId = String(repeating: "3", count: 64)
         let codeHash = Data(repeating: 0x44, count: 32)
@@ -17071,7 +17071,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                                                     signer: "ed25519:public",
                                                                     signature: "ed25519:signature"
                                                                    ))
-        makeClient().submitGovernanceDeployContractProposal(request, canonicalAuth: canonicalReadAuth) { result in
+        makeClient().draftGovernanceDeployContractProposal(request, canonicalAuth: canonicalReadAuth) { result in
             switch result {
             case .success(let response):
                 XCTAssertEqual(response.proposalId, proposalId)
@@ -17107,7 +17107,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             abiHash: Data(repeating: 0x55, count: 32)
         )
 
-        makeClient().submitGovernanceDeployContractProposal(
+        makeClient().draftGovernanceDeployContractProposal(
             request,
             canonicalAuth: canonicalReadAuth
         ) { result in

@@ -162,22 +162,25 @@ NATIVE_TARGET="$("${NODE_BIN}" --eval 'process.stdout.write(`${process.platform}
 
 "${NODE_BIN}" scripts/build-dist.mjs
 "${NODE_BIN}" --test test/privacyNative.integration.test.js
-"${NODE_BIN}" --test \
-  test/privacyFfiContractParity.test.js \
-  test/privacyCatalogParity.test.js \
-  test/privacyNative.test.js \
-  test/privacyCapabilities.test.js
-"${NODE_BIN}" --test --test-name-pattern "verifier ids use|complete ProofBox|exact canonical base64|commitments and envelope|support lane privacy|reject empty lane|malformed and impossible|non-canonical lane|invalid ids and extra tails" \
-  test/instructionBuilders.test.js
+# One file for each call: Node exits 0 when only some of several files exist.
+"${NODE_BIN}" --test test/privacyFfiContractParity.test.js
+"${NODE_BIN}" --test test/privacyCatalogParity.test.js
+"${NODE_BIN}" --test test/privacyNative.test.js
+"${NODE_BIN}" --test test/privacyExact12CapabilityManifest.test.js
+"${NODE_BIN}" scripts/run-named-tests.mjs test/instructionBuilders.test.js -- \
+  "verifier ids use" "complete ProofBox" "exact canonical base64" "commitments and envelope" \
+  "support lane privacy" "reject empty lane" "malformed and impossible" "non-canonical lane" \
+  "invalid ids and extra tails"
 "${NODE_BIN}" --test test/proofAttachmentParity.test.js
 "${NODE_BIN}" --test test/privacyExact12Network.test.js
 "${NODE_BIN}" --test test/privacyExact12FixtureBundle.test.js
-"${NODE_BIN}" --test --test-name-pattern "package dist entrypoint exports only the canonical privacy compiled-profile catalog bridge|package declarations expose readonly snapshot metadata without retired privacy types" \
-  test/package_dist.test.js
-"${NODE_BIN}" --test --test-name-pattern "strict NodeNext resolves the root and every public subpath from a packed layout" \
-  test/packageTypes.test.js
-"${NODE_BIN}" --test --test-name-pattern "browser crypto exposes only the privacy compiled-profile catalog bridge as a safe stub" \
-  test/crypto.browser.test.js
+"${NODE_BIN}" scripts/run-named-tests.mjs test/package_dist.test.js -- \
+  "package dist entrypoint exports only the canonical local privacy catalog bridge" \
+  "package declarations expose the Exact12 manifest without retired privacy types"
+"${NODE_BIN}" scripts/run-named-tests.mjs test/packageTypes.test.js -- \
+  "strict NodeNext resolves the root and every public subpath from a packed layout"
+"${NODE_BIN}" scripts/run-named-tests.mjs test/crypto.browser.test.js -- \
+  "mapped browser crypto keeps the native-only local catalog fail closed"
 
 "${PYTHON_BIN}" -I -S "${ABI_CHECKER}" verify \
   --artifact "${NATIVE_ARTIFACT}" \

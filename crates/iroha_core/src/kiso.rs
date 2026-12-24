@@ -1821,9 +1821,6 @@ mod tests {
                     iroha_config::parameters::actual::ParliamentTimedOvn::default(),
                 parliament_tle_key_lifecycle:
                     iroha_config::parameters::actual::ParliamentTleKeyLifecycle::default(),
-                parliament_tle_partial_release_signer_provider_handle: None,
-                parliament_tle_partial_release_signer_provider_revision: None,
-                parliament_tle_partial_release_signer_provider_policy_digest: None,
                 rules_committee_size:
                     iroha_config::parameters::defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
                 agenda_council_size:

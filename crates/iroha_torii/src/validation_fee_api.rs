@@ -1,16 +1,18 @@
 //! Typed Torii surface for Parliament-governed validation-fee state.
 use crate::{
-    Error, JsonBody, NoritoBody, NoritoJson, NoritoQuery, SharedAppState, check_access,
-    require_runtime_governance_account, utils::extractors::NoritoOnly,
+    Error, JsonBody, NoritoBody, NoritoJson, NoritoQuery, SharedAppState, admit_finality_query,
+    check_access, require_runtime_governance_account, routing::run_admitted_blocking,
+    utils::extractors::NoritoOnly, validate_api_token,
 };
 use axum::{
     extract::{ConnectInfo, Extension, Path, State},
     http::HeaderMap,
+    response::{IntoResponse, Response},
 };
 use iroha_core::governance::parliament::{
     canonical_governance_attempt_ids_v1, validate_parliament_randomness_redraw_lineage_v1,
 };
-use iroha_core::state::{StateReadOnly, WorldReadOnly};
+use iroha_core::state::{State as LedgerState, StateReadOnly, WorldReadOnly};
 use iroha_data_model::{
     account::AccountId,
     governance::types::{
@@ -604,20 +606,43 @@ fn bounded_finality_page(
     }
     Ok(page)
 }
+/// Build one response which embeds complete finality proofs. It pays the finality
+/// rate cost, and its worker retains the heavy-query permit until it is encoded.
+async fn finality_proof_response<T: IntoResponse>(
+    app: &SharedAppState,
+    headers: &HeaderMap,
+    remote: std::net::IpAddr,
+    route: &'static str,
+    build: impl FnOnce(&LedgerState) -> Result<T, Error> + Send + 'static,
+) -> Result<Response, Error> {
+    validate_api_token(app, headers)?;
+    let admission = admit_finality_query(app, headers, remote, route).await?;
+    let ledger = app.state.clone();
+    run_admitted_blocking(admission, "validation-fee proof worker failed", move || {
+        build(&ledger).map(IntoResponse::into_response)
+    })
+    .await
+}
 /// Return one bounded finality page for the current validation-fee registry.
 pub async fn handler_current_policy_proof(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
     NoritoOnly(request): NoritoOnly<ValidationFeeCurrentPolicyProofRequestV1>,
-) -> Result<NoritoBody<ValidationFeeCurrentPolicyProofV1>, Error> {
-    check_access(
+) -> Result<Response, Error> {
+    finality_proof_response(
         &app,
         &headers,
-        Some(remote.ip()),
+        remote.ip(),
         "v1/validation-fee/policy/current/proof",
+        move |ledger| current_policy_proof(ledger, &request).map(NoritoBody),
     )
-    .await?;
+    .await
+}
+fn current_policy_proof(
+    ledger: &LedgerState,
+    request: &ValidationFeeCurrentPolicyProofRequestV1,
+) -> Result<ValidationFeeCurrentPolicyProofV1, Error> {
     if request.version != VALIDATION_FEE_POLICY_PROOF_VERSION_V1
         || request.trusted_checkpoint_height == 0
     {
@@ -625,7 +650,7 @@ pub async fn handler_current_policy_proof(
             "validation-fee proof version or checkpoint height is invalid",
         ));
     }
-    let state_view = app.state.view();
+    let state_view = ledger.view();
     let observed_ledger_tip_height = u64::try_from(state_view.height())
         .map_err(|_| inconsistent("ledger height does not fit the public validation-fee proof"))?;
     if request.trusted_checkpoint_height > observed_ledger_tip_height {
@@ -718,7 +743,7 @@ pub async fn handler_current_policy_proof(
             message: "The validation-fee proof exceeds the response byte budget.".to_owned(),
         });
     }
-    Ok(NoritoBody(response))
+    Ok(response)
 }
 
 fn authorize_retail_account(
@@ -861,17 +886,25 @@ pub async fn handler_retail_receipts(
     NoritoQuery(query): NoritoQuery<
         iroha_torii_shared::validation_fee_api::RetailFeeReceiptsQueryV1,
     >,
-) -> Result<JsonBody<iroha_torii_shared::validation_fee_api::RetailFeeReceiptsResponseV1>, Error> {
-    check_access(
+) -> Result<Response, Error> {
+    finality_proof_response(
         &app,
         &headers,
-        Some(remote.ip()),
+        remote.ip(),
         "v1/validation-fee/accounts/{account_id}/receipts",
+        move |ledger| retail_receipts(ledger, &verified.account, &account_id, &query).map(JsonBody),
     )
-    .await?;
-    let account = AccountId::parse_encoded(&account_id).map_err(|e| bad_request(e.to_string()))?;
-    let state = app.state.view();
-    authorize_retail_account(state.world(), &account, &verified.account)?;
+    .await
+}
+fn retail_receipts(
+    ledger: &LedgerState,
+    authenticated: &AccountId,
+    account_id: &str,
+    query: &iroha_torii_shared::validation_fee_api::RetailFeeReceiptsQueryV1,
+) -> Result<iroha_torii_shared::validation_fee_api::RetailFeeReceiptsResponseV1, Error> {
+    let account = AccountId::parse_encoded(account_id).map_err(|e| bad_request(e.to_string()))?;
+    let state = ledger.view();
+    authorize_retail_account(state.world(), &account, authenticated)?;
     let finality_scope = native_fee_finality_scope(&state)?;
     let limit = query.limit.unwrap_or(50) as usize;
     let after = query
@@ -950,7 +983,7 @@ pub async fn handler_retail_receipts(
                     .into(),
         });
     }
-    Ok(JsonBody(response))
+    Ok(response)
 }
 
 /// Read one current cumulative wallet head against exactly matching finalized evidence.
@@ -960,19 +993,25 @@ pub async fn handler_retail_statement_head(
     headers: HeaderMap,
     ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
     Path(account_id): Path<String>,
-) -> Result<JsonBody<iroha_torii_shared::validation_fee_api::RetailFeeCurrentHeadResponseV1>, Error>
-{
-    use iroha_data_model::fee_evidence::RetailFeeCurrentHeadProofV1;
-    check_access(
+) -> Result<Response, Error> {
+    finality_proof_response(
         &app,
         &headers,
-        Some(remote.ip()),
+        remote.ip(),
         "v1/validation-fee/accounts/{account_id}/statement/head",
+        move |ledger| retail_statement_head(ledger, &verified.account, &account_id).map(JsonBody),
     )
-    .await?;
-    let account = AccountId::parse_encoded(&account_id).map_err(|e| bad_request(e.to_string()))?;
-    let state = app.state.view();
-    authorize_retail_account(state.world(), &account, &verified.account)?;
+    .await
+}
+fn retail_statement_head(
+    ledger: &LedgerState,
+    authenticated: &AccountId,
+    account_id: &str,
+) -> Result<iroha_torii_shared::validation_fee_api::RetailFeeCurrentHeadResponseV1, Error> {
+    use iroha_data_model::fee_evidence::RetailFeeCurrentHeadProofV1;
+    let account = AccountId::parse_encoded(account_id).map_err(|e| bad_request(e.to_string()))?;
+    let state = ledger.view();
+    authorize_retail_account(state.world(), &account, authenticated)?;
     let finality_scope = native_fee_finality_scope(&state)?;
     let head = iroha_core::retail_fee::receipt_head(state.world(), &account)
         .map_err(|error| fee_read_transport_error(error, inconsistent))?
@@ -1030,7 +1069,7 @@ pub async fn handler_retail_statement_head(
                 .into(),
         });
     }
-    Ok(JsonBody(response))
+    Ok(response)
 }
 /// Return bounded immutable account history without requiring intervening block proofs.
 pub async fn handler_retail_statement(

@@ -2643,6 +2643,68 @@ fn inrou_preseed_drop_cleanup_is_bounded() {
 }
 #[cfg(unix)]
 #[test]
+fn inrou_preseed_kills_a_rejected_helper_before_its_input_ends() {
+    let _taira_chain = iroha::data_model::account::address::ChainDiscriminantGuard::enter(369);
+    let temp = tempfile::tempdir().expect("rejected helper fixture");
+    let root = temp.path();
+    // End of input tells the helper that it may release its locks.
+    let released = root.join("released");
+    let (helper, helper_digest) = write_test_inrou_preseed_helper(
+        root,
+        "rejected-preseed-helper.sh",
+        &format!(
+            "#!/bin/sh\necho wrong; read -r _; : > '{}'\n",
+            released.display()
+        ),
+    );
+    let config = test_inrou_preseed_config(root, &helper, &helper_digest);
+    let artifact = test_inrou_preseed_artifact(root, "rejected");
+    for _ in 0..60 {
+        let error = start_inrou_operator_preseed_session(Some(&config), &[&artifact], 60)
+            .err()
+            .expect("a wrong receipt fails the session");
+        assert!(
+            format!("{error:#}").contains("failed to decode canonical Inrou preseed ready receipt"),
+            "unexpected error: {error:#}"
+        );
+        assert!(!released.exists(), "the helper saw the end of its input");
+    }
+}
+#[cfg(unix)]
+#[test]
+fn inrou_preseed_failure_leaves_no_descendant_that_was_being_forked() {
+    use crate::owned_process_group::tests::ForkChain;
+
+    let _taira_chain = iroha::data_model::account::address::ChainDiscriminantGuard::enter(369);
+    let temp = tempfile::tempdir().expect("fork chain fixture");
+    let root = temp.path();
+    let mut chain = ForkChain::new();
+    // The second line breaks the ready receipt, so the session ends while its helper forks.
+    let (helper, helper_digest) = write_test_inrou_preseed_helper(
+        root,
+        "forking-preseed-helper.sh",
+        &format!(
+            "#!/bin/sh\nexec /usr/bin/python3 -I -c \"{}\" '{}' 'ready\nextra'\n",
+            ForkChain::PROGRAM,
+            chain.fifo()
+        ),
+    );
+    let config = test_inrou_preseed_config(root, &helper, &helper_digest);
+    let artifact = test_inrou_preseed_artifact(root, "forking");
+    for _ in 0..60 {
+        let error = start_inrou_operator_preseed_session(Some(&config), &[&artifact], 60)
+            .err()
+            .expect("a helper that keeps writing has no valid ready receipt");
+        assert!(
+            format!("{error:#}").contains("newline-terminated ready receipt"),
+            "unexpected error: {error:#}"
+        );
+        chain.wait_started();
+        chain.assert_ended();
+    }
+}
+#[cfg(unix)]
+#[test]
 fn inrou_preseed_cleanup_kills_descendant_after_group_leader_exit() {
     let _taira_chain = iroha::data_model::account::address::ChainDiscriminantGuard::enter(369);
     let temp = tempfile::tempdir().expect("exited leader fixture");

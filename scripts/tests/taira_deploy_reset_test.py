@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -52,6 +53,9 @@ class ResetTests(unittest.TestCase):
         self.bins = root / f"release-import-{self.commit}-{'b' * 64}/artifacts/bin"
         put(self.bins.parents[1] / "source/source/configs/soranexus/taira/inrou-ovh.apparmor.in", b"profile")
         self.profile = self.enterContext(patch.object(reset.guest, "install_inrou_profile"))
+        self.label = self.enterContext(patch.object(reset.guest, "require_inrou_label"))
+        self.enterContext(patch.object(reset.guest, "systemd",
+            side_effect=lambda unit: {"MainPID": str(2000 + int(unit.removesuffix(".service")[-1]))}))
         self.manifest = self.output / "source-manifest.json"
         self.genesis = {
             "network_id": "checked-network", "genesis_hash": "new-genesis",
@@ -291,7 +295,9 @@ class ResetTests(unittest.TestCase):
         for i, row in enumerate(self.intent["validators"]):
             self.assertEqual(row["initial_state"]["state"], "admitted_release")
             prior = row["initial_state"]["value"]
-            self.assertEqual(prior["service_state"], {"state": "running", "value": None})
+            ledger = (reset.STATE / row["slug"]).stat()
+            self.assertEqual(prior["service_state"],
+                             {"state": "running", "value": {"device": ledger.st_dev, "inode": ledger.st_ino}})
             self.assertEqual([a["role"] for a in prior["artifacts"]],
                              ["iroha3d", "config", "genesis", "genesis_hash", "validator_unit"])
             self.assertEqual([a["mode"] for a in prior["artifacts"]], [0o755, 0o600, 0o644, 0o644, 0o644])
@@ -345,6 +351,22 @@ class ResetTests(unittest.TestCase):
         state["ActiveState"] = "active"
         put(reset.PROC / "1000/cmdline", b"unrelated\0")
         with self.assertRaisesRegex(RuntimeError, "running command"):
+            self.deploy(apply=False)
+        self.assertFalse(self.commands)
+
+    def test_occupied_signs_only_the_state_directory_that_stays_in_place(self):
+        self.occupied()
+        state = reset.STATE / reset.ROLES[0]
+        replica = state.with_name("replica")
+
+        def swap(index, **_kwargs):
+            if index == 0:
+                state.rename(state.with_name("original"))
+                replica.rename(state)
+
+        shutil.copytree(state, replica)
+        self.probe.side_effect = swap
+        with self.assertRaisesRegex(RuntimeError, "changed during observation"):
             self.deploy(apply=False)
         self.assertFalse(self.commands)
 
@@ -409,6 +431,8 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(self.reloads, 0)
         self.assertEqual(self.installed_units, {p: p.read_bytes() for p in reset.UNITS.iterdir()})
         self.assertEqual(self.probe.call_count, 8)
+        # The controller checks the labels after it pins the new network.
+        self.label.assert_not_called()
 
     def test_owner_exception_stops_on_drift_or_preflight_without_touching_units(self):
         self.occupied()
@@ -432,6 +456,8 @@ class ResetTests(unittest.TestCase):
         report = self.deploy()
         self.assertTrue(report["completed"])
         self.assertEqual(report["network_id"], "checked-network")
+        self.assertEqual([call.args for call in self.label.call_args_list],
+                         [(role, 2001 + i, self.commit) for i, role in enumerate(reset.ROLES)])
         self.assertEqual(self.commands, ["assemble", "authorize", "preflight", "apply"])
         self.assertEqual(self.reloads, 1)
         self.assertEqual(self.intent["qualification_scope"], "full_inrou")
@@ -455,11 +481,19 @@ class ResetTests(unittest.TestCase):
                              [str(self.bins / name) for name in native.BINARY_ROLES.values()])
         self.assertNotIn("private-test-placeholder", json.dumps(self.intent))
 
+    def test_unconfined_validator_fails_the_install_without_undoing_it(self):
+        self.label.side_effect = [None, RuntimeError("taira-validator-2 runs under AppArmor label 'unconfined'")]
+        with self.assertRaisesRegex(RuntimeError, "taira-validator-2 .*unconfined"):
+            self.deploy()
+        self.assertEqual(self.commands, ["assemble", "authorize", "preflight", "apply"])
+        self.assertEqual(len(list(reset.UNITS.iterdir())), 4)
+
     def test_preview_never_signs_or_provisions(self):
         self.assertFalse(self.deploy(False)["completed"])
         self.assertEqual(self.commands, ["assemble"])
         self.assertFalse(any(reset.UNITS.iterdir()))
         self.assertFalse((reset.RUNTIME / "journal-v1").exists())
+        self.label.assert_not_called()
         self.assertIn("--beacon-validator-unit", self.local)
         self.assertIn("--inrou-stage-dir", self.local)
 

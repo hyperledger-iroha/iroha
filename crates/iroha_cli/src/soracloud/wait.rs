@@ -436,9 +436,10 @@ impl WaitArgs {
                 Err(reason) => {
                     // The deadline itself ends the last read. Keep the earlier cause.
                     if output.last_read_error.is_none() || Instant::now() < deadline {
-                        output.last_read_error = Some(
-                            token.map_or(reason.clone(), |token| redact_token_text(&reason, token)),
-                        );
+                        output.last_read_error = Some(token.map_or_else(
+                            || reason.clone(),
+                            |token| redact_token_text(&reason, token),
+                        ));
                     }
                 }
             }

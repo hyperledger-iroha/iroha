@@ -12,7 +12,10 @@
 //! For `iroha soracloud service config-set`, use `--api-token-file PATH`
 //! to keep the Torii token out of process arguments. Supply a private
 //! single-link file with one visible ASCII token and an optional final LF.
-use crate::{Run, RunContext};
+use crate::{
+    Run, RunContext,
+    owned_process_group::{OutputPipes, OwnedProcessGroup},
+};
 use eyre::{Report, Result, WrapErr, eyre};
 use iroha::data_model::permission::Permission;
 #[cfg(test)]
@@ -164,7 +167,7 @@ use std::{
     marker::PhantomData,
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command as ProcessCommand, Stdio},
+    process::{ChildStderr, ChildStdout, Command as ProcessCommand, Stdio},
     rc::Rc,
     str::FromStr,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -10835,6 +10838,7 @@ fn check_release_permission(
     let config = soracloud_submission_config()?;
     let account = &config.account;
     let held = soracloud_transaction_client(&config, torii_url, timeout_secs)?
+        .client()
         .read_effective_permissions(account)
         .wrap_err_with(|| format!("cannot read the permissions of account `{account}`"))?;
     let platform = Permission::new("CanManageSoracloud".into(), Json::new(()));
@@ -15470,24 +15474,17 @@ fn bind_exact_inrou_placement_targets(
 
 /// Offline helper process holding every target store lock until qualification is durable.
 ///
-/// The originating CLI timeout independently bounds readiness, release, and cleanup phases.
+/// The originating CLI timeout independently bounds the readiness and release phases. Dropping the
+/// session, or a failure in either phase, ends the helper with every process it started.
 struct InrouOperatorPreseedSession {
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    stdout: Option<ChildStdout>,
-    stderr: Option<ChildStderr>,
+    child: OwnedProcessGroup,
+    output: OutputPipes,
     stderr_bytes: Vec<u8>,
     stdout_eof: bool,
     stderr_eof: bool,
     timeout: Duration,
     receipt: OperatorPreseedSessionReceiptV1,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "The temporary-directory owner keeps staged artifacts alive for the session."
-        )
-    )]
+    /// Keeps the staged artifacts alive for the session.
     stage: SoracloudTempDir,
 }
 
@@ -15586,87 +15583,13 @@ fn drain_inrou_preseed_stderr(
     )
 }
 
-fn wait_for_inrou_preseed_child_exit(child: &mut Child, deadline: Instant) -> Result<()> {
-    loop {
-        match child
-            .try_wait()
-            .wrap_err("failed to poll Inrou operator-preseed helper during cleanup")?
-        {
-            Some(_) => return Ok(()),
-            None if Instant::now() >= deadline => {
-                return Err(eyre!(
-                    "Inrou operator-preseed helper did not exit before its cleanup deadline"
-                ));
-            }
-            None => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(INROU_PRESEED_PROCESS_POLL_INTERVAL.min(remaining));
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn signal_inrou_preseed_process_group(child: &mut Child) -> Result<()> {
-    let process_group = rustix::process::Pid::from_child(child);
-    match rustix::process::kill_process_group(process_group, rustix::process::Signal::KILL) {
-        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
-        Err(error) => {
-            let _ = child.kill();
-            Err(error).wrap_err("failed to terminate owned Inrou operator-preseed process group")
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn signal_inrou_preseed_process_group(child: &mut Child) -> Result<()> {
-    child
-        .kill()
-        .wrap_err("failed to terminate owned Inrou operator-preseed helper")
-}
-
-fn terminate_inrou_preseed_child(child: &mut Child, timeout: Duration, phase: &str) -> Result<()> {
-    let signal_error = signal_inrou_preseed_process_group(child).err();
-    let wait_result = inrou_preseed_phase_deadline(timeout, phase)
-        .and_then(|deadline| wait_for_inrou_preseed_child_exit(child, deadline));
-    match (signal_error, wait_result) {
-        (None, Ok(())) => Ok(()),
-        (Some(error), Ok(())) | (None, Err(error)) => Err(error),
-        (Some(signal_error), Err(wait_error)) => Err(eyre!(
-            "{wait_error:#}; process-group termination also failed: {signal_error:#}"
-        )),
-    }
-}
-
-fn inrou_preseed_error_after_cleanup(
-    mut child: Child,
-    timeout: Duration,
-    phase: &str,
-    error: Report,
-) -> Report {
-    match terminate_inrou_preseed_child(&mut child, timeout, phase) {
-        Ok(()) => error,
-        Err(cleanup_error) => {
-            eyre!("{error:#}; Inrou operator-preseed cleanup also failed: {cleanup_error:#}")
-        }
-    }
-}
-
 impl InrouOperatorPreseedSession {
     #[cfg(test)]
     fn ensure_alive(&mut self) -> Result<()> {
         let mut trailing = Vec::new();
-        drain_inrou_preseed_stdout(
-            self.stdout
-                .as_mut()
-                .expect("live preseed session owns its stdout"),
-            &mut trailing,
-            &mut self.stdout_eof,
-        )?;
+        drain_inrou_preseed_stdout(&mut self.output.stdout, &mut trailing, &mut self.stdout_eof)?;
         drain_inrou_preseed_stderr(
-            self.stderr
-                .as_mut()
-                .expect("live preseed session owns its stderr"),
+            &mut self.output.stderr,
             &mut self.stderr_bytes,
             &mut self.stderr_eof,
         )?;
@@ -15677,9 +15600,7 @@ impl InrouOperatorPreseedSession {
         }
         if let Some(status) = self
             .child
-            .as_mut()
-            .expect("live preseed session owns its child")
-            .try_wait()
+            .exit_status()
             .wrap_err("failed to query offline Inrou operator-preseed helper")?
         {
             return Err(eyre!(
@@ -15689,31 +15610,33 @@ impl InrouOperatorPreseedSession {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<OperatorPreseedSessionReceiptV1> {
+    fn finish(self) -> Result<OperatorPreseedSessionReceiptV1> {
         let deadline = inrou_preseed_phase_deadline(self.timeout, "release")?;
-        drop(self.stdin.take());
-        let mut trailing = Vec::new();
-        let mut status = None;
-        let result = (|| -> Result<()> {
-            loop {
+        let Self {
+            mut child,
+            mut output,
+            mut stderr_bytes,
+            mut stdout_eof,
+            mut stderr_eof,
+            receipt,
+            stage: _stage,
+            ..
+        } = self;
+        child.end_input();
+        child.supervise(|child| {
+            let mut trailing = Vec::new();
+            let mut status = None;
+            let status = loop {
                 if Instant::now() >= deadline {
                     return Err(eyre!(
                         "Inrou operator-preseed helper exceeded its release deadline"
                     ));
                 }
-                drain_inrou_preseed_stdout(
-                    self.stdout
-                        .as_mut()
-                        .expect("live preseed session owns its stdout"),
-                    &mut trailing,
-                    &mut self.stdout_eof,
-                )?;
+                drain_inrou_preseed_stdout(&mut output.stdout, &mut trailing, &mut stdout_eof)?;
                 drain_inrou_preseed_stderr(
-                    self.stderr
-                        .as_mut()
-                        .expect("live preseed session owns its stderr"),
-                    &mut self.stderr_bytes,
-                    &mut self.stderr_eof,
+                    &mut output.stderr,
+                    &mut stderr_bytes,
+                    &mut stderr_eof,
                 )?;
                 if !OPERATOR_PRESEED_SESSION_RELEASE_ACK_V1.starts_with(&trailing) {
                     return Err(eyre!(
@@ -15721,20 +15644,19 @@ impl InrouOperatorPreseedSession {
                     ));
                 }
                 if status.is_none() {
-                    status = self
-                        .child
-                        .as_mut()
-                        .expect("live preseed session owns its child")
-                        .try_wait()
+                    status = child
+                        .exit_status()
                         .wrap_err("failed to poll offline Inrou operator-preseed helper")?;
                 }
-                if status.is_some() && self.stdout_eof && self.stderr_eof {
-                    break;
+                if let Some(status) = status
+                    && stdout_eof
+                    && stderr_eof
+                {
+                    break status;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 std::thread::sleep(INROU_PRESEED_PROCESS_POLL_INTERVAL.min(remaining));
-            }
-            let status = status.expect("preseed release completes only after child exit");
+            };
             if !status.success() {
                 return Err(eyre!(
                     "offline Inrou operator-preseed helper exited with {status} after lock release"
@@ -15746,39 +15668,8 @@ impl InrouOperatorPreseedSession {
                 ));
             }
             Ok(())
-        })();
-        drop(self.stdout.take());
-        drop(self.stderr.take());
-        let child = self
-            .child
-            .take()
-            .expect("live preseed session owns its child");
-        match result {
-            Ok(()) => Ok(self.receipt.clone()),
-            Err(error) => Err(inrou_preseed_error_after_cleanup(
-                child,
-                self.timeout,
-                "release cleanup",
-                error,
-            )),
-        }
-    }
-}
-
-impl Drop for InrouOperatorPreseedSession {
-    fn drop(&mut self) {
-        drop(self.stdin.take());
-        drop(self.stdout.take());
-        drop(self.stderr.take());
-        if let Some(mut child) = self.child.take()
-            && let Err(error) =
-                terminate_inrou_preseed_child(&mut child, self.timeout, "drop cleanup")
-        {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "failed to clean up Inrou operator-preseed helper: {error:#}"
-            );
-        }
+        })?;
+        Ok(receipt)
     }
 }
 
@@ -16715,12 +16606,6 @@ fn start_inrou_operator_preseed_session(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-
-        command.process_group(0);
-    }
     #[cfg(test)]
     command.env(
         "IROHA_TEST_INROU_PRESEED_RECEIPT",
@@ -16750,77 +16635,20 @@ fn start_inrou_operator_preseed_session(
     // here and bounds only the spawned helper's readiness protocol; those synchronous
     // local staging operations are intentionally outside this nonblocking process deadline.
     let readiness_deadline = inrou_preseed_phase_deadline(timeout, "readiness")?;
-    let mut child = command.spawn().wrap_err_with(|| {
+    let mut child = OwnedProcessGroup::spawn(&mut command).wrap_err_with(|| {
         format!(
             "failed to start exact offline Inrou operator-preseed helper `{}`",
             staged_helper.display()
         )
     })?;
-    let mut stdin = if let Some(stdin) = child.stdin.take() {
-        Some(stdin)
-    } else {
-        let error = eyre!("Inrou preseed helper stdin pipe was not created");
-        return Err(inrou_preseed_error_after_cleanup(
-            child,
-            timeout,
-            "startup cleanup",
-            error,
-        ));
-    };
-    let mut stdout = if let Some(stdout) = child.stdout.take() {
-        Some(stdout)
-    } else {
-        drop(stdin.take());
-        let error = eyre!("Inrou preseed helper stdout pipe was not created");
-        return Err(inrou_preseed_error_after_cleanup(
-            child,
-            timeout,
-            "startup cleanup",
-            error,
-        ));
-    };
-    let mut stderr = if let Some(stderr) = child.stderr.take() {
-        Some(stderr)
-    } else {
-        drop(stdin.take());
-        drop(stdout.take());
-        let error = eyre!("Inrou preseed helper stderr pipe was not created");
-        return Err(inrou_preseed_error_after_cleanup(
-            child,
-            timeout,
-            "startup cleanup",
-            error,
-        ));
-    };
-    let nonblocking_result = make_inrou_preseed_pipe_nonblocking(
-        stdout
-            .as_ref()
-            .expect("preseed startup owns its stdout before readiness"),
-        "stdout",
-    )
-    .and_then(|()| {
-        make_inrou_preseed_pipe_nonblocking(
-            stderr
-                .as_ref()
-                .expect("preseed startup owns its stderr before readiness"),
-            "stderr",
-        )
-    });
-    if let Err(error) = nonblocking_result {
-        drop(stdin.take());
-        drop(stdout.take());
-        drop(stderr.take());
-        return Err(inrou_preseed_error_after_cleanup(
-            child,
-            timeout,
-            "startup cleanup",
-            error,
-        ));
-    }
-    let mut stdout_eof = false;
-    let mut stderr_eof = false;
-    let mut stderr_bytes = Vec::new();
-    let readiness = (|| -> Result<OperatorPreseedSessionReceiptV1> {
+    // Every error from here on ends the helper with every process it started.
+    let mut output = child.take_output()?;
+    let started = (|| -> Result<_> {
+        make_inrou_preseed_pipe_nonblocking(&output.stdout, "stdout")?;
+        make_inrou_preseed_pipe_nonblocking(&output.stderr, "stderr")?;
+        let mut stdout_eof = false;
+        let mut stderr_eof = false;
+        let mut stderr_bytes = Vec::new();
         let mut receipt_bytes = Vec::new();
         loop {
             if Instant::now() >= readiness_deadline {
@@ -16828,23 +16656,13 @@ fn start_inrou_operator_preseed_session(
                     "Inrou preseed helper exceeded its deadline before the ready receipt"
                 ));
             }
-            drain_inrou_preseed_stdout(
-                stdout
-                    .as_mut()
-                    .expect("live preseed startup owns its stdout"),
-                &mut receipt_bytes,
-                &mut stdout_eof,
-            )?;
-            drain_inrou_preseed_stderr(
-                stderr
-                    .as_mut()
-                    .expect("live preseed startup owns its stderr"),
-                &mut stderr_bytes,
-                &mut stderr_eof,
-            )?;
+            // Poll before reading: whatever an exited helper wrote is then already in its pipes, and
+            // a helper that wrote a bad receipt and exited is not reported as one that wrote none.
             let status = child
-                .try_wait()
+                .exit_status()
                 .wrap_err("failed to poll Inrou preseed helper before readiness")?;
+            drain_inrou_preseed_stdout(&mut output.stdout, &mut receipt_bytes, &mut stdout_eof)?;
+            drain_inrou_preseed_stderr(&mut output.stderr, &mut stderr_bytes, &mut stderr_eof)?;
             if let Some(newline) = receipt_bytes.iter().position(|byte| *byte == b'\n') {
                 if newline + 1 != receipt_bytes.len()
                     || receipt_bytes[..newline].contains(&b'\r')
@@ -16893,54 +16711,30 @@ fn start_inrou_operator_preseed_session(
             ));
         }
         let mut trailing = Vec::new();
-        drain_inrou_preseed_stdout(
-            stdout
-                .as_mut()
-                .expect("live preseed startup owns its stdout"),
-            &mut trailing,
-            &mut stdout_eof,
-        )?;
-        drain_inrou_preseed_stderr(
-            stderr
-                .as_mut()
-                .expect("live preseed startup owns its stderr"),
-            &mut stderr_bytes,
-            &mut stderr_eof,
-        )?;
+        drain_inrou_preseed_stdout(&mut output.stdout, &mut trailing, &mut stdout_eof)?;
+        drain_inrou_preseed_stderr(&mut output.stderr, &mut stderr_bytes, &mut stderr_eof)?;
         if !trailing.is_empty() {
             return Err(eyre!(
                 "Inrou preseed helper emitted trailing stdout while its ready receipt was validated"
             ));
         }
         if let Some(status) = child
-            .try_wait()
+            .exit_status()
             .wrap_err("failed to query Inrou preseed helper readiness")?
         {
             return Err(eyre!(
                 "Inrou preseed helper exited with {status} instead of holding store locks"
             ));
         }
-        Ok(receipt)
+        Ok((stderr_bytes, stdout_eof, stderr_eof, receipt))
     })();
-    let receipt = match readiness {
-        Ok(receipt) => receipt,
-        Err(error) => {
-            drop(stdin.take());
-            drop(stdout.take());
-            drop(stderr.take());
-            return Err(inrou_preseed_error_after_cleanup(
-                child,
-                timeout,
-                "startup cleanup",
-                error,
-            ));
-        }
+    let (stderr_bytes, stdout_eof, stderr_eof, receipt) = match started {
+        Ok(started) => started,
+        Err(error) => return Err(child.fail(error)),
     };
     Ok(Some(InrouOperatorPreseedSession {
-        child: Some(child),
-        stdin,
-        stdout,
-        stderr,
+        child,
+        output,
         stderr_bytes,
         stdout_eof,
         stderr_eof,

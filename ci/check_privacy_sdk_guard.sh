@@ -15,6 +15,7 @@ import hashlib
 import importlib.util
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -142,6 +143,13 @@ def read(relative: str, overrides: dict[str, str]) -> str:
 def require(condition: bool, message: str, errors: list[str]) -> None:
     if not condition:
         errors.append(message)
+
+
+def names_symbol(source: str, symbol: str) -> bool:
+    """Whether the source contains the symbol as a whole word."""
+    return symbol in source and (
+        re.search(rf"\b{re.escape(symbol)}\b", source) is not None
+    )
 
 
 def cargo_feature_values(source: str, name: str) -> tuple[str, ...]:
@@ -300,6 +308,7 @@ class WorkflowJob:
     name: str
     start_line: int
     end_line: int
+    settings: tuple[str, ...]
     steps: tuple[WorkflowStep, ...]
 
 
@@ -308,7 +317,9 @@ class WorkflowDocument:
     """The constrained job/step surface used by the privacy workflow guard."""
 
     lines: tuple[str, ...]
+    top_level: tuple[str, ...]
     trigger_paths: dict[str, tuple[str, ...]]
+    trigger_settings: dict[str, tuple[str, ...]]
     jobs: dict[str, WorkflowJob]
 
 
@@ -434,9 +445,10 @@ def _parse_workflow_step(
     return WorkflowStep(start_line=start, end_line=end, fields=fields)
 
 
-def _parse_workflow_trigger_paths(
+def _parse_workflow_triggers(
     lines: list[str],
-) -> dict[str, tuple[str, ...]]:
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """Return each event's paths and every other line that configures it."""
     on_rows = [index for index, line in enumerate(lines) if line == "on:"]
     if len(on_rows) != 1:
         raise GuardFailure("privacy workflow must contain exactly one on mapping")
@@ -459,8 +471,17 @@ def _parse_workflow_trigger_paths(
     if len({event for _, event in event_rows}) != len(event_rows):
         raise GuardFailure("privacy workflow contains duplicate trigger events")
 
+    def settings(rows: range | list[int]) -> tuple[str, ...]:
+        return tuple(
+            lines[row]
+            for row in rows
+            if lines[row].strip() and not lines[row].lstrip().startswith("#")
+        )
+
     trigger_paths: dict[str, tuple[str, ...]] = {}
+    trigger_settings: dict[str, tuple[str, ...]] = {}
     for event_index, (event_start, event) in enumerate(event_rows):
+        inline = lines[event_start].partition(":")[2].strip()
         event_end = (
             event_rows[event_index + 1][0]
             if event_index + 1 < len(event_rows)
@@ -477,6 +498,9 @@ def _parse_workflow_trigger_paths(
             )
         if not path_rows:
             trigger_paths[event] = ()
+            trigger_settings[event] = ((inline,) if inline else ()) + settings(
+                range(event_start + 1, event_end)
+            )
             continue
 
         paths_start = path_rows[0] + 1
@@ -504,7 +528,10 @@ def _parse_workflow_trigger_paths(
                 f"privacy workflow trigger {event} contains duplicate paths"
             )
         trigger_paths[event] = tuple(paths)
-    return trigger_paths
+        trigger_settings[event] = ((inline,) if inline else ()) + settings(
+            [*range(event_start + 1, path_rows[0]), *range(paths_end, event_end)]
+        )
+    return trigger_paths, trigger_settings
 
 
 def parse_workflow(source: str) -> WorkflowDocument:
@@ -573,11 +600,17 @@ def parse_workflow(source: str) -> WorkflowDocument:
             name=job_name,
             start_line=job_start,
             end_line=job_end,
+            settings=tuple(lines[job_start + 1 : steps_rows[0]]),
             steps=steps,
         )
+    trigger_paths, trigger_settings = _parse_workflow_triggers(lines)
     return WorkflowDocument(
         lines=tuple(lines),
-        trigger_paths=_parse_workflow_trigger_paths(lines),
+        top_level=tuple(
+            line for line in lines if line and not line.startswith((" ", "#"))
+        ),
+        trigger_paths=trigger_paths,
+        trigger_settings=trigger_settings,
         jobs=jobs,
     )
 
@@ -634,20 +667,13 @@ def _workflow_run_has_cargo_policy(run: str) -> bool:
 
 NEGATIVE_CONTROL_STEP_NAME = "Privacy SDK guard negative controls"
 NEGATIVE_CONTROL_COMMAND_PREFIX = "ci/check_privacy_sdk_guard.sh "
-NEGATIVE_CONTROL_COUNT = 232
+NEGATIVE_CONTROL_COUNT = 44
 WORKFLOW_META_NEGATIVE_CONTROLS = frozenset(
     {
         "--negative-control-negative-controls-workflow",
         "--negative-control-negative-controls-comment-workflow",
         "--negative-control-negative-controls-order-workflow",
         "--negative-control-negative-controls-inventory-parity",
-    }
-)
-EXACT12_FEATURE_NEGATIVE_CONTROLS = frozenset(
-    {
-        "--negative-control-exact12-bridge-test-fixtures",
-        "--negative-control-exact12-conformance-rand-edge",
-        "--negative-control-exact12-release-evidence-test-fixtures",
     }
 )
 
@@ -805,6 +831,71 @@ def _check_cargo_workflow(
             "bash ci/privacy_sdk_cargo_lockfile_test.sh"
         ),
     }
+    guard_check_steps = (
+        (
+            "bridge header parity",
+            {
+                "name": "NoritoBridge privacy header parity",
+                "run": "ci/check_connect_norito_bridge_header.sh",
+            },
+        ),
+        (
+            "bridge header negative-controls",
+            {
+                "name": "NoritoBridge privacy header negative controls",
+                "run": "\n".join(
+                    "ci/check_connect_norito_bridge_header.sh --self-test-" + name
+                    for name in (
+                        "missing-privacy-header-symbol",
+                        "bad-privacy-signature",
+                        "missing-privacy-rust-symbol",
+                    )
+                ),
+            },
+        ),
+        (
+            "tracked Python bytecode",
+            {
+                "name": "Reject tracked Python bytecode",
+                "run": "bash ci/check_no_tracked_python_bytecode.sh",
+            },
+        ),
+        (
+            "mobile artifact checker self-test",
+            {
+                "name": "Mobile SDK artifact readiness checker self-test",
+                "run": (
+                    'PATH="$(dirname "${IROHA_PRIVACY_REAL_CARGO}"):${PATH}" '
+                    "bash scripts/check_mobile_sdk_artifacts_test.sh"
+                ),
+            },
+        ),
+    )
+    guard_node_steps = (
+        (
+            "setup-node",
+            {
+                "uses": (
+                    "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1"
+                ),
+                "with": (
+                    ("node-version", '"22"'),
+                    ("cache", "npm"),
+                    (
+                        "cache-dependency-path",
+                        "javascript/iroha_js/package-lock.json",
+                    ),
+                ),
+            },
+        ),
+        (
+            "JavaScript dependency install",
+            {
+                "name": "Install JavaScript SDK dependencies",
+                "run": "npm ci --prefix javascript/iroha_js",
+            },
+        ),
+    )
     guard_consumer_step = {
         "name": "Privacy SDK parity and fail-closed guard",
         "run": (
@@ -824,6 +915,10 @@ def _check_cargo_workflow(
     }
     policies = {
         "privacy_native_bridge_tests": {
+            "settings": (
+                "    runs-on: ubuntu-latest",
+                "    timeout-minutes: 45",
+            ),
             "python": False,
             "provision": native_provision_step,
             "initial_verify": native_initial_verify_step,
@@ -832,6 +927,10 @@ def _check_cargo_workflow(
             "final_verify": native_final_verify_step,
         },
         "privacy_python_sdk_tests": {
+            "settings": (
+                "    runs-on: ubuntu-latest",
+                "    timeout-minutes: 45",
+            ),
             "python": True,
             "provision": python_provision_step,
             "initial_verify": python_initial_verify_step,
@@ -840,6 +939,13 @@ def _check_cargo_workflow(
             "final_verify": python_final_verify_step,
         },
         "privacy-sdk-guard": {
+            "settings": (
+                "    needs: [privacy_native_bridge_tests, privacy_swift_sdk_parse, "
+                "privacy_jvm_sdk_tests, privacy_csharp_sdk_tests, "
+                "privacy_javascript_sdk_tests, privacy_python_sdk_tests]",
+                "    runs-on: ubuntu-latest",
+                "    timeout-minutes: 45",
+            ),
             "python": True,
             "provision": python_provision_step,
             "initial_verify": python_initial_verify_step,
@@ -940,6 +1046,32 @@ def _check_cargo_workflow(
         "privacy SDK workflow must use canonical LF text ending in LF",
         errors,
     )
+    require(
+        workflow_source.count("\nconcurrency:\n") == 1
+        and (
+            "\nconcurrency:\n"
+            "  group: ${{ github.workflow }}-${{ github.ref }}\n"
+            "  cancel-in-progress: false\n"
+            "\n"
+        )
+        in workflow_source,
+        "privacy SDK workflow must queue runs of one ref without cancelling them",
+        errors,
+    )
+    # A workflow-level env or defaults mapping changes how every step runs.
+    require(
+        workflow.top_level
+        == ("name: Privacy SDK Guard", "on:", "concurrency:", "jobs:"),
+        "privacy SDK workflow must contain only name, on, concurrency and jobs "
+        "at its top level",
+        errors,
+    )
+    require(
+        workflow.trigger_settings.get("pull_request") == ("    branches: [main]",),
+        "privacy SDK workflow must run for every pull request to main that "
+        "changes a listed path, with no other filter",
+        errors,
+    )
 
     all_steps = tuple(
         (job_name, step_index, step)
@@ -1011,6 +1143,12 @@ def _check_cargo_workflow(
         )
         if job is None:
             continue
+        require(
+            job.settings == policy["settings"],
+            f"{job_name} must keep its exact job settings: needs, runs-on and "
+            "timeout-minutes, and nothing else",
+            errors,
+        )
 
         ordered_indices: list[int] = []
         policy_indices: set[int] = set()
@@ -1059,6 +1197,7 @@ def _check_cargo_workflow(
             )
         )
         if job_name == "privacy-sdk-guard":
+            required_steps.extend(guard_check_steps)
             required_steps.append(
                 ("authenticated Cargo lock self-test", policy["self_test"])
             )
@@ -1101,24 +1240,19 @@ def _check_cargo_workflow(
                     negative_modes = _negative_control_modes(negative_step)
                 except GuardFailure as error:
                     errors.append(str(error))
-                    negative_modes = ()
-                require(
-                    len(negative_modes) == NEGATIVE_CONTROL_COUNT,
-                    "privacy SDK negative-controls step must contain exactly "
-                    f"{NEGATIVE_CONTROL_COUNT} commands",
-                    errors,
-                )
-                require(
-                    len(set(negative_modes)) == len(negative_modes),
-                    "privacy SDK negative-controls commands must be unique",
-                    errors,
-                )
-                require(
-                    WORKFLOW_META_NEGATIVE_CONTROLS.issubset(negative_modes),
-                    "privacy SDK negative-controls inventory must include all "
-                    "four workflow meta-negative controls",
-                    errors,
-                )
+                else:
+                    require(
+                        len(negative_modes) == NEGATIVE_CONTROL_COUNT,
+                        "privacy SDK negative-controls step must contain exactly "
+                        f"{NEGATIVE_CONTROL_COUNT} commands",
+                        errors,
+                    )
+                    require(
+                        negative_modes == tuple(NEGATIVE_CONTROLS),
+                        "privacy SDK negative-controls step must run every "
+                        "dispatched control once, in dispatch order",
+                        errors,
+                    )
                 ordered_indices.append(negative_index)
 
         consumer_step = policy["consumer"]
@@ -1148,7 +1282,7 @@ def _check_cargo_workflow(
             ordered_indices.append(final_matches[0][0])
             policy_indices.add(final_matches[0][0])
 
-        expected_order_length = 11 if job_name == "privacy-sdk-guard" else (
+        expected_order_length = 15 if job_name == "privacy-sdk-guard" else (
             8 if policy["python"] else 7
         )
         require(
@@ -1166,6 +1300,34 @@ def _check_cargo_workflow(
         )
         policy_indices.update(
             index for index in ordered_indices if index >= 0
+        )
+        # An unreviewed step can set a variable that later steps obey, for
+        # example through GITHUB_ENV. A job that lacks one of its required
+        # steps is refused above and is not listed a second time here.
+        reviewed_indices = set(policy_indices)
+        if job_name == "privacy-sdk-guard":
+            for label, expected_step in guard_node_steps:
+                matches = [
+                    index
+                    for index, step in enumerate(job.steps)
+                    if _exact_step(step, expected_step)
+                ]
+                require(
+                    len(matches) == 1,
+                    f"{job_name} must contain exactly one exact {label} step",
+                    errors,
+                )
+                reviewed_indices.update(matches)
+        unreviewed = [
+            str(step.fields.get("name") or step.fields.get("uses") or "unnamed")
+            for index, step in enumerate(job.steps)
+            if index not in reviewed_indices
+        ]
+        require(
+            not unreviewed or len(ordered_indices) != expected_order_length,
+            f"{job_name} must contain only its reviewed steps, found: "
+            + ", ".join(unreviewed),
+            errors,
         )
         expected_cargo_step_indices[job_name] = policy_indices
 
@@ -1676,6 +1838,394 @@ export PYTHONDONTWRITEBYTECODE=1
     )
 
 
+@dataclass(frozen=True)
+class NegativeControl:
+    """One source mutation and every guard error it must cause, in report order."""
+
+    path: str
+    mutate: Callable[[str], str]
+    errors: tuple[str, ...]
+
+
+PRIVACY_WORKFLOW = ".github/workflows/pr_privacy_sdk_guard.yml"
+
+
+def _replace_first(old: str, new: str) -> Callable[[str], str]:
+    return lambda source: source.replace(old, new, 1)
+
+
+def _workflow_meta_control(name: str, *errors: str) -> NegativeControl:
+    return NegativeControl(
+        PRIVACY_WORKFLOW,
+        lambda source: _mutate_workflow_meta_negative_control(source, name),
+        errors,
+    )
+
+
+def _unprovisioned_job_control(job: str) -> NegativeControl:
+    def mutate(source: str) -> str:
+        block = parse_workflow(source).jobs[job]
+        lines = source.splitlines(keepends=True)
+        return (
+            "".join(lines[: block.start_line])
+            + "".join(lines[block.start_line : block.end_line]).replace(
+                "provision-ci", "bypassed-provision", 1
+            )
+            + "".join(lines[block.end_line :])
+        )
+
+    return NegativeControl(
+        PRIVACY_WORKFLOW,
+        mutate,
+        (f"{job} must contain exactly one exact private Cargo provision step",),
+    )
+
+
+def _sealed_lane_control(job: str) -> NegativeControl:
+    """Any byte change in a digest-pinned lane, here one inserted comment line."""
+    return NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first(f"  {job}:\n", f"  {job}:\n    # changed lane\n"),
+        (f"{job} must match its reviewed source-bound native lane",),
+    )
+
+
+def _missing_guard_step_control(name: str, label: str) -> NegativeControl:
+    """The final job without one of its required steps."""
+
+    def mutate(source: str) -> str:
+        job = parse_workflow(source).jobs["privacy-sdk-guard"]
+        ((_, step),) = _steps_with_field(job, "name", name)
+        lines = source.splitlines(keepends=True)
+        return "".join(lines[: step.start_line] + lines[step.end_line :])
+
+    return NegativeControl(
+        PRIVACY_WORKFLOW,
+        mutate,
+        (
+            f"privacy-sdk-guard must contain exactly one exact {label} step",
+            "privacy-sdk-guard must keep checkout, toolchain, setup, mobile Python "
+            "binding, provision, verification, fetch, tests, negative controls, "
+            "consumer, and final verification in canonical order",
+        ),
+    )
+
+
+def _guard_environment_control(name: str, value: str) -> NegativeControl:
+    """The final job with an added step that sets one variable for later steps."""
+    consumer = "      - name: Privacy SDK parity and fail-closed guard\n"
+    return NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first(
+            consumer,
+            "      - name: Prepare the guard\n"
+            f'        run: echo "{name}={value}" >> "$GITHUB_ENV"\n' + consumer,
+        ),
+        (
+            "privacy-sdk-guard must contain only its reviewed steps, found: "
+            "Prepare the guard",
+        ),
+    )
+
+
+def _top_level_control(block: str) -> NegativeControl:
+    """The workflow with one more top-level mapping before its jobs."""
+    return NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first("\njobs:\n", f"\n{block}\njobs:\n"),
+        (
+            "privacy SDK workflow must contain only name, on, concurrency and "
+            "jobs at its top level",
+        ),
+    )
+
+
+def _trigger_path_control(path: str) -> NegativeControl:
+    return NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first(f'      - "{path}"\n', ""),
+        (f"privacy workflow pull_request/push paths must include {path}",),
+    )
+
+
+# Every mode of this script. The workflow must run each one, in this order.
+NEGATIVE_CONTROLS: dict[str, NegativeControl] = {
+    "--negative-control-js-privacy-abi-drift": NegativeControl(
+        "javascript/iroha_js/src/crypto.js",
+        _replace_first(
+            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 34",
+            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 22",
+        ),
+        ("JavaScript privacy bridge must require exact first-release ABI 34",),
+    ),
+    "--negative-control-python-privacy-abi-drift": NegativeControl(
+        "python/iroha_python/src/iroha_python/crypto.py",
+        _replace_first(
+            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 34",
+            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 22",
+        ),
+        ("Python privacy bridge must require exact first-release ABI 34",),
+    ),
+    "--negative-control-js-protocol-id-drift": NegativeControl(
+        "javascript/iroha_js/src/privacyCapabilities.js",
+        _replace_first('"iroha-zk-ams-v1"', '"zk-ams-recursive-admission-v0"'),
+        (
+            "JavaScript source capability registry must contain the exact 12 "
+            "IDs in order",
+        ),
+    ),
+    "--negative-control-python-protocol-id-drift": NegativeControl(
+        "python/iroha_python/src/iroha_python/privacy_catalog.py",
+        lambda source: source.replace(
+            '"iroha-zk-x509-stark-p256-v1",',
+            '"iroha-jindo-polynomial-commitment-v1",',
+        ),
+        ("Python capability registry must contain the exact 12 IDs in order",),
+    ),
+    "--negative-control-js-retired-proof-export": NegativeControl(
+        "javascript/iroha_js/src/index.js",
+        lambda source: source + "\nexport const privacyBuildProofV1 = null;\n",
+        (
+            "javascript/iroha_js/src/index.js must not expose retired generic "
+            "symbol privacyBuildProofV1",
+        ),
+    ),
+    "--negative-control-js-host-local-catalog": NegativeControl(
+        "crates/iroha_js_host/src/lib.rs",
+        lambda source: source.replace(
+            "compiled_privacy_profile_catalog_v1()", "Ok(catalog)"
+        ),
+        (
+            "crates/iroha_js_host/src/lib.rs must expose and exactly validate only "
+            "the local compiled catalog",
+        ),
+    ),
+    "--negative-control-cargo-lock-native-workflow": _unprovisioned_job_control(
+        "privacy_native_bridge_tests"
+    ),
+    "--negative-control-cargo-lock-python-workflow": _unprovisioned_job_control(
+        "privacy_python_sdk_tests"
+    ),
+    "--negative-control-cargo-lock-guard-workflow": _unprovisioned_job_control(
+        "privacy-sdk-guard"
+    ),
+    "--negative-control-cargo-lock-helper-compatibility": NegativeControl(
+        "ci/privacy_sdk_cargo_lockfile.sh",
+        _replace_first(
+            "metadata --locked --format-version 1", "metadata --format-version 1"
+        ),
+        (
+            "privacy SDK CI helper must preserve the tracked root, authenticate the "
+            "canonical graph at an independent external path, and install "
+            "toolchain/wrapper PATH ordering",
+        ),
+    ),
+    "--negative-control-cargo-config-workflow-path": _trigger_path_control(
+        "**/.cargo/config"
+    ),
+    "--negative-control-native-crates-workflow-path": _trigger_path_control(
+        "crates/**"
+    ),
+    "--negative-control-rust-toolchain-workflow-path": _trigger_path_control(
+        "**/rust-toolchain"
+    ),
+    "--negative-control-cargo-lock-workflow-path": _trigger_path_control(
+        "**/Cargo.lock"
+    ),
+    "--negative-control-cargo-manifest-workflow-path": _trigger_path_control(
+        "**/Cargo.toml"
+    ),
+    "--negative-control-vendor-workflow-path": _trigger_path_control("vendor/**"),
+    "--negative-control-exact12-bridge-test-fixtures": NegativeControl(
+        "crates/connect_norito_bridge/Cargo.toml",
+        _replace_first('"privacy-exact12-conformance"', '"test-fixtures"'),
+        (
+            "connect_norito_bridge must request only the narrow exact-12 "
+            "conformance surface, never iroha_data_model/test-fixtures",
+        ),
+    ),
+    "--negative-control-exact12-conformance-rand-edge": NegativeControl(
+        "crates/iroha_data_model/Cargo.toml",
+        _replace_first(
+            "privacy-exact12-conformance = []",
+            'privacy-exact12-conformance = ["iroha_crypto/rand"]',
+        ),
+        (
+            "iroha_data_model privacy-exact12-conformance must remain an empty, "
+            "exact-surface feature without fixture or randomness edges",
+        ),
+    ),
+    "--negative-control-exact12-release-evidence-test-fixtures": NegativeControl(
+        "crates/iroha_core/Cargo.toml",
+        _replace_first(
+            '"iroha_data_model/privacy-exact12-conformance"',
+            '"iroha_data_model/test-fixtures"',
+        ),
+        (
+            "privacy release evidence must use the narrow exact-12 conformance "
+            "surface instead of general data-model fixtures",
+        ),
+    ),
+    "--negative-control-rust-toolchain-install-workflow": NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first(
+            '            RUSTUP_DIST_SERVER="https://static.rust-lang.org" \\\n', ""
+        ),
+        (
+            "privacy_native_bridge_tests must contain exactly one exact toolchain "
+            "install step",
+        ),
+    ),
+    "--negative-control-cargo-fetch-workflow": NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first(
+            '          CARGO_NET_OFFLINE: "false"\n',
+            '          CARGO_NET_OFFLINE: "true"\n',
+        ),
+        (
+            "privacy_native_bridge_tests must contain exactly one exact locked "
+            "Cargo fetch step",
+        ),
+    ),
+    "--negative-control-python-setup-cache-workflow": NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first(
+            "          update-environment: false\n",
+            "          update-environment: false\n          cache: pip\n",
+        ),
+        (
+            "all six native privacy jobs that consume Python must use only their "
+            "exact pinned setup-python 3.12 step with update-environment false and "
+            "no cache fields",
+            "privacy_swift_sdk_parse must match its reviewed source-bound native lane",
+        ),
+    ),
+    "--negative-control-python-path-threading-workflow": NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first(
+            "          SETUP_PYTHON_PATH: "
+            "${{ steps.privacy-python.outputs.python-path }}\n",
+            "          SETUP_PYTHON_PATH: python3\n",
+        ),
+        (
+            "privacy-sdk-guard must contain exactly one exact canonical mobile "
+            "Python binding step",
+            "setup-python output must be threaded into every Python provision, "
+            "verification, self-test, and the canonical mobile Python binding",
+            "every native privacy lane must thread only its exact setup-python output",
+        ),
+    ),
+    "--negative-control-swift-sdk-job-workflow": _sealed_lane_control(
+        "privacy_swift_sdk_parse"
+    ),
+    "--negative-control-jvm-sdk-job-workflow": _sealed_lane_control(
+        "privacy_jvm_sdk_tests"
+    ),
+    "--negative-control-csharp-sdk-job-workflow": _sealed_lane_control(
+        "privacy_csharp_sdk_tests"
+    ),
+    "--negative-control-js-sdk-job-workflow": _sealed_lane_control(
+        "privacy_javascript_sdk_tests"
+    ),
+    "--negative-control-guard-job-needs-workflow": NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first("    needs: [privacy_native_bridge_tests, ", "    needs: ["),
+        (
+            "privacy-sdk-guard must keep its exact job settings: needs, runs-on and "
+            "timeout-minutes, and nothing else",
+        ),
+    ),
+    "--negative-control-workflow-cancel-in-progress": NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first("  cancel-in-progress: false\n", "  cancel-in-progress: true\n"),
+        ("privacy SDK workflow must queue runs of one ref without cancelling them",),
+    ),
+    "--negative-control-bridge-header-command-workflow": _missing_guard_step_control(
+        "NoritoBridge privacy header parity", "bridge header parity"
+    ),
+    "--negative-control-bridge-header-negative-controls-workflow": (
+        _missing_guard_step_control(
+            "NoritoBridge privacy header negative controls",
+            "bridge header negative-controls",
+        )
+    ),
+    "--negative-control-bytecode-workflow": _missing_guard_step_control(
+        "Reject tracked Python bytecode", "tracked Python bytecode"
+    ),
+    "--negative-control-mobile-sdk-artifacts-selftest-workflow": (
+        _missing_guard_step_control(
+            "Mobile SDK artifact readiness checker self-test",
+            "mobile artifact checker self-test",
+        )
+    ),
+    "--negative-control-skip-runtime-env-workflow": _top_level_control(
+        'env:\n  PRIVACY_SDK_GUARD_SKIP_RUNTIME: "1"\n'
+    ),
+    "--negative-control-default-shell-workflow": _top_level_control(
+        "defaults:\n  run:\n    shell: bash -c true {0}\n"
+    ),
+    "--negative-control-skip-runtime-github-env-workflow": (
+        _guard_environment_control("PRIVACY_SDK_GUARD_SKIP_RUNTIME", "1")
+    ),
+    "--negative-control-guard-root-github-env-workflow": _guard_environment_control(
+        "PRIVACY_SDK_GUARD_ROOT", "/tmp/reviewed"
+    ),
+    "--negative-control-pull-request-filter-workflow": NegativeControl(
+        PRIVACY_WORKFLOW,
+        _replace_first("    branches: [main]\n", "    branches: [never]\n"),
+        (
+            "privacy SDK workflow must run for every pull request to main that "
+            "changes a listed path, with no other filter",
+        ),
+    ),
+    "--negative-control-backend-registry-owner-coverage": NegativeControl(
+        "javascript/iroha_js/src/verifyingKeyClient.js",
+        _replace_first(
+            '"pipa-r/pasta/confidential-transfer-v1"',
+            '"halo2/pasta/confidential-transfer-v1"',
+        ),
+        (
+            "javascript/iroha_js/src/verifyingKeyClient.js must own the exact "
+            "verifier registry labels",
+        ),
+    ),
+    "--negative-control-canonical-backend-alias-rejection-coverage": NegativeControl(
+        "python/iroha_python/src/iroha_python/_privacy_backends.py",
+        lambda source: source
+        + '\n_PENDING_PRODUCTION_BACKEND_ALIASES = {"siswithhints"}\n',
+        (
+            "python/iroha_python/src/iroha_python/_privacy_backends.py must not "
+            "expose or normalize a pending backend-alias category",
+        ),
+    ),
+    "--negative-control-negative-controls-workflow": _workflow_meta_control(
+        "--negative-control-negative-controls-workflow",
+        "privacy-sdk-guard must contain exactly one negative-controls step",
+        "privacy-sdk-guard must keep checkout, toolchain, setup, mobile Python "
+        "binding, provision, verification, fetch, tests, negative controls, "
+        "consumer, and final verification in canonical order",
+    ),
+    "--negative-control-negative-controls-comment-workflow": _workflow_meta_control(
+        "--negative-control-negative-controls-comment-workflow",
+        "privacy SDK negative controls run block contains a blank, commented, or "
+        f"malformed command at entry {NEGATIVE_CONTROL_COUNT - 2}",
+    ),
+    "--negative-control-negative-controls-order-workflow": _workflow_meta_control(
+        "--negative-control-negative-controls-order-workflow",
+        "privacy-sdk-guard must keep checkout, toolchain, setup, mobile Python "
+        "binding, provision, verification, fetch, tests, negative controls, "
+        "consumer, and final verification in canonical order",
+    ),
+    "--negative-control-negative-controls-inventory-parity": _workflow_meta_control(
+        "--negative-control-negative-controls-inventory-parity",
+        "privacy SDK negative-controls step must contain exactly "
+        f"{NEGATIVE_CONTROL_COUNT} commands",
+        "privacy SDK negative-controls step must run every dispatched control "
+        "once, in dispatch order",
+    ),
+}
+
+
 def check(overrides: dict[str, str] | None = None) -> None:
     overrides = overrides or {}
     errors: list[str] = []
@@ -1938,7 +2488,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         source = read(relative, overrides)
         for symbol in RETIRED_PUBLIC_SYMBOLS:
             require(
-                re.search(rf"\b{re.escape(symbol)}\b", source) is None,
+                not names_symbol(source, symbol),
                 f"{relative} must not expose retired generic symbol {symbol}",
                 errors,
             )
@@ -1967,7 +2517,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         )
         for symbol in RETIRED_PUBLIC_SYMBOLS:
             require(
-                re.search(rf"\b{re.escape(symbol)}\b", source) is None,
+                not names_symbol(source, symbol),
                 f"{relative} must not expose retired generic symbol {symbol}",
                 errors,
             )
@@ -1990,9 +2540,8 @@ def check(overrides: dict[str, str] | None = None) -> None:
             )
 
     backend_registry_sources = (
-        "javascript/iroha_js/src/toriiClient.js",
+        "javascript/iroha_js/src/verifyingKeyClient.js",
         "python/iroha_python/src/iroha_python/_privacy_backends.py",
-        "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/zk/VerifyingKeyBackendTag.java",
         "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/core/model/zk/VerifyingKeyBackendTag.kt",
         "IrohaSwift/Sources/IrohaSwift/VerifyingKeyBackendTag.swift",
         "csharp/src/Hyperledger.Iroha.Sdk/Zk/VerifyingKeyBackendTag.cs",
@@ -2009,6 +2558,11 @@ def check(overrides: dict[str, str] | None = None) -> None:
     for relative in backend_registry_sources:
         source = read(relative, overrides)
         require(
+            '"pipa-r/pasta/confidential-transfer-v1"' in source,
+            f"{relative} must own the exact verifier registry labels",
+            errors,
+        )
+        require(
             all(marker not in source for marker in retired_alias_markers),
             f"{relative} must not expose or normalize a pending backend-alias category",
             errors,
@@ -2019,6 +2573,12 @@ def check(overrides: dict[str, str] | None = None) -> None:
                 f"{relative} must treat retired protocol ID {protocol_id} as unsupported",
                 errors,
             )
+
+    require(
+        not (root / "java/iroha_android/src/main/java/org/hyperledger/iroha/android/model/zk/VerifyingKeyBackendTag.java").exists(),
+        "the duplicate Java verifier label owner must remain retired; Kotlin owns the registry labels",
+        errors,
+    )
 
     backend_registry_tests = (
         "javascript/iroha_js/test/openVerifyEnvelope.test.js",
@@ -2159,7 +2719,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         source = read(relative, overrides)
         for symbol in RETIRED_PUBLIC_SYMBOLS:
             require(
-                re.search(rf"\b{re.escape(symbol)}\b", source) is None,
+                not names_symbol(source, symbol),
                 f"{relative} retains retired generic privacy route {symbol}",
                 errors,
             )
@@ -2201,7 +2761,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         )
         for symbol in RETIRED_PUBLIC_SYMBOLS:
             require(
-                re.search(rf"\b{re.escape(symbol)}\b", cli_source) is None,
+                not names_symbol(cli_source, symbol),
                 f"Rust CLI must fail closed instead of exposing {symbol}",
                 errors,
             )
@@ -2400,6 +2960,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         "scripts/compute_workspace_source_manifest.py",
         "scripts/tests/check_privacy_cargo_materialization_test.py",
         "scripts/tests/check_privacy_jvm_native_gate_test.py",
+        "scripts/tests/check_privacy_sdk_guard_controls_test.py",
         "tools/kotlin-fixture-gen/**",
         "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/FixtureGeneratorRunner.kt",
         "kotlin/core-jvm/src/test/kotlin/org/hyperledger/iroha/sdk/core/model/instructions/TransferWirePayloadEncoderParityTest.kt",
@@ -2790,230 +3351,41 @@ def check(overrides: dict[str, str] | None = None) -> None:
         raise GuardFailure("\n".join(f"- {error}" for error in errors))
 
 
-if mode:
-    if not mode.startswith("--negative-control-"):
-        raise SystemExit(f"unknown mode: {mode}")
+def run_negative_control(name: str) -> None:
+    """Fail unless the guard rejects the control's mutation with exactly its errors."""
+    control = NEGATIVE_CONTROLS[name]
+    original = read(control.path, {})
+    mutated = control.mutate(original)
+    if mutated == original:
+        raise GuardFailure(f"negative control changed nothing: {name}")
+    expected = "\n".join(f"- {error}" for error in control.errors)
     try:
-        if mode in EXACT12_FEATURE_NEGATIVE_CONTROLS:
-            check_exact12_feature_boundary()
-        else:
-            check()
+        check({control.path: mutated})
+    except GuardFailure as error:
+        if str(error) != expected:
+            raise GuardFailure(
+                f"negative control was rejected for another reason: {name}\n"
+                f"expected:\n{expected}\nreported:\n{error}"
+            ) from error
+    else:
+        raise GuardFailure(f"negative control was not detected: {name}")
+
+
+if mode:
+    if mode not in NEGATIVE_CONTROLS:
+        raise SystemExit(f"unknown privacy SDK guard mode: {mode}")
+    try:
+        check()
     except (GuardFailure, SyntaxError, ValueError) as error:
         raise SystemExit(
             "negative control requires a valid canonical baseline:\n" + str(error)
         ) from error
-    overrides: dict[str, str] = {}
-    if mode in WORKFLOW_META_NEGATIVE_CONTROLS:
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = _mutate_workflow_meta_negative_control(
-            read(path, {}), mode
-        )
-    elif mode in {
-        "--negative-control-cargo-lock-native-workflow",
-        "--negative-control-cargo-lock-python-workflow",
-        "--negative-control-cargo-lock-guard-workflow",
-    }:
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        job = {
-            "--negative-control-cargo-lock-native-workflow": "privacy_native_bridge_tests",
-            "--negative-control-cargo-lock-python-workflow": "privacy_python_sdk_tests",
-            "--negative-control-cargo-lock-guard-workflow": "privacy-sdk-guard",
-        }[mode]
-        source = read(path, {})
-        match = re.search(
-            rf"(?ms)^  {re.escape(job)}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
-            source,
-        )
-        if match is None:
-            raise SystemExit(f"negative control cannot find workflow job: {job}")
-        block = match.group(0).replace("provision-ci", "bypassed-provision", 1)
-        overrides[path] = source[: match.start()] + block + source[match.end() :]
-    elif mode == "--negative-control-cargo-lock-helper-compatibility":
-        path = "ci/privacy_sdk_cargo_lockfile.sh"
-        overrides[path] = read(path, {}).replace(
-            "metadata --locked --format-version 1", "metadata --format-version 1", 1
-        )
-    elif mode == "--negative-control-cargo-config-workflow-path":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            '      - "**/.cargo/config"\n', "", 1
-        )
-    elif mode == "--negative-control-native-crates-workflow-path":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            '      - "crates/**"\n', "", 1
-        )
-    elif mode == "--negative-control-rust-toolchain-workflow-path":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            '      - "**/rust-toolchain"\n', "", 1
-        )
-    elif mode == "--negative-control-cargo-lock-workflow-path":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            '      - "**/Cargo.lock"\n', "", 1
-        )
-    elif mode == "--negative-control-cargo-manifest-workflow-path":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            '      - "**/Cargo.toml"\n', "", 1
-        )
-    elif mode == "--negative-control-vendor-workflow-path":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            '      - "vendor/**"\n', "", 1
-        )
-    elif mode == "--negative-control-rust-toolchain-install-workflow":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            '            RUSTUP_DIST_SERVER="https://static.rust-lang.org" \\\n',
-            "",
-            1,
-        )
-    elif mode == "--negative-control-cargo-fetch-workflow":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            '          CARGO_NET_OFFLINE: "false"\n',
-            '          CARGO_NET_OFFLINE: "true"\n',
-            1,
-        )
-    elif mode == "--negative-control-python-setup-cache-workflow":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            '          update-environment: false\n',
-            '          update-environment: false\n          cache: pip\n',
-            1,
-        )
-    elif mode == "--negative-control-python-path-threading-workflow":
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        overrides[path] = read(path, {}).replace(
-            "          SETUP_PYTHON_PATH: "
-            "${{ steps.privacy-python.outputs.python-path }}\n",
-            "          SETUP_PYTHON_PATH: python3\n",
-            1,
-        )
-    elif mode in {
-        "--negative-control-jvm-sdk-distribution-workflow",
-        "--negative-control-jvm-sdk-java-version-workflow",
-        "--negative-control-jvm-sdk-job-workflow",
-        "--negative-control-jvm-sdk-needs-workflow",
-        "--negative-control-jvm-sdk-setup-order-workflow",
-        "--negative-control-jvm-sdk-setup-workflow",
-        "--negative-control-jvm-sdk-test-workflow",
-        "--negative-control-csharp-sdk-dotnet-version-workflow",
-        "--negative-control-csharp-sdk-job-workflow",
-        "--negative-control-csharp-sdk-needs-workflow",
-        "--negative-control-csharp-sdk-setup-order-workflow",
-        "--negative-control-csharp-sdk-setup-workflow",
-        "--negative-control-csharp-sdk-test-workflow",
-        "--negative-control-js-sdk-install-order-workflow",
-        "--negative-control-js-sdk-install-workflow",
-        "--negative-control-js-sdk-job-workflow",
-        "--negative-control-js-sdk-needs-workflow",
-        "--negative-control-js-sdk-node-cache-workflow",
-        "--negative-control-js-sdk-node-setup-order-workflow",
-        "--negative-control-js-sdk-node-setup-workflow",
-        "--negative-control-js-sdk-node-version-workflow",
-        "--negative-control-js-sdk-runner-workflow",
-        "--negative-control-js-sdk-test-order-workflow",
-        "--negative-control-js-sdk-test-workflow",
-        "--negative-control-swift-sdk-job-workflow",
-        "--negative-control-swift-sdk-needs-workflow",
-        "--negative-control-swift-sdk-parse-workflow",
-        "--negative-control-swift-sdk-runner-workflow",
-    }:
-        lane = (
-            "privacy_jvm_sdk_tests"
-            if "jvm-sdk" in mode
-            else "privacy_csharp_sdk_tests"
-            if "csharp-sdk" in mode
-            else "privacy_javascript_sdk_tests"
-            if "js-sdk" in mode
-            else "privacy_swift_sdk_parse"
-        )
-        path = ".github/workflows/pr_privacy_sdk_guard.yml"
-        source = read(path, {})
-        match = re.search(
-            rf"(?ms)^  {re.escape(lane)}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
-            source,
-        )
-        if match is None:
-            raise SystemExit(f"negative control cannot find workflow job: {lane}")
-        block = match.group(0)
-        mutated_block = block.replace(
-            f"  {lane}:\n",
-            f"  {lane}:\n    # sealed lane mutation: {mode}\n",
-            1,
-        )
-        overrides[path] = source[: match.start()] + mutated_block + source[match.end() :]
-    elif mode == "--negative-control-js-privacy-abi-drift":
-        path = "javascript/iroha_js/src/crypto.js"
-        overrides[path] = read(path, {}).replace(
-            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 34",
-            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 22",
-            1,
-        )
-    elif mode == "--negative-control-python-privacy-abi-drift":
-        path = "python/iroha_python/src/iroha_python/crypto.py"
-        overrides[path] = read(path, {}).replace(
-            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 34",
-            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 22",
-            1,
-        )
-    elif mode == "--negative-control-canonical-backend-alias-rejection-coverage":
-        path = "python/iroha_python/src/iroha_python/_privacy_backends.py"
-        overrides[path] = read(path, {}) + (
-            '\n_PENDING_PRODUCTION_BACKEND_ALIASES = {"siswithhints"}\n'
-        )
-    elif mode == "--negative-control-exact12-bridge-test-fixtures":
-        path = "crates/connect_norito_bridge/Cargo.toml"
-        overrides[path] = read(path, {}).replace(
-            '"privacy-exact12-conformance"',
-            '"test-fixtures"',
-            1,
-        )
-    elif mode == "--negative-control-exact12-conformance-rand-edge":
-        path = "crates/iroha_data_model/Cargo.toml"
-        overrides[path] = read(path, {}).replace(
-            "privacy-exact12-conformance = []",
-            'privacy-exact12-conformance = ["iroha_crypto/rand"]',
-            1,
-        )
-    elif mode == "--negative-control-exact12-release-evidence-test-fixtures":
-        path = "crates/iroha_core/Cargo.toml"
-        overrides[path] = read(path, {}).replace(
-            '"iroha_data_model/privacy-exact12-conformance"',
-            '"iroha_data_model/test-fixtures"',
-            1,
-        )
-    else:
-        selector = sum(mode.encode("utf-8")) % 4
-        if selector == 0:
-            path = "javascript/iroha_js/src/privacyCapabilities.js"
-            overrides[path] = read(path, {}).replace(
-                '"iroha-zk-ams-v1"', '"zk-ams-recursive-admission-v0"', 1
-            )
-        elif selector == 1:
-            path = "python/iroha_python/src/iroha_python/privacy_catalog.py"
-            overrides[path] = read(path, {}).replace(
-                '"iroha-zk-x509-stark-p256-v1",',
-                '"iroha-jindo-polynomial-commitment-v1",',
-            )
-        elif selector == 2:
-            path = "javascript/iroha_js/src/index.js"
-            overrides[path] = read(path, {}) + "\nexport const privacyBuildProofV1 = null;\n"
-        else:
-            path = "crates/iroha_js_host/src/lib.rs"
-            overrides[path] = read(path, {}).replace("compiled_privacy_profile_catalog_v1()", "Ok(catalog)")
     try:
-        if mode in EXACT12_FEATURE_NEGATIVE_CONTROLS:
-            check_exact12_feature_boundary(overrides)
-        else:
-            check(overrides)
-    except (GuardFailure, SyntaxError, ValueError):
-        print(f"negative control rejected canonical privacy SDK drift: {mode}")
-        raise SystemExit(0)
-    raise SystemExit(f"negative control was not detected: {mode}")
+        run_negative_control(mode)
+    except (GuardFailure, SyntaxError, ValueError) as error:
+        raise SystemExit(str(error)) from error
+    print(f"negative control rejected canonical privacy SDK drift: {mode}")
+    raise SystemExit(0)
 
 try:
     check()
@@ -3028,6 +3400,8 @@ PY
 if [[ -z "${MODE}" ]]; then
   "${PYTHON_BIN}" -I -B \
     "${ROOT_DIR}/scripts/tests/check_privacy_retired_witness_boundary_test.py"
+  "${PYTHON_BIN}" -I -B \
+    "${ROOT_DIR}/scripts/tests/check_privacy_sdk_guard_controls_test.py"
   "${PYTHON_BIN}" -I -S \
     "${ROOT_DIR}/scripts/check_privacy_exact12_sdk_manifest_parity.py" \
     --require-ready

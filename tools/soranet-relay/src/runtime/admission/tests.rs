@@ -72,7 +72,9 @@ impl Scene {
     /// The relay has kept nothing of the attempt.
     fn assert_released(&self) {
         assert_eq!(self.context.registry.active_len(), 0);
-        let slot = self.congestion.reserve(self.remote, Instant::now());
+        // The slot and not the cooldown between two handshakes decides here.
+        let later = Instant::now() + Duration::from_secs(1);
+        let slot = self.congestion.reserve(self.remote, later);
         slot.expect("the congestion slot is free again");
         let slot = self.pending.acquire(self.remote);
         assert!(slot.is_some(), "the pending slot is free again");

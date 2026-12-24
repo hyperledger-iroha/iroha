@@ -351,9 +351,10 @@ def artifact_identity(artifacts):
          'complete Taira release required')
     identity = []
     for row, (name, package) in zip(artifacts, UPDATE_BINARIES, strict=True):
-        # Small optimized helpers can be under 1 MB. Keep the daemon floor
-        # and require room for an ELF64 header on every other executable.
-        minimum = 1_000_001 if name == 'iroha3d_taira' else 64
+        # The root updater itself executes only the daemon and `iroha`, so neither
+        # can be a placeholder. The other seven, kagami included, can be under 1 MB
+        # and only need room for an ELF64 header.
+        minimum = 1_000_001 if name in ('iroha3d_taira', 'iroha') else 64
         need(isinstance(row, dict) and row.get('name') == name and row.get('package') == package
              and isinstance(row.get('sha256'), str)
              and re.fullmatch('[0-9a-f]{64}', row['sha256'])
@@ -417,8 +418,7 @@ def validate_failed_start_prefix(failed, prefix, installed):
          'failed-start ancestor record identities differ')
 
 
-def validate_failed_start_chain(reference, deployment, baseline, operation, load_attempt,
-                                baseline_observations=None, candidate=None):
+def validate_failed_start_chain(reference, deployment, baseline, operation, load_attempt, candidate=None):
     """Authenticate a bounded oldest-to-newest chain while keeping completed health separate."""
     need(set(reference) == {'schema', 'attempts'}
          and reference['schema'] == FAILED_START_CHAIN_SCHEMA
@@ -431,7 +431,7 @@ def validate_failed_start_chain(reference, deployment, baseline, operation, load
     entries = []
     source_artifacts = {}
     previous_checkpoints = None
-    historical_health = baseline_observations
+    historical_health = None
     for index, ref in enumerate(reference['attempts']):
         failed_attempt_reference_identity(ref)
         need(ref['operation'] not in seen, 'failed-start chain repeats an operation')
@@ -723,6 +723,9 @@ def observe(row, *, after=False, allow_unavailable=False, expected_commit=None, 
     need(actual == cmd or first, 'daemon argv differs: ' + row['role'])
     need(os.readlink(f'/proc/{pid}/exe') == identity['executable'],
          'daemon executable differs: ' + row['role'])
+    if after:
+        # The predecessor may predate release profiles; the candidate must carry its own.
+        require_inrou_label(row['role'], pid, CANDIDATE_COMMIT, ATTEMPT.name)
     public = None
     unavailable = None
     try:
@@ -1318,21 +1321,18 @@ def require_retained_restore_proof(restored, stopped, *, source, network, allow_
     return False
 
 
-def require_completed_restore_modes(completed, strict_modes, *, modern):
+def require_completed_restore_modes(completed, strict_modes):
     need(len(strict_modes) == 4 and all(type(mode) is bool for mode in strict_modes),
          'completed restore cohort is not exact')
     all_strict = all(strict_modes)
     need(completed.get('retained_native_snapshot_verified') is all_strict,
          'completed snapshot verification contradicts native proofs')
-    if modern:
-        expected = ['native_strict_restore' if strict else 'native_authenticated_kura_replay'
-                    for strict in strict_modes]
-        need(completed.get('retained_native_state_verified') is True
-             and completed.get('native_recovery_modes') == expected
-             and completed.get('historical_genesis_replay_supported') is (not all_strict),
-             'completed native state or recovery modes contradict native proofs')
-    else:
-        need(all_strict, 'legacy predecessor requires Strict restore')
+    expected = ['native_strict_restore' if strict else 'native_authenticated_kura_replay'
+                for strict in strict_modes]
+    need(completed.get('retained_native_state_verified') is True
+         and completed.get('native_recovery_modes') == expected
+         and completed.get('historical_genesis_replay_supported') is (not all_strict),
+         'completed native state or recovery modes contradict native proofs')
 
 
 def install_unit(path, raw, expected, mode):
@@ -1739,18 +1739,13 @@ def verify_cohort_observation_owner(intent):
     return owner
 
 
-def retained_public_record(directory, name, digest=None, budget=None):
-    """Read a bounded root-owned public receipt, optionally pinned by captured bytes."""
+def retained_public_record(directory, name):
+    """Read a bounded root-owned public receipt."""
     path = directory / name
     before = stamp(path)
     need(before[6] <= 8 * 1024 * 1024, 'retained public record exceeds bound')
     raw = path.read_bytes()
     need(before == stamp(path), 'retained public record changed during read')
-    if digest is not None:
-        need(re.fullmatch('[0-9a-f]{64}', digest)
-             and hashlib.sha256(raw).hexdigest() == digest, 'failed-start public record digest differs')
-    if budget is not None:
-        budget.consume(raw)
     return json.loads(raw)
 
 
@@ -1830,11 +1825,12 @@ def capture_installation(request):
 
 
 def retained_attempt(plan):
-    """Verify completion separately from an explicitly authenticated failed installation."""
+    """Verify the completed or observed installation that a v2 update replaces."""
+    need(plan['schema'] == 'taira.daemon-update.plan.v2' and 'failed_start' not in plan,
+         'only v2 update plans without a failed start have a live predecessor')
     prior = plan['retained_predecessor']
     if PREDECESSOR.get('kind') == 'observed-installation':
-        need(plan['schema'] == 'taira.daemon-update.plan.v2' and 'failed_start' not in plan
-             and set(prior) == {'schema', 'observation', 'observation_sha256'}
+        need(set(prior) == {'schema', 'observation', 'observation_sha256'}
              and prior['schema'] == 'taira.observed-installation-predecessor.v1',
              'first adoption requires its explicit observed predecessor')
         observation = prior['observation']
@@ -1884,55 +1880,18 @@ def retained_attempt(plan):
              and row['public']['network_id'] == NETWORK for row in before),
          'installed predecessor runtime differs')
     strict_modes = [require_retained_restore_proof(recovered, checkpoint, source=PREDECESSOR['commit'],
-        network=NETWORK, allow_authenticated_replay=plan['schema'].endswith('.v2'),
+        network=NETWORK, allow_authenticated_replay=True,
         expected_invocation=observed.get('systemd', {}).get('InvocationID'))
         for recovered, checkpoint, observed in zip(restored, checkpoints, before, strict=True)]
     completed = public_record('result.json')
-    require_completed_restore_modes(completed, strict_modes, modern=plan['schema'].endswith('.v2'))
+    require_completed_restore_modes(completed, strict_modes)
     need(completed.get('schema') == PREDECESSOR['result_schema']
          and completed.get('runtime_update_complete') is True
          and completed.get('state_preserved') is True
          and completed.get('commit') == PREDECESSOR['commit'] and completed.get('network_id') == NETWORK,
          'installed predecessor completion receipt differs')
-    installed_plan = intent
-    if 'failed_start' in plan:
-        reference = plan['failed_start']
-        need(set(reference) == {'schema', 'attempts', 'installed'}
-             and set(reference['installed']) == {'commit', 'attempt_name', 'daemon'},
-             'failed-start chain plan fields differ')
-        budget = FailedStartRecordBudget()
-
-        def load_attempt(ref):
-            directory = BASE / ref['operation']
-            stamp(directory, True)
-            # Partial observations never substitute for a terminal outcome.
-            for name in ('result.json', 'rollback.json'):
-                need(not os.path.lexists(directory / name),
-                     'failed-start attempt has a success or rollback marker: ' + name)
-            records = {name: retained_public_record(directory, name, value['sha256'], budget)
-                       for name, value in ref['records'].items()}
-            return records['intent.json'], records
-
-        public_reference = {key: value for key, value in reference.items() if key != 'installed'}
-        installed, entries = validate_failed_start_chain(
-            public_reference, plan['deployment'], intent, plan['operation'], load_attempt,
-            baseline_observations=before, candidate=plan)
-        need(installed == reference['installed'] and installed['commit'] == OLD
-             and installed['daemon'] == str(PREVIOUS_DAEMON), 'failed-start installed identity differs')
-        # Verify every retained ancestor prefix in the live journal. The final
-        # stop barrier independently freezes and verifies the newest prefix.
-        for failed, records in entries:
-            for checkpoint in records['checkpoint-stopped.json']:
-                require_retained_tip(checkpoint['role'], checkpoint['kura_tip'])
-        installed_plan, records = entries[-1]
-        for name, _, digest, size in artifact_identity(installed_plan['artifacts']):
-            path = PREVIOUS_DAEMON.with_name(name)
-            need(native_digest(path) == digest and stamp(path)[6] == size,
-                 'failed-start installed artifact differs')
-        before, checkpoints = records['before.json'], records['checkpoint-stopped.json']
-    validate_candidate_transition(plan['commit'], plan['artifacts'], PREDECESSOR['commit'],
-                                  installed_plan)
-    for original, current in zip(installed_plan['units'], plan['units'], strict=True):
+    validate_candidate_transition(plan['commit'], plan['artifacts'], PREDECESSOR['commit'], intent)
+    for original, current in zip(intent['units'], plan['units'], strict=True):
         need(original['after'] == current['before'] and original['after_sha256'] == current['before_sha256'],
              'successor changed installed predecessor unit')
     return before, checkpoints
@@ -1940,14 +1899,15 @@ def retained_attempt(plan):
 
 # Only the signed template shipped beside these scripts can authorize a
 # release-specific namespace transition. Update guests have no checkout.
-INROU_TEMPLATE_SHA256 = 'ee3a0da024e01bf4fbbdfc9ca9c88de3cb941e8c74427bc6f03ec4ca3dabebdc'
+INROU_TEMPLATE_SHA256 = '6fa9a2552b7abd4b2961ef32702a3185eb6fb276300a24d2efa6c77519292737'
 INROU_TEMPLATE = None
 APPARMOR_DIR = Path('/etc/apparmor.d')
 APPARMOR_PROFILES = Path('/sys/kernel/security/apparmor/profiles')
+INROU_DISTRO_PROFILES = {'bwrap', 'unpriv_bwrap'}
 
 
-def install_inrou_profile(template, commit, operation=None):
-    """Load only the four new native paths or one exact immutable update executable."""
+def inrou_policy(template, commit, operation=None):
+    """Render the signed template for one release as its name, all its profile names and bytes."""
     need(isinstance(template, bytes) and hashlib.sha256(template).hexdigest() == INROU_TEMPLATE_SHA256,
          'unexpected Taira Inrou profile template')
     need(re.fullmatch('[0-9a-f]{40}', commit), 'invalid Taira release commit')
@@ -1960,50 +1920,134 @@ def install_inrou_profile(template, commit, operation=None):
         daemon = f'/private/runtime/taira-public-reset/release-{suffix}/bin/iroha3d_taira'
         need(policy.count(native.encode()) == 2, 'unexpected Taira executable binding')
         policy = policy.replace(native.encode(), daemon.encode())
-        for prefix in ('taira-inrou-', 'taira-drop-'):
+        for prefix in ('taira-inrou-', 'taira-sanitize-', 'taira-drop-'):
             policy = policy.replace((prefix + commit).encode(), (prefix + suffix).encode())
     name = 'taira-inrou-' + suffix
+    return name, {name, name + '//wrap', 'taira-sanitize-' + suffix, 'taira-drop-' + suffix}, policy
+
+
+def inrou_profile_state(name, targets, policy):
+    """Check the host's bubblewrap profiles and any retained release profile, changing neither.
+
+    Return the profile path, whether it is retained, and the target names loaded in any mode.
+    """
     path = APPARMOR_DIR / name
     stamp(APPARMOR_DIR, True)
-    distro = {'bwrap', 'unpriv_bwrap'}
-    targets = {name, name + '//wrap', 'taira-drop-' + suffix}
     profiles = APPARMOR_PROFILES.read_text().splitlines()
-    need(all(p + ' (enforce)' in profiles for p in distro), 'expected OVH bubblewrap profiles missing')
+    need(all(p + ' (enforce)' in profiles for p in INROU_DISTRO_PROFILES),
+         'expected OVH bubblewrap profiles missing')
     loaded = {line.split(' (', 1)[0] for line in profiles} & targets
-    if os.path.lexists(path):
+    retained = os.path.lexists(path)
+    if retained:
         before = stamp(path)
         need(before[6] == len(policy) and path.read_bytes() == policy and stamp(path) == before,
              'existing Taira Inrou profile differs')
     else:
         need(not loaded, 'Taira Inrou profile already loaded without a retained file')
-        # Parse without loading. Publish by exclusive hard link so a concurrent
+    return path, retained, loaded
+
+
+@contextlib.contextmanager
+def parsed_inrou_profile(policy, directory=None):
+    """Yield a temporary copy that the host's parser accepts. Nothing is loaded."""
+    with tempfile.NamedTemporaryFile(dir=directory, prefix='.taira-', mode='wb') as staged:
+        staged.write(policy)
+        staged.flush()
+        os.fchmod(staged.fileno(), 0o644)
+        os.fsync(staged.fileno())
+        subprocess.run(['/usr/sbin/apparmor_parser', '-K', '-Q', staged.name],
+                       check=True, timeout=30, stdin=subprocess.DEVNULL, capture_output=True)
+        yield staged.name
+
+
+def check_inrou_host(template, commit, operation):
+    """Refuse a host that cannot take this update's profile, before any attempt exists.
+
+    The profile loads later, just before the stop: once loaded it would also attach
+    to the candidate's own configuration checks and replays.
+    """
+    name, targets, policy = inrou_policy(template, commit, operation)
+    # Its own attachment and re-exec rules. Any other runtime root would load the
+    # profile and leave the daemon outside it.
+    need(policy.count(b' ' + os.fsencode(DAEMON) + b' ') == 2,
+         'Taira Inrou profile does not name the update executable: ' + str(DAEMON))
+    inrou_profile_state(name, targets, policy)
+    try:
+        with parsed_inrou_profile(policy):
+            pass
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError('AppArmor parser rejects the Taira Inrou profile: '
+                           + (error.stderr or b'').decode(errors='replace')[-2000:].strip()) from error
+
+
+def install_inrou_profile(template, commit, operation=None):
+    """Load only the four new native paths or one exact immutable update executable."""
+    name, targets, policy = inrou_policy(template, commit, operation)
+    path, retained, loaded = inrou_profile_state(name, targets, policy)
+    if not retained:
+        # Publish the parsed copy by exclusive hard link so a concurrent
         # installation can never be overwritten, even on a short write.
-        with tempfile.NamedTemporaryFile(dir=APPARMOR_DIR, prefix='.taira-', mode='wb') as staged:
-            staged.write(policy)
-            staged.flush()
-            os.fchmod(staged.fileno(), 0o644)
-            os.fsync(staged.fileno())
-            subprocess.run(['/usr/sbin/apparmor_parser', '-K', '-Q', staged.name],
-                           check=True, timeout=30, stdin=subprocess.DEVNULL, capture_output=True)
-            os.link(staged.name, path)
+        with parsed_inrou_profile(policy, APPARMOR_DIR) as staged:
+            os.link(staged, path)
         sync(APPARMOR_DIR)
-    if not loaded:
-        subprocess.run(['/usr/sbin/apparmor_parser', '-K', '-a', path],
+    if loaded != targets:
+        # An interrupted load leaves some of the names. Replace those from the
+        # retained bytes just checked; a first load must not replace anything.
+        subprocess.run(['/usr/sbin/apparmor_parser', '-K', '-r' if loaded else '-a', path],
                        check=True, timeout=30, stdin=subprocess.DEVNULL, capture_output=True)
     profiles = APPARMOR_PROFILES.read_text().splitlines()
-    need(all(p + ' (enforce)' in profiles for p in distro | targets),
+    need(all(p + ' (enforce)' in profiles for p in INROU_DISTRO_PROFILES | targets),
          'Taira Inrou confinement is incomplete')
+
+
+def require_inrou_label(role, pid, commit, operation=None):
+    """Require a running validator to carry its own release profile in enforce mode.
+
+    A loaded profile proves nothing about a process: the kernel attaches it by
+    executable path at exec, and a daemon that no profile matches runs unconfined.
+    """
+    expected = 'taira-inrou-' + commit + ('-' + operation if operation else '') + ' (enforce)'
+    raw = read_bounded_proc(Path('/proc') / str(pid) / 'attr/apparmor/current', 4096)
+    actual = raw.decode(errors='replace').strip()
+    need(actual == expected, f'{role} runs under AppArmor label {actual!r}, not {expected!r}')
+
+
+def probe_inrou_label(commit, operation):
+    """Prove that the loaded profile attaches to the candidate while the old validators still run.
+
+    `--version` reads no configuration, key or store. The exited process stays unreaped
+    until its label is read, so the probe cannot lose a race with a short-lived program.
+    """
+    process = subprocess.Popen([str(DAEMON), '--version'], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV)
+    try:
+        deadline = time.monotonic() + 60
+        while (ended := os.waitid(os.P_PID, process.pid,
+                                  os.WEXITED | os.WNOWAIT | os.WNOHANG)) is None:
+            need(time.monotonic() < deadline, 'candidate label probe did not exit')
+            time.sleep(0.05)
+        need(ended.si_code == os.CLD_EXITED and ended.si_status == 0, 'candidate label probe failed')
+        require_inrou_label('candidate probe', process.pid, commit, operation)
+    finally:
+        process.kill()  # Has no effect on a process that already exited.
+        process.wait()
 
 
 def apply(plan, capacity_source):
     global CONFIG_RETIREMENT
     validate_update_plan_shape(plan)
+    # The native stopped-owner maintenance accepts only v2, so a v1 plan would stop
+    # all four validators and then always fail.
+    need(plan['schema'] == 'taira.daemon-update.plan.v2',
+         'only v2 update plans can be applied: native maintenance refuses v1 after the '
+         'validators stop; review v1 history offline with --plan-only')
     configure(plan)
     need(os.geteuid() == 0 and plan['network_id'] == NETWORK, 'guest or network differs')
     need(plan['commit'] != PREDECESSOR['commit'], 'candidate cannot repeat the completed runtime')
     need(tuple(row['role'] for row in plan['units']) == ROLES, 'four ordered roles required')
     identity = artifact_identity(plan['artifacts'])
     capacity_before = storage_capacity(plan, capacity_source, 'apply')
+    check_inrou_host(INROU_TEMPLATE, plan['commit'], plan['operation'])
     retained = retained_attempt(plan)
     # Installed unit bytes and retained config/state metadata bind the old cohort.
     # A crash-looping peer need not answer HTTP before the cohort is stopped.
@@ -2028,6 +2072,9 @@ def apply(plan, capacity_source):
     # binds the approved build here; /status verifies actual source after start.
     version = command([DAEMON, '--version'], name='candidate-version').decode()
     need(version.startswith('iroha3d '), 'candidate is not the native Iroha daemon')
+    # Later steps need this CLI while the validators are stopped. Prove here that it runs.
+    cli_version = command([CLI, '--version'], name='candidate-cli-version').decode()
+    need(cli_version.startswith('iroha '), 'candidate is not the native Iroha CLI')
     before = []
     for index, row in enumerate(plan['units']):
         raw = base64.b64decode(row['before'], validate=True)
@@ -2047,12 +2094,9 @@ def apply(plan, capacity_source):
         write_new(ATTEMPT / (row['role'] + '.before.service'), raw)
         write_new(ATTEMPT / (f'iroha3d-{row["role"]}.service'), after, snapshot['unit_stamp'][2] & 0o7777)
     record('retained-entry.json', before)
-    # Native retirement owns the v2 retained installation. The v1 recovery corridor
-    # keeps its existing config validation and never invokes the v2-only adapter.
-    prepared_configs = (retire_validator_configs(plan['operation'], 'prepare', before)
-                        if plan['schema'].endswith('.v2') else None)
-    check_paths = ([Path(row['staged_path']) for row in prepared_configs['rows']]
-                   if prepared_configs is not None else [retained_config(role) for role in ROLES])
+    # Native retirement owns the retained installation.
+    prepared_configs = retire_validator_configs(plan['operation'], 'prepare', before)
+    check_paths = [Path(row['staged_path']) for row in prepared_configs['rows']]
     for index, config in enumerate(check_paths):
         native_private_command([DAEMON, '--config', config, '--genesis-manifest-json',
                  GENESIS_MANIFEST, '--sora', '--check-config'],
@@ -2066,6 +2110,7 @@ def apply(plan, capacity_source):
         print(json.dumps(replayed), flush=True)
         return
     install_inrou_profile(INROU_TEMPLATE, plan['commit'], plan['operation'])
+    probe_inrou_label(plan['commit'], plan['operation'])
     record('capacity-before-stop.json', storage_capacity(plan, capacity_source, 'apply'))
     installed = []
     new_start_attempted = False
@@ -2076,25 +2121,19 @@ def apply(plan, capacity_source):
         # systemd can clear InvocationID as soon as a unit becomes inactive.
         # Recheck the retained running cohort under both locks immediately
         # before stop. Only that invocation may supply its shutdown journal.
-        modern = plan['schema'].endswith('.v2')
-        if modern:
-            verify_cohort_processes(before)
+        verify_cohort_processes(before)
         record('stop-intent.json', {'units': UNITS, 'configuration_or_ledger_mutation': False})
         validator_stop_attempted = True
         stopped = stop_all()
         validator_stop_confirmed = True
         record('stopped.json', {'all_four_stopped': True, 'observations': stopped})
         for row, state, unit in zip(before, stopped, UNITS, strict=True):
-            if modern:
-                # stopped.json is the unmodified terminal observation.
-                # before.json and checkpoint-stopped.json identify the
-                # verified pre-stop process even when its ID was cleared.
-                invocation = row['systemd']['InvocationID']
-                need(state['unit'] == unit and state['systemd']['InvocationID'] in ('', invocation),
-                     'stopped validator invocation changed: ' + unit)
-            else:
-                # Failed-start recovery has no running predecessor to attest.
-                row['systemd'] = state['systemd']
+            # stopped.json is the unmodified terminal observation.
+            # before.json and checkpoint-stopped.json identify the
+            # verified pre-stop process even when its ID was cleared.
+            invocation = row['systemd']['InvocationID']
+            need(state['unit'] == unit and state['systemd']['InvocationID'] in ('', invocation),
+                 'stopped validator invocation changed: ' + unit)
         record('before.json', before)
         checkpoints = [checkpoint_barrier(row, stopped=True, prior=prior)
                        for row, prior in zip(before, retained[1], strict=True)]
@@ -2104,9 +2143,8 @@ def apply(plan, capacity_source):
             require_retained_tip(replay['role'], replay['kura_tip'])
         record('cohort-retained-tip.json', retained_tip)
         stopped_owner_maintenance(plan['operation'])
-        if prepared_configs is not None:
-            config_install_attempted = True
-            CONFIG_RETIREMENT = retire_validator_configs(plan['operation'], 'install', before, prepared_configs)
+        config_install_attempted = True
+        CONFIG_RETIREMENT = retire_validator_configs(plan['operation'], 'install', before, prepared_configs)
         for row, original in zip(plan['units'], before, strict=True):
             path = Path('/etc/systemd/system') / f'iroha3d-{row["role"]}.service'
             install_unit(path, base64.b64decode(row['after']), base64.b64decode(row['before']),
@@ -2142,8 +2180,7 @@ def apply(plan, capacity_source):
                                 minimum_heights=minimum_heights, sample_receipts=initial_samples)
         record('after.json', after)
         record('cohort-initial-quorum.json', {'samples': initial_samples})
-        restored = [verify_restored_checkpoint(row, checkpoint,
-                    **({'allow_authenticated_replay': True} if plan['schema'].endswith('.v2') else {}))
+        restored = [verify_restored_checkpoint(row, checkpoint, allow_authenticated_replay=True)
                     for row, checkpoint in zip(after, checkpoints, strict=True)]
         record('checkpoint-restored.json', restored)
         # Public doctor is an independently invoked diagnostic. Deployment
@@ -2163,8 +2200,7 @@ def apply(plan, capacity_source):
                                      'quorum_confirmations': final_samples,
                                      'startup_processes_unchanged': True})
         verify_cohort_processes(final, startup_processes)
-        result = {'schema': ('taira.daemon-update.result.v2' if plan['schema'].endswith('.v2')
-                             else 'taira.daemon-update.result.v1'), 'runtime_update_complete': True,
+        result = {'schema': 'taira.daemon-update.result.v2', 'runtime_update_complete': True,
                   'commit': plan['commit'], 'network_id': NETWORK, 'state_preserved': True,
                   'canary_applied_verified': False, 'application_ready': False,
                   'retained_native_snapshot_verified': all(row['native_strict_checkpoint_verified'] for row in restored),
@@ -2175,13 +2211,12 @@ def apply(plan, capacity_source):
                   'all_own_retained_tips_verified_after_final_observation': True,
                   'historical_genesis_replay_supported': False,
                   'historical_replay_limitation': 'Preserve the authenticated current snapshot at or after the deployment replay floor. No historical blocks were rewritten.',
-                  'next_action': 'prove a fresh signed transaction Applied under the new runtime'}
-        if plan['schema'].endswith('.v2'):
-            result['retained_native_state_verified'] = True
-            result['native_recovery_modes'] = [row.get('proof_kind', 'native_strict_restore') for row in restored]
-            if not result['retained_native_snapshot_verified']:
-                result['historical_genesis_replay_supported'] = True
-                result['historical_replay_limitation'] = ('Native policy required reexecution of original signed genesis and every certified Kura block; the retained canonical prefix is unchanged. Snapshot cache bytes were not used as executed World authority.')
+                  'next_action': 'prove a fresh signed transaction Applied under the new runtime',
+                  'retained_native_state_verified': True,
+                  'native_recovery_modes': [row.get('proof_kind', 'native_strict_restore') for row in restored]}
+        if not result['retained_native_snapshot_verified']:
+            result['historical_genesis_replay_supported'] = True
+            result['historical_replay_limitation'] = ('Native policy required reexecution of original signed genesis and every certified Kura block; the retained canonical prefix is unchanged. Snapshot cache bytes were not used as executed World authority.')
         record('result.json', result)
         print(json.dumps(result), flush=True)
     except BaseException as error:

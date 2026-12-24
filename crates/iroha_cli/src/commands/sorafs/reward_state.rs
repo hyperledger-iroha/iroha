@@ -801,7 +801,8 @@ mod tests {
         }
         assert_eq!(fs::read(&path).unwrap(), halted);
         // Filing a dispute pays nothing, so relays can still object.
-        process(&path, &sample_budget_id_hex(), 9, 500).unwrap_err();
+        let error = process(&path, &sample_budget_id_hex(), 9, 500).unwrap_err();
+        assert!(format!("{error:#}").contains("wrong bond"), "{error:#}");
         file_dispute(&path, 7).unwrap();
 
         assert!(resume("11".repeat(32)).is_err());

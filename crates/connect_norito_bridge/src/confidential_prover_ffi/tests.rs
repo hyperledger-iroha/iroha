@@ -182,3 +182,147 @@ fn unconserved_redemption_returns_stable_public_amount_error_and_clears_c_output
     assert_eq!(job_prove(job), Err(CLOSED));
     close(id).unwrap();
 }
+
+/// Every text a host can take from a failure: message, debug form and source chain.
+fn failure_text(error: &ConfidentialProverError) -> String {
+    let mut text = format!("{error}\n{error:?}");
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        text.push_str(&format!("\n{cause}\n{cause:?}"));
+        source = cause.source();
+    }
+    text
+}
+
+/// Encodings in which text could carry the start of one witness word.
+fn witness_encodings(word: &[u8; 32]) -> [String; 3] {
+    let start = &word[..4];
+    let list = format!("{start:?}");
+    [
+        hex::encode(start),
+        hex::encode_upper(start),
+        list[1..list.len() - 1].to_owned(),
+    ]
+}
+
+#[test]
+fn wallet_proving_failure_never_contains_witness_text() {
+    const AMOUNT: u128 = 7_318_442_906;
+    // Every byte is distinct, and the last one keeps the word a canonical field element.
+    let word = |first: u8| -> [u8; 32] {
+        std::array::from_fn(|index| if index == 31 { 1 } else { first + index as u8 })
+    };
+    let (key, rho, output_rho) = (word(0x51), word(0x81), word(0xB1));
+    let asset = AssetDefinitionId::from_uuid_bytes([
+        1, 2, 3, 4, 5, 6, 0x47, 8, 0x89, 10, 11, 12, 13, 14, 15, 16,
+    ])
+    .unwrap();
+    let diversifier = default_confidential_diversifier_v2();
+    let owner = derive_confidential_owner_tag_v2_with_diversifier(&key, diversifier).unwrap();
+    let leaf = derive_confidential_note_v2(&asset.to_string(), AMOUNT, rho, owner).unwrap();
+    let path = compute_confidential_merkle_path_v3(&[leaf], 0).unwrap();
+    let network_hash = Hash::new(b"mobile-wallet-prover-test");
+    let network = super::super::network_id_from_raw_bytes(network_hash.as_ref()).unwrap();
+    let prover = ConfidentialProver::new(network, &asset, Zeroizing::new(key)).unwrap();
+
+    let input = |leaf_index| ConfidentialTransferInputV2 {
+        amount: AMOUNT,
+        rho,
+        diversifier,
+        leaf_index,
+    };
+    let output = |amount| ConfidentialTransferOutputV2 {
+        amount,
+        rho: output_rho,
+        owner_tag: owner,
+    };
+    let leaves = [leaf];
+    let tree = |root| ConfidentialTree::Commitments {
+        root,
+        leaves: &leaves,
+    };
+    let misdirected = [ConfidentialMerklePathV2 {
+        root: path.root,
+        siblings: path.siblings.clone(),
+        directions: vec![1; 16],
+        witness_nodes: Vec::new(),
+    }];
+    let wrong_root = word(0x21);
+    let redeem = |public_amount, change| {
+        let input = ConfidentialUnshieldInputV2 {
+            amount: AMOUNT,
+            rho,
+            diversifier,
+            leaf_index: 0,
+        };
+        prover.prove_unshield(tree(path.root), vec![input], public_amount, change)
+    };
+    let failures = [
+        prover.prove_transfer(tree(path.root), vec![], vec![output(AMOUNT)]),
+        prover.prove_transfer(tree(path.root), vec![input(1)], vec![output(AMOUNT)]),
+        prover.prove_transfer(
+            ConfidentialTree::Paths {
+                root: wrong_root,
+                paths: &misdirected,
+            },
+            vec![input(0)],
+            vec![output(AMOUNT)],
+        ),
+        prover.prove_transfer(
+            ConfidentialTree::Paths {
+                root: path.root,
+                paths: &misdirected,
+            },
+            vec![input(0)],
+            vec![output(AMOUNT)],
+        ),
+        prover.prove_transfer(
+            tree(path.root),
+            vec![input(0), input(0)],
+            vec![output(AMOUNT)],
+        ),
+        prover.prove_transfer(tree(path.root), vec![input(0)], vec![]),
+        prover.prove_transfer(tree(path.root), vec![input(0)], vec![output(AMOUNT + 1)]),
+        redeem(AMOUNT + 1, None),
+        redeem(AMOUNT - 1, None),
+        prover.prove_transfer(tree(wrong_root), vec![input(0)], vec![output(AMOUNT)]),
+    ];
+
+    let mut witness = vec![AMOUNT.to_string(), format!("{AMOUNT:x}")];
+    for secret in [&key, &rho, &output_rho, &diversifier, &owner, &leaf] {
+        witness.extend(witness_encodings(secret));
+        // The search must find a word that did leak, in each encoding.
+        for leaked in [
+            hex::encode(secret),
+            hex::encode_upper(secret),
+            format!("{secret:?}"),
+        ] {
+            assert!(witness.iter().any(|needle| leaked.contains(needle)));
+        }
+    }
+    let codes = failures.map(|failure| {
+        let error = failure.expect_err("every case must fail");
+        let text = failure_text(&error);
+        for secret in &witness {
+            assert!(!text.contains(secret.as_str()), "{secret} in {text}");
+        }
+        native_error(error)
+    });
+    assert_eq!(codes, [-11, -15, -14, -16, -17, -18, -19, -21, -22, -24]);
+
+    // The C boundary reports the same proving failure as a bare code without output.
+    let id = create(network_hash.as_ref(), asset.to_string().as_bytes(), &key).unwrap();
+    let job = job_create(id, 0, &wrong_root, 0, 0).unwrap();
+    let (low, high) = (AMOUNT as u64, (AMOUNT >> 64) as u64);
+    job_input(job, low, high, &rho, &diversifier, 0).unwrap();
+    job_output(job, low, high, &output_rho, &owner).unwrap();
+    job_commitments(job, &leaf).unwrap();
+    let mut pointer = std::ptr::dangling_mut::<u8>();
+    let mut length = 99;
+    let status =
+        unsafe { connect_norito_confidential_prover_job_prove_v1(job, &mut pointer, &mut length) };
+    assert_eq!(status, -24);
+    assert!(pointer.is_null());
+    assert_eq!(length, 0);
+    close(id).unwrap();
+}

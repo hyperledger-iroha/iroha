@@ -389,9 +389,11 @@ impl<C: HostCommands> HostNetwork<C> {
             },
         ];
         // Addresses and routes disappear with the interface. `add` refuses to
-        // take over existing host state, which `replace` would not.
+        // take over existing host state, which `replace` would not. The kernel
+        // would add the network of each address as a route of its own and then
+        // refuse the same session route, so only the session routes are added.
         for address in &session.tunnel_addresses {
-            steps.push(ip_add("address", address, interface));
+            steps.push(ip_add("address", address, interface, &["noprefixroute"]));
         }
         for family in IpFamily::ALL {
             let address = match family {
@@ -464,7 +466,7 @@ impl<C: HostCommands> HostNetwork<C> {
             undo: Some(link(&["down"])),
         });
         for route in &session.session_routes {
-            steps.push(ip_add("route", route, interface));
+            steps.push(ip_add("route", route, interface, &[]));
         }
         steps
     }
@@ -615,20 +617,23 @@ fn flow_deletion(source: IpAddr) -> Vec<String> {
     .map(str::to_owned)
     .to_vec()
 }
-fn ip_add(object: &str, cidr: &ParsedCidr, interface: &str) -> Step {
+fn ip_add(object: &str, cidr: &ParsedCidr, interface: &str, flags: &[&str]) -> Step {
     let address = cidr.render();
+    let command = [
+        cidr.family().flag(),
+        object,
+        "add",
+        &address,
+        "dev",
+        interface,
+    ];
     Step {
         program: IP,
-        apply: [
-            cidr.family().flag(),
-            object,
-            "add",
-            &address,
-            "dev",
-            interface,
-        ]
-        .map(str::to_owned)
-        .to_vec(),
+        apply: [&command[..], flags]
+            .concat()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         undo: None,
     }
 }
@@ -758,10 +763,47 @@ mod tests {
         /// Tracked connections as client and remote address.
         flows: BTreeSet<(String, String)>,
     }
+    /// Addresses and routes, which the kernel removes together with their interface.
+    #[derive(Default)]
+    struct Network {
+        /// Interface and address, and whether the kernel adds the network of the address as a route.
+        addresses: Vec<(String, ParsedCidr, bool)>,
+        /// Interface of each network, prefix length and metric.
+        routes: BTreeMap<(IpAddr, u8, u32), String>,
+    }
+    impl Network {
+        fn route(cidr: &ParsedCidr, metric: u32) -> (IpAddr, u8, u32) {
+            let hosts = u32::from(cidr.family().max_prefix() - cidr.prefix);
+            let network = match cidr.address {
+                IpAddr::V4(ip) => {
+                    IpAddr::V4((ip.to_bits() & u32::MAX.checked_shl(hosts).unwrap_or(0)).into())
+                }
+                IpAddr::V6(ip) => {
+                    IpAddr::V6((ip.to_bits() & u128::MAX.checked_shl(hosts).unwrap_or(0)).into())
+                }
+            };
+            (network, cidr.prefix, metric)
+        }
+        /// An interface that comes up receives the route of each address that did not refuse it.
+        fn up(&mut self, name: &str) {
+            for (owner, cidr, connected) in &self.addresses {
+                if owner == name && *connected {
+                    let metric = if cidr.address.is_ipv4() { 0 } else { 256 };
+                    self.routes
+                        .entry(Self::route(cidr, metric))
+                        .or_insert_with(|| name.to_owned());
+                }
+            }
+        }
+        fn remove_routes(&mut self, name: &str) {
+            self.routes.retain(|_, owner| owner != name);
+        }
+    }
     /// Interprets the commands against [`HostState`] and can fail one of them.
     #[derive(Default)]
     struct FakeHost {
         state: Mutex<HostState>,
+        network: Mutex<Network>,
         log: Mutex<Vec<String>>,
         fail_at: Option<usize>,
         /// Client and remote address of packets that arrive between any two commands.
@@ -806,6 +848,9 @@ mod tests {
         fn state(&self) -> HostState {
             self.state.lock().expect("state").clone()
         }
+        fn routes(&self) -> BTreeMap<(IpAddr, u8, u32), String> {
+            self.network.lock().expect("network").routes.clone()
+        }
         /// Forwards one packet from the client and tracks its connection, if a rule allows it.
         fn send(&self, client: &str, remote: &str) -> bool {
             let mut state = self.state.lock().expect("state");
@@ -836,6 +881,15 @@ mod tests {
             detail: "fixture failure".to_owned(),
         }
     }
+    fn rtnetlink_failure(detail: &str) -> BackendError {
+        BackendError::CommandFailed {
+            program: IP.to_owned(),
+            arguments: String::new(),
+            status: String::new(),
+            exit_code: Some(2),
+            detail: format!("RTNETLINK answers: {detail}"),
+        }
+    }
     fn conntrack_failure(detail: &str) -> BackendError {
         BackendError::CommandFailed {
             program: CONNTRACK.to_owned(),
@@ -862,6 +916,7 @@ mod tests {
                 return Err(refused(4));
             }
             let mut state = self.state.lock().expect("state");
+            let mut network = self.network.lock().expect("network");
             let words = arguments.iter().map(String::as_str).collect::<Vec<_>>();
             match (program, words.as_slice()) {
                 (SYSCTL, ["-n", key]) => {
@@ -874,16 +929,50 @@ mod tests {
                     let (key, value) = assignment.split_once('=').expect("assignment");
                     state.settings.insert(key.to_owned(), value.to_owned());
                 }
+                // The first command for a tunnel, which has just been created.
+                (IP, ["link", "set", "dev", name, "addrgenmode", "none"]) => {
+                    network.remove_routes(name);
+                    network.addresses.retain(|(owner, ..)| owner != name);
+                }
+                (IP, ["link", "set", "dev", _, "mtu", _]) => {}
                 (IP, ["link", "set", "dev", name, "up"]) => {
                     state.links_up.insert((*name).to_owned());
+                    network.up(name);
                 }
                 (IP, ["link", "set", "dev", name, "down"]) => {
                     state.links_up.remove(*name);
+                    network.remove_routes(name);
+                }
+                (IP, [_, "address", "add", cidr, "dev", name, flags @ ..]) => {
+                    assert!(
+                        !state.links_up.contains(*name),
+                        "addresses precede the link"
+                    );
+                    let connected = match flags {
+                        [] => true,
+                        ["noprefixroute"] => false,
+                        other => panic!("unexpected address flags {other:?}"),
+                    };
+                    let cidr = crate::address::parse_cidr(cidr).expect("address");
+                    network
+                        .addresses
+                        .push(((*name).to_owned(), cidr, connected));
+                }
+                (IP, [_, "route", "add", cidr, "dev", name]) => {
+                    if !state.links_up.contains(*name) {
+                        return Err(rtnetlink_failure("Network is down"));
+                    }
+                    let cidr = crate::address::parse_cidr(cidr).expect("route");
+                    let metric = if cidr.address.is_ipv4() { 0 } else { 1_024 };
+                    let route = Network::route(&cidr, metric);
+                    if network.routes.contains_key(&route) {
+                        return Err(rtnetlink_failure("File exists"));
+                    }
+                    network.routes.insert(route, (*name).to_owned());
                 }
                 (IP, ["-6", "-o", "route", "show", "default", ..]) => {
                     return Ok("default via fe80::1 proto ra metric 1024\n".to_owned());
                 }
-                (IP, _) => {}
                 (CONNTRACK, ["-D", "-f", family, "-s", source]) => {
                     assert_eq!(*family == "ipv6", source.contains(':'));
                     let failures = &self.failing_deletions;
@@ -963,8 +1052,8 @@ mod tests {
     fn session() -> SessionRuntimeConfig {
         SessionRuntimeConfig::from_bootstrap("svpn", 1280, &bootstrap()).expect("session")
     }
-    /// Verdict of the forwarding rules for a packet, which opens a connection unless it answers a
-    /// tracked one.
+    /// Verdict of the forwarding rules for a packet, which opens a connection unless it belongs to
+    /// a tracked one.
     fn forwards(state: &HostState, input: &str, output: &str, source: &str, target: &str) -> bool {
         fn verdict(state: &HostState, chain: &str, packet: [&str; 4]) -> Option<bool> {
             let [_, _, source, target] = packet;
@@ -974,10 +1063,15 @@ mod tests {
                 "iptables"
             };
             let key = (program.to_owned(), "filter".to_owned(), chain.to_owned());
-            let answers = state
-                .flows
-                .contains(&(target.to_owned(), source.to_owned()));
-            let connection = if answers { "ESTABLISHED" } else { "NEW" };
+            // Connection tracking knows an open connection in both directions.
+            let open = [(source, target), (target, source)]
+                .iter()
+                .any(|(client, remote)| {
+                    state
+                        .flows
+                        .contains(&((*client).to_owned(), (*remote).to_owned()))
+                });
+            let connection = if open { "ESTABLISHED" } else { "NEW" };
             for rule in &state.chains[&key] {
                 let words = rule.split(' ').collect::<Vec<_>>();
                 let matches = words.windows(2).all(|pair| match pair[0] {
@@ -1250,6 +1344,36 @@ mod tests {
         let restarted = install(&host, &directory, "boot").expect("reinstall");
         restarted.remove().expect("remove");
         assert_eq!(host.state(), before);
+    }
+    #[test]
+    fn a_session_adds_only_its_own_routes_and_never_takes_one_of_the_host() {
+        let host = FakeHost::new();
+        let directory = TestDirectory::new("host-routes");
+        let network = install(&host, &directory, "boot").expect("install");
+        let session = session();
+        let attachment = network
+            .attach_interface(&session, &|| true)
+            .expect("attach");
+        let own = |route: &ParsedCidr| {
+            let metric = if route.address.is_ipv4() { 0 } else { 1_024 };
+            (
+                Network::route(route, metric),
+                session.interface_name.clone(),
+            )
+        };
+        let expected = session.session_routes.iter().map(own).collect();
+        assert_eq!(host.routes(), expected);
+        network.detach_interface(attachment).expect("detach");
+        assert!(host.routes().is_empty());
+
+        let taken = Network::route(&session.session_routes[0], 0);
+        let routes = BTreeMap::from([(taken, "lan0".to_owned())]);
+        host.network.lock().expect("network").routes = routes.clone();
+        let error = network
+            .attach_interface(&session, &|| true)
+            .expect_err("the host already routes this network elsewhere");
+        assert!(error.to_string().contains("File exists"), "{error}");
+        assert_eq!(host.routes(), routes);
     }
     #[test]
     fn a_record_from_before_a_reboot_is_ignored() {

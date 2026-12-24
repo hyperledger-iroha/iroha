@@ -3,7 +3,7 @@
 
 use std::{num::NonZeroU64, time::Instant};
 
-use iroha_allocation::{AllocationBudget, AllocationReservation, ChargedBuffer};
+use iroha_allocation::{AllocationBudget, AllocationRefusal, AllocationReservation, ChargedBuffer};
 use iroha_core::{
     kagemusha_wallet_v1::CommittedLoadReceipts,
     state::{StateReadOnly as _, StateView},
@@ -67,6 +67,20 @@ fn reserve_event_proof(budget: &AllocationBudget) -> Result<AllocationReservatio
         .map_err(|_| Error::Unavailable("event proof allocation unavailable"))
 }
 
+/// Decode committed World rows under their own `bytes` allowance and refund it on return.
+///
+/// No decoded row may leave this lexical owner: `read` returns only a fixed-size value, or a
+/// reader that owns no row. A request therefore never holds the row allowance during a
+/// certificate decode, and each of them is still charged to the same `budget`.
+pub fn decode_rows<T>(
+    budget: &AllocationBudget,
+    bytes: usize,
+    read: impl FnOnce() -> T,
+) -> std::result::Result<T, AllocationRefusal> {
+    let _charge = budget.try_reserve_bytes(bytes)?;
+    Ok(read())
+}
+
 fn require_payer(payer: &AccountId, receipt: &KagemushaWalletLoadReceiptV1) -> Result<()> {
     receipt
         .validate()
@@ -103,20 +117,24 @@ fn require_selected_data(
 }
 
 // Only a validation result may leave this lexical owner; no decoded graph or encoded Vec
-// can escape after its original pool reservation is refunded.
+// can escape after its original pool reservation is refunded. `components` are the originals
+// that `decode` reads; the copied certificate itself is already charged by its reader. The
+// installed limits equal the reservation, so a decoder that read another component would be
+// refused by them instead of allocating outside the pool.
 fn certificate_decode(
     certificate: &SumeragiCommitCertificateV1,
+    components: &[&[u8]],
     budget: &AllocationBudget,
     decode: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     certificate
         .validate_shape()
         .map_err(|_| "certificate decode shape differs")?;
-    let extent = certificate
-        .consensus_header
-        .len()
-        .checked_add(certificate.commit_qc.len())
-        .and_then(|bytes| bytes.checked_add(certificate.result_preimage.len()))
+    let extent = components
+        .iter()
+        .try_fold(0_usize, |bytes, component| {
+            bytes.checked_add(component.len())
+        })
         .filter(|bytes| *bytes <= MAX_COMMIT_CERTIFICATE_BYTES_V1)
         .ok_or("certificate decode extent differs")?;
     let limits = norito::canonical_decode_limits(extent);
@@ -156,9 +174,13 @@ fn selected_certificate(
         .ok_or("native execution scope unavailable")?
         .root_scope()
         .into();
-    certificate_decode(original.certificate(), budget, || {
-        require_selected_data(original.certificate(), height, boundary.is_some(), scope)
-    })?;
+    let certificate = original.certificate();
+    certificate_decode(
+        certificate,
+        &[&certificate.consensus_header, &certificate.result_preimage],
+        budget,
+        || require_selected_data(certificate, height, boundary.is_some(), scope),
+    )?;
     if Instant::now() >= deadline {
         return Err("native certificate read deadline expired".into());
     }
@@ -211,10 +233,11 @@ pub fn epoch_boundary(
     let original = selected_certificate(view, target_height, Some(boundary), budget, deadline)?;
     // selected_certificate already checked the canonical header and complete result.
     // Preserve the epoch codec's remaining inner-QC canonical check before streaming DATA.
-    certificate_decode(original.certificate(), budget, || {
+    let commit_qc = &original.certificate().commit_qc;
+    certificate_decode(original.certificate(), &[commit_qc], budget, || {
         norito::decode_canonical_with_limits::<iroha_sumeragi::message::Qc>(
-            &original.certificate().commit_qc,
-            norito::canonical_decode_limits(original.certificate().commit_qc.len()),
+            commit_qc,
+            norito::canonical_decode_limits(commit_qc.len()),
         )
         .map_err(|_| "native epoch certificate QC differs")?;
         Ok(())
@@ -265,9 +288,11 @@ pub fn ledger_evidence(
 
 /// Return only the receipt certificate and counted event path as untrusted DATA.
 /// The phone must authenticate its retained epoch and BLS certificate before Advance.
+/// `row_bytes` is the allowance for the World rows that `source` decodes.
 pub fn evidence(
     view: &StateView<'_>,
     source: &CommittedLoadReceipts<'_, '_>,
+    row_bytes: usize,
     payer: &AccountId,
     receipt: &KagemushaWalletLoadReceiptV1,
     budget: &AllocationBudget,
@@ -279,14 +304,16 @@ pub fn evidence(
     // Prepay even event_path_for's temporary validation proof, then retain the same
     // allowance until the final evidence proof has been destroyed after serialization.
     let _event_charge = reserve_event_proof(budget)?;
-    let event = source
-        .event_path_for(
+    let event = decode_rows(budget, row_bytes, || {
+        source.event_path_for(
             payer,
             &receipt.scheme_id,
             &receipt.wallet_id,
             &receipt.request_id,
         )
-        .map_err(|_| "committed Load event unavailable")?;
+    })
+    .map_err(|_| "Load event row allocation unavailable")?
+    .map_err(|_| "committed Load event unavailable")?;
     let event_proof = event
         .proof()
         .map_err(|_| "committed event path unavailable")?;
@@ -368,8 +395,13 @@ mod tests {
         let original = selected_certificate(&view, 3, None, &budget, deadline).unwrap();
         assert_eq!(phone.verify(original.certificate()).unwrap().height(), 3);
         assert!(
-            certificate_decode(original.certificate(), &AllocationBudget::new(0), || Ok(()))
-                .is_err()
+            certificate_decode(
+                original.certificate(),
+                &[],
+                &AllocationBudget::new(0),
+                || Ok(())
+            )
+            .is_err()
         );
         let mut tampered = original.certificate().clone();
         *tampered.commit_qc.last_mut().unwrap() ^= 1;
@@ -632,12 +664,17 @@ mod tests {
             commit_qc: vec![2],
             result_preimage: vec![3],
         };
+        let components: [&[u8]; 3] = [
+            &certificate.consensus_header,
+            &certificate.commit_qc,
+            &certificate.result_preimage,
+        ];
         let bytes = norito::canonical_decode_limits(3).max_total_allocated_bytes()
             + VALIDATION_SCRATCH_BYTES;
         let small = AllocationBudget::new(bytes - 1);
         let called = std::cell::Cell::new(false);
         assert!(
-            certificate_decode(&certificate, &small, || {
+            certificate_decode(&certificate, &components, &small, || {
                 called.set(true);
                 Ok(())
             })
@@ -647,7 +684,7 @@ mod tests {
         assert_eq!(small.reserved_bytes(), 0);
         let budget = AllocationBudget::new(bytes);
         for reject in [false, true] {
-            let observed = certificate_decode(&certificate, &budget, || {
+            let observed = certificate_decode(&certificate, &components, &budget, || {
                 assert_eq!(budget.reserved_bytes(), bytes);
                 if reject {
                     Err("injected decoder refusal".into())
@@ -663,7 +700,7 @@ mod tests {
             ..certificate
         };
         assert!(
-            certificate_decode(&missing, &budget, || {
+            certificate_decode(&missing, &[], &budget, || {
                 called.set(true);
                 Ok(())
             })
@@ -671,6 +708,68 @@ mod tests {
         );
         assert!(!called.get());
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn default_working_set_admits_the_largest_certificate_of_either_load_read() {
+        use iroha_config::parameters::defaults::torii;
+        let working_set = torii::query_fanout_working_set_bytes(
+            torii::QUERY_FANOUT_MAX_RETAINED_BYTES.get(),
+            torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES.get(),
+            torii::MAX_CONTENT_LEN.get(),
+        )
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .unwrap();
+        // The route's response bound and its row allowance, as `kagemusha_wallet::read` derives
+        // them from the same working set.
+        let maximum = working_set / 16;
+        let row_bytes = maximum * 4;
+        assert!(KAGEMUSHA_WALLET_LOAD_FINALITY_MAX_BYTES_V1 <= maximum);
+        assert!(MAX_COMMIT_CERTIFICATE_BYTES_V1 <= maximum);
+        // Opaque component lengths, not certified data: the decode closures observe only the
+        // pool. First the epoch boundary of 31 ML-DSA-65 seats with a frozen preparation
+        // (the measured QC and result lengths of `docs/source/sumeragi_pq_beacon.md` and a
+        // small header), then the largest components that `validate_shape` admits.
+        for (header, qc, result) in [
+            (300, 69_723, 501_819),
+            (64 * 1024, 128 * 1024, MAX_RESULT_PREIMAGE_BYTES),
+        ] {
+            let certificate = SumeragiCommitCertificateV1 {
+                consensus_header: vec![1; header],
+                commit_qc: vec![2; qc],
+                result_preimage: vec![3; result],
+            };
+            let budget = AllocationBudget::new(working_set);
+            // The receipt rows are decoded under the row allowance, which ends with the read.
+            let held = decode_rows(&budget, row_bytes, || budget.reserved_bytes()).unwrap();
+            assert_eq!(held, row_bytes);
+            assert_eq!(budget.reserved_bytes(), 0);
+            // `read_commit_certificate` keeps this charge for the copied certificate.
+            let copied = budget
+                .try_reserve_bytes(
+                    2 * (header + qc + result + size_of::<SumeragiCommitCertificateV1>()),
+                )
+                .unwrap();
+            for components in [
+                &[
+                    certificate.consensus_header.as_slice(),
+                    certificate.result_preimage.as_slice(),
+                ][..],
+                &[certificate.commit_qc.as_slice()][..],
+            ] {
+                certificate_decode(&certificate, components, &budget, || Ok(())).unwrap();
+            }
+            // Load finality then reads the event row and proof and frames the response.
+            let proof = reserve_event_proof(&budget).unwrap();
+            decode_rows(&budget, row_bytes, || ()).unwrap();
+            let response = budget.try_reserve_bytes(maximum).unwrap();
+            drop((copied, proof, response));
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+        let small = AllocationBudget::new(row_bytes - 1);
+        let called = std::cell::Cell::new(false);
+        assert!(decode_rows(&small, row_bytes, || called.set(true)).is_err());
+        assert!(!called.get());
     }
 
     #[test]

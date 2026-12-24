@@ -23,8 +23,6 @@ import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
 import org.hyperledger.iroha.norito.NoritoCodec;
 import org.hyperledger.iroha.norito.NoritoDecoder;
-import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
-import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
@@ -66,9 +64,9 @@ public final class TransactionIdentityTests {
             (byte) 0x33);
     final ProofAttachment attachment =
         new ProofAttachment(
-            "halo2",
+            "pipa-r/pasta",
             new byte[] {0x01, 0x02, 0x03},
-            new ProofVerifierKeyRef("halo2", "vk1"));
+            new ProofVerifierKeyRef("pipa-r/pasta", "vk1"));
 
     assertNotEquals(
         SignedTransactionHasher.hashHex(base), SignedTransactionHasher.hashHex(changedMetadata));
@@ -119,7 +117,7 @@ public final class TransactionIdentityTests {
     return new SignedTransaction(
         encodedPayload,
         signature,
-        AuthorityWitness.single(SigningAlgorithm.ED25519, new byte[32]),
+        TestAccountIds.ed25519Witness(0x2C),
         CODEC.schemaName());
   }
 

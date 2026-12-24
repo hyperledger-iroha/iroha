@@ -139,7 +139,6 @@ async function main() {
       testEnv.IROHA_TORII_INTEGRATION_ISO_PACS009 = isoJsonOverrides.pacs009;
     }
     if (qualificationEnabled) {
-      testEnv.IROHA_JS_RELEASE_INTEGRATION = "1";
       validateQualificationEnvironment(testEnv);
     }
 

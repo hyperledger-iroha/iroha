@@ -291,7 +291,7 @@ export function createContractManifestNormalizer(
           ? literal.slice(literal.indexOf(":") + 1)
           : literal;
     }
-    if (body.length === 0 || body.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/u.test(body)) {
+    if (body.length === 0 || body.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/.test(body)) {
       fail(
         V_CODE_INVALID_HEX,
         `${name}${TEXT_MUST_BE_AN}even-length hexadecimal string`,
@@ -299,7 +299,7 @@ export function createContractManifestNormalizer(
       );
     }
     const canonical = body.toUpperCase();
-    if (/^0+$/u.test(canonical)) {
+    if (/^0+$/.test(canonical)) {
       fail(
         V_CODE_INVALID_HEX,
         `${name} must not be all zero`,

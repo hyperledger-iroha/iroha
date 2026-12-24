@@ -1041,42 +1041,45 @@ struct ValidatorAdmittedReleaseV1 {
 #[norito(deny_unknown_fields)]
 enum PriorValidatorServiceStateV1 {
     #[norito(rename = "running")]
-    Running,
+    Running(ValidatorStateIdentityV1),
     #[norito(rename = "stopped")]
-    Stopped(StoppedValidatorStateV1),
+    Stopped(ValidatorStateIdentityV1),
 }
 
-/// Identity of the independently selected stopped state directory, not a health assertion.
+/// Identity of the independently selected state directory, not a health assertion.
+///
+/// Rollback restores this directory and no other. A marker that an earlier reset left in it
+/// names that reset, so the marker alone never proves which directory is the original.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
-struct StoppedValidatorStateV1 {
+struct ValidatorStateIdentityV1 {
     device: u64,
     inode: u64,
 }
 
 impl PriorValidatorServiceStateV1 {
+    fn state_identity(&self) -> &ValidatorStateIdentityV1 {
+        match self {
+            Self::Running(state) | Self::Stopped(state) => state,
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped(_))
+    }
+
     fn validate(&self) -> Result<()> {
-        if matches!(self, Self::Stopped(state) if state.inode == 0) {
-            return Err(eyre!("stopped predecessor state inode must be nonzero"));
+        if self.state_identity().inode == 0 {
+            return Err(eyre!("predecessor state inode must be nonzero"));
         }
         Ok(())
     }
 
-    fn stopped_state(&self) -> Option<&StoppedValidatorStateV1> {
-        match self {
-            Self::Running => None,
-            Self::Stopped(state) => Some(state),
-        }
-    }
-
     fn validate_state_identity(&self, device: u64, inode: u64) -> Result<()> {
         self.validate()?;
-        if self
-            .stopped_state()
-            .is_some_and(|state| state.device != device || state.inode != inode)
-        {
+        if *self.state_identity() != (ValidatorStateIdentityV1 { device, inode }) {
             return Err(eyre!(
-                "stopped predecessor state differs from its signed directory identity"
+                "predecessor state differs from its signed directory identity"
             ));
         }
         Ok(())
@@ -3039,7 +3042,7 @@ fn validate_artifact_files_with(
                         return Err(eyre!("artifact `{}` SHA-256 drifted", path.display()));
                     }
                     #[cfg(unix)]
-                    if snapshot.uid != rustix::process::geteuid().as_raw()
+                    if snapshot.uid != effective_uid()
                         || snapshot.mode & 0o7777 != u32::from(artifact.mode)
                         || snapshot.nlink != 1
                     {
@@ -3727,13 +3730,28 @@ struct FileSnapshot {
     modified: SystemTime,
 }
 
+/// Owner as the host's custody checks see it: the kernel's answer, except on a simulated guest,
+/// where unit tests let their own user stand for root.
+#[cfg(unix)]
+fn custody_uid(uid: u32) -> u32 {
+    #[cfg(test)]
+    let uid = host::simulated_guest::custody_id(uid, uid);
+    uid
+}
+
+/// The user whose files count as this process's own.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    custody_uid(rustix::process::geteuid().as_raw())
+}
+
 #[cfg(unix)]
 fn file_snapshot(metadata: &fs::Metadata) -> Result<FileSnapshot> {
     Ok(FileSnapshot {
         len: metadata.len(),
         dev: metadata.dev(),
         ino: metadata.ino(),
-        uid: metadata.uid(),
+        uid: custody_uid(metadata.uid()),
         mode: metadata.mode(),
         nlink: metadata.nlink(),
         ctime: metadata.ctime(),
@@ -3821,7 +3839,7 @@ fn ensure_pinned_unchanged(
 
 #[cfg(unix)]
 fn require_owner_private_snapshot(snapshot: &FileSnapshot, label: &str) -> Result<()> {
-    if snapshot.uid != rustix::process::geteuid().as_raw()
+    if snapshot.uid != effective_uid()
         || !matches!(snapshot.mode & 0o7777, 0o400 | 0o600)
         || snapshot.nlink != 1
     {
@@ -4063,6 +4081,9 @@ fn report(admitted: &AdmittedReset, command: &str, status: &str, detail: &str) -
 
 mod executor_model {
     use super::*;
+
+    /// Failed rollback attempts that one journal records.
+    pub(super) const MAX_ROLLBACK_FAILURES: usize = 5;
 
     #[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
     #[norito(deny_unknown_fields)]
@@ -4461,7 +4482,7 @@ mod executor_model {
             || usize::from(actual.next_step) > execution_steps(actual.qualification_scope).len()
             || usize::from(actual.rollback_next_validator) > actual.touched_validators.len()
             || actual.failure_summary.len() > 512
-            || actual.rollback_failures.len() > 5
+            || actual.rollback_failures.len() > MAX_ROLLBACK_FAILURES
             || actual
                 .rollback_failures
                 .iter()
@@ -6020,7 +6041,9 @@ mod executor_model {
         let mut state = journal.state().clone();
         eprintln!("public-reset rollback failure for {target} (ephemeral): {error:#}");
         let entry = stable_error_record("rollback", target, error);
-        if state.rollback_failures.last() != Some(&entry) && state.rollback_failures.len() < 5 {
+        if state.rollback_failures.last() != Some(&entry)
+            && state.rollback_failures.len() < MAX_ROLLBACK_FAILURES
+        {
             state.rollback_failures.push(entry);
         }
         journal.replace(state)
@@ -6908,7 +6931,7 @@ mod executor_model {
             );
         }
 
-        fn admitted(inventory: InventoryV1) -> AdmittedReset {
+        pub(in super::super) fn admitted(inventory: InventoryV1) -> AdmittedReset {
             let ssh = File::open("/dev/null").expect("open /dev/null");
             let ssh_snapshot = file_snapshot(&ssh.metadata().expect("metadata")).expect("snapshot");
             let known_hosts = ssh.try_clone().expect("clone /dev/null");
@@ -9275,7 +9298,10 @@ mod executor_model {
             for invalid in [
                 r"{}",
                 r#"{"state":"running"}"#,
+                r#"{"state":"running","value":null}"#,
                 r#"{"state":"running","value":{}}"#,
+                r#"{"state":"running","value":{"device":1}}"#,
+                r#"{"state":"running","value":{"device":1,"inode":2,"extra":0}}"#,
                 r#"{"state":"stopped","value":null}"#,
                 r#"{"state":"stopped","value":{"device":1}}"#,
                 r#"{"state":"stopped","value":{"device":1,"inode":2,"extra":0}}"#,
@@ -9287,9 +9313,13 @@ mod executor_model {
                     "{invalid}"
                 );
             }
-            let invalid: PriorValidatorServiceStateV1 =
-                json::from_str(r#"{"state":"stopped","value":{"device":1,"inode":0}}"#).unwrap();
-            assert!(invalid.validate().is_err());
+            for invalid in [
+                r#"{"state":"running","value":{"device":1,"inode":0}}"#,
+                r#"{"state":"stopped","value":{"device":1,"inode":0}}"#,
+            ] {
+                let invalid: PriorValidatorServiceStateV1 = json::from_str(invalid).unwrap();
+                assert!(invalid.validate().is_err());
+            }
             let before = canonical_inventory_bytes(&inventory).unwrap();
             let mut stopped = inventory.clone();
             let ValidatorInitialStateV1::AdmittedRelease(prior) =
@@ -9297,7 +9327,7 @@ mod executor_model {
             else {
                 unreachable!()
             };
-            prior.service_state = PriorValidatorServiceStateV1::Stopped(StoppedValidatorStateV1 {
+            prior.service_state = PriorValidatorServiceStateV1::Stopped(ValidatorStateIdentityV1 {
                 device: 7,
                 inode: 11,
             });
@@ -9319,13 +9349,24 @@ mod executor_model {
 
         #[test]
         fn stopped_state_identity_survives_archive_restore_and_rejects_substitution() {
+            require_identity_through_archive_restore(PriorValidatorServiceStateV1::Stopped);
+        }
+
+        #[test]
+        fn running_state_identity_survives_archive_restore_and_rejects_substitution() {
+            require_identity_through_archive_restore(PriorValidatorServiceStateV1::Running);
+        }
+
+        fn require_identity_through_archive_restore(
+            service_state: fn(ValidatorStateIdentityV1) -> PriorValidatorServiceStateV1,
+        ) {
             let root = tempfile::tempdir().unwrap();
             let state = root.path().join("state");
             let retained = root.path().join("retained");
             fs::create_dir(&state).unwrap();
             fs::write(state.join("retained-ledger"), b"existing durable bytes").unwrap();
             let metadata = fs::symlink_metadata(&state).unwrap();
-            let bound = PriorValidatorServiceStateV1::Stopped(StoppedValidatorStateV1 {
+            let bound = service_state(ValidatorStateIdentityV1 {
                 device: metadata.dev(),
                 inode: metadata.ino(),
             });
@@ -9996,7 +10037,12 @@ mod executor_model {
                         artifacts: artifacts(&service_root, &revision, &VALIDATOR_ARTIFACT_ROLES),
                         initial_state: ValidatorInitialStateV1::AdmittedRelease(
                             ValidatorAdmittedReleaseV1 {
-                                service_state: PriorValidatorServiceStateV1::Running,
+                                service_state: PriorValidatorServiceStateV1::Running(
+                                    ValidatorStateIdentityV1 {
+                                        device: 1,
+                                        inode: 2,
+                                    },
+                                ),
                                 commit: "4".repeat(40),
                                 release_root: format!("{service_root}/releases/{}", "4".repeat(40)),
                                 argv: vec![

@@ -1065,7 +1065,7 @@ function canonicalizeHex(value, name) {
   if (trimmed.length === 0 || trimmed.length % 2 !== 0) {
     throw new TypeError(`${name} must be an even-length hex string`);
   }
-  if (!/^([0-9A-Fa-f]{2})+$/.test(trimmed)) {
+  if (!/^(?:[0-9A-Fa-f]{2})+$/.test(trimmed)) {
     throw new TypeError(`${name} must be a hex string`);
   }
   return trimmed.toUpperCase();

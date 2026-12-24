@@ -20,9 +20,25 @@ const rows = new Map(readFileSync(new URL("../../../fixtures/validator_staking/n
 const names = {
   validator_generation: "ValidatorGeneration", epoch_authorization: "EpochAuthorization",
   pq_validator_generation: "ValidatorGeneration", pq_epoch_authorization: "EpochAuthorization",
-  voting_upgrade_authorization: "EpochAuthorization",
+  pq_retention_authorization: "EpochAuthorization", voting_upgrade_authorization: "EpochAuthorization",
   monetary_plan: "MonetaryPlan", monetary_bond_plan: "MonetaryPlan", monetary_unbond_plan: "MonetaryPlan", monetary_slash_plan: "MonetaryPlan",
   fee_reward_claim_plan: "RewardClaimPlan",
+};
+// Every row that Rust refuses, with this codec's text for the reason that the Rust generator pins.
+const refusals = {
+  refused_validator_generation_mixed_suites: ["TypeError", "validator generation requires one signing suite"],
+  refused_validator_generation_ed25519_suite: ["TypeError", "validator generation requires BLS-normal or ML-DSA-65 public keys"],
+  refused_validator_generation_short_bls_normal_key: ["AccountAddressError", "invalid bls_normal ValidatorGeneration.validators.public_key.publicKey.payload: expected 48 bytes"],
+  refused_validator_generation_short_ml_dsa_key: ["AccountAddressError", "invalid ml-dsa ValidatorGeneration.validators.public_key.publicKey.payload: expected 1952 bytes"],
+  ...Object.fromEntries(["version_0", "version_3", "upgrade_before_epoch_3", "upgrade_by_retention", "upgrade_by_cancellation",
+    "upgrade_by_genesis", "upgrade_with_pq_beacon"].map((name) => [`refused_epoch_authorization_${name}`, ["TypeError", "invalid epoch authorization: version"]])),
+  refused_epoch_authorization_upgrade_with_bootstrap_beacon: ["TypeError", "invalid epoch authorization: beacon"],
+  refused_epoch_authorization_retention_with_bootstrap_beacon: ["TypeError", "invalid epoch authorization: beacon"],
+  // Rust names the genesis field here; both SDK codecs name the beacon.
+  refused_epoch_authorization_genesis_with_installed_beacon: ["TypeError", "invalid epoch authorization: beacon"],
+  refused_epoch_authorization_pq_beacon_with_body: ["TypeError", "EpochAuthorization.beacon unit has trailing data"],
+  refused_epoch_authorization_unknown_beacon: ["TypeError", "EpochAuthorization.beacon unknown variant"],
+  refused_epoch_authorization_unknown_decision: ["TypeError", "EpochAuthorization.decision unknown variant"],
 };
 const row = (name) => {
   assert.ok(rows.has(name), `missing Rust fixture ${name}; regenerate fixtures/validator_staking/norito_v1.tsv`);
@@ -64,7 +80,7 @@ test("staking balance scope wraps the Rust DataSpaceId record exactly once", () 
 });
 
 test("staking canonical Rust fixtures retain all monetary bindings and generation separation", () => {
-  assert.equal(Object.keys(names).length, 10);
+  assert.equal(Object.keys(names).length, 11);
   for (const [name, type] of Object.entries(names)) {
     assert.deepEqual(encode(type, decode(type, row(name))), rows.get(name));
   }
@@ -219,8 +235,10 @@ test("ML-DSA validator generations are one suite in strict key order", () => {
 
 test("epoch authorizations mirror every Core version, beacon and decision rule", () => {
   const pq = decode("EpochAuthorization", row("pq_epoch_authorization"));
+  const retention = decode("EpochAuthorization", row("pq_retention_authorization"));
   const upgrade = decode("EpochAuthorization", row("voting_upgrade_authorization"));
   assert.deepEqual(pq.beacon, { kind: "pq_v1", value: null });
+  assert.deepEqual([retention.version, retention.epoch, retention.decision.kind, retention.beacon], [1, 1n, "retain", pq.beacon]);
   assert.equal(pq.version, 1); assert.equal(upgrade.version, 2);
   assert.equal(upgrade.beacon.kind, "installed"); assert.equal(upgrade.decision.kind, "activate");
 
@@ -266,6 +284,18 @@ test("epoch authorizations mirror every Core version, beacon and decision rule",
   }
   assert.throws(() => encode("EpochAuthorization", { ...pq, beacon: { kind: "pq_v1", value: 0 } }), /explicit null/);
   assert.throws(() => encode("EpochAuthorization", { ...pq, beacon: unit("PqV1") }), /unknown variant/);
+});
+
+test("staking codecs refuse every generation and authorization that Rust refuses, for the same reason", () => {
+  assert.deepEqual([...rows.keys()].filter((name) => name.startsWith("refused_")).sort(), Object.keys(refusals).sort());
+  for (const [refused, [name, message]] of Object.entries(refusals)) {
+    const type = refused.startsWith("refused_validator_generation_") ? "ValidatorGeneration" : "EpochAuthorization";
+    // An error of another class or with another reason fails here and is shown with its row.
+    let error;
+    try { decode(type, row(refused)); } catch (caught) { error = caught; }
+    assert.ok(error instanceof Error, `${refused} was accepted`);
+    assert.deepEqual([refused, error.name, error.message], [refused, name, message]);
+  }
 });
 
 test("staking plans accept multisig accounts and reject matching data space balances", () => {

@@ -452,6 +452,30 @@ pub fn select_vpn_endpoint(
             reason: "must advertise at least one endpoint tagged for VPN".to_owned(),
         })
 }
+/// Select the endpoint of a relay's general circuit listener.
+///
+/// The private-read service has a listener, a protocol name and a TLS key of its own, so its
+/// endpoints do not count. The relay and its clients use this one rule: the lowest numeric
+/// priority wins, followed by canonical multiaddr, TLS name, and SPKI bytes.
+#[must_use]
+pub fn select_circuit_endpoint(endpoints: &[RelayEndpointV2]) -> Option<&RelayEndpointV2> {
+    endpoints
+        .iter()
+        .filter(|endpoint| {
+            endpoint
+                .tags
+                .iter()
+                .all(|tag| tag != PRIVATE_READ_ENDPOINT_TAG)
+        })
+        .min_by_key(|endpoint| {
+            (
+                endpoint.priority,
+                endpoint.quic_multiaddr.as_str(),
+                endpoint.tls_server_name.as_str(),
+                endpoint.tls_spki_sha256,
+            )
+        })
+}
 fn validate_tls_spki_sha256(digest: &[u8; 32]) -> Result<(), CertificateError> {
     if digest.iter().all(|byte| *byte == 0) {
         return Err(CertificateError::InvalidFieldValue {
@@ -2998,6 +3022,24 @@ mod tests {
             select_vpn_endpoint(&certificate.endpoints).expect("order-independent VPN endpoint"),
             &preferred
         );
+    }
+    #[test]
+    fn circuit_endpoint_selection_ignores_private_reads_and_order() {
+        let mut endpoints = sample_certificate().endpoints;
+        endpoints.truncate(1);
+        endpoints[0].tags = vec!["public".to_owned()];
+        endpoints[0].priority = 1;
+        let general = endpoints[0].clone();
+        let mut reads = general.clone();
+        reads.priority = 0;
+        reads.tags.push(PRIVATE_READ_ENDPOINT_TAG.to_owned());
+        assert_eq!(select_circuit_endpoint(core::slice::from_ref(&reads)), None);
+        let mut later = general.clone();
+        later.tls_spki_sha256 = [0xff; 32];
+        endpoints.splice(0..0, [reads, later]);
+        assert_eq!(select_circuit_endpoint(&endpoints), Some(&general));
+        endpoints.reverse();
+        assert_eq!(select_circuit_endpoint(&endpoints), Some(&general));
     }
     #[test]
     fn leaf_certificate_spki_hashes_exact_der_element() {

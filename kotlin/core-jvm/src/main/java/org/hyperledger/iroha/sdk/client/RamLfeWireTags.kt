@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.client
 
+import org.hyperledger.iroha.sdk.core.model.CanonicalName
+
 /** One canonical mapping for RAM-LFE JSON metadata and Norito discriminants. */
 internal object RamLfeWireTags {
     // The order is the protocol discriminant; names are exact and have no aliases.
@@ -13,6 +15,14 @@ internal object RamLfeWireTags {
 
     fun parseVerificationMode(value: Any?, path: String): String {
         check(value is String && value in verificationModes) { "$path must be signed or proof" }
+        return value
+    }
+
+    /** Exact program id. Rust's `RamLfeProgramId` is one canonical `Name`, so no other spelling exists. */
+    fun parseProgramId(value: Any?, path: String): String {
+        check(value is String) { "$path must be a string" }
+        val violation = CanonicalName.violation(value)
+        check(violation == null) { "$path $violation" }
         return value
     }
 

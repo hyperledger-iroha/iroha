@@ -4916,6 +4916,9 @@
       "evidence": {
         "source": "5d63ed789acb8ad9bd2d9db968a9b36920746450 plus the uncommitted P8-0 hygiene packet of 2026-10-19 (accurate standalone refusal and Torii capability, stale gate documentation, single constant definitions). The plan author ruled on 2026-10-19 that P.8 carries two subtracks: Parliament anonymous public ballots, and standalone private elections (roadmap P13, blocker F11). Both remain open; no relation is delivered.",
         "paths": [
+          "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs",
+          "crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs",
+          "crates/iroha_core/src/governance/parliament_anonymous/ballot_lifecycle.rs",
           "crates/iroha_core/src/smartcontracts/isi/world.rs",
           "crates/iroha_parliament_ballot/src/lib.rs",
           "crates/iroha_torii/src/gov.rs",
@@ -4939,13 +4942,13 @@
         "acceptance": [
           {
             "clause": "Complete credential-linked ballots and closed-corpus tally relations, correct backend/role dispatch, nullifiers, weights/revotes, encryption and key custody across the real election phases.",
-            "state": "unmet",
-            "proof": "The Parliament anonymous ballot exists only as the protocol crate crates/iroha_parliament_ballot/src/lib.rs, whose own tests pass (`CARGO_TARGET_DIR=target/claude-p8-20261019 CARGO_INCREMENTAL=0 nice -n 10 cargo test --locked --offline --jobs 6 -p iroha_parliament_ballot`); no node path registers, seals, casts, nullifies or closes it, and the standalone-election construction (blocker F11) has no relation."
+            "state": "partial",
+            "proof": "The Parliament subtrack has a node path: on a root whose committed selection installs the anonymous Parliament family, crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs decides each ballot, and its nullifier, with the protocol crate crates/iroha_parliament_ballot/src/lib.rs against the board that World keeps, and crates/iroha_core/src/governance/parliament_anonymous/ballot_lifecycle.rs opens and closes that board together with the attempt. This release compiles no production qualification, so only a candidate purpose from signed genesis or a recognized bootstrap for its own runtime upgrades starts an attempt. The protocol crate's own tests passed (`CARGO_TARGET_DIR=target/claude-p8-20261019 CARGO_INCREMENTAL=0 nice -n 10 cargo test --locked --offline --jobs 6 -p iroha_parliament_ballot`); the node path was read for this clause, not run. The standalone-election construction (blocker F11) has no relation."
           },
           {
             "clause": "Ship operation-v1 with genuine maximum proofs, direct witness/constraint mutations, all supported SDKs, four-peer effects and current-genesis restart/replay.",
             "state": "unmet",
-            "proof": "No operation-v1 surface exists: specs/zk_resource_contract.json declares proof.anonymous_ballot_verifier_budget with no node comparison site, and there is no SDK, four-peer or current-genesis restart and replay evidence."
+            "proof": "No operation-v1 surface exists: the Swift, Kotlin and JavaScript anonymous-ballot clients use their own Torii routes. specs/zk_resource_contract.json still records proof.anonymous_ballot_verifier_budget as not implemented, because Core charges the committed budget but no value is a listed bound with its node site and boundary tests. The four-validator activation and replay test in integration_tests/tests/governed_activation.rs is ignored and no run of it is recorded here."
           },
           {
             "clause": "Replace the unconditional ballot rejection with real relations and permissions, not a removed safety check alone.",
@@ -4954,8 +4957,8 @@
           },
           {
             "clause": "Test invalid credential/weight/tally corpus, replay/revote rules, deadlines, custody and restoration; one call exposes durable distributed progress without pretending one consensus round.",
-            "state": "unmet",
-            "proof": "None of these tests exist outside the protocol crate; `/opt/homebrew/bin/python3.12 scripts/formal/check_sora_parliament_source_contract.py` passes only because it records the retired timed-OVN surfaces as retired and asserts no anonymous-ballot entrypoint, route or relation."
+            "state": "partial",
+            "proof": "Core tests of the Parliament node path exist and were not run for this clause: crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs covers the casting window and duplicate nullifiers, and ballot_lifecycle_tests.rs beside it covers closure and restoration. `/opt/homebrew/bin/python3.12 scripts/formal/check_sora_parliament_source_contract.py` passes; it requires the anonymous-ballot submission and read routes and records the retired timed-OVN surfaces as retired. The standalone private election has none of these tests, and no single call exposes durable distributed progress."
           }
         ]
       }

@@ -147,7 +147,10 @@ impl ServiceHistory {
                 && seen.shortest.is_some_and(|t| !t.is_zero())
                 && self.samples[(self.next + HISTORY - 2) % HISTORY].1 < budget
                 && self.samples.iter().all(|&(size, _)| size >= double)
-                && self.samples.iter().any(|&(_, t)| t < budget - budget / 4)
+                && self
+                    .samples
+                    .iter()
+                    .any(|&(_, t)| t < budget.saturating_sub(budget / 4))
                 && self
                     .samples
                     .iter()
@@ -752,7 +755,7 @@ mod tests {
     #[test]
     fn long_rotation_cannot_reuse_misses_from_a_previous_selection() {
         let mut sizing = ProposalSizing::default();
-        for _ in 0..HISTORY + 1 {
+        for _ in 0..=HISTORY {
             sizing.observe(300, Duration::from_millis(600));
         }
         assert_eq!(sizing.input_limit(500, 32_768, false), 250);

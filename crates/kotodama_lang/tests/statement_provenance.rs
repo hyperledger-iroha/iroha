@@ -7,9 +7,9 @@ use kotodama_lang::{
 };
 
 const ROOT: &str = r#"seiyaku Provenance {
-    import "./math.ko" as math;
+    import "./math.ko" as helper;
     view fn select(bool condition, int left, int right) authorize(anyone) -> int {
-        let selected = math::choose(condition: condition, left: left, right: right);
+        let selected = helper::choose(condition: condition, left: left, right: right);
         return selected * 3;
     }
 }"#;

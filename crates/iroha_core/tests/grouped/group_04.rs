@@ -31,6 +31,8 @@ mod queue_stress;
 
 #[path = "../runtime_change_sets.rs"]
 mod runtime_change_sets;
+#[path = "../set_parameter_protected_namespaces.rs"]
+mod set_parameter_protected_namespaces;
 #[path = "../settlement_overlay.rs"]
 mod settlement_overlay;
 #[path = "../social_viral_incentives.rs"]

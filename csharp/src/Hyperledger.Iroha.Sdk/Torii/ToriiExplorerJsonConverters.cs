@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Hyperledger.Iroha.Address;
+using Hyperledger.Iroha.Norito;
 
 namespace Hyperledger.Iroha.Torii;
 
@@ -17,9 +18,37 @@ internal static class ToriiExplorerJson
         }
 
         ToriiSseEventJson.RequireExactSizedHex(response.Hash, $"{context}.hash", 32);
-        RequireExactNonEmptyText(response.CreatedAt, $"{context}.created_at");
+        if (response.CreatedAt is not null)
+        {
+            RequireExactNonEmptyText(response.CreatedAt, $"{context}.created_at");
+            if (!IsUtcTime(response.CreatedAt))
+            {
+                throw new JsonException($"{context}.created_at must be an RFC 3339 UTC time.");
+            }
+        }
+
         ToriiSseEventJson.RequireOptionalExactSizedHex(response.PreviousBlockHash, $"{context}.prev_block_hash", 32);
         ToriiSseEventJson.RequireOptionalExactSizedHex(response.TransactionsHash, $"{context}.transactions_hash", 32);
+    }
+
+    /// <summary>Whether the text is an RFC 3339 time in UTC with at most nanosecond precision.</summary>
+    internal static bool IsUtcTime(string text)
+    {
+        const int WholeSeconds = 19;
+        if (text.Length <= WholeSeconds || text[^1] != 'Z'
+            || !DateTime.TryParseExact(
+                text[..WholeSeconds],
+                "yyyy-MM-dd'T'HH:mm:ss",
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out _))
+        {
+            return false;
+        }
+
+        var fraction = text[WholeSeconds..^1];
+        return fraction.Length == 0
+            || (fraction.Length is >= 2 and <= 10 && fraction[0] == '.' && fraction.Skip(1).All(char.IsAsciiDigit));
     }
 
     internal static void ValidateExplorerTransaction(ToriiExplorerTransaction? response, string context)
@@ -1965,11 +1994,13 @@ internal sealed class ToriiExplorerBlockJsonConverter : JsonConverter<ToriiExplo
         {
             var response = new ToriiExplorerBlock
             {
-                Hash = ToriiExplorerJson.ReadRequiredString(payload, "hash", "explorer block.hash"),
+                Hash = CanonicalHashLiteral.Parse(
+                    ToriiExplorerJson.ReadRequiredString(payload, "hash", "explorer block.hash"),
+                    "explorer block.hash"),
                 Height = ToriiExplorerJson.ReadRequiredUInt64(payload, "height", "explorer block.height"),
-                CreatedAt = ToriiExplorerJson.ReadRequiredString(payload, "created_at", "explorer block.created_at"),
-                PreviousBlockHash = ToriiExplorerJson.ReadOptionalString(payload, "prev_block_hash", "explorer block.prev_block_hash"),
-                TransactionsHash = ToriiExplorerJson.ReadOptionalString(payload, "transactions_hash", "explorer block.transactions_hash"),
+                CreatedAt = ReadTime(payload),
+                PreviousBlockHash = ReadOptionalHash(payload, "prev_block_hash", "explorer block.prev_block_hash"),
+                TransactionsHash = ReadOptionalHash(payload, "transactions_hash", "explorer block.transactions_hash"),
                 TransactionsRejected = ToriiExplorerJson.ReadRequiredUInt32(payload, "transactions_rejected", "explorer block.transactions_rejected"),
                 TransactionsTotal = ToriiExplorerJson.ReadRequiredUInt32(payload, "transactions_total", "explorer block.transactions_total"),
             };
@@ -1982,6 +2013,24 @@ internal sealed class ToriiExplorerBlockJsonConverter : JsonConverter<ToriiExplo
         }
     }
 
+    /// <summary>Torii writes an empty string for a block whose time it does not know.</summary>
+    private static string? ReadTime(JsonObject payload)
+    {
+        var text = ToriiExplorerJson.ReadRequiredString(payload, "created_at", "explorer block.created_at");
+        return text.Length == 0 ? null : text;
+    }
+
+    private static string? ReadOptionalHash(JsonObject payload, string propertyName, string field)
+    {
+        var literal = ToriiExplorerJson.ReadOptionalString(payload, propertyName, field);
+        return literal is null ? null : CanonicalHashLiteral.Parse(literal, field);
+    }
+
+    private static string? FormatOptionalHash(string? hash, string field)
+    {
+        return hash is null ? null : CanonicalHashLiteral.Format(hash, field);
+    }
+
     public override void Write(
         Utf8JsonWriter writer,
         ToriiExplorerBlock value,
@@ -1990,11 +2039,17 @@ internal sealed class ToriiExplorerBlockJsonConverter : JsonConverter<ToriiExplo
         ToriiExplorerJson.ValidateExplorerBlock(value, "explorer block");
 
         writer.WriteStartObject();
-        writer.WriteString("hash", value.Hash);
+        writer.WriteString("hash", CanonicalHashLiteral.Format(value.Hash, "explorer block.hash"));
         writer.WriteNumber("height", value.Height);
-        writer.WriteString("created_at", value.CreatedAt);
-        ToriiExplorerJson.WriteNullableString(writer, "prev_block_hash", value.PreviousBlockHash);
-        ToriiExplorerJson.WriteNullableString(writer, "transactions_hash", value.TransactionsHash);
+        writer.WriteString("created_at", value.CreatedAt ?? string.Empty);
+        ToriiExplorerJson.WriteNullableString(
+            writer,
+            "prev_block_hash",
+            FormatOptionalHash(value.PreviousBlockHash, "explorer block.prev_block_hash"));
+        ToriiExplorerJson.WriteNullableString(
+            writer,
+            "transactions_hash",
+            FormatOptionalHash(value.TransactionsHash, "explorer block.transactions_hash"));
         writer.WriteNumber("transactions_rejected", value.TransactionsRejected);
         writer.WriteNumber("transactions_total", value.TransactionsTotal);
         writer.WriteEndObject();
@@ -2016,7 +2071,9 @@ internal sealed class ToriiExplorerTransactionJsonConverter : JsonConverter<Tori
             var response = new ToriiExplorerTransaction
             {
                 Authority = ToriiExplorerJson.ReadRequiredString(payload, "authority", "explorer transaction.authority"),
-                Hash = ToriiExplorerJson.ReadRequiredString(payload, "hash", "explorer transaction.hash"),
+                Hash = CanonicalHashLiteral.Parse(
+                    ToriiExplorerJson.ReadRequiredString(payload, "hash", "explorer transaction.hash"),
+                    "explorer transaction.hash"),
                 Block = ToriiExplorerJson.ReadRequiredUInt64(payload, "block", "explorer transaction.block"),
                 CreatedAt = ToriiExplorerJson.ReadRequiredString(payload, "created_at", "explorer transaction.created_at"),
                 Executable = ToriiExplorerJson.ReadRequiredString(payload, "executable", "explorer transaction.executable"),
@@ -2040,7 +2097,7 @@ internal sealed class ToriiExplorerTransactionJsonConverter : JsonConverter<Tori
 
         writer.WriteStartObject();
         writer.WriteString("authority", value.Authority);
-        writer.WriteString("hash", value.Hash);
+        writer.WriteString("hash", CanonicalHashLiteral.Format(value.Hash, "explorer transaction.hash"));
         writer.WriteNumber("block", value.Block);
         writer.WriteString("created_at", value.CreatedAt);
         writer.WriteString("executable", value.Executable);
@@ -2116,7 +2173,9 @@ internal sealed class ToriiExplorerTransactionDetailJsonConverter :
                     payload,
                     "authority",
                     "explorer transaction detail.authority"),
-                Hash = ToriiExplorerJson.ReadRequiredString(payload, "hash", "explorer transaction detail.hash"),
+                Hash = CanonicalHashLiteral.Parse(
+                    ToriiExplorerJson.ReadRequiredString(payload, "hash", "explorer transaction detail.hash"),
+                    "explorer transaction detail.hash"),
                 Block = ToriiExplorerJson.ReadRequiredUInt64(payload, "block", "explorer transaction detail.block"),
                 CreatedAt = ToriiExplorerJson.ReadRequiredString(
                     payload,
@@ -2162,7 +2221,7 @@ internal sealed class ToriiExplorerTransactionDetailJsonConverter :
 
         writer.WriteStartObject();
         writer.WriteString("authority", value.Authority);
-        writer.WriteString("hash", value.Hash);
+        writer.WriteString("hash", CanonicalHashLiteral.Format(value.Hash, "explorer transaction detail.hash"));
         writer.WriteNumber("block", value.Block);
         writer.WriteString("created_at", value.CreatedAt);
         writer.WriteString("executable", value.Executable);
@@ -2252,7 +2311,9 @@ internal sealed class ToriiExplorerInstructionJsonConverter : JsonConverter<Tori
                     "box",
                     "explorer instruction.box",
                     "explorer instruction box"),
-                TransactionHash = ToriiExplorerJson.ReadRequiredString(payload, "transaction_hash", "explorer instruction.transaction_hash"),
+                TransactionHash = CanonicalHashLiteral.Parse(
+                    ToriiExplorerJson.ReadRequiredString(payload, "transaction_hash", "explorer instruction.transaction_hash"),
+                    "explorer instruction.transaction_hash"),
                 TransactionStatus = ToriiExplorerJson.ReadRequiredString(payload, "transaction_status", "explorer instruction.transaction_status"),
                 Block = ToriiExplorerJson.ReadRequiredUInt64(payload, "block", "explorer instruction.block"),
                 Index = ToriiExplorerJson.ReadRequiredUInt32(payload, "index", "explorer instruction.index"),
@@ -2279,7 +2340,9 @@ internal sealed class ToriiExplorerInstructionJsonConverter : JsonConverter<Tori
         writer.WriteString("kind", value.Kind);
         writer.WritePropertyName("box");
         JsonSerializer.Serialize(writer, value.InstructionBox, options);
-        writer.WriteString("transaction_hash", value.TransactionHash);
+        writer.WriteString(
+            "transaction_hash",
+            CanonicalHashLiteral.Format(value.TransactionHash, "explorer instruction.transaction_hash"));
         writer.WriteString("transaction_status", value.TransactionStatus);
         writer.WriteNumber("block", value.Block);
         writer.WriteNumber("index", value.Index);

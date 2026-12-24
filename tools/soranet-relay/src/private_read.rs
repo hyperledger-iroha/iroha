@@ -136,6 +136,7 @@ fn identity_keys(config: &RelayConfig) -> Result<(Arc<KeyPair>, Arc<KeyPair>), R
     let (mut ed25519, mut mldsa) = handshake.manifest_secrets()?.into_private_keys();
     let pair = |algorithm, bytes: &[u8]| {
         PrivateKey::from_bytes(algorithm, bytes)
+            .map_err(iroha_crypto::Error::from)
             .and_then(KeyPair::from_private_key)
             .map(Arc::new)
             .map_err(|error| RelayError::Crypto(format!("invalid relay identity key: {error}")))

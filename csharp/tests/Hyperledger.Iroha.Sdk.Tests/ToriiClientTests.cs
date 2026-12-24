@@ -101,7 +101,7 @@ public sealed partial class ToriiClientTests
         "hash:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB#ABA2";
     private const string ContractManifestAbiHashLiteral =
         "hash:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD#F071";
-    private static readonly string ToriiTransactionHashHex = new('c', 64);
+    private static readonly string ToriiTransactionHashHex = new string('c', 63) + "d";
     private static readonly string VpnQuoteIdHex = new('1', 64);
     private static readonly string VpnSessionIdHex = new('5', 32);
     private static readonly string VpnQuoteSessionIdHex = new('6', 32);
@@ -117,9 +117,14 @@ public sealed partial class ToriiClientTests
     private static readonly string VpnHelperTicketHex = "5356504e48543100" + new string('0', (789 - 8) * 2);
     private static readonly string SoraFsManifestDigestHex = new('d', 64);
     private static readonly string SoraFsManifestIdHex = new('e', 64);
-    private static readonly string ExplorerBlockHashHex = new('8', 64);
+    private static readonly string ExplorerBlockHashHex = new string('8', 63) + "9";
     private static readonly string ExplorerPreviousBlockHashHex = new('9', 64);
     private static readonly string ExplorerTransactionsHashHex = new('f', 64);
+    // Torii writes every block, transaction and entrypoint hash of an explorer row as a checksummed literal.
+    private static readonly string ExplorerTransactionHashLiteral = TestNoritoHashLiteral(ToriiTransactionHashHex);
+    private static readonly string ExplorerBlockHashLiteral = TestNoritoHashLiteral(ExplorerBlockHashHex);
+    private static readonly string ExplorerPreviousBlockHashLiteral = TestNoritoHashLiteral(ExplorerPreviousBlockHashHex);
+    private static readonly string ExplorerTransactionsHashLiteral = TestNoritoHashLiteral(ExplorerTransactionsHashHex);
     private static readonly string ExplorerSignatureHex = new('a', 128);
     private static readonly string VerifiedSourceManifestIdHex = new('4', 64);
     private static readonly string VerifiedSourcePayloadDigestHex = new('5', 64);
@@ -3941,11 +3946,11 @@ public sealed partial class ToriiClientTests
                   "next_cursor": "bmV4dA",
                   "items": [
                     {
-                      "hash": "{{ExplorerBlockHashHex}}",
+                      "hash": "{{ExplorerBlockHashLiteral}}",
                       "height": 42,
                       "created_at": "2026-03-29T00:00:00Z",
-                      "prev_block_hash": "{{ExplorerPreviousBlockHashHex}}",
-                      "transactions_hash": "{{ExplorerTransactionsHashHex}}",
+                      "prev_block_hash": "{{ExplorerPreviousBlockHashLiteral}}",
+                      "transactions_hash": "{{ExplorerTransactionsHashLiteral}}",
                       "transactions_rejected": 1,
                       "transactions_total": 4
                     }
@@ -4025,11 +4030,11 @@ public sealed partial class ToriiClientTests
         {
             Content = new StringContent($$"""
                 {
-                  "hash": "{{ExplorerBlockHashHex}}",
+                  "hash": "{{ExplorerBlockHashLiteral}}",
                   "height": 7,
                   "created_at": "2026-03-29T02:00:00Z",
                   "prev_block_hash": null,
-                  "transactions_hash": "{{ExplorerTransactionsHashHex}}",
+                  "transactions_hash": "{{ExplorerTransactionsHashLiteral}}",
                   "transactions_rejected": 0,
                   "transactions_total": 2
                 }
@@ -4060,7 +4065,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "authority": "{{ExplorerTransactionAuthorityAccountId}}",
-                      "hash": "{{ToriiTransactionHashHex}}",
+                      "hash": "{{ExplorerTransactionHashLiteral}}",
                       "block": 5,
                       "created_at": "2026-03-29T03:00:00Z",
                       "executable": "Instructions",
@@ -4106,7 +4111,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "authority": "{{ExplorerTransactionAuthorityAccountId}}",
-                      "hash": "{{ToriiTransactionHashHex}}",
+                      "hash": "{{ExplorerTransactionHashLiteral}}",
                       "block": 9,
                       "created_at": "2026-03-29T06:59:00Z",
                       "executable": "Instructions",
@@ -4139,7 +4144,7 @@ public sealed partial class ToriiClientTests
             Content = new StringContent($$"""
                 {
                   "authority": "{{ExplorerTransactionAuthorityAccountId}}",
-                  "hash": "{{ToriiTransactionHashHex}}",
+                  "hash": "{{ExplorerTransactionHashLiteral}}",
                   "block": 8,
                   "created_at": "2026-03-29T04:00:00Z",
                   "executable": "Instructions",
@@ -4556,7 +4561,7 @@ public sealed partial class ToriiClientTests
                       "created_at": "2026-03-29T05:00:00Z",
                       "kind": "Transfer",
                       "box": {"wire_id":"iroha.transfer","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},
-                      "transaction_hash": "{{ToriiTransactionHashHex}}",
+                      "transaction_hash": "{{ExplorerTransactionHashLiteral}}",
                       "transaction_status": "Committed",
                       "block": 12,
                       "index": 1
@@ -4603,7 +4608,7 @@ public sealed partial class ToriiClientTests
                       "created_at": "2026-03-29T07:59:00Z",
                       "kind": "Transfer",
                       "box": {"wire_id":"iroha.transfer","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},
-                      "transaction_hash": "{{ToriiTransactionHashHex}}",
+                      "transaction_hash": "{{ExplorerTransactionHashLiteral}}",
                       "transaction_status": "Committed",
                       "block": 14,
                       "index": 0
@@ -4733,7 +4738,7 @@ public sealed partial class ToriiClientTests
                   "created_at": "2026-03-29T06:00:00Z",
                   "kind": "SetKeyValue",
                   "box": {"wire_id":"iroha.set_key_value","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},
-                  "transaction_hash": "{{ToriiTransactionHashHex}}",
+                  "transaction_hash": "{{ExplorerTransactionHashLiteral}}",
                   "transaction_status": "Rejected",
                   "block": 13,
                   "index": 2
@@ -4760,7 +4765,7 @@ public sealed partial class ToriiClientTests
         {
             "blocks-page",
             "items[0].hash",
-            " " + ExplorerBlockHashHex,
+            " " + ExplorerBlockHashLiteral,
             "surrounding whitespace",
         };
         yield return new object[]
@@ -4774,15 +4779,15 @@ public sealed partial class ToriiClientTests
         {
             "block",
             "transactions_hash",
-            "0x" + ExplorerTransactionsHashHex,
-            "32-byte hex string",
+            ExplorerTransactionsHashHex,
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
             "transactions-page",
             "items[0].hash",
-            ToriiTransactionHashHex[..32] + " " + ToriiTransactionHashHex[32..],
-            "whitespace",
+            ToriiTransactionHashHex,
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
@@ -4831,7 +4836,7 @@ public sealed partial class ToriiClientTests
             "instructions-page",
             "items[0].transaction_hash",
             "tx-ins",
-            "32-byte hex string",
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
@@ -4930,21 +4935,21 @@ public sealed partial class ToriiClientTests
             "blocks",
             "hash",
             "block-abc",
-            "32-byte hex string",
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
             "transactions",
             "hash",
             "tx-abc",
-            "32-byte hex string",
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
             "instructions",
             "transaction_hash",
             "tx-set-kv",
-            "32-byte hex string",
+            "checksummed Norito Hash literal",
         };
     }
 
@@ -5038,11 +5043,24 @@ public sealed partial class ToriiClientTests
     public static IEnumerable<object[]> InvalidRawExplorerSsePayloads()
     {
         yield return new object[] { "blocks", "explorer block", "null", "must not be null" };
-        yield return new object[] { "blocks", "hash", ExplorerSsePayloadJson("blocks", "hash", "block-abc"), "32-byte hex string" };
-        yield return new object[] { "blocks", "hash", "{\"hash\":\"" + ExplorerBlockHashHex + "\",\"hash\":\"" + ExplorerBlockHashHex + "\"}", "must not appear more than once" };
+        yield return new object[] { "blocks", "hash", ExplorerSsePayloadJson("blocks", "hash", "block-abc"), "checksummed Norito Hash literal" };
+        yield return new object[] { "blocks", "hash", "{\"hash\":\"" + ExplorerBlockHashLiteral + "\",\"hash\":\"" + ExplorerBlockHashLiteral + "\"}", "must not appear more than once" };
         yield return new object[] { "blocks", "created_at", ExplorerSsePayloadMissingFieldJson("blocks", "created_at"), "must not be null" };
         yield return new object[] { "blocks", "created_at", ExplorerSsePayloadJson("blocks", "created_at", "2026-03-29T00:00:00Z\u0001"), "control characters" };
-        yield return new object[] { "blocks", "prev_block_hash", ExplorerSsePayloadJson("blocks", "prev_block_hash", "0X" + ExplorerPreviousBlockHashHex), "lowercase 32-byte hex string" };
+        yield return new object[] { "blocks", "created_at", ExplorerSsePayloadJson("blocks", "created_at", null), "must not be null" };
+        yield return new object[] { "blocks", "created_at", ExplorerSsePayloadJson("blocks", "created_at", " "), "non-empty string" };
+        foreach (var time in new[]
+        {
+            "unknown", "2026-03-29", "2026-02-30T00:00:00Z", "2026-03-29T24:00:00Z", "2026-03-29T00:00:00",
+            "2026-03-29T00:00:00+00:00", "2026-03-29T00:00:00.Z", "2026-03-29T00:00:00.1234567890Z", "2026-03-29T00:00:00,5Z",
+        })
+        {
+            yield return new object[] { "blocks", "created_at", ExplorerSsePayloadJson("blocks", "created_at", time), "RFC 3339 UTC time" };
+        }
+
+        yield return new object[] { "blocks", "hash", ExplorerSsePayloadJson("blocks", "hash", ExplorerBlockHashHex), "checksummed Norito Hash literal" };
+        yield return new object[] { "blocks", "hash", ExplorerSsePayloadJson("blocks", "hash", ExplorerBlockHashLiteral[..70] + ExplorerPreviousBlockHashLiteral[70..]), "invalid Norito Hash checksum" };
+        yield return new object[] { "blocks", "prev_block_hash", ExplorerSsePayloadJson("blocks", "prev_block_hash", "0X" + ExplorerPreviousBlockHashHex), "checksummed Norito Hash literal" };
         yield return new object[] { "blocks", "height", ExplorerSsePayloadMissingFieldJson("blocks", "height"), "must not be null" };
         yield return new object[] { "blocks", "height", ExplorerSsePayloadJson("blocks", "height", -1), "unsigned integer" };
         yield return new object[] { "blocks", "transactions_rejected", ExplorerSsePayloadMissingFieldJson("blocks", "transactions_rejected"), "must not be null" };
@@ -5054,8 +5072,8 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "transactions", "authority", ExplorerSsePayloadJson("transactions", "authority", "merchant@sora"), "canonical I105" };
         yield return new object[] { "transactions", "authority", ExplorerSsePayloadJson("transactions", "authority", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object[] { "transactions", "authority", ExplorerSsePayloadJson("transactions", "authority", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
-        yield return new object[] { "transactions", "authority", "{\"authority\":\"" + ExplorerTransactionAuthorityAccountId + "\",\"authority\":\"" + ExplorerTransactionAuthorityAccountId + "\",\"hash\":\"" + ToriiTransactionHashHex + "\"}", "must not appear more than once" };
-        yield return new object[] { "transactions", "hash", ExplorerSsePayloadJson("transactions", "hash", ToriiTransactionHashHex.ToUpperInvariant()), "lowercase 32-byte hex string" };
+        yield return new object[] { "transactions", "authority", "{\"authority\":\"" + ExplorerTransactionAuthorityAccountId + "\",\"authority\":\"" + ExplorerTransactionAuthorityAccountId + "\",\"hash\":\"" + ExplorerTransactionHashLiteral + "\"}", "must not appear more than once" };
+        yield return new object[] { "transactions", "hash", ExplorerSsePayloadJson("transactions", "hash", ToriiTransactionHashHex.ToUpperInvariant()), "checksummed Norito Hash literal" };
         yield return new object[] { "transactions", "block", ExplorerSsePayloadMissingFieldJson("transactions", "block"), "must not be null" };
         yield return new object[] { "transactions", "block", ExplorerSsePayloadJson("transactions", "block", -1), "unsigned integer" };
         yield return new object[] { "transactions", "created_at", ExplorerSsePayloadMissingFieldJson("transactions", "created_at"), "must not be null" };
@@ -5071,7 +5089,7 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "instructions", "created_at", ExplorerSsePayloadMissingFieldJson("instructions", "created_at"), "must not be null" };
         yield return new object[] { "instructions", "created_at", ExplorerSsePayloadJson("instructions", "created_at", "2026-03-29T00:00:00Z\u0001"), "control characters" };
         yield return new object[] { "instructions", "kind", ExplorerSsePayloadJson("instructions", "kind", " SetKeyValue"), "surrounding whitespace" };
-        yield return new object[] { "instructions", "transaction_hash", ExplorerSsePayloadJson("instructions", "transaction_hash", "0X" + ToriiTransactionHashHex), "lowercase 32-byte hex string" };
+        yield return new object[] { "instructions", "transaction_hash", ExplorerSsePayloadJson("instructions", "transaction_hash", "0X" + ToriiTransactionHashHex), "checksummed Norito Hash literal" };
         yield return new object[] { "instructions", "transaction_status", ExplorerSsePayloadJson("instructions", "transaction_status", ""), "non-empty" };
         yield return new object[] { "instructions", "block", ExplorerSsePayloadMissingFieldJson("instructions", "block"), "must not be null" };
         yield return new object[] { "instructions", "block", ExplorerSsePayloadJson("instructions", "block", -1), "unsigned integer" };
@@ -5105,6 +5123,7 @@ public sealed partial class ToriiClientTests
         yield return new object?[] { "blocks", "Hash", ContractCodeHashHex.ToUpperInvariant() };
         yield return new object?[] { "blocks", "CreatedAt", "" };
         yield return new object?[] { "blocks", "CreatedAt", "2026-03-29T00:00:00Z\u0001" };
+        yield return new object?[] { "blocks", "CreatedAt", "2026-03-29" };
         yield return new object?[] { "blocks", "PreviousBlockHash", new string('9', 63) };
         yield return new object?[] { "blocks", "TransactionsHash", "0X" + ExplorerTransactionsHashHex };
 
@@ -5179,7 +5198,7 @@ public sealed partial class ToriiClientTests
     public static IEnumerable<object[]> InvalidRawExplorerPagePayloads()
     {
         yield return new object[] { "blocks-page", "items", MissingExplorerField, "items" };
-        yield return new object[] { "blocks-page", "items[0].hash", "block-abc", "32-byte hex string" };
+        yield return new object[] { "blocks-page", "items[0].hash", "block-abc", "checksummed Norito Hash literal" };
         yield return new object[] { "blocks-page", "items[0].created_at", MissingExplorerField, "must not be null" };
         yield return new object[] { "blocks-page", "items[0].height", MissingExplorerField, "must not be null" };
         yield return new object[] { "blocks-page", "items[0].transactions_total", MissingExplorerField, "must not be null" };
@@ -5187,7 +5206,7 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "transactions-page", "items[0].authority", "merchant@sora", "canonical I105" };
         yield return new object[] { "transactions-page", "items[0].authority", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "canonical I105" };
         yield return new object[] { "transactions-page", "items[0].authority", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ", "canonical I105" };
-        yield return new object[] { "transactions-page", "items[0].hash", "tx-abc", "32-byte hex string" };
+        yield return new object[] { "transactions-page", "items[0].hash", "tx-abc", "checksummed Norito Hash literal" };
         yield return new object[] { "transactions-page", "items[0].block", MissingExplorerField, "must not be null" };
         yield return new object[] { "transactions-page", "items[0].created_at", MissingExplorerField, "must not be null" };
         yield return new object[] { "transactions-latest", "items", MissingExplorerField, "items" };
@@ -5205,7 +5224,7 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "instructions-page", "items[0].authority", "merchant@sora", "canonical I105" };
         yield return new object[] { "instructions-page", "items[0].authority", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "canonical I105" };
         yield return new object[] { "instructions-page", "items[0].authority", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ", "canonical I105" };
-        yield return new object[] { "instructions-page", "items[0].transaction_hash", "tx-ins", "32-byte hex string" };
+        yield return new object[] { "instructions-page", "items[0].transaction_hash", "tx-ins", "checksummed Norito Hash literal" };
         yield return new object[] { "instructions-page", "items[0].created_at", MissingExplorerField, "must not be null" };
         yield return new object[] { "instructions-page", "items[0].box", MissingExplorerField, "must not be null" };
         yield return new object[] { "instructions-page", "items[0].index", MissingExplorerField, "must not be null" };
@@ -8972,7 +8991,7 @@ public sealed partial class ToriiClientTests
                 Content = new StringContent($$"""
                     : keepalive
 
-                    data: {"hash":"{{ExplorerBlockHashHex}}","height":42,"created_at":"2026-03-29T00:00:00Z","prev_block_hash":"{{ExplorerPreviousBlockHashHex}}","transactions_hash":"{{ExplorerTransactionsHashHex}}","transactions_rejected":1,"transactions_total":3}
+                    data: {"hash":"{{ExplorerBlockHashLiteral}}","height":42,"created_at":"2026-03-29T00:00:00Z","prev_block_hash":"{{ExplorerPreviousBlockHashLiteral}}","transactions_hash":"{{ExplorerTransactionsHashLiteral}}","transactions_rejected":1,"transactions_total":3}
 
                     """),
             };
@@ -9006,7 +9025,7 @@ public sealed partial class ToriiClientTests
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent($$"""
-data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ToriiTransactionHashHex}}","block":1,"created_at":"2026-03-29T00:00:00Z","executable":"Instructions","status":"Committed"}
+data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ExplorerTransactionHashLiteral}}","block":1,"created_at":"2026-03-29T00:00:00Z","executable":"Instructions","status":"Committed"}
 
 """),
             };
@@ -9034,7 +9053,7 @@ data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ToriiTr
                 Content = new StringContent($$"""
                     : keepalive
 
-                    data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ToriiTransactionHashHex}}","block":99,"created_at":"2026-03-29T01:02:03Z","executable":"Instructions","status":"Rejected"}
+                    data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ExplorerTransactionHashLiteral}}","block":99,"created_at":"2026-03-29T01:02:03Z","executable":"Instructions","status":"Rejected"}
 
                     """),
             };
@@ -9067,7 +9086,7 @@ data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ToriiTr
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent($$$"""
-data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2026-03-29T00:00:00Z","kind":"Transfer","box":{"wire_id":"iroha.transfer","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},"transaction_hash":"{{{ToriiTransactionHashHex}}}","transaction_status":"Committed","block":1,"index":0}
+data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2026-03-29T00:00:00Z","kind":"Transfer","box":{"wire_id":"iroha.transfer","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},"transaction_hash":"{{{ExplorerTransactionHashLiteral}}}","transaction_status":"Committed","block":1,"index":0}
 
 """),
             };
@@ -9095,7 +9114,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 Content = new StringContent($$$"""
                     : keepalive
 
-                    data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2026-03-29T04:05:06Z","kind":"SetKeyValue","box":{"wire_id":"iroha.set_key_value","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},"transaction_hash":"{{{ToriiTransactionHashHex}}}","transaction_status":"Committed","block":7,"index":2}
+                    data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2026-03-29T04:05:06Z","kind":"SetKeyValue","box":{"wire_id":"iroha.set_key_value","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},"transaction_hash":"{{{ExplorerTransactionHashLiteral}}}","transaction_status":"Committed","block":7,"index":2}
 
                     """),
             };
@@ -24081,11 +24100,11 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
     {
         return new JsonObject
         {
-            ["hash"] = ExplorerBlockHashHex,
+            ["hash"] = ExplorerBlockHashLiteral,
             ["height"] = 42,
             ["created_at"] = "2026-03-29T00:00:00Z",
-            ["prev_block_hash"] = ExplorerPreviousBlockHashHex,
-            ["transactions_hash"] = ExplorerTransactionsHashHex,
+            ["prev_block_hash"] = ExplorerPreviousBlockHashLiteral,
+            ["transactions_hash"] = ExplorerTransactionsHashLiteral,
             ["transactions_rejected"] = 1,
             ["transactions_total"] = 4,
         };
@@ -24096,7 +24115,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["authority"] = ExplorerTransactionAuthorityAccountId,
-            ["hash"] = ToriiTransactionHashHex,
+            ["hash"] = ExplorerTransactionHashLiteral,
             ["block"] = 5,
             ["created_at"] = "2026-03-29T03:00:00Z",
             ["executable"] = "Instructions",
@@ -24138,7 +24157,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 ["framed_sha256"] = ExplorerInstructionFrameSha256,
                 ["instruction"] = ExplorerInstructionFrameBase64,
             },
-            ["transaction_hash"] = ToriiTransactionHashHex,
+            ["transaction_hash"] = ExplorerTransactionHashLiteral,
             ["transaction_status"] = "Committed",
             ["block"] = 13,
             ["index"] = 2,

@@ -99,6 +99,12 @@ case "${HOST_TRIPLE}" in
 esac
 [[ -f "${NATIVE_LIBRARY}" && ! -L "${NATIVE_LIBRARY}" ]] \
   || fail "fresh privacy JVM bridge is unavailable: ${NATIVE_LIBRARY}"
+# Cargo hard-links its output into deps/ on Linux and the ABI checker accepts
+# only a file with one link, so authenticate and load a private copy.
+NATIVE_LIBRARY_COPY="${NATIVE_BUILD_ROOT}/library/$(basename "${NATIVE_LIBRARY}")"
+mkdir -m 700 "${NATIVE_BUILD_ROOT}/library"
+install -m 500 "${NATIVE_LIBRARY}" "${NATIVE_LIBRARY_COPY}"
+NATIVE_LIBRARY="${NATIVE_LIBRARY_COPY}"
 # This is the exact same-target dev-tools output just built above, never an
 # inherited path or a Cargo command launched by a JVM test.
 case "${HOST_TRIPLE}" in

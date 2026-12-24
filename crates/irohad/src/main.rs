@@ -24,7 +24,6 @@ mod i18n;
 /// Deployment-injected factory for the supervised private Musubi publication service.
 pub mod musubi_publication_service;
 mod network_relay;
-/// Fixed-name runtime secrets of a `data_dir` node.
 #[cfg(feature = "daemon")]
 pub mod node_secrets;
 /// Asynchronous Nexus DPN fee settlement relay.
@@ -6318,7 +6317,7 @@ fn sora_features_requiring_flag(config: &Config) -> Vec<&'static str> {
 }
 /// Read the configuration and then a genesis block if specified.
 ///
-/// The returned configuration is **not** validated; call [`validate_config`] after
+/// The returned configuration is **not** validated; call `validate_config` after
 /// setting up logging to check for potential issues.
 ///
 /// # Errors

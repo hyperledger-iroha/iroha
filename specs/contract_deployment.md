@@ -223,9 +223,10 @@ transaction as `Applied`, and verify contract readback. Repairing a missing
 discovery route alone does not establish those outcomes.
 
 - Set the custom parameter `gov_protected_namespaces` (JSON array of namespace
-  strings) to enable admission gating. Torii exposes helpers under
-  `/v1/gov/protected-namespaces` and the CLI mirrors them via
-  `iroha_cli app gov protected set` / `iroha_cli app gov protected get`.
+  strings) with a signed `SetParameter` transaction to enable admission gating.
+  `iroha app gov protected set` signs and submits that change, `protected clear`
+  empties the list, and `protected get` reads the committed one. Torii's POST
+  `/v1/gov/protected-namespaces` only drafts the transaction.
 - Registered developers may create immutable verified artifacts without a global
   management grant. Every native upload, finalization, manifest registration, and
   deployment transaction remains subject to signed fee admission. Upload staging
@@ -296,10 +297,12 @@ discovery route alone does not establish those outcomes.
   and optionally writes it to disk.
 - `iroha contract code get --code-hash <hex> --out <path>` downloads
   the stored `.to` image.
-- Governance helpers (`iroha_cli app gov deploy propose`,
-  `iroha_cli app gov deploy audit`, and `iroha_cli app gov protected set/get`)
-  orchestrate the protected-namespace workflow and expose JSON artefacts for
-  auditing. Core owns certificate execution; there is no CLI enactment helper.
+- Governance commands cover the protected-namespace workflow.
+  `iroha app gov protected set` and `clear` sign and submit a change of the list,
+  and `protected get` reads the committed one. `iroha app gov deploy propose` signs
+  and submits a deployment proposal, and `deploy audit` checks stored manifests
+  against proposals and stored code. Core owns certificate execution; there is no
+  CLI enactment command.
 
 ## Testing & coverage
 

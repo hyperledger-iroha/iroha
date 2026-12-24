@@ -421,17 +421,7 @@ STAGES = (
         "taira_public_reset::host::maintenance::tests::maintenance_scope_rejects_unsupported_update_contracts",
         "taira_public_reset::host::maintenance::tests::maintenance_flock_requires_one_exact_live_updater_owner",
         "taira_public_reset::host::maintenance::tests::maintenance_process_identity_handles_names_and_rejects_dead_owner",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cohort_preflight_preserves_workers_until_every_slot_is_admitted",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_releases_only_empty_own_workers_and_replays",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_rejects_live_nested_forged_and_replaced_workers",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_keeps_barriers_when_process_absence_is_unproven",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_lock_rejects_replaced_or_shared_custody",
         "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_authority_requires_exact_config_slot",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_accepts_only_exact_crash_cuts",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_rejects_foreign_references_and_rule_drift",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_cleanup_is_exact_and_idempotent",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_stops_after_command_failure_or_snapshot_drift",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_read_only_never_mutates",
     )),
 )
 
@@ -1379,6 +1369,7 @@ HARNESS_TARGETS = {
     "config-unit": ("native configuration unit contracts", "iroha_config", "lib", ["-p", "iroha_config", "--lib"]),
     "data-model": ("native canonical catalog parameters", "iroha_data_model", "lib", ["-p", "iroha_data_model", "--lib"]),
     "config": ("native configuration contracts", "taira_config_contracts", "test", ["-p", "iroha_config", "--test", "taira_config_contracts"]),
+    "inrou-owner": ("native Inrou owner custody", "iroha_inrou_owner", "lib", ["-p", "iroha_inrou_owner", "--lib"]),
     "cli": ("native CLI", "iroha_cli", "lib", ["-p", "iroha_cli_lib", "--lib"]),
     "cli-bin": ("native shipping CLI", "iroha", "bin", ["-p", "iroha_cli", "--bin", "iroha"]),
     "kagami": ("native Kagami", "kagami", "bin", ["-p", "iroha_kagami", "--bin", "kagami"]),
@@ -1406,6 +1397,25 @@ HARNESS_TARGETS = {
     "network": ("native consensus contracts", "taira_consensus_contracts", "test", ["-p", "iroha_test_network", "--test", "taira_consensus_contracts"]),
 }
 
+
+# The stopped owner's lock, processes, worker cgroups and firewall belong to one crate,
+# which the reset host and the node supervisor share.
+INROU_OWNER_STAGES = (("stopped owner lock, workers and firewall", (
+    "slot::tests::lock_is_exclusive_until_its_holder_is_gone",
+    "slot::tests::lock_rejects_shared_linked_or_foreign_files",
+    "slot::tests::census_finds_the_identity_in_every_credential_field",
+    "workers::tests::kernel_tree_rejects_an_ordinary_root_owned_directory",
+    "workers::tests::release_removes_only_empty_workers_of_the_selected_slot",
+    "workers::tests::populated_worker_blocks_release_until_it_is_terminated",
+    "workers::tests::census_rejects_every_ambiguous_hierarchy",
+    "workers::tests::worker_replaced_after_its_census_is_never_removed",
+    "reclaim::tests::firewall_opens_only_after_the_owner_is_vacant_twice",
+    "firewall::tests::installation_is_attested_and_refuses_an_existing_chain",
+    "firewall::tests::listing_accepts_only_states_that_a_crash_can_leave",
+    "firewall::tests::listing_rejects_foreign_references_and_changed_rules",
+    "firewall::tests::interrupted_installation_is_reclaimed_from_every_step",
+    "firewall::tests::clearing_stops_when_a_command_fails_or_the_chain_drifts",
+)), )
 
 DEPLOY_STAGES = (("native generated genesis and Sora network profiles", (
     "genesis::staging::tests::default_genesis_staging_authenticates_catalog_and_reproduces_signed_context",
@@ -2917,7 +2927,8 @@ def qualification_stages(qualification_scope: str = "basic") -> dict[str, tuple]
         "test-network": TEST_NETWORK_STAGES, "client": CLIENT_STAGES, "wallet": WALLET_STAGES,
         "torii-unit": TORII_UNIT_STAGES, "torii": TORII_STAGES,
         "torii-shared": TORII_SHARED_STAGES, "torii-lifecycle": TORII_LIFECYCLE_STAGES,
-        "daemon": DAEMON_STAGES, "network": NETWORK_STAGES, "cli": STAGES,
+        "daemon": DAEMON_STAGES, "inrou-owner": INROU_OWNER_STAGES,
+        "network": NETWORK_STAGES, "cli": STAGES,
     }
     if qualification_scope == "basic":
         # These affected startup regressions and the consolidated real-custody network

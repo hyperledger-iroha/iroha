@@ -150,6 +150,28 @@ class SelectedSourceInventoryTests(unittest.TestCase):
                 gate.validate_selected_source_test_inventory(
                     SCRIPT.parents[1], gate.qualification_stages(scope))
 
+    def test_stopped_owner_controls_are_required_from_the_crate_that_owns_them(self):
+        root = SCRIPT.parents[1]
+        self.assertEqual(gate.HARNESS_TARGETS["inrou-owner"][1:], (
+            "iroha_inrou_owner", "lib", ["-p", "iroha_inrou_owner", "--lib"]))
+        # One test at least for the slot lock, the process census, the worker cgroups,
+        # the order of release and the filter chain.
+        owners = {"slot", "workers", "reclaim", "firewall"}
+        for scope in gate.QUALIFICATION_SCOPES:
+            with self.subTest(scope=scope):
+                selected = gate.qualification_stages(scope)
+                names = [name for _, cases in selected["inrou-owner"] for name in cases]
+                self.assertEqual(len(names), len(set(names)))
+                self.assertEqual({name.split("::", 1)[0] for name in names}, owners)
+                gate.validate_selected_source_test_inventory(
+                    root, {"inrou-owner": selected["inrou-owner"]})
+                # What stayed with the reset host: the canonical slot and the old configuration.
+                host = "taira_public_reset::host::stopped_runtime::tests::"
+                self.assertEqual({name.removeprefix(host) for _, cases in selected["cli"]
+                                  for name in cases if name.startswith(host)}, {
+                    "stopped_owner_cleanup_authority_requires_exact_config_slot",
+                    "stopped_owner_projection_ignores_unrelated_credentials_and_keeps_typed_defaults"})
+
     def test_current_amx_final_guard_and_maintenance_controls_are_exact_required_tests(self):
         root = SCRIPT.parents[1]
         controls = {

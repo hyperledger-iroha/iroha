@@ -86,8 +86,8 @@ impl<C: Connector, N: Fn() -> u64> Session<C, N> {
         let ticket = payer.ticket();
         let identity = CellIdentity::new(ticket.session_id, padding_budget_ms);
         let addresses = VpnClientAddressesV1 {
-            ipv4: ticket.client_ipv4_address,
-            ipv6: ticket.client_ipv6_address,
+            ipv4: ticket.client_ipv4_address.into(),
+            ipv6: ticket.client_ipv6_address.into(),
         };
         // A step of the wall clock must not extend the session.
         let lifetime = Duration::from_millis(ticket.expires_at_ms.saturating_sub(now_ms()));
@@ -266,22 +266,21 @@ mod tests {
         // Hand the first circuit to the script like the later ones.
         let (circuits, script) = mpsc::unbounded_channel();
         circuits.send(first).expect("script");
-        let forward = async {
+        let forward = async move {
             while let Some(relay) = accepted.recv().await {
                 if circuits.send(relay).is_err() {
                     break;
                 }
             }
         };
-        let end = async {
+        // The end of the session drops `forward`, so the script then sees the end of its circuits.
+        let session = async {
             tokio::select! {
-                (end, ()) = async {
-                    tokio::join!(session.run(device, stopped), relay(script, stop, status))
-                } => end,
+                end = session.run(device, stopped) => end,
                 () = forward => panic!("the connector lives as long as the session"),
             }
-        }
-        .await;
+        };
+        let (end, ()) = tokio::join!(session, relay(script, stop, status));
         (end, connector.attempts)
     }
 
@@ -376,6 +375,8 @@ mod tests {
             relays.recv().await.expect("circuit").end(None);
             sleep(Duration::from_secs(1)).await;
             device.fail();
+            // Keep `_stop` until the session has ended, because its loss would stop the session.
+            assert!(relays.recv().await.is_none(), "no further circuit");
         })
         .await;
         assert!(matches!(end, SessionEnd::Failed(CircuitError::Device(_))));

@@ -122,13 +122,20 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/build-dist.mjs
-          node --test --test-name-pattern='staged file sync|native publication replaces|Windows npm tasks|host npm|recordReleaseProvenance|same-source publication|every publication failpoint|failed first publication' \
+          # One file for each call: Node exits 0 when only some of several files exist.
+          for test_file in \
             test/buildDistConcurrency.test.js test/copyNative.test.js \
             test/scripts/npm-command.test.js test/scripts/record-release-provenance.test.js
-          node --test --test-concurrency=1 test/packageSurface.test.js \
+          do
+            node --test --test-name-pattern='staged file sync|native publication replaces|Windows npm tasks|host npm|recordReleaseProvenance|same-source publication|every publication failpoint|failed first publication' "$test_file"
+          done
+          for test_file in test/packageSurface.test.js \
             test/canonicalRequest.browser.package.test.js test/classedRace.browser.package.test.js \
             test/gameProofWorker.browser.package.test.js test/ivmArtifact.package.test.js \
             test/privacyX509.package.test.js test/transactionCodec.package.test.js test/packageTypes.test.js
+          do
+            node --test "$test_file"
+          done
           node scripts/package-install-smoke.mjs
 
   representative-regression:

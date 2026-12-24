@@ -19,6 +19,8 @@ package directory is captured as a native bridge source input. Files under
 | `evidence.example.json` | Synthetic example written by `test_release_gate.py --write-example`. Its exit status is 2. |
 | `five_kind_evidence.py` | Adapter from one real compiler run to an evidence bundle, with an independent `verify` command. |
 | `test_five_kind_evidence.py` | Adapter tests on self-made Norito bundles in a throwaway git repository. |
+| `capture_five_kind.py` | Runs the compiler in an exported tree, keeps its private run directory and builds and verifies the evidence bundle from it. |
+| `test_capture_five_kind.py` | Capture tests with the adapter's synthetic bundles. They do not run the compiler. |
 
 The gate and its tests began in a standalone chat without repository access.
 The recovered originals are unchanged in the 2026-11-28 project handoff.
@@ -61,9 +63,34 @@ This copy adds these changes:
 
 ```sh
 cd experiments/kagemusha-release-gate
-python3 -B -m unittest -q test_release_gate test_five_kind_evidence
+python3 -B -m unittest -q test_release_gate test_five_kind_evidence test_capture_five_kind
 python3 -B release_gate.py evidence.example.json    # exits 2
 ```
+
+## Capture a compiler run
+
+Run the capture tool from an exported tree of the candidate revision. It
+refuses an export that differs from that revision:
+
+```sh
+cd <exported tree root>/experiments/kagemusha-release-gate
+python3 -B capture_five_kind.py --repo /path/to/iroha --revision <full commit> --check
+python3 -B capture_five_kind.py --repo /path/to/iroha --revision <full commit> \
+  --output <new private directory outside the export>
+```
+
+The revision must be on the local branch that `--branch` names. It defaults to
+`optimizations`; pass `--branch <name>` for a candidate on another branch.
+
+`--check` compares the sources and resolves the locked dependency graphs of
+`experiments/kagemusha-spartan` and its `device/runtime` offline. It compiles
+nothing. A stale lockfile or a crate missing from the local Cargo cache stops
+either command before a build.
+
+`--output` keeps every round file, stage record and log, then builds and
+verifies `evidence.json` there. It supplies no `--inputs` and no
+`--reproduction`, so the gate reports those checks as missing until `build` is
+repeated with them. The tool does not run the release gate.
 
 ## Build evidence from a compiler run
 
@@ -96,7 +123,8 @@ arguments.
 The stock runner, `fixtures/compile_five_kind.py`, deletes its work
 directory when it succeeds, including every round file and the independent
 profile. Only a harness that keeps them, and writes a stage record for each
-test invocation, can supply this evidence.
+test invocation, can supply this evidence. `capture_five_kind.py` is that
+harness.
 
 ### What the adapter checks
 

@@ -18168,8 +18168,6 @@ extension ToriiStreamError: LocalizedError {
 }
 
 public enum ToriiClientError: Error, Sendable {
-    /// No secure RAM-LFE input-encryption profile is currently available.
-    case ramLfeEncryptionUnavailable
     case invalidURL(String)
     case transport(Swift.Error)
     case invalidResponse
@@ -18219,8 +18217,6 @@ public extension ToriiClientError {
 extension ToriiClientError: LocalizedError {
     public var errorDescription: String? {
         switch self {
-        case .ramLfeEncryptionUnavailable:
-            return "ram_lfe_encryption_unavailable: No secure RAM-LFE input-encryption profile is available."
         case .invalidURL(let value):
             return "Failed to construct Torii URL from path '\(value)'."
         case .transport(let error):
@@ -19288,29 +19284,29 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     // MARK: - Governance (Completion)
 
     @discardableResult
-    public func submitGovernancePlainBallot(_ requestBody: ToriiGovernancePlainBallotRequest,
-                                            canonicalAuth: ToriiCanonicalRequestAuth,
-                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
-        runTask(completion) {
-            try await self.submitGovernancePlainBallot(requestBody, canonicalAuth: canonicalAuth)
-        }
-    }
-
-    @discardableResult
-    public func submitGovernanceZkBallotV1(_ requestBody: ToriiGovernanceZkBallotV1Request,
+    public func draftGovernancePlainBallot(_ requestBody: ToriiGovernancePlainBallotRequest,
                                            canonicalAuth: ToriiCanonicalRequestAuth,
                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
         runTask(completion) {
-            try await self.submitGovernanceZkBallotV1(requestBody, canonicalAuth: canonicalAuth)
+            try await self.draftGovernancePlainBallot(requestBody, canonicalAuth: canonicalAuth)
         }
     }
 
     @discardableResult
-    public func submitGovernanceZkBallotProofV1(_ requestBody: ToriiGovernanceZkBallotProofRequest,
-                                                canonicalAuth: ToriiCanonicalRequestAuth,
-                                                completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
+    public func draftGovernanceZkBallotV1(_ requestBody: ToriiGovernanceZkBallotV1Request,
+                                          canonicalAuth: ToriiCanonicalRequestAuth,
+                                          completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
         runTask(completion) {
-            try await self.submitGovernanceZkBallotProofV1(requestBody, canonicalAuth: canonicalAuth)
+            try await self.draftGovernanceZkBallotV1(requestBody, canonicalAuth: canonicalAuth)
+        }
+    }
+
+    @discardableResult
+    public func draftGovernanceZkBallotProofV1(_ requestBody: ToriiGovernanceZkBallotProofRequest,
+                                               canonicalAuth: ToriiCanonicalRequestAuth,
+                                               completion: @escaping (Result<ToriiGovernanceBallotResponse, Swift.Error>) -> Void) -> Task<Void, Never> {
+        runTask(completion) {
+            try await self.draftGovernanceZkBallotProofV1(requestBody, canonicalAuth: canonicalAuth)
         }
     }
 
@@ -21224,7 +21220,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     // MARK: Governance (Async)
 
-    public func submitGovernanceDeployContractProposal(
+    public func draftGovernanceDeployContractProposal(
         _ requestBody: ToriiGovernanceDeployContractProposalRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceProposalResponse {
@@ -21368,7 +21364,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    public func submitGovernancePlainBallot(
+    public func draftGovernancePlainBallot(
         _ requestBody: ToriiGovernancePlainBallotRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
@@ -21382,7 +21378,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    public func submitGovernanceZkBallotV1(
+    public func draftGovernanceZkBallotV1(
         _ requestBody: ToriiGovernanceZkBallotV1Request,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
@@ -21396,7 +21392,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    public func submitGovernanceZkBallotProofV1(
+    public func draftGovernanceZkBallotProofV1(
         _ requestBody: ToriiGovernanceZkBallotProofRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
@@ -22333,7 +22329,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 || [408, 409, 425, 429].contains(apiError.status):
             // An unexpected success or redirect may follow admission, too.
             return error
-        case .ramLfeEncryptionUnavailable, .invalidURL, .api, .invalidQuery, .stream,
+        case .invalidURL, .api, .invalidQuery, .stream,
              .dataModelMismatch, .transactionSchemaMismatch:
             return nil
         }
@@ -23732,7 +23728,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         try Task.checkCancellation()
         try await requireCurrentOwner()
         let request = try makeKagemushaWalletLoadFinalityRequestV1(selection: selection, canonicalAuth: canonicalAuth)
-        return try await readKagemushaLedgerOriginal(request, maximum: 256 * 1024,
+        return try await readKagemushaLedgerOriginal(request,
+            maximum: ToriiKagemushaWalletLoadSelectionV1.finalityMaximumBytes,
             requireCurrentOwner: requireCurrentOwner)
     }
 

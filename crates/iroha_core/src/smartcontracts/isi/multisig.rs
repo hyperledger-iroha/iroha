@@ -827,7 +827,7 @@ fn rekey_account_id(
     for label in &labels_to_repoint {
         let Some((_, record)) = alias_lease_updates.get(label) else {
             return Err(InstructionExecutionError::InvariantViolation(
-                format!("cannot rekey account alias `{label:?}`: authoritative SNS lease is missing or owned by another account").into(),
+                format!("cannot rekey account alias `{label:?}`: authoritative SNS lease is missing or owned by another account", label = crate::stable_debug::Ascii(&label)).into(),
             ));
         };
         if !matches!(
@@ -836,7 +836,8 @@ fn rekey_account_id(
         ) {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
-                    "cannot rekey account alias `{label:?}`: authoritative SNS lease is not active"
+                    "cannot rekey account alias `{label:?}`: authoritative SNS lease is not active",
+                    label = crate::stable_debug::Ascii(&label),
                 )
                 .into(),
             ));
@@ -855,7 +856,8 @@ fn rekey_account_id(
             .ok_or_else(|| {
                 InstructionExecutionError::InvariantViolation(
                     format!(
-                        "cannot rekey account alias `{label:?}` without its canonical continuity record"
+                        "cannot rekey account alias `{label:?}` without its canonical continuity record",
+                        label = crate::stable_debug::Ascii(&label),
                     )
                     .into(),
                 )
@@ -863,7 +865,8 @@ fn rekey_account_id(
         if &record.label != label || &record.active_account_id != old_account {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
-                    "cannot rekey account alias `{label:?}` whose continuity record does not target `{old_account}`"
+                    "cannot rekey account alias `{label:?}` whose continuity record does not target `{old_account}`",
+                    label = crate::stable_debug::Ascii(&label),
                 )
                 .into(),
             ));

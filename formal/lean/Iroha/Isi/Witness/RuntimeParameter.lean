@@ -103,6 +103,17 @@ theorem pq_beacon_genesis_admission :
     (setCustom env ⟨1⟩ pqBeaconId 1).succeeds world = false := by
   decide +kernel
 
+/-- Only token 5 is a canonical list. A malformed list is refused after genesis and in it, while an
+application parameter with the same payload is stored. -/
+theorem protected_namespaces_admission :
+    let write := setCustom { env with policyOk := fun _ p => p == 5 } ⟨1⟩
+    (write protectedNamespacesId 5).succeeds world = true ∧
+    (write protectedNamespacesId 6).succeeds world = false ∧
+    (write protectedNamespacesId 5).succeeds operatorGenesis = true ∧
+    (write protectedNamespacesId 6).succeeds operatorGenesis = false ∧
+    (write "demo_parameter" 6).succeeds world = true := by
+  decide +kernel
+
 def priorOrder (raw : Nat) : World State :=
   { world with fam := withCustom env votingId raw state }
 

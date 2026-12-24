@@ -2,9 +2,9 @@ package org.hyperledger.iroha.android.model.instructions;
 
 import java.util.Base64;
 import java.util.Map;
-import org.hyperledger.iroha.android.model.zk.VerifyingKeyBackendTag;
 import org.hyperledger.iroha.android.model.zk.VerifyingKeyRecordDescription;
 import org.hyperledger.iroha.android.model.zk.VerifyingKeyStatus;
+import org.hyperledger.iroha.sdk.core.model.zk.VerifyingKeyBackendTag;
 
 final class VerifyingKeyInstructionUtils {
 
@@ -50,6 +50,9 @@ final class VerifyingKeyInstructionUtils {
   }
 
   static String requireVerifierRegistryBackend(final String value, final String context) {
+    if (value == null) {
+      throw new IllegalArgumentException(context + " must not be null");
+    }
     return VerifyingKeyBackendTag.requireVerifierBackendRegistryLabelV1(value, context);
   }
 
@@ -63,6 +66,9 @@ final class VerifyingKeyInstructionUtils {
   }
 
   static String requireProductionBackend(final String value, final String context) {
+    if (value == null) {
+      throw new IllegalArgumentException(context + " must not be blank");
+    }
     return VerifyingKeyBackendTag.requireProductionVerifyBackendLabel(value, context);
   }
 

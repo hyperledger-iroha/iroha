@@ -3260,6 +3260,30 @@ pub mod torii {
             pub const MAX_CONNECTIONS: NonZeroUsize = nonzero!(1024usize);
             /// Maximum accepted TCP connections retained for one source IP.
             pub const MAX_CONNECTIONS_PER_IP: NonZeroUsize = nonzero!(64usize);
+            /// Maximum event streams and WebSocket sessions held for one client address.
+            pub const MAX_STREAMS_PER_CLIENT: NonZeroUsize = nonzero!(32usize);
+            /// Accepted TCP connections of one trusted proxy: three quarters of them all,
+            /// so that direct connections keep a reserve.
+            #[must_use]
+            pub const fn max_connections_per_trusted_proxy(
+                max_connections: NonZeroUsize,
+            ) -> NonZeroUsize {
+                at_least_one(max_connections.get() / 4 * 3)
+            }
+            /// Event streams and WebSocket sessions of all clients: two thirds of a trusted
+            /// proxy's connections, so that its ordinary requests keep a reserve.
+            #[must_use]
+            pub const fn max_streams(
+                max_connections_per_trusted_proxy: NonZeroUsize,
+            ) -> NonZeroUsize {
+                at_least_one(max_connections_per_trusted_proxy.get() / 3 * 2)
+            }
+            const fn at_least_one(count: usize) -> NonZeroUsize {
+                match NonZeroUsize::new(count) {
+                    Some(count) => count,
+                    None => NonZeroUsize::MIN,
+                }
+            }
             /// Absolute deadline for reading one HTTP/1 request head.
             pub const HEADER_READ_TIMEOUT_MS: u64 = 10_000;
             /// Maximum duration without socket write progress and graceful connection-drain deadline.

@@ -61,6 +61,8 @@ class IrohaPeerSpartanPqAuthorityV1(
     /**
      * Verify the device's response. The issuer must separately validate the original
      * attestation and consume the matching outstanding challenge exactly once.
+     * Throws [IllegalArgumentException] on rejection. An issuer service must ship the native
+     * bridge: without it every call throws [IllegalStateException] and admits nothing.
      */
     fun verifyPossession(pin: IrohaPeerSpartanPqPinV1, challenge: ByteArray, proof: ByteArray) {
         verifySpartanPqSignatureV1(pin.publicKey(), proof) { possessionDigest(pin, challenge) }
@@ -88,7 +90,8 @@ class IrohaPeerSpartanPqAuthorityV1(
 
     /**
      * Require the issuer's detached signature for this precise binding under the pinned policy.
-     * Throws [IllegalArgumentException] on rejection. All native monetary checks remain mandatory.
+     * Throws [IllegalArgumentException] on rejection, or [IllegalStateException] without the
+     * native bridge. All native monetary checks remain mandatory.
      */
     fun verify(pin: IrohaPeerSpartanPqPinV1, authorization: ByteArray) {
         verifySpartanPqSignatureV1(issuer, authorization) { authorizationDigest(pin) }
