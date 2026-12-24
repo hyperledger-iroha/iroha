@@ -11581,7 +11581,7 @@
     {"path": "crates/iroha_core/src/state/deserialize_core.rs", "symbol": "Some(id) => ram_lfe::validate_program_policy_for_chain(policy, id),"},
     {
      "path": "crates/iroha_core/src/state/deserialize_core.rs",
-     "symbol": "None => ram_lfe::validate_program_policy(policy),",
+     "symbol": "None => ram_lfe::validate_program_policy(policy).map_err(Into::into),",
      "what": "Restore without a trusted chain identity enforces production support."
     },
     {

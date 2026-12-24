@@ -2,6 +2,10 @@
 //! deployed guest platform. Rollback and unconfirmed submissions leave a receipt for `wait`.
 use super::publisher_tests::{PublisherContext, parse, sponsor};
 use super::*;
+#[cfg(unix)]
+use iroha_data_model::soracloud::{
+    SORA_INROU_MIN_MEMORY_BYTES_V1, SORA_INROU_VMM_MEMORY_OVERHEAD_BYTES_V1,
+};
 
 const SERVICE: &str = "echo_console";
 const STATUS: &str = "/v1/soracloud/status";
@@ -257,6 +261,7 @@ fn changed_guest_bytes_stop_before_preseed_and_before_the_first_pin() {
     let workspace = Workspace::http("revision_guest_changed");
     let key = soracloud_fixture_key_pair(0x63);
     let server = status_server(&deployed_status(&workspace.dir, &key));
+    install_mock_submission_config(&AccountId::new(key.public_key().clone()), &key);
     let receipt = qualify_test_inrou_service(
         &workspace.dir,
         &workspace.bundle,
@@ -399,7 +404,7 @@ fn an_ivm_upgrade_with_other_state_bindings_is_refused_before_the_first_pin() {
         error.contains("cannot upgrade service `echo_console`"),
         "{error}"
     );
-    assert!(error.contains("state binding"), "{error}");
+    assert!(error.contains("state-binding"), "{error}");
     assert_only_reads(&server);
 }
 
@@ -761,7 +766,9 @@ fn preseed_checks_the_selected_hosts_of_the_running_network() {
         .as_array_mut()
         .unwrap()
     {
-        *host.pointer_mut("/max_memory_bytes").unwrap() = Value::from(1_u64 << 20);
+        // The smallest host that can advertise itself. The guest of this release is larger.
+        *host.pointer_mut("/max_memory_bytes").unwrap() =
+            Value::from(SORA_INROU_MIN_MEMORY_BYTES_V1 + SORA_INROU_VMM_MEMORY_OVERHEAD_BYTES_V1);
     }
     let server = status_server(&status);
     let error = workspace
@@ -1007,10 +1014,8 @@ fn an_unconfirmed_submission_still_leaves_its_receipt() {
     install_mock_submission_config(&AccountId::new(key.public_key().clone()), &key);
     let observed = wait_tests::observe_release(&server, &receipt, true);
     assert_eq!(
-        observed
-            .pointer("/release/submission/submitted_tx_hash")
-            .and_then(Value::as_str),
-        Some(transaction.to_string().as_str())
+        observed.pointer("/release/submission/submitted_tx_hash"),
+        Some(&json::to_value(&transaction).unwrap())
     );
 }
 

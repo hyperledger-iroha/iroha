@@ -12498,7 +12498,13 @@ def test_lane_shutdown_mutations_keep_independent_original_owners(identifier, ow
         assert body.index(guard) < body.index("self.request_shutdown();")
         assert "!thread.is_finished()" in body and "joiner.handoff" in body
     elif identifier == "HC394":
-        assert re.search(r'if cfg!\(all\(test, sumeragi_core_mutation = "HC394"\)\)\s*\{\s*self\s*\.\s*running\s*\.\s*lock\(\)\s*\.\s*contains_key\(&key\)\s*\}\s*else\s*\{\s*self\s*\.\s*running\s*\.\s*lock\(\)\s*\.\s*keys\(\)\s*\.\s*any\(\|\(lane, _\)\| \*lane == record\.lane\)\s*\}', code)
+        # The exact incarnation always keeps its running owner. Only the same-lane check is switched.
+        body = code[code.index("fn reconcile(self: &Arc<Self>)"):]
+        exact = re.search(r"if let Some\(lane\) = running\.get_mut\(&key\)\s*\{", body)
+        same_lane = re.search(r'if !cfg!\(all\(test, sumeragi_core_mutation = "HC394"\)\)\s*&&\s*running\s*\.\s*keys\(\)\s*\.\s*any\(\|\(lane, _\)\| \*lane == record\.lane\)\s*\{\s*continue;\s*\}', body)
+        assert exact and same_lane and exact.start() < same_lane.start()
+        assert re.search(r"continue;\s*\}\s*$", body[exact.end():same_lane.start()])
+        assert same_lane.end() < body.index("PendingLane::new(self, key)")
     controls = (ROOT / source).read_text()
     body = named_rust_function(controls, control.rsplit("::", 1)[-1])
     assert body.index("lifecycle.join()") < body.index("joined.unwrap();") < body.index(json.dumps(cause))

@@ -283,6 +283,11 @@ fn workspace_release_keeps_the_callers_account_and_sponsor_for_every_transaction
         .unwrap();
         assert!(dir.join("http-service-build-and-sync-ran.txt").exists());
         assert_eq!(context.printed[0]["mode"], Value::from("submitted"));
+        // The status still reports `null` readiness, so the release is not confirmed yet.
+        assert_eq!(
+            context.printed[0]["release"]["response"]["deployment_status"],
+            Value::from("revision_unconfirmed")
+        );
         let requests = server.requests();
         let pins = requests
             .iter()
@@ -326,6 +331,8 @@ fn app_upgrade_is_reachable_from_the_command_line_with_a_waitable_receipt() {
     }
     .run()
     .unwrap();
+    // An upgrade keeps the deployed route, so the host is set before its status is recorded.
+    point_split_app_live_route_at_mock_server(&dir, "http://127.0.0.1");
     let mut status = mock_prior_service_status(
         &dir,
         &mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]),

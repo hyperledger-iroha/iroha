@@ -18455,7 +18455,8 @@ fn set_inrou_replica_runtime_state_rejects_zero_version_and_timestamp() -> Resul
 #[test]
 fn set_inrou_replica_runtime_state_rejects_unadmitted_bundle_hash_atomically()
 -> Result<(), eyre::Report> {
-    permissioned_soracloud_transaction!(kura, state, state_block, stx);
+    permissioned_soracloud_state!(kura, state);
+    soracloud_transaction_at!(state, block_header, state_block, stx, 2);
     let service_version = "2026.04.28.075015";
     let (_admitted_bundle, admitted_runtime_state) =
         seed_active_inrou_replica_runtime_fixture(&mut stx, "hayahi_live", service_version)?;
@@ -18468,6 +18469,8 @@ fn set_inrou_replica_runtime_state_rejects_unadmitted_bundle_hash_atomically()
         .soracloud_inrou_replica_runtime
         .insert(key.clone(), admitted_runtime_state.clone());
     let mut forged_runtime_state = admitted_runtime_state.clone();
+    // The report is newer than the retained one, so only its bundle is at fault.
+    forged_runtime_state.updated_at_ms += 1;
     forged_runtime_state.materialized_bundle_hash = Hash::new(b"unadmitted-inrou-bundle");
     let error = isi::SetSoracloudInrouReplicaRuntimeState {
         state: forged_runtime_state,
@@ -20163,6 +20166,19 @@ fn initial_executor_soracloud_lease_usage_and_runtime_preserve_exact_assignment(
     )?;
     runtime_state.reporting_epoch = reporting_epoch;
     runtime_state.materialized_bundle_hash = bundle.container.bundle_hash;
+    let mut wrong_bundle = runtime_state.clone();
+    wrong_bundle.materialized_bundle_hash = Hash::new(b"unadmitted-inrou-bundle");
+    assert_initial_soracloud_core_denial(
+        execute_initial_soracloud(
+            isi::SetSoracloudInrouReplicaRuntimeState {
+                state: wrong_bundle,
+            },
+            &ALICE_ID,
+            &mut stx,
+        )
+        .unwrap_err(),
+        "admitted bundle hash",
+    );
     execute_initial_soracloud(
         isi::SetSoracloudInrouReplicaRuntimeState {
             state: runtime_state.clone(),
@@ -20181,19 +20197,6 @@ fn initial_executor_soracloud_lease_usage_and_runtime_preserve_exact_assignment(
         .get(&runtime_key)
         .cloned()
         .expect("Initial executor must persist the assigned replica projection");
-    let mut wrong_bundle = runtime_state.clone();
-    wrong_bundle.materialized_bundle_hash = Hash::new(b"unadmitted-inrou-bundle");
-    assert_initial_soracloud_core_denial(
-        execute_initial_soracloud(
-            isi::SetSoracloudInrouReplicaRuntimeState {
-                state: wrong_bundle,
-            },
-            &ALICE_ID,
-            &mut stx,
-        )
-        .unwrap_err(),
-        "admitted bundle hash",
-    );
     let clear = isi::ClearSoracloudInrouReplicaRuntimeState {
         service_name: runtime_state.service_name.clone(),
         service_version: runtime_state.service_version.clone(),
