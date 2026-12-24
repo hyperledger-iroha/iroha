@@ -292,6 +292,11 @@ const INROU_HOST_HEARTBEAT_TTL_FLOOR_MS: u64 = 300_000;
 // Avoid rewriting authoritative adverts just to push the same heartbeat expiry forward.
 const INROU_HOST_HEARTBEAT_REFRESH_MARGIN_FLOOR_MS: u64 = 60_000;
 const INROU_PLACEMENT_RECONCILE_ATTEMPT_COOLDOWN_MS: u64 = 10_000;
+/// How long a refused submission of this node stays its reported condition.
+///
+/// Submissions are tried again after at most ten seconds or with the next pass, so a lasting refusal
+/// renews itself and a passing one disappears.
+const SORACLOUD_REFUSED_SUBMISSION_REPORT_MS: u64 = 30_000;
 const SORACLOUD_LOCAL_READ_MAX_SNAPSHOT_LAG_BLOCKS: u64 = 64;
 #[cfg(any(target_os = "linux", test))]
 const INROU_PORTABLE_BUNDLE_BLOCK_MEMBER: &str = "inrou_bundle.raw";
@@ -1534,7 +1539,7 @@ fn reclaim_dead_inrou_owner(
     .wrap_err_with(|| {
         let slot = slot.index();
         format!(
-            "reclaim Inrou owner slot {slot}; inspect /sys/fs/cgroup/iroha-inrou-v1/worker-{slot}-* and `iptables -S IROHA_INROU_S{slot}_V1`, resolve what does not belong there, then restart"
+            "reclaim Inrou owner slot {slot}; inspect /sys/fs/cgroup/iroha-inrou-v1/worker-{slot}-* and `iptables -S IROHA_INROU_S{slot}_V1`, resolve what does not belong there; the daemon checks again"
         )
     })?;
     if !reclaimed.is_clean() {
@@ -1548,6 +1553,10 @@ fn reclaim_dead_inrou_owner(
     Ok(())
 }
 #[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Linux reclaims through the same fallible boundary"
+)]
 fn reclaim_dead_inrou_owner(
     _config: &iroha_config::parameters::actual::SoracloudRuntimeInrou,
     _timeout: Duration,
@@ -1858,10 +1867,35 @@ fn verify_cached_soracloud_artifact(
     cache_path: &Path,
     expected_hash: Hash,
     maximum_bytes: u64,
+    shutdown: &ShutdownSignal,
 ) -> Result<SoracloudArtifactFileFingerprint, SoracloudRuntimeExecutionError> {
-    let (_file, fingerprint) =
-        open_verified_cached_soracloud_artifact(cache_path, expected_hash, maximum_bytes)?;
+    let (_file, fingerprint) = open_verified_cached_soracloud_artifact(
+        cache_path,
+        expected_hash,
+        maximum_bytes,
+        shutdown,
+    )?;
     Ok(fingerprint)
+}
+/// The bytes of one long copy or hash, which ends with an error at a shutdown.
+///
+/// The shutdown budget covers the orderly stop of the running guests and nothing else, so the
+/// preparation of another guest must not use it up.
+struct UntilShutdown<'a, R: ?Sized> {
+    reader: &'a mut R,
+    shutdown: &'a ShutdownSignal,
+}
+impl<R: io::Read + ?Sized> io::Read for UntilShutdown<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        refuse_after_shutdown(self.shutdown)?;
+        self.reader.read(buffer)
+    }
+}
+fn refuse_after_shutdown(shutdown: &ShutdownSignal) -> io::Result<()> {
+    if shutdown.is_sent() {
+        return Err(io::Error::other("the daemon is shutting down"));
+    }
+    Ok(())
 }
 /// Compute both preseed commitments from one observation of the exact payload.
 fn hash_operator_preseed_payload(
@@ -1895,6 +1929,7 @@ fn open_verified_cached_soracloud_artifact(
     cache_path: &Path,
     expected_hash: Hash,
     maximum_bytes: u64,
+    shutdown: &ShutdownSignal,
 ) -> Result<(fs::File, SoracloudArtifactFileFingerprint), SoracloudRuntimeExecutionError> {
     let (mut file, fingerprint) = open_soracloud_artifact_for_validation(cache_path)?;
     if fingerprint.bytes > maximum_bytes {
@@ -1907,7 +1942,11 @@ fn open_verified_cached_soracloud_artifact(
             ),
         ));
     }
-    let (actual_hash, observed_bytes) = Hash::new_from_reader_bounded(&mut file, maximum_bytes)
+    let bytes = UntilShutdown {
+        reader: &mut file,
+        shutdown,
+    };
+    let (actual_hash, observed_bytes) = Hash::new_from_reader_bounded(bytes, maximum_bytes)
         .map_err(|error| {
             SoracloudRuntimeExecutionError::new(
                 SoracloudRuntimeExecutionErrorKind::Unavailable,
@@ -4101,6 +4140,8 @@ pub struct SoracloudRuntimeManager {
     inrou_startup_checked_config: Option<SoracloudRuntimeManagerConfig>,
     /// Failures found by the running pass.
     failures: Mutex<LocalFailures>,
+    /// The latest transaction of this node that could not be submitted: when, and why.
+    refused_submission: Mutex<Option<(u64, String)>>,
     /// Guests that the running pass wants to boot.
     launch_orders: Mutex<Vec<InrouLaunchOrder>>,
     /// Replicas whose guest failed to start or died.
@@ -4590,6 +4631,7 @@ fn write_verified_sorafs_manifest_payload_to_cache(
     expected_hash: Hash,
     cache_path: &Path,
     maximum_bytes: u64,
+    shutdown: &ShutdownSignal,
     mut read_payload_range: impl FnMut(&str, u64, usize) -> Result<Vec<u8>, String>,
 ) -> io::Result<()> {
     let content_length = manifest.content_length();
@@ -4599,6 +4641,7 @@ fn write_verified_sorafs_manifest_payload_to_cache(
         let mut payload_hasher = blake3::Hasher::new();
         let mut cursor = 0_u64;
         while cursor < content_length {
+            refuse_after_shutdown(shutdown)?;
             let remaining = content_length - cursor;
             let read_len =
                 usize::try_from(remaining.min(SORACLOUD_LOCAL_HYDRATION_STREAM_CHUNK_BYTES))
@@ -4642,7 +4685,11 @@ fn write_verified_sorafs_manifest_payload_to_cache(
             ));
         }
         file.rewind()?;
-        let (actual_hash, hashed_bytes) = Hash::new_from_reader_bounded(&mut *file, maximum_bytes)?;
+        let written = UntilShutdown {
+            reader: &mut *file,
+            shutdown,
+        };
+        let (actual_hash, hashed_bytes) = Hash::new_from_reader_bounded(written, maximum_bytes)?;
         if hashed_bytes != content_length || actual_hash != expected_hash {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -4670,6 +4717,7 @@ impl SoracloudRuntimeManager {
             inrou_startup_capability: None,
             inrou_startup_checked_config: None,
             failures: Mutex::default(),
+            refused_submission: Mutex::default(),
             launch_orders: Mutex::default(),
             launch_backoff: Mutex::default(),
             last_runtime_state_clear_attempts: Mutex::default(),
@@ -4752,13 +4800,20 @@ impl SoracloudRuntimeManager {
             &iroha_config::parameters::actual::SoracloudRuntimeInrou,
         ) -> eyre::Result<()>,
     ) {
-        let result = self
+        let released = self
             .finish_unproven_startup_probe()
-            .and_then(|()| reclaim(&self.config.inrou))
-            .and_then(|()| self.open_operator_preseed_store())
+            .and_then(|()| reclaim(&self.config.inrou));
+        if let Err(custody) = released {
+            // This says nothing about the host itself, and what held the slot can end by itself. A
+            // vacancy that shows up now must not turn it into a fence that lasts until a restart.
+            self.fence_unproven_custody(custody);
+            return;
+        }
+        let qualified = self
+            .open_operator_preseed_store()
             .and_then(|()| self.ensure_trusted_inrou_guest_artifact_preseeded())
             .and_then(|()| self.qualify_inrou_startup_capability());
-        match result {
+        match qualified {
             Ok(()) => self.startup_fence = None,
             Err(error) => self.fence_failed_inrou_startup(error, attest_vacancy),
         }
@@ -5089,6 +5144,20 @@ impl SoracloudRuntimeManager {
         }
     }
     fn spawn_reconcile_task(self: Arc<Self>, shutdown_signal: ShutdownSignal) -> JoinHandle<()> {
+        self.spawn_reconcile_task_with(shutdown_signal, |manager| {
+            manager.examine_inrou_startup(
+                |inrou| reclaim_dead_inrou_owner(inrou, SORACLOUD_INROU_CUSTODY_RETRY_TIMEOUT),
+                |inrou| attest_inrou_startup_vacancy(inrou, SORACLOUD_INROU_CUSTODY_RETRY_TIMEOUT),
+            );
+        })
+    }
+    /// Run the periodic passes. `examine_startup` repeats the startup check while custody is
+    /// unproven.
+    fn spawn_reconcile_task_with(
+        self: Arc<Self>,
+        shutdown_signal: ShutdownSignal,
+        examine_startup: impl Fn(&mut Self) + Copy + Send + 'static,
+    ) -> JoinHandle<()> {
         // Startup must have finished its fenced retry before the ingest worker
         // can retain the qualified store. It never receives a manager handle.
         #[cfg(unix)]
@@ -5106,19 +5175,7 @@ impl SoracloudRuntimeManager {
                     }
                     _ = interval.tick() => {
                         if current.startup_custody_retry_is_due() {
-                            current = Self::retry_startup_custody(current, |manager| {
-                                manager.examine_inrou_startup(
-                                    |inrou| reclaim_dead_inrou_owner(
-                                        inrou,
-                                        SORACLOUD_INROU_CUSTODY_RETRY_TIMEOUT,
-                                    ),
-                                    |inrou| attest_inrou_startup_vacancy(
-                                        inrou,
-                                        SORACLOUD_INROU_CUSTODY_RETRY_TIMEOUT,
-                                    ),
-                                );
-                            })
-                            .await;
+                            current = Self::retry_startup_custody(current, examine_startup).await;
                             #[cfg(unix)]
                             if live_preseed.is_none() {
                                 live_preseed =
@@ -5231,8 +5288,27 @@ impl SoracloudRuntimeManager {
         if let Err(error) = &result {
             self.quarantine_local_inrou_runtime(error);
         }
-        self.record_metrics(Some(result.is_ok()));
+        // Until the ledger receives this node's reports, what it says about the node is out of date.
+        let is_clean = result.is_ok() && self.refused_submission_reason().is_none();
+        self.record_metrics(Some(is_clean));
         result
+    }
+    fn record_refused_submission(&self, what: &str, error: &eyre::Report) {
+        let reason = format!(
+            "the ledger does not receive {what} of this node: {}",
+            runtime_error_summary(error)
+        );
+        *self.refused_submission.lock() = Some((soracloud_runtime_observed_at_ms(), reason));
+    }
+    fn refused_submission_reason(&self) -> Option<String> {
+        let now_ms = soracloud_runtime_observed_at_ms();
+        self.refused_submission
+            .lock()
+            .as_ref()
+            .filter(|(refused_at_ms, _)| {
+                now_ms.saturating_sub(*refused_at_ms) < SORACLOUD_REFUSED_SUBMISSION_REPORT_MS
+            })
+            .map(|(_, reason)| reason.clone())
     }
     /// Export what the current snapshot says about this node. `pass` is the result of the pass
     /// that wrote it, if a pass did.
@@ -5487,6 +5563,9 @@ impl SoracloudRuntimeManager {
                 }
                 continue;
             }
+            if self.shutdown_signal.is_sent() {
+                return Ok(());
+            }
             if self.failures.lock().count() > known_failures {
                 self.unpublish(|snapshot| self.failures.lock().apply_to(snapshot))
                     .wrap_err("durably unpublish failed Soracloud services")?;
@@ -5505,17 +5584,24 @@ impl SoracloudRuntimeManager {
         }
     }
 
+    /// What this node should run now. After a shutdown signal the plan can miss cached artifacts,
+    /// so the caller ends the pass instead of acting on it.
     fn runtime_reconcile_plan(
         &self,
         view: &StateView<'_>,
         inrou_hosting_available: bool,
     ) -> eyre::Result<RuntimeReconcilePlan> {
         let bundles = collect_service_revision_registry(view);
+        let artifacts_root = self.artifacts_root();
         let mut snapshot = build_runtime_snapshot(
             view,
             &bundles,
-            (&self.config.state_dir, &self.artifacts_root()),
-            &self.config.cache_budgets,
+            &self.config.state_dir,
+            ArtifactCacheCheck {
+                root: &artifacts_root,
+                budgets: &self.config.cache_budgets,
+                shutdown: &self.shutdown_signal,
+            },
             self.config.local_validator_account_id.as_ref(),
             self.config.local_peer_id.as_deref(),
             inrou_hosting_available,
@@ -5614,7 +5700,7 @@ impl SoracloudRuntimeManager {
             prepared
         } else {
             let current = self.runtime_reconcile_plan(&view, inrou_hosting_available)?;
-            if current.targets != prepared.targets {
+            if self.shutdown_signal.is_sent() || current.targets != prepared.targets {
                 return Ok(None);
             }
             current
@@ -5651,7 +5737,8 @@ impl SoracloudRuntimeManager {
     ) -> eyre::Result<bool> {
         let view = self.state.view();
         let current = self.runtime_reconcile_plan(&view, inrou_hosting_available)?;
-        if current.targets != reconciled
+        if self.shutdown_signal.is_sent()
+            || current.targets != reconciled
             || !self.inrou_workers_match_projection(
                 &current,
                 &view,
@@ -5703,7 +5790,8 @@ impl SoracloudRuntimeManager {
             self.failures.lock().maintenance(&error);
         }
         self.submit_http_service_runtime_state_updates(&view, &snapshot)?;
-        snapshot.last_error = self.failures.lock().node_reason();
+        let node_reason = self.failures.lock().node_reason();
+        snapshot.last_error = node_reason.or_else(|| self.refused_submission_reason());
         self.persist_snapshot(&snapshot)?;
         *self.snapshot.write() = Arc::new(snapshot);
         Ok(true)
@@ -5909,6 +5997,7 @@ impl SoracloudRuntimeManager {
                     replica_slot,
                     "failed to clear authoritative Inrou replica runtime state from embedded runtime manager"
                 );
+                self.record_refused_submission("the removal of a replica state", &error);
                 continue;
             }
             self.last_runtime_state_clear_attempts
@@ -6116,6 +6205,7 @@ impl SoracloudRuntimeManager {
                         replica_slot = replica.replica_slot,
                         "failed to submit authoritative Inrou replica runtime state update from embedded runtime manager"
                     );
+                    self.record_refused_submission("a replica report", &error);
                     continue;
                 }
                 self.last_runtime_state_submission_commitments
@@ -6800,6 +6890,7 @@ impl SoracloudRuntimeManager {
                 finalize_reporter,
                 "failed to submit authoritative Soracloud service lease usage update from embedded runtime manager"
             );
+            self.record_refused_submission("a usage report", &error);
             return;
         }
         self.last_service_lease_usage_submission_bytes
@@ -6938,6 +7029,7 @@ impl SoracloudRuntimeManager {
                 peer_id = %desired.peer_id,
                 "failed to submit authoritative Inrou host capability advert from embedded runtime manager"
             );
+            self.record_refused_submission("the host advert", &error);
             return;
         }
         self.remember_pending_inrou_host_capability_advert(&desired);
@@ -6971,6 +7063,7 @@ impl SoracloudRuntimeManager {
                 validator_account_id = %validator_account_id,
                 "failed to withdraw unavailable local Inrou host advert"
             );
+            self.record_refused_submission("the host withdrawal", &error);
             return;
         }
         self.clear_pending_inrou_host_capability_advert();
@@ -7177,6 +7270,7 @@ impl SoracloudRuntimeManager {
                 ?error,
                 "failed to submit authoritative Inrou placement reconciliation request from embedded runtime manager"
             );
+            self.record_refused_submission("a placement request", &error);
         }
     }
     fn runtime_snapshot_path(&self) -> PathBuf {
@@ -8319,6 +8413,7 @@ authoritative_reporter_checkpoint,
                         &base_rootfs_image_path,
                         root_volume,
                         root_disk_binding,
+                        &self.shutdown_signal,
                     )
                     .wrap_err("prepare Inrou mutable PortableVm root disk")?,
                     "raw",
@@ -8993,6 +9088,9 @@ authoritative_reporter_checkpoint,
             maximum_bytes,
             operator_preseed_required,
         );
+        if hydrated.is_err() && self.shutdown_signal.is_sent() {
+            return;
+        }
         let cached_bytes = fs::metadata(&task.cache_path).map_or(0, |metadata| metadata.len());
         for (service_name, &limit) in services {
             if let Err(error) = &hydrated {
@@ -9073,6 +9171,14 @@ authoritative_reporter_checkpoint,
         maximum_bytes: u64,
         operator_preseed_required: bool,
     ) -> eyre::Result<()> {
+        let verify_cached = || {
+            open_verified_cached_soracloud_artifact(
+                &task.cache_path,
+                task.artifact_hash,
+                maximum_bytes,
+                &self.shutdown_signal,
+            )
+        };
         if operator_preseed_required {
             if self.cached_artifact_has_operator_preseed_qualification(
                 &task.cache_path,
@@ -9086,12 +9192,7 @@ authoritative_reporter_checkpoint,
                 &task.cache_path,
                 maximum_bytes,
             )? {
-                verify_cached_soracloud_artifact(
-                    &task.cache_path,
-                    task.artifact_hash,
-                    maximum_bytes,
-                )
-                .map_err(|error| {
+                verify_cached().map_err(|error| {
                     eyre::eyre!(
                         "verify qualified operator-preseed artifact `{}` at {}: {}",
                         task.artifact_path,
@@ -9106,9 +9207,7 @@ authoritative_reporter_checkpoint,
                 task.artifact_path
             );
         }
-        if verify_cached_soracloud_artifact(&task.cache_path, task.artifact_hash, maximum_bytes)
-            .is_ok()
-        {
+        if verify_cached().is_ok() {
             return Ok(());
         }
         if self.hydrate_local_sorafs_payload_to_cache(
@@ -9117,8 +9216,7 @@ authoritative_reporter_checkpoint,
             &task.cache_path,
             maximum_bytes,
         )? {
-            verify_cached_soracloud_artifact(&task.cache_path, task.artifact_hash, maximum_bytes)
-                .map_err(|error| {
+            verify_cached().map_err(|error| {
                 eyre::eyre!(
                     "verify streamed local Soracloud artifact `{}` at {}: {}",
                     task.artifact_path,
@@ -9147,15 +9245,14 @@ authoritative_reporter_checkpoint,
                 task.cache_path.display()
             )
         })?;
-        verify_cached_soracloud_artifact(&task.cache_path, task.artifact_hash, maximum_bytes)
-            .map_err(|error| {
-                eyre::eyre!(
-                    "verify hydrated Soracloud artifact `{}` at {} after persistence: {}",
-                    task.artifact_path,
-                    task.cache_path.display(),
-                    error.message
-                )
-            })?;
+        verify_cached().map_err(|error| {
+            eyre::eyre!(
+                "verify hydrated Soracloud artifact `{}` at {} after persistence: {}",
+                task.artifact_path,
+                task.cache_path.display(),
+                error.message
+            )
+        })?;
         Ok(())
     }
     fn hydrate_local_sorafs_payload_to_cache(
@@ -9201,6 +9298,7 @@ authoritative_reporter_checkpoint,
                 expected_hash,
                 cache_path,
                 maximum_bytes,
+                &self.shutdown_signal,
                 |manifest_id, offset, len| {
                     sorafs_node
                         .read_payload_range(manifest_id, offset, len)
@@ -9241,8 +9339,12 @@ authoritative_reporter_checkpoint,
         {
             return Ok(false);
         }
+        let cached = UntilShutdown {
+            reader: &mut file,
+            shutdown: &self.shutdown_signal,
+        };
         let Ok((artifact_hash, payload_digest)) =
-            hash_operator_preseed_payload(&mut file, fingerprint.bytes)
+            hash_operator_preseed_payload(cached, fingerprint.bytes)
         else {
             return Ok(false);
         };
@@ -9291,6 +9393,7 @@ authoritative_reporter_checkpoint,
                 expected_hash,
                 cache_path,
                 maximum_bytes,
+                &self.shutdown_signal,
                 |manifest_id, offset, len| {
                     store
                         .backend
@@ -9322,6 +9425,9 @@ authoritative_reporter_checkpoint,
         }
         for source in remote_sources {
             for provider_id in &source.provider_ids {
+                if self.shutdown_signal.is_sent() {
+                    return None;
+                }
                 let Some(provider) = self.acquire_remote_hydration_provider_session(provider_id)
                 else {
                     continue;
@@ -9385,6 +9491,9 @@ authoritative_reporter_checkpoint,
                 let mut cursor = 0_u64;
                 let mut fetch_failed = false;
                 for chunk in &plan.chunks {
+                    if self.shutdown_signal.is_sent() {
+                        return None;
+                    }
                     if chunk.offset != cursor {
                         fetch_failed = true;
                         break;
@@ -9600,6 +9709,7 @@ authoritative_reporter_checkpoint,
             &inrou_root,
             SORA_INROU_GUEST_IMAGE_MAX_MEMBERS_V1,
             self.config.inrou.guest_image_max_bytes.get(),
+            &self.shutdown_signal,
         )
         .wrap_err_with(|| {
             format!(
@@ -11974,13 +12084,21 @@ fn build_inrou_runtime_plan(
         root_volume_name: root_volume.volume_name.to_string(),
     })
 }
+/// How one snapshot learns which artifacts the local cache holds.
+#[derive(Clone, Copy)]
+struct ArtifactCacheCheck<'a> {
+    root: &'a Path,
+    budgets: &'a iroha_config::parameters::actual::SoracloudRuntimeCacheBudgets,
+    /// A shutdown ends the check. An artifact then counts as missing, so the snapshot is not one
+    /// to act on.
+    shutdown: &'a ShutdownSignal,
+}
 /// The inputs shared by every service that one snapshot projects.
 struct ServiceProjection<'a> {
     view: &'a StateView<'a>,
     bundles: &'a BTreeMap<(String, String), SoraDeploymentBundleV1>,
     state_dir: &'a Path,
-    artifacts_root: &'a Path,
-    cache_budgets: &'a iroha_config::parameters::actual::SoracloudRuntimeCacheBudgets,
+    cache: ArtifactCacheCheck<'a>,
     local_validator_account_id: Option<&'a AccountId>,
     local_peer_id: Option<&'a str>,
     local_inrou_hosting_enabled: bool,
@@ -11996,8 +12114,7 @@ impl ServiceProjection<'_> {
             view,
             bundles: bundle_registry,
             state_dir,
-            artifacts_root,
-            cache_budgets,
+            cache,
             local_validator_account_id,
             local_peer_id,
             local_inrou_hosting_enabled,
@@ -12064,12 +12181,13 @@ impl ServiceProjection<'_> {
             let effective_env_path = service_dir.join("effective_env.json");
             let secret_envelopes_dir = service_dir.join("secret_envelopes");
             let service_data_dir = build_native_service_data_dir(state_dir, &service_name);
-            let bundle_cache_path =
-                artifacts_root.join(hash_cache_name(bundle.container.bundle_hash));
+            let bundle_cache_path = cache
+                .root
+                .join(hash_cache_name(bundle.container.bundle_hash));
             let active_runtime_state = runtime_state
                 .as_ref()
                 .filter(|state| state.active_service_version == service_version);
-            let artifact_plans = build_artifact_plans(bundle, artifacts_root, cache_budgets);
+            let artifact_plans = build_artifact_plans(bundle, *cache);
             let bundle_available_locally = artifact_plans.first().is_some_and(|artifact| {
                 artifact.kind == SoraArtifactKindV1::Bundle && artifact.available_locally
             });
@@ -12328,8 +12446,8 @@ impl ServiceProjection<'_> {
 fn build_runtime_snapshot(
     view: &StateView<'_>,
     bundle_registry: &BTreeMap<(String, String), SoraDeploymentBundleV1>,
-    (state_dir, artifacts_root): (&Path, &Path),
-    cache_budgets: &iroha_config::parameters::actual::SoracloudRuntimeCacheBudgets,
+    state_dir: &Path,
+    cache: ArtifactCacheCheck<'_>,
     local_validator_account_id: Option<&AccountId>,
     local_peer_id: Option<&str>,
     local_inrou_hosting_enabled: bool,
@@ -12339,8 +12457,7 @@ fn build_runtime_snapshot(
         view,
         bundles: bundle_registry,
         state_dir,
-        artifacts_root,
-        cache_budgets,
+        cache,
         local_validator_account_id,
         local_peer_id,
         local_inrou_hosting_enabled,
@@ -12412,11 +12529,12 @@ fn build_apartment_plan(
 }
 fn build_artifact_plans(
     bundle: &SoraDeploymentBundleV1,
-    artifacts_root: &Path,
-    cache_budgets: &iroha_config::parameters::actual::SoracloudRuntimeCacheBudgets,
+    cache: ArtifactCacheCheck<'_>,
 ) -> Vec<SoracloudRuntimeArtifactPlan> {
     let mut artifacts = Vec::with_capacity(bundle.service.artifacts.len().saturating_add(1));
-    let bundle_cache_path = artifacts_root.join(hash_cache_name(bundle.container.bundle_hash));
+    let bundle_cache_path = cache
+        .root
+        .join(hash_cache_name(bundle.container.bundle_hash));
     artifacts.push(SoracloudRuntimeArtifactPlan {
         kind: SoraArtifactKindV1::Bundle,
         artifact_hash: bundle.container.bundle_hash.to_string(),
@@ -12426,12 +12544,13 @@ fn build_artifact_plans(
         available_locally: verify_cached_soracloud_artifact(
             &bundle_cache_path,
             bundle.container.bundle_hash,
-            runtime_cache_budget_for_kind(SoraArtifactKindV1::Bundle, cache_budgets),
+            runtime_cache_budget_for_kind(SoraArtifactKindV1::Bundle, cache.budgets),
+            cache.shutdown,
         )
         .is_ok(),
     });
     artifacts.extend(bundle.service.artifacts.iter().map(|artifact| {
-        let cache_path = artifacts_root.join(hash_cache_name(artifact.artifact_hash));
+        let cache_path = cache.root.join(hash_cache_name(artifact.artifact_hash));
         SoracloudRuntimeArtifactPlan {
             kind: artifact.kind,
             artifact_hash: artifact.artifact_hash.to_string(),
@@ -12441,7 +12560,8 @@ fn build_artifact_plans(
             available_locally: verify_cached_soracloud_artifact(
                 &cache_path,
                 artifact.artifact_hash,
-                runtime_cache_budget_for_kind(artifact.kind, cache_budgets),
+                runtime_cache_budget_for_kind(artifact.kind, cache.budgets),
+                cache.shutdown,
             )
             .is_ok(),
         }
@@ -17962,6 +18082,7 @@ fn ensure_inrou_portable_root_disk(
     base_rootfs_image_path: &Path,
     root_volume: &SoracloudRuntimeLeaseVolumePlan,
     disk_binding: Hash,
+    shutdown: &ShutdownSignal,
 ) -> eyre::Result<PreparedInrouRootDisk> {
     let root_volume_dir =
         ensure_secure_inrou_disk_directory(Path::new(&root_volume.local_materialization_dir))?;
@@ -18006,7 +18127,11 @@ fn ensure_inrou_portable_root_disk(
     let mut staging = create_unique_inrou_disk_staging_file(&root_volume_dir, "rootfs.ext4")?;
     let staging_path = root_volume_dir.path().join(&staging.name);
     let prepare_result = (|| -> eyre::Result<()> {
-        copy_inrou_root_disk(&mut base_file, &mut staging.file, base_size).wrap_err_with(|| {
+        let mut base = UntilShutdown {
+            reader: &mut base_file,
+            shutdown,
+        };
+        copy_inrou_root_disk(&mut base, &mut staging.file, base_size).wrap_err_with(|| {
             format!(
                 "copy immutable Inrou rootfs {} into {}",
                 base_rootfs_image_path.display(),
@@ -20804,6 +20929,7 @@ fn ensure_native_bundle_extracted(
         bundle_cache_path,
         bundle_hash,
         limits.max_compressed_bytes,
+        shutdown,
     )
     .map_err(|error| {
         eyre::eyre!(
@@ -20817,10 +20943,7 @@ fn ensure_native_bundle_extracted(
             .wrap_err("create private Inrou bundle staging root")?;
     let transaction_result = (|| -> eyre::Result<PinnedInrouDirectory> {
         let summary = visit_gzip_ustar(&mut archive, limits, |entry, payload| {
-            if shutdown.is_sent() {
-                return Err(io::Error::other("the daemon is shutting down"));
-            }
-            materialize_inrou_bundle_entry(&staging_root, entry, payload)
+            materialize_inrou_bundle_entry(&staging_root, entry, payload, shutdown)
         })
         .map_err(|error| {
             eyre::eyre!(
@@ -21327,7 +21450,9 @@ fn materialize_inrou_bundle_entry(
     staging_root: &PinnedInrouDirectory,
     entry: &BundleArchiveEntry,
     payload: &mut dyn io::Read,
+    shutdown: &ShutdownSignal,
 ) -> io::Result<()> {
+    refuse_after_shutdown(shutdown)?;
     let (leaf, parents) = entry
         .path_components()
         .split_last()
@@ -21374,7 +21499,11 @@ fn materialize_inrou_bundle_entry(
                 )
                 .map_err(io::Error::from)?,
             );
-            let observed = io::copy(payload, &mut file)?;
+            let mut payload = UntilShutdown {
+                reader: payload,
+                shutdown,
+            };
+            let observed = io::copy(&mut payload, &mut file)?;
             if observed != entry.size() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -22591,6 +22720,7 @@ fn materialize_operator_preseed_sorafs_files(
     target_root: &PinnedInrouDirectory,
     maximum_files: u32,
     maximum_total_bytes: u64,
+    shutdown: &ShutdownSignal,
 ) -> eyre::Result<()> {
     let planned = plan_operator_preseed_sorafs_files(
         files,
@@ -22653,6 +22783,7 @@ fn materialize_operator_preseed_sorafs_files(
                 })?;
             let mut cursor = planned_file.offset;
             while cursor < end {
+                refuse_after_shutdown(shutdown)?;
                 let remaining = end - cursor;
                 let read_len =
                     usize::try_from(remaining.min(SORACLOUD_LOCAL_HYDRATION_STREAM_CHUNK_BYTES))

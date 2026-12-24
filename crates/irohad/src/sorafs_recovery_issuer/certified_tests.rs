@@ -920,14 +920,32 @@ fn a_closed_window_is_reported_and_a_retired_pin_is_not() {
     worker.policy.valid_until_unix_ms = open_until;
     signed(&worker, &scope);
 
-    // The submitter gives the payload up. The old ticket then calls for no action.
+    // The submitter cannot give a replicated payload up before its promised retention ends.
     let retire = RetirePinManifest {
         digest: original.manifest_digest,
         reason: None,
     };
     let (_, tip_ms) = certified_tip(&chain.state().view()).unwrap();
-    let signed = chain.sign(&key(2), [retire.into()], wall_ms().unwrap().max(tip_ms));
-    assert_eq!(chain.commit(vec![signed]), [true]);
+    let early = chain.sign(
+        &key(2),
+        [retire.clone().into()],
+        wall_ms().unwrap().max(tip_ms),
+    );
+    assert_eq!(chain.commit(vec![early]), [false]);
+    signed(&worker, &scope);
+
+    // Once it has retired the pin, the old ticket calls for no action.
+    let retention_ms = {
+        let view = chain.state().view();
+        let pin = view
+            .world()
+            .pin_manifests()
+            .get(&original.manifest_digest)
+            .unwrap();
+        pin.policy.retention_epoch * 1_000
+    };
+    let retired = chain.sign(&key(2), [retire.into()], retention_ms);
+    assert_eq!(chain.commit(vec![retired]), [true]);
     assert!(matches!(
         worker.prepare(&scope, TICKET.into()).unwrap(),
         Preparation::Skipped

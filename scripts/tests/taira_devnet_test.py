@@ -9,7 +9,9 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,7 +19,7 @@ import threading
 import tomllib
 import types
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from unittest import mock
 
@@ -530,6 +532,10 @@ class FakeProcessOps:
             current["executable_path"] = argv[0]
         return current
 
+    def argv(self, pid: int) -> list[str] | None:
+        command = self.process_commands.get(pid)
+        return None if command is None else command.split()
+
     def process_ids(self) -> tuple[int, ...]:
         return tuple(sorted(self.observations))
 
@@ -579,6 +585,8 @@ class FakeRuntime:
         self.doctor_fails = False
         self.inrou_check_fails = False
         self.leave_peer_running_on_stop = False
+        self.killed_on_stop: set[int] = set()
+        self.on_stopped: Callable[[int], None] | None = None
         self.interrupt_start_after: int | None = None
         self.process_commands = self.process_ops.process_commands
         self.start_env: dict[str, str] | None = None
@@ -1412,6 +1420,13 @@ class FakeRuntime:
                 if pid is not None:
                     self.stopped_peer_pids[index] = pid
                     self.process_ops.remove(pid)
+                    if self.on_stopped is not None:
+                        self.on_stopped(index)
+                    if index in self.killed_on_stop:
+                        raise module.DevnetError(
+                            f"bash failed: peer{index} did not stop within 90 s after SIGTERM "
+                            "and was killed"
+                        )
         elif "ping" in values:
             self.height += 1
             return subprocess.CompletedProcess(values, 0, self.ping_stdout, "")
@@ -1518,6 +1533,337 @@ class FakeRuntime:
             if url.endswith("status/blocks"):
                 return 200, self.height
         raise AssertionError(f"unexpected URL: {url}")
+
+
+def generated_script_part(name: str) -> str:
+    """Read one shell or Python part of the generated Taira scripts from its Rust source."""
+
+    source = (REPO_ROOT / "crates" / "iroha_deploy" / "src" / "sora_network.rs").read_text(
+        encoding="utf-8"
+    )
+    found = re.search(rf'const {name}: &str = r#"(.*?)"#;', source, re.DOTALL)
+    assert found is not None, name
+    return found.group(1)
+
+
+REAL_OS_OPEN = os.open
+
+
+class FakeProc:
+    """A `/proc` tree that both process readers read: the devnet's and the generated scripts'."""
+
+    BOOT_ID = "01234567-89ab-cdef-0123-456789abcdef"
+
+    def __init__(self, root: Path) -> None:
+        self.root = root / "proc"
+        self.binary = root / "iroha3d_taira"
+        self.binary.write_bytes(b"daemon")
+        self.config = root / "network" / "peer0.toml"
+        self.config.parent.mkdir()
+        boot_id = self.root / "sys" / "kernel" / "random" / "boot_id"
+        boot_id.parent.mkdir(parents=True)
+        boot_id.write_text(f"{self.BOOT_ID}\n", encoding="ascii")
+        self.pids: set[int] = set()
+        # What a process does while it is read: path below /proc -> one action for each read.
+        self.during_read: dict[str, list[Callable[[], None]]] = {}
+
+    def stat(self, pid: int, name: bytes = b"iroha3d_taira", state: bytes = b"S") -> bytes:
+        return b"%d (%s) %s 1 %d %d 0 -1 " % (pid, name, state, pid, pid) + b"0 " * 13 + b"777 0\n"
+
+    def add(self, pid: int, argv: Sequence[str], name: bytes = b"iroha3d_taira") -> Path:
+        self.pids.add(pid)
+        directory = self.root / str(pid)
+        directory.mkdir()
+        (directory / "stat").write_bytes(self.stat(pid, name))
+        (directory / "cmdline").write_bytes(b"".join(os.fsencode(a) + b"\0" for a in argv))
+        ids = b"\t%d" % os.geteuid() * 4, b"\t%d" % os.getegid() * 4
+        (directory / "status").write_bytes(b"Name:\t%s\nUid:%s\nGid:%s\n" % (name, *ids))
+        (directory / "exe").symlink_to(self.binary)
+        return directory
+
+    def daemon_argv(self) -> list[str]:
+        return [str(self.binary), "--sora", "--config", str(self.config)]
+
+    def open(self, path: str | Path, flags: int, *mode: int, **options: int) -> int:
+        """Run the next action of this file, then open it."""
+
+        if actions := self.during_read.get(str(path).removeprefix(f"{self.root}/")):
+            actions.pop(0)()
+        return REAL_OS_OPEN(path, flags, *mode, **options)
+
+    @contextlib.contextmanager
+    def devnet(self) -> Iterator[Callable[[], object]]:
+        """Yield the devnet's census of peer 0."""
+
+        ops = module.LinuxPidfdProcessOps()
+        with (
+            mock.patch.object(module, "LINUX_PROC_PATH", self.root),
+            mock.patch.object(module, "LINUX_BOOT_ID_PATH", self.root / "sys/kernel/random/boot_id"),
+            mock.patch.object(module.os, "open", side_effect=self.open),
+            mock.patch.object(ops, "require_supported"),
+            mock.patch.object(ops, "open_pidfd", side_effect=lambda pid: pid),
+            mock.patch.object(ops, "close_pidfd"),
+            mock.patch.object(ops, "send_signal", return_value=True),
+        ):
+            yield lambda: module._matching_taira_processes(self.config.parent, ops=ops)[0]
+
+    def generated(self) -> dict[str, object]:
+        """Load the Python of the generated scripts on this tree. A fake pidfd is the pid."""
+
+        source = generated_script_part("TAIRA_PROCESS_IDENTITY_PY")
+        assert source.count('"/proc') >= 3
+        namespace: dict[str, object] = {"os": types.SimpleNamespace(**vars(os)), "stat": stat}
+        exec(source.replace('"/proc', f'"{self.root}'), namespace)
+        namespace["os"].open = self.open
+        namespace["os"].close = lambda opened: None if opened in self.pids else os.close(opened)
+        namespace["_open_pidfd"] = lambda pid: pid if (self.root / str(pid)).exists() else None
+        namespace["_pidfd_signal"] = lambda pid, _number: (self.root / str(pid)).exists()
+        namespace["_pidfd_wait"] = lambda pid, _seconds: not (self.root / str(pid)).exists()
+        return namespace
+
+
+class TairaProcessReaderTests(unittest.TestCase):
+    """The process readers must not depend on any process that is not a peer."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.proc = FakeProc(Path(temporary.name).resolve())
+
+    def vanish(self, pid: int) -> Callable[[], None]:
+        def exit_while_read() -> None:
+            # A read of an exited process answers ESRCH, an open answers ENOENT.
+            shutil.rmtree(self.proc.root / str(pid))
+            raise ProcessLookupError(3, "No such process")
+
+        return exit_while_read
+
+    def add_strangers(self) -> None:
+        """Three processes that the first strict reader could not read."""
+
+        self.proc.add(901, ["caf\N{LATIN SMALL LETTER E WITH ACUTE}"], name="caf\u00e9 ) (x".encode())
+        (self.proc.add(902, ["sh"]) / "stat").write_bytes(b"not a stat file")
+        for name in ("stat", "cmdline"):
+            pid = {"stat": 903, "cmdline": 904}[name]
+            self.proc.add(pid, ["sleep", "1"])
+            self.proc.during_read[f"{pid}/{name}"] = [self.vanish(pid)]
+        self.proc.add(905, ["x" * 70_000])
+
+    def test_the_devnet_census_ignores_processes_that_are_not_peers(self) -> None:
+        self.add_strangers()
+        with self.proc.devnet() as census:
+            self.assertEqual(census(), [])
+            self.proc.add(910, self.proc.daemon_argv())
+            self.proc.add(911, [*self.proc.daemon_argv(), "--other"])
+            self.assertEqual(census(), [910])
+
+    def test_a_program_that_a_daemon_starts_is_not_a_second_daemon(self) -> None:
+        self.proc.add(910, self.proc.daemon_argv())
+        # It was forked and has not run its own program yet.
+        child = self.proc.add(911, self.proc.daemon_argv())
+
+        def run_its_program(seconds: float) -> None:
+            self.assertEqual(seconds, module.FORK_SETTLE_SECONDS)
+            (child / "cmdline").write_bytes(b"/usr/sbin/iptables\0-S\0")
+
+        with self.proc.devnet() as census:
+            with mock.patch.object(module.time, "sleep", side_effect=run_its_program):
+                self.assertEqual(census(), [910])
+            # One that keeps the command line is a second daemon.
+            (child / "cmdline").write_bytes((self.proc.root / "910/cmdline").read_bytes())
+            self.assertEqual(census(), [910, 911])
+
+    def test_the_generated_start_ignores_processes_that_are_not_peers(self) -> None:
+        self.add_strangers()
+        preflight = self.proc.generated()["preflight_taira_start"]
+        record = str(self.proc.config.parent / "peer0.process.json")
+        preflight(record, 0, self.proc.daemon_argv())
+        self.proc.add(910, self.proc.daemon_argv())
+        with self.assertRaisesRegex(RuntimeError, "already owns the exact peer config"):
+            preflight(record, 0, self.proc.daemon_argv())
+
+    def test_a_peer_is_read_whatever_it_does_meanwhile(self) -> None:
+        def run_again() -> None:
+            (self.proc.root / "910/stat").write_bytes(self.proc.stat(910, "caf\u00e9".encode(), b"R"))
+
+        def become_a_zombie() -> None:
+            (self.proc.root / "910/stat").write_bytes(self.proc.stat(910, state=b"Z"))
+
+        def release_its_memory() -> None:
+            (self.proc.root / "910/cmdline").write_bytes(b"")
+
+        nothing = lambda: None
+        generated = self.proc.generated()
+        for change, file, seen in (
+            (run_again, "stat", True),
+            (become_a_zombie, "stat", False),
+            (release_its_memory, "cmdline", False),
+            (self.vanish(910), "status", False),
+        ):
+            with self.subTest(change=change.__name__):
+                shutil.rmtree(self.proc.root / "910", ignore_errors=True)
+                self.proc.add(910, self.proc.daemon_argv())
+                # `cmdline` is read once more, for the census.
+                before = [nothing] * (2 if file == "cmdline" else 1 if file == "stat" else 0)
+                self.proc.during_read = {f"910/{file}": [*before, change]}
+                with self.proc.devnet() as census:
+                    self.assertEqual(census(), [910] if seen else [])
+                self.assertEqual(self.proc.during_read[f"910/{file}"], [])
+                shutil.rmtree(self.proc.root / "910", ignore_errors=True)
+                self.proc.add(910, self.proc.daemon_argv())
+                self.proc.during_read = {f"910/{file}": [*before[1 if file == "cmdline" else 0:], change]}
+                self.assertIs(generated["_observe"](910) is not None, seen)
+
+    def test_a_peer_with_another_identity_is_still_refused(self) -> None:
+        generated = self.proc.generated()
+        self.proc.add(910, self.proc.daemon_argv())
+        other = self.proc.stat(910).replace(b" 777 ", b" 778 ")
+        replace = lambda: (self.proc.root / "910/stat").write_bytes(other)
+        self.proc.during_read = {"910/stat": [lambda: None, replace]}
+        with self.assertRaisesRegex(RuntimeError, "changed while observing"):
+            generated["_observe"](910)
+        (self.proc.root / "910/stat").write_bytes(self.proc.stat(910))
+        self.proc.during_read = {"910/stat": [lambda: None, replace]}
+        with self.proc.devnet() as census, self.assertRaisesRegex(module.DevnetError, "changed while"):
+            census()
+
+    def test_a_rebuild_does_not_hide_a_running_daemon(self) -> None:
+        directory = self.proc.add(910, self.proc.daemon_argv())
+        generated = self.proc.generated()
+        recorded = generated["_observe"](910)
+        self.assertEqual(recorded["executable_path"], str(self.proc.binary))
+        # The build unlinks the binary, and the kernel then adds this suffix to the link.
+        unlinked = self.proc.binary.rename(f"{self.proc.binary} (deleted)")
+        self.proc.binary.write_bytes(b"the next build")
+        (directory / "exe").unlink()
+        (directory / "exe").symlink_to(unlinked)
+        self.assertEqual(generated["_observe"](910), recorded)
+        ops = module.LinuxPidfdProcessOps()
+        with self.proc.devnet(), mock.patch.object(ops, "require_supported"):
+            self.assertEqual(ops.observe(910), recorded)
+        # Another file at that place is not the recorded one.
+        (directory / "exe").unlink()
+        (directory / "exe").symlink_to(self.proc.binary)
+        self.assertNotEqual(generated["_observe"](910), recorded)
+
+
+class GeneratedStopScriptTests(unittest.TestCase):
+    """`stop.sh` stops every peer and says when it had to kill one."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def recorded_daemon(self) -> tuple[dict[str, object], Path]:
+        """One running peer 0 with the record that the generated start script writes."""
+
+        proc = FakeProc(self.root)
+        proc.add(910, proc.daemon_argv())
+        script = proc.generated()
+        record = proc.config.parent / "peer0.process.json"
+        script["_atomic_publish_record"](
+            str(record), {"schema_version": 1, "peer_index": 0, **script["_observe"](910)}
+        )
+        self.proc = proc
+        return script, record
+
+    def stop(self, script: dict[str, object], record: Path) -> tuple[int, str]:
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            status = script["stop_taira_process"](str(record), 0, str(self.proc.config))
+        return status, output.getvalue()
+
+    def test_a_kill_is_reported_with_a_line_and_a_status(self) -> None:
+        for ignores_sigterm, expected in (
+            (False, (0, "")),
+            (True, (3, "peer0 did not stop within 90 s after SIGTERM and was killed\n")),
+        ):
+            with self.subTest(ignores_sigterm=ignores_sigterm):
+                script, record = self.recorded_daemon()
+                waits: list[float] = []
+                deadly = {signal.SIGKILL} if ignores_sigterm else {signal.SIGTERM}
+
+                def send(pid: int, number: int) -> bool:
+                    directory = self.proc.root / str(pid)
+                    if number in deadly:
+                        shutil.rmtree(directory)
+                        return True
+                    return directory.exists()
+
+                def wait(pid: int, seconds: float) -> bool:
+                    waits.append(seconds)
+                    return not (self.proc.root / str(pid)).exists()
+
+                script.update(_pidfd_signal=send, _pidfd_wait=wait)
+                self.assertEqual(self.stop(script, record), expected)
+                self.assertFalse(record.exists())
+                self.assertLess(sum(waits), module.STOP_PEER_TIMEOUT_SECONDS)
+                shutil.rmtree(self.root)
+                self.root.mkdir()
+
+    def test_a_second_stop_of_the_same_peer_succeeds(self) -> None:
+        script, record = self.recorded_daemon()
+
+        def another_stop_finishes(pid: int, _seconds: float) -> bool:
+            shutil.rmtree(self.proc.root / str(pid), ignore_errors=True)
+            record.unlink(missing_ok=True)
+            return True
+
+        script["_pidfd_wait"] = another_stop_finishes
+        self.assertEqual(self.stop(script, record), (0, ""))
+        self.assertEqual(self.stop(script, record), (0, ""))
+
+    def test_a_dead_peer_only_loses_its_record(self) -> None:
+        script, record = self.recorded_daemon()
+        shutil.rmtree(self.proc.root / "910")
+        self.assertEqual(self.stop(script, record), (0, ""))
+        self.assertFalse(record.exists())
+
+    def run_script(self, statuses: dict[int, int], selected: str = "0 1 2 3") -> tuple[int, str, str]:
+        """Run the loop of the script for four recorded peers with a stand-in for its Python."""
+
+        for index in range(module.PEER_COUNT):
+            (self.root / f"peer{index}.process.json").touch()
+        stopped = self.root / "stopped"
+        stopped.write_text("", encoding="ascii")
+        stand_in = self.root / "bin" / "python3"
+        stand_in.parent.mkdir(exist_ok=True)
+        executable(
+            stand_in,
+            b"#!/bin/bash\n"
+            b"grep -q '^raise SystemExit(stop_taira_process(' || exit 99\n"
+            b'printf "%s " "$IROHA_PEER_INDEX" >> "$STOPPED"\n'
+            b'name="STATUS_$IROHA_PEER_INDEX"; exit "${!name:-0}"\n',
+        )
+        script = "".join(
+            [
+                f'set -euo pipefail\nDIR="{self.root}"\nSELECTED_PEERS="{selected}"\n',
+                generated_script_part("TAIRA_STOP_PEERS_START_SH"),
+                generated_script_part("TAIRA_PROCESS_IDENTITY_PY"),
+                generated_script_part("TAIRA_STOP_PEERS_END_SH"),
+            ]
+        )
+        completed = subprocess.run(
+            ["/bin/bash", "-c", script],
+            env={
+                "PATH": f"{stand_in.parent}{os.pathsep}{os.environ['PATH']}",
+                "STOPPED": str(stopped),
+                **{f"STATUS_{index}": str(status) for index, status in statuses.items()},
+            },
+            capture_output=True, text=True, timeout=60,
+        )
+        return completed.returncode, stopped.read_text(encoding="ascii"), completed.stderr
+
+    def test_one_peer_never_keeps_a_later_one_running(self) -> None:
+        self.assertEqual(self.run_script({}), (0, "0 1 2 3 ", ""))
+        self.assertEqual(self.run_script({}, "2"), (0, "2 ", ""))
+        # 3: every peer has stopped, but one had to be killed.
+        self.assertEqual(self.run_script({1: 3}), (3, "0 1 2 3 ", ""))
+        failed = "peer0 could not be stopped\n"
+        self.assertEqual(self.run_script({0: 1}), (1, "0 1 2 3 ", failed))
+        self.assertEqual(self.run_script({0: 1, 2: 3}), (1, "0 1 2 3 ", failed))
+        self.assertEqual(self.run_script({0: 3, 3: 1})[:2], (1, "0 1 2 3 "))
 
 
 class TairaDevnetTests(unittest.TestCase):
@@ -1798,7 +2144,10 @@ class TairaDevnetTests(unittest.TestCase):
             ):
                 module.destroy_network(root, target, identity)
 
-        quarantine = root / module.NETWORK_CLEANUP_QUARANTINE
+        # A later command keeps it too.
+        with self.assertRaisesRegex(module.DevnetError, "changed while it was quarantined"):
+            module.destroy_network(root, target, None)
+        [quarantine] = root.glob(f"{module.NETWORK_CLEANUP_QUARANTINE}*")
         self.assertEqual((quarantine / "preserve").read_bytes(), b"replacement")
         self.assertEqual((displaced / "secret").read_bytes(), b"secret")
 
@@ -2409,6 +2758,35 @@ class TairaDevnetTests(unittest.TestCase):
                 for command in runtime.commands
             )
         )
+
+    def down_args(self):
+        return module.parser().parse_args(["--dir", str(self.root / "state"), "down"])
+
+    @staticmethod
+    def stops(commands: Sequence[tuple[str, ...]]) -> list[tuple[str, ...]]:
+        """The arguments of every call of the generated stop script."""
+
+        return [
+            command[2:]
+            for command in commands
+            if command[0] == "/bin/bash" and command[1].endswith("/stop.sh")
+        ]
+
+    @contextlib.contextmanager
+    def terminated_while_stopping(
+        self, runtime: FakeRuntime, number: signal.Signals
+    ) -> Iterator[None]:
+        """Send the first signal of this command when peer 1 has stopped."""
+
+        before = {number: signal.getsignal(number) for number in module.TERMINATION_SIGNALS}
+        runtime.on_stopped = lambda index: os.kill(os.getpid(), number) if index == 1 else None
+        try:
+            module.stop_peers_when_terminated()
+            yield
+        finally:
+            runtime.on_stopped = None
+            for restored, handler in before.items():
+                signal.signal(restored, handler)
 
     def up_args(self, *extra: str):
         """Parse one current-workspace ``up`` command for this test directory."""
@@ -3035,13 +3413,7 @@ class TairaDevnetTests(unittest.TestCase):
         source = (
             REPO_ROOT / "crates" / "iroha_deploy" / "src" / "sora_network.rs"
         ).read_text(encoding="utf-8")
-        embedded_match = re.search(
-            r'const TAIRA_PROCESS_IDENTITY_PY: &str = r#"(.*?)"#;',
-            source,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(embedded_match)
-        embedded = embedded_match.group(1)
+        embedded = generated_script_part("TAIRA_PROCESS_IDENTITY_PY")
         compile(embedded, "<TAIRA_PROCESS_IDENTITY_PY>", "exec")
         for required in (
             "os.pidfd_open(pid, 0)",
@@ -3074,7 +3446,14 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertLess(taira_return, generic_pid_logic)
         self.assertLess(taira_return, generic_kill)
         self.assertIn("write_taira_pidfd_preflight(&mut stop_file)?", stop_writer)
-        self.assertIn("peer${{i}}.process.json", stop_writer[:taira_return])
+        taira_writer = stop_writer[:taira_return]
+        for part in (
+            "TAIRA_STOP_PEERS_START_SH",
+            "TAIRA_PROCESS_IDENTITY_PY",
+            "TAIRA_STOP_PEERS_END_SH",
+        ):
+            self.assertIn(f"stop_file.write_all({part}.as_bytes())?", taira_writer)
+        self.assertIn("peer${i}.process.json", generated_script_part("TAIRA_STOP_PEERS_START_SH"))
 
     def test_up_maps_local_placement_peer_id_without_slot_index_fallback(self) -> None:
         runtime = FakeRuntime()
@@ -3235,12 +3614,18 @@ class TairaDevnetTests(unittest.TestCase):
             "--peer-index",
             "0",
         )
-        whole_stop = ("/bin/bash", str(target / "stop.sh"))
         self.assertIn(targeted_stop, runtime.commands)
         self.assertIn(targeted_start, runtime.commands)
-        self.assertIn(whole_stop, runtime.commands)
         self.assertLess(runtime.commands.index(targeted_stop), runtime.commands.index(targeted_start))
-        self.assertLess(runtime.commands.index(targeted_start), runtime.commands.index(whole_stop))
+        # Peer 0 has no record any more. The records of the others prove them one by one.
+        self.assertEqual(
+            [
+                command[2:]
+                for command in runtime.commands[runtime.commands.index(targeted_start) + 1 :]
+                if command[:2] == targeted_stop[:2]
+            ],
+            [("--peer-index", str(index)) for index in (1, 2, 3)],
+        )
         self.assertFalse(target.exists())
 
     def test_generated_faucet_policy_rejects_cross_peer_drift(self) -> None:
@@ -4290,6 +4675,27 @@ class TairaDevnetTests(unittest.TestCase):
                 )
                 self.assertEqual((completed.returncode, completed.stdout), (0, "peers stopped\n"))
 
+    def test_a_teardown_and_its_scripts_ignore_signals_until_it_is_over(self) -> None:
+        program = (
+            "import os, signal, subprocess, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r})\n"
+            "import taira_devnet as devnet\n"
+            "devnet.stop_peers_when_terminated()\n"
+            # Ctrl-C reaches this process and the script that stops the peers.
+            "script = f'for name in INT TERM HUP; do kill -$name $$ {os.getpid()}; done; echo stopped'\n"
+            "with devnet.signals_ignored():\n"
+            "    subprocess.run(['/bin/bash', '-c', script], check=True)\n"
+            "try:\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    signal.pause()\n"
+            "except KeyboardInterrupt:\n"
+            "    print('interrupted')\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", program], capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual((completed.returncode, completed.stdout), (0, "stopped\ninterrupted\n"))
+
     def test_a_start_script_records_its_peers_before_a_signal_unwinds(self) -> None:
         program = (
             "import os, subprocess, sys\n"
@@ -4884,7 +5290,7 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertTrue(report["network_destroyed"])
         self.assertFalse(runtime.process_commands)
 
-    def test_down_rejects_unrecorded_replacement_before_generated_stop(self) -> None:
+    def test_down_leaves_an_unrecorded_replacement_and_stops_the_other_peers(self) -> None:
         runtime = FakeRuntime()
         module.up(self.up_args(), run=runtime.run, request=runtime.request)
         target = self.root / "state" / "network"
@@ -4905,23 +5311,25 @@ class TairaDevnetTests(unittest.TestCase):
             }
         )
         runtime.process_ops.add(replacement)
-        stop_count = sum(
-            command[0] == "/bin/bash" and command[1].endswith("/stop.sh")
-            for command in runtime.commands
-        )
-        args = module.parser().parse_args(["--dir", str(target.parent), "down"])
+        runtime.process_ops.signals.clear()
+        start = len(runtime.commands)
 
-        with self.assertRaisesRegex(module.DevnetError, "does not exclusively bind"):
-            module.down(args, run=runtime.run)
+        with self.assertRaisesRegex(
+            module.DevnetError, r"peer0: its record does not bind the processes \[99999\]"
+        ):
+            module.down(self.down_args(), run=runtime.run)
 
+        # No record binds this process, so nothing stops or signals it.
         self.assertEqual(
-            sum(
-                command[0] == "/bin/bash" and command[1].endswith("/stop.sh")
-                for command in runtime.commands
-            ),
-            stop_count,
+            self.stops(runtime.commands[start:]),
+            [("--peer-index", str(index)) for index in (1, 2, 3)],
         )
+        self.assertEqual({number for _pid, number in runtime.process_ops.signals}, {0})
+        self.assertEqual(runtime.process_ops.process_ids(), (replacement_pid,))
         self.assertTrue((target / "peer0.process.json").is_file())
+        # After the operator has stopped it, the same command finishes.
+        runtime.process_ops.remove(replacement_pid)
+        self.assertTrue(module.down(self.down_args(), run=runtime.run)["network_destroyed"])
 
     def test_down_retry_after_completed_delete_is_idempotent(self) -> None:
         state = module.managed_root(self.root / "state", create=True)
@@ -4941,7 +5349,7 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertEqual(runtime.commands, commands_after_first_down)
         self.assertFalse(target.exists())
 
-    def test_down_preserves_partial_quarantine_for_operator_recovery(self) -> None:
+    def test_a_second_down_finishes_a_removal_that_was_cut_short(self) -> None:
         state = module.managed_root(self.root / "state", create=True)
         target = state / "network"
         target.mkdir()
@@ -4949,6 +5357,7 @@ class TairaDevnetTests(unittest.TestCase):
         stop.write_text("#!/bin/sh\n", encoding="utf-8")
         retained = target / "retained-after-partial-removal"
         retained.write_text("retry-owned\n", encoding="utf-8")
+        identity = module.require_safe_cleanup_target(state, target)
         runtime = FakeRuntime()
         args = module.parser().parse_args(["--dir", str(state), "down"])
         real_rmtree = module.shutil.rmtree
@@ -4960,7 +5369,7 @@ class TairaDevnetTests(unittest.TestCase):
             if removal_attempts == 1:
                 self.assertEqual(
                     Path(cleanup_target),
-                    state / module.NETWORK_CLEANUP_QUARANTINE,
+                    state / f"{module.NETWORK_CLEANUP_QUARANTINE}-{identity[0]}-{identity[1]}",
                 )
                 (Path(cleanup_target) / "stop.sh").unlink()
                 raise OSError("simulated partial recursive removal")
@@ -4973,17 +5382,14 @@ class TairaDevnetTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(OSError, "partial recursive removal"):
                 module.down(args, run=runtime.run)
-            quarantine = state / module.NETWORK_CLEANUP_QUARANTINE
+            [quarantine] = state.glob(f"{module.NETWORK_CLEANUP_QUARANTINE}*")
             self.assertFalse(target.exists())
             self.assertFalse((quarantine / "stop.sh").exists())
             self.assertTrue((quarantine / retained.name).is_file())
-            with self.assertRaisesRegex(
-                module.DevnetError,
-                "prior network cleanup quarantine requires recovery",
-            ):
-                module.down(args, run=runtime.run)
+            self.assertTrue(module.down(args, run=runtime.run)["network_destroyed"])
 
-        self.assertEqual(removal_attempts, 1)
+        self.assertEqual(removal_attempts, 2)
+        self.assertEqual(list(state.glob(f"{module.NETWORK_CLEANUP_QUARANTINE}*")), [])
         self.assertFalse(target.exists())
         self.assertFalse(runtime.process_ops.process_ids())
         self.assertFalse(
@@ -5038,32 +5444,136 @@ class TairaDevnetTests(unittest.TestCase):
         with self.assertRaisesRegex(module.DevnetError, "does not bind a live exact process"):
             module.check(args, run=runtime.run, request=runtime.request)
 
-    def test_down_does_not_run_generated_stop_before_exact_process_ownership(self) -> None:
+    def test_down_leaves_a_peer_that_drifted_from_its_record(self) -> None:
         runtime = FakeRuntime()
         module.up(self.up_args(), run=runtime.run, request=runtime.request)
         target = self.root / "state" / "network"
-        runtime.process_commands[runtime.peer_pids[0]] = (
+        drifted = runtime.peer_pids[0]
+        runtime.process_commands[drifted] = (
             f"/fake/iroha3d_taira --sora --config {target / 'peer0.toml'}.backup"
         )
-        stop_count = sum(
-            command[0] == "/bin/bash" and command[1].endswith("/stop.sh")
-            for command in runtime.commands
-        )
-        args = module.parser().parse_args(
-            ["--dir", str(self.root / "state"), "down"]
-        )
+        runtime.process_ops.signals.clear()
+        start = len(runtime.commands)
 
-        with self.assertRaisesRegex(module.DevnetError, "retained its incarnation but drifted"):
-            module.down(args, run=runtime.run)
+        with self.assertRaisesRegex(
+            module.DevnetError, "peer0: Taira process .* retained its incarnation but drifted"
+        ):
+            module.down(self.down_args(), run=runtime.run)
 
         self.assertEqual(
-            sum(
-                command[0] == "/bin/bash" and command[1].endswith("/stop.sh")
-                for command in runtime.commands
-            ),
-            stop_count,
+            self.stops(runtime.commands[start:]),
+            [("--peer-index", str(index)) for index in (1, 2, 3)],
         )
+        self.assertEqual({number for _pid, number in runtime.process_ops.signals}, {0})
+        self.assertEqual(runtime.process_ops.process_ids(), (drifted,))
         self.assertTrue((target / "peer0.process.json").is_file())
+
+    def test_a_second_down_finishes_one_that_was_killed(self) -> None:
+        class Killed(BaseException):
+            """Nothing of this command runs any more, as after SIGKILL."""
+
+        for stopped in range(1, module.PEER_COUNT):
+            with self.subTest(stopped=stopped):
+                runtime = FakeRuntime()
+                module.up(self.up_args(), run=runtime.run, request=runtime.request)
+
+                def kill(index: int) -> None:
+                    if index == stopped - 1:
+                        raise Killed
+
+                runtime.on_stopped = kill
+                with self.assertRaises(Killed):
+                    module.down(self.down_args(), run=runtime.run)
+                self.assertEqual(set(runtime.peer_pids), set(range(stopped, module.PEER_COUNT)))
+                runtime.on_stopped = None
+
+                self.assertTrue(module.down(self.down_args(), run=runtime.run)["network_destroyed"])
+                self.assertFalse(runtime.process_commands)
+                self.assertFalse((self.root / "state" / "network").exists())
+
+    def test_the_first_signal_during_down_does_not_cut_it_short(self) -> None:
+        for number in module.TERMINATION_SIGNALS:
+            with self.subTest(signal=number.name):
+                runtime = FakeRuntime()
+                module.up(self.up_args(), run=runtime.run, request=runtime.request)
+                with self.terminated_while_stopping(runtime, number):
+                    try:
+                        report = module.down(self.down_args(), run=runtime.run)
+                    except KeyboardInterrupt:
+                        self.fail(f"{sorted(runtime.peer_pids)} still run")
+                    # The next signal ends the command again.
+                    self.assertTrue(callable(signal.getsignal(number)))
+                self.assertTrue(report["network_destroyed"])
+                self.assertFalse(runtime.process_commands)
+                self.assertFalse((self.root / "state" / "network").exists())
+
+    def test_the_first_signal_during_a_failed_up_does_not_cut_its_teardown_short(self) -> None:
+        runtime = FakeRuntime()
+        runtime.inrou_check_fails = True
+        with self.terminated_while_stopping(runtime, signal.SIGTERM):
+            try:
+                with self.assertRaisesRegex(module.DevnetError, "fresh Inrou live check failed"):
+                    module.up(self.up_args(), run=runtime.run, request=runtime.request)
+            except KeyboardInterrupt:
+                self.fail(f"{sorted(runtime.peer_pids)} still run")
+        self.assertFalse(runtime.process_commands)
+        self.assertFalse((self.root / "state" / "network").exists())
+
+    def test_a_signal_while_up_replaces_a_network_ends_it_after_the_old_one_is_gone(self) -> None:
+        runtime = FakeRuntime()
+        module.up(self.up_args(), run=runtime.run, request=runtime.request)
+        start = len(runtime.commands)
+        with self.terminated_while_stopping(runtime, signal.SIGTERM):
+            with self.assertRaises(KeyboardInterrupt):
+                module.up(self.up_args(), run=runtime.run, request=runtime.request)
+        self.assertFalse(runtime.process_commands)
+        self.assertFalse((self.root / "state" / "network").exists())
+        self.assertFalse(
+            any(str(part).endswith("/start.sh") for command in runtime.commands[start:] for part in command)
+        )
+
+    def test_a_peer_whose_stop_fails_does_not_keep_the_others_running(self) -> None:
+        runtime = FakeRuntime()
+        module.up(self.up_args(), run=runtime.run, request=runtime.request)
+
+        def refuse_first(command: Sequence[str], **options: object) -> object:
+            if tuple(command[2:]) == ("--peer-index", "0"):
+                raise module.DevnetError("bash failed: peer0 could not be stopped")
+            return runtime.run(command, **options)
+
+        with self.assertRaisesRegex(
+            module.DevnetError, "peer0 could not be stopped; .*left peer process records: peer0"
+        ):
+            module.down(self.down_args(), run=refuse_first)
+        self.assertEqual(set(runtime.peer_pids), {0})
+        self.assertTrue(module.down(self.down_args(), run=runtime.run)["network_destroyed"])
+
+    def test_a_peer_that_had_to_be_killed_fails_only_a_qualified_stop(self) -> None:
+        for require_graceful in (False, True):
+            with self.subTest(require_graceful=require_graceful):
+                runtime = FakeRuntime()
+                module.up(self.up_args(), run=runtime.run, request=runtime.request)
+                runtime.killed_on_stop = {1}
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output):
+                    if require_graceful:
+                        with self.assertRaisesRegex(module.DevnetError, "peer1.*was killed"):
+                            module.stop_network(
+                                self.root / "state", runtime.run, require_graceful=True
+                            )
+                    # Every peer has stopped, so `down` removes the network and says what happened.
+                    report = module.down(self.down_args(), run=runtime.run)
+                self.assertFalse(runtime.process_commands)
+                self.assertTrue(report["network_destroyed"])
+                self.assertEqual("peer1 did not stop" in output.getvalue(), not require_graceful)
+
+    def test_a_kill_fails_the_graceful_restart(self) -> None:
+        runtime = FakeRuntime()
+        runtime.killed_on_stop = {0}
+        with self.assertRaisesRegex(module.DevnetError, "peer0 did not stop within 90 s.*was killed"):
+            module.up(self.up_args(), run=runtime.run, request=runtime.request)
+        self.assertFalse(runtime.process_commands)
+        self.assertFalse((self.root / "state" / "network").exists())
 
     def test_consensus_status_accepts_exact_unauthenticated_401_contract(self) -> None:
         runtime = FakeRuntime()

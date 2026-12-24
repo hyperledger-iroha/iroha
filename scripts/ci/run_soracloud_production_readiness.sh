@@ -149,6 +149,7 @@ INTERRUPTED=0
 STEP_INDEX=0
 STEP_PID=""
 OPEN_BLOCKERS=()
+SKIPPED_STEPS=()
 
 slugify() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//'
@@ -292,6 +293,7 @@ skip_step() {
   local log_path
   printf -v log_path '%s/logs/%02d-%s.log' "$OUT_DIR" "$STEP_INDEX" "$slug"
   printf '%s\n' "$reason" > "$log_path"
+  SKIPPED_STEPS+=("${label}: ${reason}")
   record_step "$label" "skipped" "0" "$log_path"
 }
 
@@ -417,8 +419,10 @@ run_guest_gate() {
     assets="--prepare-guest-assets --guest-assets-dir $(quote_input_path "$OUT_DIR/guest-assets")"
   fi
   # The harness must stop four hosting validators, which run in sessions of their own. `exec` makes
-  # it the group leader, so that this step waits for it and not for the shell.
-  STEP_CLEANUP_SECONDS=600
+  # it the group leader, so that this step waits for it and not for the shell. The time covers its
+  # own limits one after another: a start script that still runs (60 s), four validators (100 s
+  # each), four owner slots (60 s each) and two listings of the filter rules (30 s each).
+  STEP_CLEANUP_SECONDS=900
   run_step "$label" \
     "exec python3 scripts/inrou_guest_qualification.py $assets \
         --evidence $(quote_input_path "$OUT_DIR/inrou-guest-qualification.json")"
@@ -478,6 +482,12 @@ finish_report() {
       printf "\n### Open Blockers\n\n"
       for blocker in "${OPEN_BLOCKERS[@]}"; do
         printf -- "- %s\n" "$blocker"
+      done
+    fi
+    if [ "${#SKIPPED_STEPS[@]}" -ne 0 ]; then
+      printf "\n### Skipped Steps\n\n"
+      for skipped in "${SKIPPED_STEPS[@]}"; do
+        printf -- "- %s\n" "$skipped"
       done
     fi
     printf "\n- TSV: \`%s\`\n" "$TSV"

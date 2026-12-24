@@ -12,8 +12,8 @@ use crate::{
     },
 };
 use iroha_crypto::SessionKey;
-use std::{any::Any, future::Future};
-use tokio::sync::oneshot;
+use std::{any::Any, fs, future::Future};
+use tokio::{sync::oneshot, time::sleep};
 
 /// Longer than any test should take, so only a hang reaches it.
 const HANG: Duration = Duration::from_secs(120);
@@ -80,7 +80,8 @@ async fn scene(edit: impl FnOnce(&mut MonitorCircuitResources)) -> Scene {
     let congestion = CongestionController::new(CongestionConfig {
         max_circuits_per_client: 1,
         max_active_circuits: 1,
-        handshake_cooldown_millis: 0,
+        // Zero would select the default of 200 ms.
+        handshake_cooldown_millis: 1,
     });
     let lease = congestion
         .reserve(remote, Instant::now())
@@ -111,8 +112,8 @@ impl Relay {
     /// The relay has no trace of the circuit, except the record that states `reason`.
     async fn assert_released(&self, reason: &str) {
         assert_eq!(self.resources.registry.active_len(), 0);
-        let after_cooldown = Instant::now() + Duration::from_secs(1);
-        let slot = self.congestion.reserve(self.remote, after_cooldown);
+        let rested = Instant::now() + Duration::from_millis(1);
+        let slot = self.congestion.reserve(self.remote, rested);
         slot.expect("the congestion slot is free again");
         let ended = self.records("circuit_closed").await;
         let [ended] = ended.as_slice() else {

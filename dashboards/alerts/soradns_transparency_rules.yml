@@ -3,14 +3,15 @@ groups:
     interval: 1m
     rules:
       - alert: SoradnsProofAgeExceeded
-        expr: max_over_time(soradns_bundle_proof_age_seconds[5m]) > 3600
+        expr: max_over_time(soradns_resolver_bundle_proof_age_max_seconds[5m]) > 3600
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "SoraDNS proof age exceeded"
           description: |
-            Resolver {{ $labels.resolver_id }} served bundles older than one hour (age {{ printf "%.0f" $value }}s). Investigate Signed Tree Head ingestion and transparency tailer pipelines.
+            Resolver {{ $labels.resolver_id }} holds a proof bundle older than one hour (age {{ printf "%.0f" $value }}s). Publish a fresh bundle before its freshness window ends; an expired bundle is dropped.
+      # Needs the transparency log, which no program in this repository writes. See specs/reports/soradns_transparency.md.
       - alert: SoradnsCidDriftDetected
         expr: increase(soradns_bundle_cid_drift_total[10m]) > 0
         for: 1m

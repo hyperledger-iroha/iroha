@@ -308,13 +308,13 @@ fn open_log(path: &Path, owner: u32) -> Result<(File, u64, bool), ComplianceErro
     if before.is_none() {
         sync_parent(path)?;
     }
-    let mut last = [b'\n'];
+    let mut last = *b"\n";
     if opened.len() > 0 {
         file.seek(SeekFrom::End(-1))
             .and_then(|_| file.read_exact(&mut last))
             .map_err(failed)?;
     }
-    Ok((file, opened.len(), last != [b'\n']))
+    Ok((file, opened.len(), last != *b"\n"))
 }
 
 fn private_log_path(path: &Path, owner: u32) -> Result<PathBuf, ComplianceError> {

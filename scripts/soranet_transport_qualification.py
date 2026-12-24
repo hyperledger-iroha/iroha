@@ -143,14 +143,16 @@ def judge_visibility(report: dict[str, Any], quiet: bool, samples: int) -> list[
 def judge_delivery(report: dict[str, Any]) -> Check:
     """T3: the circuit survives and delivers. The harness checks the order."""
     passed = report["survived"] and report["echoed_messages"] > 0
-    return Check(
-        "T3 delivery under faults",
-        report["scenario"],
-        passed,
+    detail = (
         f"{report['echoed_messages']} messages echoed in "
         f"{report['observed_seconds']:.1f} s, close reason "
-        f"{report['client_close_reason'] or 'none'}",
+        f"{report['client_close_reason'] or 'none'}"
     )
+    if not passed:
+        # The side that ended the circuit counted why, also when it ended before the observation.
+        ended = [f"{name}: {side['closures']}" for name, side in directions(report)]
+        detail += f", closures {', '.join(ended)}"
+    return Check("T3 delivery under faults", report["scenario"], passed, detail)
 
 
 def judge_overload(report: dict[str, Any]) -> Check:

@@ -4,8 +4,11 @@ use super::{
     issue::is_label,
 };
 use blake3::Hasher;
-use iroha_crypto::soranet::directory::{
-    GuardDirectorySnapshotV2, compute_snapshot_digest, read_guard_directory_snapshot_file,
+use iroha_crypto::soranet::{
+    certificate::RelayCertificateBundleV2,
+    directory::{
+        GuardDirectorySnapshotV2, compute_snapshot_digest, read_guard_directory_snapshot_file,
+    },
 };
 use iroha_data_model::{
     NetworkId,
@@ -16,7 +19,7 @@ use norito::derive::{JsonDeserialize, JsonSerialize};
 use sorafs_orchestrator::soranet::{
     DirectoryHead, DirectoryPolicy, RelayTopology, circuit::ReadPuzzle,
 };
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 const HEAD_MAX_BYTES: usize = 256 * 1024;
 
@@ -126,6 +129,7 @@ pub fn propose(
         })
         .collect::<Result<Vec<_>, PublishError>>()?;
     relays.sort_by_key(|entry| entry.relay);
+    same_relays(&relays, &bytes)?;
     let mut head = DirectoryHead {
         network: *config.network_id.as_bytes(),
         epoch: 1,
@@ -191,6 +195,42 @@ fn group(kind: &str, label: &str) -> Result<[u8; 32], PublishError> {
     Ok(hash.finalize().into())
 }
 
+/// Name the relay that a client would refuse without a reason.
+fn same_relays(sorted: &[RelayTopology], snapshot: &[u8]) -> Result<(), PublishError> {
+    if let Some(pair) = sorted
+        .windows(2)
+        .find(|pair| pair[0].relay == pair[1].relay)
+    {
+        return Err(invalid(format!(
+            "relay {} has two entries",
+            hex::encode(pair[0].relay)
+        )));
+    }
+    let certified = inspect(snapshot)?
+        .relays
+        .iter()
+        .map(|entry| {
+            RelayCertificateBundleV2::from_cbor(&entry.certificate)
+                .map(|bundle| bundle.certificate.relay_id)
+                .map_err(|error| invalid(format!("unusable snapshot: {error}")))
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let reviewed: BTreeSet<_> = sorted.iter().map(|entry| entry.relay).collect();
+    if let Some(relay) = certified.difference(&reviewed).next() {
+        return Err(invalid(format!(
+            "relay {} of the snapshot has no entry",
+            hex::encode(relay)
+        )));
+    }
+    if let Some(relay) = reviewed.difference(&certified).next() {
+        return Err(invalid(format!(
+            "relay {} is not in the snapshot",
+            hex::encode(relay)
+        )));
+    }
+    Ok(())
+}
+
 fn read_snapshot(path: &Path) -> Result<Vec<u8>, PublishError> {
     read_guard_directory_snapshot_file(path).map_err(|source| PublishError::Read {
         path: path.to_path_buf(),
@@ -198,10 +238,13 @@ fn read_snapshot(path: &Path) -> Result<Vec<u8>, PublishError> {
     })
 }
 
-fn published_at(bytes: &[u8]) -> Result<i64, PublishError> {
+fn inspect(bytes: &[u8]) -> Result<GuardDirectorySnapshotV2, PublishError> {
     GuardDirectorySnapshotV2::inspect_bytes(bytes)
-        .map(|snapshot| snapshot.published_at_unix)
         .map_err(|error| invalid(format!("unusable snapshot: {error}")))
+}
+
+fn published_at(bytes: &[u8]) -> Result<i64, PublishError> {
+    inspect(bytes).map(|snapshot| snapshot.published_at_unix)
 }
 
 #[cfg(test)]
@@ -432,6 +475,39 @@ mod tests {
         refuse(|config| config.relays[2].bond = None);
         refuse(|config| config.relays[2].bond.as_mut().unwrap().bonded_since_unix = 1_001);
         refuse(|config| config.read_puzzle.difficulty = 32);
+    }
+
+    #[test]
+    fn a_wrong_membership_names_the_relay() {
+        let files = Files::new();
+        let snapshot = files.ceremony.build(1_000);
+        let path = files.save("snapshot.norito", &snapshot);
+        let digest = compute_snapshot_digest(&snapshot);
+        let entries = files.ceremony.head_config(files.network.id()).relays;
+        let reason = |relays: Vec<TopologyEntry>| {
+            let mut config = files.ceremony.head_config(files.network.id());
+            config.relays = relays;
+            write_json(&files.config, &config);
+            propose(&files.config, &path, digest, None, None, 1_000)
+                .unwrap_err()
+                .to_string()
+        };
+        let forgotten = &entries[0].relay_id_hex;
+        assert_eq!(
+            reason(entries[1..].to_vec()),
+            format!("relay {forgotten} of the snapshot has no entry")
+        );
+        let twice = [entries.clone(), entries[..1].to_vec()].concat();
+        assert_eq!(reason(twice), format!("relay {forgotten} has two entries"));
+        let mut unknown = entries.clone();
+        unknown.push(TopologyEntry {
+            relay_id_hex: "ab".repeat(32),
+            ..entries[0].clone()
+        });
+        assert_eq!(
+            reason(unknown),
+            format!("relay {} is not in the snapshot", "ab".repeat(32))
+        );
     }
 
     #[test]

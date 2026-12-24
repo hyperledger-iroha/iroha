@@ -156,6 +156,19 @@ impl Fixture {
     }
 }
 
+/// The node refused its own read. That is no verdict on the assignment, so it is repeated.
+fn assert_deferred(result: std::result::Result<(), StorageError>) {
+    let error = result.expect_err("a refused local read cannot establish authority");
+    assert!(
+        matches!(&error, StorageError::Io(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "{error:?}"
+    );
+    assert_eq!(
+        classify_authority_error(&error),
+        ProviderIngestLocalStorageErrorV1::SourceInterrupted
+    );
+}
+
 fn assert_refused(result: std::result::Result<(), StorageError>) {
     assert!(
         matches!(result, Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied),
@@ -186,7 +199,7 @@ fn staged_publisher_callback_refuses_admission_expiry_at_unchanged_head() {
 }
 
 #[test]
-fn staged_publisher_callback_rechecks_decode_refusal_and_exact_retry() {
+fn staged_publisher_callback_defers_a_refused_decode_and_exact_retry_succeeds() {
     let fixture = Fixture::new();
     let head = fixture.head();
     let (_, mut current) = provider_ingest_authority_callback_v1(
@@ -197,7 +210,7 @@ fn staged_publisher_callback_rechecks_decode_refusal_and_exact_retry() {
     .unwrap();
     current().unwrap();
     let unavailable = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, 64);
-    assert_refused(norito::with_decode_limits_scope(unavailable, &mut current));
+    assert_deferred(norito::with_decode_limits_scope(unavailable, &mut current));
     assert_eq!(fixture.head(), head);
     current().unwrap();
     assert_eq!(fixture.head(), head);

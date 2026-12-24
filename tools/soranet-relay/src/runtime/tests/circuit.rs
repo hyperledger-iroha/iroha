@@ -4,7 +4,6 @@
 //! certificate and authenticated guard directory. The relay runs the shipping constructor and
 //! accept loop on 127.0.0.1. A [`Member`] solves the admission puzzle and completes the circuit
 //! handshake, as a client does.
-use super::compliance_salt;
 use crate::{
     config::RelayConfig,
     error::RelayError,
@@ -12,6 +11,7 @@ use crate::{
     metrics::Metrics,
     runtime::{
         RecordReader, RecordWriter, RelayRuntime, loopback::LoopbackRelay, record_stream_context,
+        tests::COMPLIANCE_KEY,
     },
 };
 use ed25519_dalek::SigningKey;
@@ -229,7 +229,7 @@ impl Identity {
             "compliance": {
                 "enable": true,
                 "log_path": (path("compliance.jsonl")),
-                "hash_salt_path": (file("compliance.key", compliance_salt().as_bytes())),
+                "hash_salt_path": (file("compliance.key", hex::encode(COMPLIANCE_KEY).as_bytes())),
             },
         });
         let config = norito::json::to_json(&config).expect("relay configuration");

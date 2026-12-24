@@ -118,6 +118,7 @@ struct SorafsOrderbookFinalizedMetricsV1 {
 enum SorafsOrderbookFinalizedTelemetryRefreshV1 {
     Published,
     CatchingUp,
+    NotActivated,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SorafsOrderbookFinalizedTelemetryErrorV1 {
@@ -860,6 +861,15 @@ fn collect_orderbook_finalized_metrics(
         matcher_scan_book_revision: status.last_match_scan_book_revision,
     })
 }
+/// Whether governance has activated the orderbook. Before that the ledger holds no orderbook
+/// state, which is not a failure.
+fn orderbook_is_activated(view: &impl StateReadOnly) -> Result<bool, QueryExecutionFail> {
+    match FindSorafsOrderbookPolicy.execute(view) {
+        Ok(_) => Ok(true),
+        Err(QueryExecutionFail::Find(FindError::SorafsOrderbookPolicy)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 fn refresh_sorafs_orderbook_finalized_telemetry(
     state: &SharedAppState,
     projection: &mut SorafsOrderbookFinalizedTelemetryProjectionV1,
@@ -867,6 +877,14 @@ fn refresh_sorafs_orderbook_finalized_telemetry(
     let view = state.state.view();
     let (finalized_cursor, finalized_at_unix) = orderbook_finalized_tip_from_view(&view)
         .ok_or(SorafsOrderbookFinalizedTelemetryErrorV1::FinalizedViewUnavailable)?;
+    if !orderbook_is_activated(&view)
+        .map_err(|_| SorafsOrderbookFinalizedTelemetryErrorV1::QueryFailed)?
+    {
+        state.telemetry.with_metrics(
+            iroha_core::telemetry::Telemetry::mark_sorafs_orderbook_finalized_projection_unready,
+        );
+        return Ok(SorafsOrderbookFinalizedTelemetryRefreshV1::NotActivated);
+    }
     if !consume_orderbook_finalized_telemetry_events(&view, finalized_cursor, projection)? {
         state.telemetry.with_metrics(
             iroha_core::telemetry::Telemetry::mark_sorafs_orderbook_finalized_projection_unready,
@@ -1011,6 +1029,9 @@ fn generated_orderbook_operation_in_one_finalized_view(
     let view = state.state.view();
     let (finalized_cursor, finalized_at_unix) =
         orderbook_finalized_tip_from_view(&view).ok_or(())?;
+    if !orderbook_is_activated(&view).map_err(|_| ())? {
+        return Ok(None);
+    }
     let policy_record = FindSorafsOrderbookPolicy.execute(&view).map_err(|_| ())?;
     if policy_record.activated_at_unix == 0 || policy_record.activated_at_unix > finalized_at_unix {
         return Err(());
@@ -1288,6 +1309,7 @@ pub async fn run_sorafs_orderbook_transaction_forwarder_scan(
             Ok(SorafsOrderbookFinalizedTelemetryRefreshV1::CatchingUp) => {
                 scan.telemetry_catching_up = 1;
             }
+            Ok(SorafsOrderbookFinalizedTelemetryRefreshV1::NotActivated) => {}
             Err(error) => {
                 scan.telemetry_failed = 1;
                 state.telemetry.with_metrics(|metrics| {
@@ -2343,6 +2365,20 @@ mod tests {
             OrderbookAuthoritativeTransactionOutcomeV1::Applied
         );
         assert_eq!(app.query_fanout_inflight.available_bytes(), available);
+    }
+    #[tokio::test]
+    async fn an_orderbook_governance_has_not_activated_is_no_failure() {
+        let app = crate::mk_app_state_for_tests();
+        assert!(!orderbook_is_activated(&app.state.view()).unwrap());
+        assert_eq!(
+            refresh_sorafs_orderbook_finalized_telemetry(&app, &mut Default::default()),
+            Ok(SorafsOrderbookFinalizedTelemetryRefreshV1::NotActivated)
+        );
+        let policy = app.sorafs_node.config().orderbook_worker_policy();
+        assert!(matches!(
+            generated_orderbook_operation_in_one_finalized_view(&app, policy),
+            Ok(None)
+        ));
     }
     #[tokio::test]
     async fn submission_marks_nothing_rejected_while_admission_is_deferred() {

@@ -1131,6 +1131,8 @@ mod consensus_manifest_tests {
                 .expect("explicit canonical genesis producer policy"),
             )
             .complete_for_test()
+            .with_staking_policy(crate::genesis::test_staking_policy())
+            .expect("explicit fixture staking policy")
             .build_raw()
             .expect("baseline manifest");
             let before = manifest.effective_parameters().expect("parameters");

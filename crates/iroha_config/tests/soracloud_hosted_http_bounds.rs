@@ -37,15 +37,21 @@ fn hosted_http_defaults_leave_room_for_other_services_and_clients() {
     let public = torii.soracloud_public_max_inflight.get();
     assert_eq!(public / lane.max_inflight_per_service.get(), 8);
     assert_eq!(public / lane.max_inflight_per_client.get(), 16);
-    // A service gets the same share whichever node hosts its replica, and one service or peer
-    // still leaves half of the lane between nodes to the others.
+    // A service gets the same share whichever node hosts its replica, and it takes as many
+    // services and clients to fill the lane between nodes as to fill the gateway.
     assert_eq!(
         lane.proxy_max_inflight_per_service,
         lane.max_inflight_per_service
     );
     let proxied = lane.proxy_max_inflight.get();
-    assert_eq!(proxied / lane.proxy_max_inflight_per_service.get(), 2);
-    assert_eq!(proxied / lane.proxy_max_inflight_per_peer.get(), 2);
+    assert_eq!(proxied / lane.proxy_max_inflight_per_service.get(), 8);
+    assert_eq!(proxied / lane.max_inflight_per_client.get(), 16);
+    // The other three nodes of the smallest network cannot fill a node's hosting lane together,
+    // and it takes two services, or clients at four addresses, to use up the share of one peer.
+    let per_peer = lane.proxy_max_inflight_per_peer.get();
+    assert!(3 * per_peer < proxied);
+    assert_eq!(per_peer / lane.proxy_max_inflight_per_service.get(), 2);
+    assert_eq!(per_peer / lane.max_inflight_per_client.get(), 4);
 }
 #[test]
 fn hosted_http_overrides_reach_actual_config() {

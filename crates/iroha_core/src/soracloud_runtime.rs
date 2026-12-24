@@ -1686,7 +1686,8 @@ pub struct SoracloudRuntimeSnapshot {
     pub apartment_failures: BTreeMap<String, String>,
     /// Whether this node can run Inrou guests.
     pub hosting: SoracloudRuntimeHostingStateV1,
-    /// Why the latest pass published nothing or skipped cache maintenance. Empty after a clean pass.
+    /// Why the latest pass published nothing, skipped cache maintenance or could not submit this
+    /// node's own transactions. Empty after a clean pass.
     #[norito(required)]
     pub last_error: Option<String>,
 }

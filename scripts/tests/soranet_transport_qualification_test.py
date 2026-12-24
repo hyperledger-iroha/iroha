@@ -199,6 +199,16 @@ def test_each_scenario_runs_in_the_test_that_knows_it() -> None:
     assert RUNNER.test_name("clear").endswith("::strict_transport_matrix")
 
 
+def test_a_circuit_that_ended_before_the_observation_says_why() -> None:
+    ended = circuit(
+        "wan", survived=False, echoed_messages=0, to_relay=side(closures={"peer_too_fast": 1})
+    )
+    check = RUNNER.judge_delivery(ended)
+    assert check.passed is False
+    assert "close reason none, closures to_relay: {'peer_too_fast': 1}" in check.detail
+    assert "closures" not in RUNNER.judge_delivery(circuit("wan")).detail
+
+
 def test_one_failed_circuit_of_a_full_relay_fails() -> None:
     reports = passing_reports()
     reports["concurrent"]["circuits"][5]["survived"] = False

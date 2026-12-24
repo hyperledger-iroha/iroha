@@ -131,31 +131,43 @@ fn prepared_inrou_executable_verifier_binds_pin_manifest_and_authority() {
 fn the_taira_canary_checks_the_network_before_its_first_paid_pin() {
     let key_pair = soracloud_fixture_key_pair(0x5B);
     install_mock_submission_config(&AccountId::new(key_pair.public_key().clone()), &key_pair);
+    let config = soracloud_submission_config().unwrap();
     let bundle = canonical_taira_inrou_bundle_fixture();
-    let check = |services: &[&str], mode| {
+    let platform = [mock_platform_permission()];
+    let check = |services: &[&str], mode, held: &[Permission]| {
         let status = mock_control_plane_status_payload(services);
-        let server = MockHttpServer::start(BTreeMap::from([(
-            "/v1/soracloud/status".to_owned(),
-            MockHttpResponse::json(json::to_vec(&status).unwrap()),
-        )]));
-        let result = preflight_taira_inrou_canary(&bundle, &server.base_url, None, 5, mode);
-        assert!(
-            server
-                .requests()
-                .iter()
-                .all(|request| request.method == "GET")
-        );
+        let server = MockHttpServer::start(BTreeMap::from([
+            (
+                "/v1/soracloud/status".to_owned(),
+                MockHttpResponse::json(json::to_vec(&status).unwrap()),
+            ),
+            (
+                MOCK_PERMISSIONS_ROUTE.to_owned(),
+                mock_permission_page(held),
+            ),
+        ]));
+        let result =
+            preflight_taira_inrou_canary(&config, &bundle, &server.base_url, None, 5, mode);
+        assert!(server.requests().iter().all(|request| {
+            request.method == "GET" || request.path.ends_with(MOCK_PERMISSIONS_ROUTE)
+        }));
         result
     };
     assert_eq!(
-        check(&[], MutationMode::Deploy).unwrap(),
+        check(&[], MutationMode::Deploy, &platform).unwrap(),
         SoraServiceMutationPreconditionV1::ServiceAbsent
     );
-    let service = bundle.service.service_name.as_ref();
-    let error = check(&[service], MutationMode::Deploy).unwrap_err();
+    let service = &bundle.service.service_name;
+    let error = check(&[service.as_ref()], MutationMode::Deploy, &platform).unwrap_err();
     assert!(error.to_string().contains("to be absent"), "{error:#}");
-    let error = check(&[], MutationMode::Upgrade).unwrap_err();
+    let error = check(&[], MutationMode::Upgrade, &platform).unwrap_err();
     assert!(error.to_string().contains("to exist"), "{error:#}");
+    // Admission checks the permission last, after three paid pins. A grant creates no service.
+    let grant = ServiceOperation::Release.token(service);
+    for held in [&[][..], &[grant]] {
+        let error = check(&[], MutationMode::Deploy, held).unwrap_err();
+        assert!(error.to_string().contains("may not release"), "{error:#}");
+    }
 }
 
 #[test]

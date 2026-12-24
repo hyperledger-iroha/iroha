@@ -4870,7 +4870,7 @@
     ["crates/iroha_data_model/src/sorafs/proof_ledger.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sorafs/reserve/proof.rs", "activation", "activation", 2],
     ["crates/iroha_torii/src/sorafs/api.rs", "activation", "activation", 1],
-    ["crates/irohad/src/soracloud_runtime.rs", "activation", "lifecycle", 16]
+    ["crates/irohad/src/soracloud_runtime.rs", "activation", "lifecycle", 40]
    ]
   },
   {
@@ -5002,7 +5002,7 @@
     ["crates/irohad/src/runtime_provider_broker/protocol_operation_validation.rs", "qualification", "qualification", 1],
     ["crates/irohad/src/runtime_provider_registry.rs", "qualification", "qualification", 12],
     ["crates/irohad/src/runtime_provider_registry/catalog.rs", "qualification", "qualification", 1],
-    ["crates/irohad/src/soracloud_runtime.rs", "qualification", "qualification", 38],
+    ["crates/irohad/src/soracloud_runtime.rs", "qualification", "qualification", 40],
     ["crates/irohad/src/soracloud_runtime_signer.rs", "qualification", "qualification", 77],
     ["crates/irohad/src/sorafs_native_software_signers.rs", "qualification", "qualification", 1]
    ]
@@ -5076,7 +5076,7 @@
    "sites": [
     ["crates/iroha_core/src/smartcontracts/isi/sorafs_proof_outcome.rs", "unavailable", "local_resource", 2],
     ["crates/iroha_data_model/src/sorafs/proof_ledger.rs", "unavailable", "local_resource", 1],
-    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "local_resource", 5]
+    ["crates/irohad/src/soracloud_runtime.rs", "unavailable", "local_resource", 8]
    ]
   },
   {

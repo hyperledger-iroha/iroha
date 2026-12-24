@@ -2892,28 +2892,21 @@
    "reason": "FIPS 204 ML-DSA polynomial arithmetic modulo 8380417 with the standard's zeta table, Montgomery form and rounding decomposition. The signature algorithm specifies it; it keeps its algorithm-specific owner.",
    "symbols": [
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "montgomery_reduce"},
-    {
-     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
-     "symbol": "scalar_ntt",
-     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
-    },
-    {
-     "path": "crates/soranet_pq/src/mldsa_primitives.rs",
-     "symbol": "scalar_invntt_tomont",
-     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))"]
-    },
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_pointwise_montgomery"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_add"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_sub"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_ntt"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_invntt_tomont"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "decompose"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_decompose"},
     {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "poly_ntt"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "reduce32"},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "vec_reduce"},
     {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "ntt"},
-    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "invntt_tomont"}
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "invntt_tomont"},
+    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "symbol": "scaled_ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs", "symbol": "ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs", "symbol": "finish_verification_ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs", "symbol": "invntt_tomont"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs", "symbol": "invntt_for_verification"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "finish_verification_ntt"},
+    {"path": "crates/soranet_pq/src/mldsa_ntt_neon.rs", "symbol": "verification_ntt"}
    ]
   },
   {
@@ -12699,7 +12692,6 @@
     {"path": "crates/iroha_crypto/src/soranet/handshake/forward_secure_tail_tests.rs", "purpose": "SoraNet handshake, record and blinding keys."},
     {"path": "crates/iroha_crypto/src/soranet/record.rs", "purpose": "SoraNet handshake, record and blinding keys."},
     {"path": "crates/iroha_crypto/src/threshold_bls.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
-    {"path": "crates/iroha_crypto/src/threshold_bls/aggregate_checkpoint.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
     {"path": "crates/iroha_crypto/src/threshold_bls/checkpoint.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
     {"path": "crates/iroha_crypto/src/threshold_bls/tests/message_borrow.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
     {"path": "crates/iroha_crypto/src/tle.rs", "purpose": "Timelock encryption data-encapsulation key."},
@@ -12966,7 +12958,12 @@
     },
     {"path": "javascript/iroha_js/src/crypto.browser.js", "purpose": "JavaScript SDK ML-DSA key-generation seed expansion with HKDF-SHA-512."},
     {"path": "specs/makoto_crate_coverage.json", "purpose": "Makoto coverage evidence that names its HKDF-SHA-256 library port."},
-    {"path": "specs/makoto_crate_inventory.tsv", "purpose": "Makoto crate inventory rows of the hkdf crate."}
+    {"path": "specs/makoto_crate_inventory.tsv", "purpose": "Makoto crate inventory rows of the hkdf crate."},
+    {
+     "path": "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs",
+     "purpose": "Row encryption keys of the post-quantum beacon, derived from the ML-KEM-768 shared secret."
+    },
+    {"path": "experiments/kagemusha-pq/Cargo.lock", "purpose": "Lock entry of the hkdf crate in the standalone post-quantum experiment's lockfile."}
    ]
   },
   "other_derivations": []
@@ -13356,6 +13353,13 @@
    "registered": false,
    "purpose": "Statement report of the Lean instruction catalog, including the identity-program statements over the hkdf backend and the SoraCloud FHE statements.",
    "evidence": {"path": "scripts/formal/isi_catalog.py", "literal": "REPORT = LEAN / \"report.json\""}
+  },
+  {
+   "path": "crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs",
+   "kind": "generated_inventory",
+   "registered": false,
+   "purpose": "Every built-in instruction payload type by wire name, the RAM-LFE and SoraCloud FHE instructions among them; it owns no arithmetic.",
+   "evidence": {"path": "crates/iroha_data_model/examples/makoto_typed_payload_corpus/main.rs", "literal": "include!(\"instructions.rs\");"}
   }
  ],
  "generated_sdk_code": {
@@ -13390,7 +13394,7 @@
    "component": "workspace",
    "role": "unrelated_hkdf",
    "tasks": [],
-   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, threshold BLS, timelock encryption, ML-DSA, Aigis-Sig2 and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export, peer-nearby transcripts and Makoto library coverage evidence. Preserve.",
+   "summary": "HKDF key derivation that is not the RAM-LFE backend: confidential key hierarchy and memo wrapping, X25519 and hybrid KEM session keys, SoraNet handshake/record/blinding, post-quantum beacon rows, timelock encryption, ML-DSA, Aigis-Sig2 and BLS seed expansion, Taikai CEK rotation, Connect direction keys, Norito streaming, key export, peer-nearby transcripts and Makoto library coverage evidence. Preserve.",
    "files": [
     {"path": "IrohaSwift/Sources/IrohaSwift/Confidential.swift", "patterns": ["hkdf"]},
     {"path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift", "patterns": ["hkdf"]},
@@ -13415,7 +13419,6 @@
     },
     {"path": "crates/iroha_crypto/src/soranet/record.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/threshold_bls.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\""]},
-    {"path": "crates/iroha_crypto/src/threshold_bls/aggregate_checkpoint.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\"", "feature = \"pqc\""]},
     {"path": "crates/iroha_crypto/src/threshold_bls/checkpoint.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\"", "feature = \"pqc\""]},
     {
      "path": "crates/iroha_crypto/src/threshold_bls/tests/message_borrow.rs",
@@ -13452,7 +13455,8 @@
     },
     {"path": "xtask/src/taikai.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_crypto/src/signature/aigis.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
-    {"path": "specs/makoto_crate_coverage.json", "patterns": ["hkdf"]}
+    {"path": "specs/makoto_crate_coverage.json", "patterns": ["hkdf"]},
+    {"path": "crates/iroha_core/src/sumeragi/pq_beacon/transport.rs", "patterns": ["hkdf"]}
    ]
   },
   {
@@ -15432,17 +15436,56 @@
    "component": "soranet_pq",
    "role": "distinct_arithmetic",
    "tasks": [],
-   "summary": "FIPS 204 ML-DSA polynomial arithmetic and the verifier and prepared public-key paths that call its transforms. With the simd feature on aarch64 NEON the NEON source supplies the forward and inverse transforms; elsewhere the scalar transforms of mldsa_primitives.rs do.",
+   "summary": "FIPS 204 ML-DSA polynomial arithmetic and the verifier and prepared public-key paths that call its transforms. With the simd feature on aarch64 NEON the NEON source supplies the forward and inverse transforms; elsewhere the scalar transforms of mldsa_ntt_scalar.rs do. The fractional column verifier is a test-only candidate on macOS aarch64.",
    "files": [
     {"path": "crates/soranet_pq/src/mldsa_backend.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
-    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {"path": "crates/soranet_pq/src/mldsa_primitives.rs", "patterns": ["negacyclic", "ntt"], "cfg": ["feature = \"pqc\""]},
     {
      "path": "crates/soranet_pq/src/mldsa_ntt_neon.rs",
      "patterns": ["ntt"],
      "cfg": ["all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")", "feature = \"pqc\""]
     },
     {"path": "crates/soranet_pq/src/mldsa/prepared.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
-    {"path": "crates/soranet_pq/src/mldsa_verify.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]}
+    {"path": "crates/soranet_pq/src/mldsa_verify.rs", "patterns": ["ntt"], "cfg": ["feature = \"pqc\""]},
+    {
+     "path": "crates/soranet_pq/src/mldsa_ntt_scalar.rs",
+     "patterns": ["ntt"],
+     "cfg": ["any(test, not(all(feature = \"simd\", target_arch = \"aarch64\", target_feature = \"neon\")))", "feature = \"pqc\""]
+    },
+    {
+     "path": "crates/soranet_pq/src/mldsa_fractional.rs",
+     "patterns": ["ntt"],
+     "cfg": [
+      "all(test, feature = \"rayon\", feature = \"simd\", target_arch = \"aarch64\", target_os = \"macos\", target_endian = \"little\", target_feature = \"neon\", target_pointer_width = \"64\", not(target_abi = \"softfloat\"))",
+      "feature = \"pqc\""
+     ],
+     "test_only": true
+    },
+    {
+     "path": "crates/soranet_pq/src/mldsa_fractional_matrix.rs",
+     "patterns": ["ntt"],
+     "cfg": [
+      "all(feature = \"simd\", target_arch = \"aarch64\")",
+      "all(test, feature = \"rayon\", feature = \"simd\", target_arch = \"aarch64\", target_os = \"macos\", target_endian = \"little\", target_feature = \"neon\", target_pointer_width = \"64\", not(target_abi = \"softfloat\"))",
+      "feature = \"pqc\""
+     ],
+     "test_only": true
+    }
+   ]
+  },
+  {
+   "id": "crypto.mldsa_batch",
+   "component": "iroha_crypto",
+   "role": "distinct_arithmetic",
+   "tasks": [],
+   "summary": "Metal batch verification of FIPS 204 ML-DSA signatures on Apple silicon: the shader with its transforms modulo 8380417, and the host that runs it and compares every recomputed commitment. Signature arithmetic, not FHE ring arithmetic.",
+   "files": [
+    {
+     "path": "crates/iroha_crypto/src/mldsa_batch/metal.rs",
+     "patterns": ["ntt"],
+     "cfg": ["all(feature = \"mldsa-metal\", target_os = \"macos\", target_arch = \"aarch64\")", "feature = \"pqc\""]
+    },
+    {"path": "crates/iroha_crypto/src/mldsa_batch/verify.metal", "patterns": ["ntt"]}
    ]
   },
   {
@@ -15681,10 +15724,10 @@
   },
   {
    "id": "core.ram_lfe_identifier",
-   "component": "iroha_core",
+   "component": "iroha_core and iroha_world_tables",
    "role": "consumer",
    "tasks": ["R.6", "R.4"],
-   "summary": "Core RAM-LFE policy and receipt validation, identifier claims, State storage and the tests that register RAM-LFE policies.",
+   "summary": "Core RAM-LFE policy and receipt validation, identifier claims, State storage with the shared table list and the Taira cold reader and the tests that register RAM-LFE policies.",
    "files": [
     {"path": "crates/iroha_core/Cargo.toml", "patterns": ["bfv"]},
     {"path": "crates/iroha_core/src/executor_initial_permission_authority.rs", "patterns": ["fhe", "ram_lfe"]},
@@ -15729,7 +15772,9 @@
      "cfg": ["test"],
      "test_only": true
     },
-    {"path": "crates/iroha_core/src/state/view_projection_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true}
+    {"path": "crates/iroha_core/src/state/view_projection_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core/src/state/taira_successor/cold/reader.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_world_tables/src/tables.rs", "patterns": ["ram_lfe"]}
    ]
   },
   {
@@ -15780,12 +15825,7 @@
      "cfg": ["test"],
      "test_only": true
     },
-    {
-     "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_stale_write_tests.rs",
-     "patterns": ["fhe"],
-     "cfg": ["test"],
-     "test_only": true
-    },
+    {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud_stale_write_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs",
      "patterns": ["bfv", "fhe", "ram_lfe"],
@@ -16333,7 +16373,8 @@
     {"path": "scripts/tests/soracloud_fhe_proof_validation_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/tests/soracloud_full_bootstrap_proof_case_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/zk_ams_prefix_nonzero_vectors_v1.py", "patterns": ["mkhe", "rns"]},
-    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]}
+    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]},
+    {"path": "scripts/tests/pr_soracloud_scripts_workflow_test.py", "patterns": ["fhe"], "test_only": true}
    ]
   },
   {
@@ -16350,7 +16391,8 @@
     {"path": "crates/iroha_core_privacy/Cargo.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_fhe/Cargo.toml", "patterns": ["bfv", "bgv", "fhe", "ntt", "rns"]},
     {"path": "crates/iroha_zkp_halo2/Cargo.toml", "patterns": ["fhe"]},
-    {"path": "experiments/kagemusha-spartan/device/runtime/Cargo.lock", "patterns": ["fhe", "hkdf"]}
+    {"path": "experiments/kagemusha-spartan/device/runtime/Cargo.lock", "patterns": ["fhe", "hkdf"]},
+    {"path": "experiments/kagemusha-pq/Cargo.lock", "patterns": ["hkdf"]}
    ]
   },
   {
@@ -16685,7 +16727,8 @@
     {"path": "formal/lean/Iroha/Isi/Witness/IdentityClaim.lean", "patterns": ["bfv", "hkdf"]},
     {"path": "formal/lean/Iroha/Isi/Witness/IdentityPolicy.lean", "patterns": ["bfv", "hkdf", "ram_lfe"]},
     {"path": "formal/lean/Iroha/Isi/Witness/PrivacyBootle.lean", "patterns": ["negacyclic"]},
-    {"path": "formal/lean/Iroha/Isi/Witness/SoracloudService.lean", "patterns": ["fhe"]}
+    {"path": "formal/lean/Iroha/Isi/Witness/SoracloudService.lean", "patterns": ["fhe"]},
+    {"path": "formal/lean/Iroha/Isi/Soracloud/RolloutStep.lean", "patterns": ["fhe"]}
    ]
   },
   {
@@ -16697,6 +16740,17 @@
    "files": [
     {"path": "formal/lean/anchors.json", "patterns": ["bfv", "fhe", "mkhe", "ram_lfe"]},
     {"path": "formal/lean/report.json", "patterns": ["bfv", "fhe", "hkdf", "mkhe", "ram_lfe"]}
+   ]
+  },
+  {
+   "id": "fixtures.petal_pixels",
+   "component": "fixtures",
+   "role": "incidental",
+   "tasks": [],
+   "summary": "Raw 8-bit luma captures for the Petal reader tests. Some pixel bytes happen to spell a scanned name; the files hold no code or identifiers.",
+   "files": [
+    {"path": "fixtures/petal/narrow_320_android.y", "patterns": ["ntt"], "test_only": true, "evidence": "]b]_NTT`[_a"},
+    {"path": "fixtures/petal/narrow_320_spatial.y", "patterns": ["fhe", "ntt"], "test_only": true, "evidence": "soi\\fhe\\cam"}
    ]
   }
  ]

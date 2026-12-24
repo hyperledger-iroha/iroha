@@ -153,12 +153,13 @@ The header takes 50 bytes and leaves 938 bytes for payload. A replayed record is
 ignored. It uses receive pacing capacity but does not extend the silence
 deadline.
 
-**Feedback.** Every cell, cover included, reports the newest record received
-(`frontier`), a bitmap of the records before it (`seen`) and the number of
-deliveries that the local consumers have released (`released`). Losing one
-report is harmless, since the next one repeats it. A record counts as lost once
-the peer reports one that is more than six numbers newer. Reordering within that
-distance costs no repair.
+**Feedback.** Every cell, cover included, reports what its sender has received.
+`frontier` is the number after the newest record, and zero before the first one.
+Bit `n` of `seen` marks record `frontier - 1 - n`. `released` is the number of
+deliveries that the local consumers have released. Losing one report is
+harmless, since the next one repeats it. A record counts as lost once the peer
+reports one that is at least six numbers newer. A record that at most five newer
+ones overtake costs no repair.
 
 **Repair.** A lost transition is sent again in an ordinary slot, with a fresh
 record number and ahead of new payload. Cover is never repaired. A transition
@@ -177,7 +178,8 @@ it makes the first byte visible. It ends the circuit when:
 
 - no fresh cell has arrived for 200 ticks, which is one second at the `core` tick;
 - cells arrive more than two ticks ahead of the schedule, after allowing for
-  delayed cells inside the silence deadline;
+  delayed cells inside the silence deadline. The receiver cannot know how late
+  the first cell is, so the same allowance holds from the start;
 - more than 20 % of the records in a window of 2,048 ticks are lost;
 - a record, a lane transition or a delivery number is invalid.
 

@@ -408,7 +408,6 @@ pub(super) async fn churn(duration: Duration) -> Value {
     let stage = Stage::new(CHEAP);
     let serving = stage.serve(no_rate_limits);
     let relay = serving.relay.address();
-    let start = Instant::now();
     // The first circuits fill lazily created state.
     for _ in 0..4 {
         abandon(&stage, relay, 0).await;
@@ -425,10 +424,11 @@ pub(super) async fn churn(duration: Duration) -> Value {
             .is_ok()
         }
     };
-    // The accept loop and Quinn's endpoint driver remain.
-    const RELAY_TASKS: usize = 2;
+    // The accept loop, Quinn's endpoint driver and the uptime recorder remain.
+    const RELAY_TASKS: usize = 3;
     let settled = idle(RELAY_TASKS).await;
     let (tasks, memory) = (serving.relay.alive_tasks(), resident_kib());
+    let start = Instant::now();
     let mut circuits = 0_u64;
     while start.elapsed() < duration {
         let mut batch = JoinSet::new();

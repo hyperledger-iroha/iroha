@@ -42,7 +42,8 @@ pub struct SoracloudRuntimeStatus {
     /// Agent apartments that the node cannot materialize.
     pub failed_apartments: Vec<String>,
     /// Whether the latest pass over the ledger state finished without an error of the node itself.
-    /// It is false on a node that is configured to host and cannot start a guest.
+    /// It is false on a node that is configured to host and cannot start a guest, and after the
+    /// network refused a transaction that the node submitted for its own replicas.
     pub last_pass_clean: bool,
 }
 

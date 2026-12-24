@@ -53,8 +53,15 @@ pub trait AnchorSource: AnchorView + Send + Sync {
     /// Block until the node has applied global height `height` or `timeout` passes; whether it
     /// has.
     fn wait_for(&self, height: u64, timeout: Duration) -> bool;
-    /// The applied global tip: its height and block hash.
-    fn tip(&self) -> (u64, HashOf<BlockHeader>);
+    /// The applied global anchor, if this incarnation has room for a fresh frame.
+    ///
+    /// # Errors
+    /// Preserve the original publication refusal while reading the merge frontier.
+    fn proposal_tip(
+        &self,
+        record: &SumeragiLaneRecord,
+        lane_height: u64,
+    ) -> Result<Option<(u64, HashOf<BlockHeader>)>, PublicationError>;
 }
 
 /// Local reasons why a lane must retry selection instead of reporting an empty queue.
@@ -1153,7 +1160,12 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
         let Some(transactions) = self.transactions.as_ref() else {
             return Ok(None);
         };
-        let (anchor_height, anchor_hash) = self.anchors.tip();
+        // Only fresh work waits for Global. Retained builds above and certified
+        // replay never need a second place in the merge rotation.
+        let Some((anchor_height, anchor_hash)) = self.anchors.proposal_tip(&self.record, height)?
+        else {
+            return Ok(None);
+        };
         if !self.record.admits_anchor(anchor_height) || anchor_height < self.applied.state.anchor {
             return Ok(None);
         }
@@ -1324,9 +1336,13 @@ mod tests {
         fn wait_for(&self, height: u64, _timeout: Duration) -> bool {
             height <= self.applied.load(Ordering::SeqCst)
         }
-        fn tip(&self) -> (u64, HashOf<BlockHeader>) {
+        fn proposal_tip(
+            &self,
+            _: &SumeragiLaneRecord,
+            _: u64,
+        ) -> Result<Option<(u64, HashOf<BlockHeader>)>, PublicationError> {
             let height = self.applied.load(Ordering::SeqCst);
-            (height, anchor_hash(height))
+            Ok(Some((height, anchor_hash(height))))
         }
     }
 

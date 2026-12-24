@@ -185,6 +185,10 @@ class NativeInventoryTests(unittest.TestCase):
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
         self.assertEqual(len(names), 719)
         self.assertIn(
+            "sumeragi::executor::amx_retry_tests::original_paid_amx_delivery_precheck_refusal_retains_leg_without_a_no_vote",
+            names,
+        )
+        self.assertIn(
             "sumeragi::epoch_beacon::producer::tests::every_partial_requires_the_exact_sender_in_the_original_epoch",
             names,
         )

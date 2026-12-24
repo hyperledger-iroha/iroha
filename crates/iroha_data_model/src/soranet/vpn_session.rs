@@ -260,11 +260,13 @@ impl VpnSessionTermsV1 {
             };
         };
         let body = &voucher.body;
+        // The client signs its vouchers with the metering key that the ticket names.
+        let is_signed =
+            voucher.client_public_key == ticket.metering_public_key && voucher.verify().is_ok();
         if body.session_id != ticket.session_id
             || body.quote_id != ticket.quote_id
             || body.relay_id != ticket.relay_id
-            || voucher.client_public_key != ticket.metering_public_key
-            || voucher.verify().is_err()
+            || !is_signed
         {
             return Err(VpnSessionMessageError::Signature);
         }

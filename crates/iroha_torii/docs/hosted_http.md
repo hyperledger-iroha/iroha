@@ -129,8 +129,9 @@ leaves `Accept` negotiation, preflights and trailing slashes to the application.
 
 The gateway marks a refused `OPTIONS` request that no tenant could have
 received, and the CORS layer then answers the preflight itself. Every other
-failed preflight stays a failure. The tenant might have refused it, and an
-approval would let the browser send what the tenant refuses.
+failed preflight stays a failure, also while a service is inactive. The tenant
+might have refused it, and an approval would let the browser send what the
+tenant refuses, even after an upgrade has restored the service.
 
 A tenant route shares its browser origin with whatever else its host serves.
 Operators must give tenants their own host names and never the API's. Torii does

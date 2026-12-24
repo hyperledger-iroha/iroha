@@ -340,6 +340,7 @@ impl Stream {
         let _ = soon(write_record(&mut self.send, Kind::Open, &credential)).await;
     }
 
+    /// Send the `RouteOpen` frame alone. The record layer keeps it until the flush.
     pub(super) async fn route(&mut self, channel_id: &Digest32) {
         let mut frame = vec![crate::exit::ExitStreamTag::KaigiStream.as_u8(), 0];
         frame.extend_from_slice(channel_id);

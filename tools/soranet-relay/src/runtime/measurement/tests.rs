@@ -12,7 +12,8 @@ use iroha_data_model::{
     account::AccountId,
     soranet::incentives::{BandwidthConfidenceV1, RelayBandwidthProofPayloadV1},
 };
-use std::{any::Any, collections::BTreeSet};
+use norito::codec::Encode;
+use std::{any::Any, collections::BTreeSet, fs};
 
 /// Longer than any test should take, so only a hang reaches it.
 const HANG: Duration = Duration::from_secs(120);
@@ -261,7 +262,10 @@ async fn a_frame_that_is_no_authentic_proof_changes_nothing() {
     longer.push(0);
     let refused = relay.intake().take(&longer, EPOCH).await;
     assert!(
-        matches!(refused, Err(Error::Decode(_) | Error::TrailingBytes(1))),
+        matches!(
+            refused,
+            Err(Error::Decode(norito::codec::Error::LengthMismatch))
+        ),
         "{refused:?}"
     );
 

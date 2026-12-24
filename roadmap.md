@@ -100,17 +100,16 @@ the selected cut; they cannot defeat later revocation or replace the final nativ
 permission check. The same canonical payment identities and asset terms must be
 explicit in ISO instructions; local gateway mappings validate them rather than
 choose a new payer namespace.
-The AMX relay must qualify the current idle deadline candidate: mandatory signed
-time expiry, an original-Begin-authenticated funded `ExpireAmxV1` carrier, and
-bounded local Decision recovery before submission. Polling alone never changes
-escrow; participants need the actual certified Abort. The existing exact-carrier
-journal resumes after restart and remains independent of a Decision produced by
-another carrier. Each destination verification walk retains three resident
-decisions. Qualify restart with every ordinary slot occupied, including the
-reserved handoff pair and the separate approval floor. Require the exact
-original carrier and authenticated progress for each outstanding obligation.
-Qualify this path with its consensus/resource controls without
-empty blocks, unrelated transactions or local-time escrow release. It depends on
+The [native AMX relay](specs/native_amx_relay.md) recovers the original signed
+carrier before retry. Independent roots exercise idle expiry across relay restart.
+Global authenticates the funded `ExpireAmxV1` against the original Begin and the
+bank refunds only on certified Abort. A cold custody test recovers every ordinary
+slot, both reserved handoff slots and the separate approval floor together.
+Each destination verification walk retains three resident decisions.
+Qualify these paths together at whole-node resource limits under delayed delivery,
+refused admission and partitions. Preserve each outstanding obligation's original
+carrier and authenticated progress without empty blocks, unrelated transactions or
+local-time escrow release. This depends on
 the application clock guards in [Sumeragi §4.5](specs/sumeragi.md). Full State roots now forward the certified
 flag into a local vote guard; Global proposal pacing retains future-only work
 for timed retry and rechecks canonical time on original output reuse. Committed

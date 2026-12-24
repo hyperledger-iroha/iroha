@@ -2,8 +2,9 @@
 //!
 //! This command carries no reset or signing authority. The live parent updater,
 //! its exclusive flock, and its retained public plan delimit routine maintenance.
-//! Without an updater, the command releases one slot whose validator is dead. The
-//! slot lock is the proof of that, as it is for a validator that starts again.
+//! Without an updater, the command releases one slot whose worker has no living
+//! owner. The slot lock is the proof of that: a validator holds it while it checks
+//! its host at startup and while it has a guest.
 // The root transaction runs on Linux only; other platforms compile these items solely for their
 // unit tests, which do not reach every Linux entry point.
 #![cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
@@ -41,7 +42,9 @@ pub struct StoppedOwnerMaintenance {
     #[arg(long, value_name = "FD")]
     request_fd: Option<u32>,
     /// Kill the workers and remove the cgroups and the filter chain that a dead validator left in
-    /// this owner slot (0 to 3). A slot whose validator still runs is refused and left unchanged.
+    /// this owner slot (0 to 3). A slot whose worker is still owned is refused and left unchanged.
+    /// Use this only if the validator is dead: one that runs without a worker is not refused, and a
+    /// launch that it attempts meanwhile fails.
     #[arg(long, value_name = "SLOT")]
     dead_owner_slot: Option<usize>,
 }
@@ -120,7 +123,7 @@ impl StoppedOwnerMaintenance {
 #[cfg(target_os = "linux")]
 fn reclaim_dead_slot(index: usize) -> Result<json::Value> {
     let slot = OwnerSlot::new(index)?;
-    // The kernel keeps this lock for as long as a validator that owns the slot lives.
+    // A validator holds this lock for as long as it has a guest, so a guest in use is refused.
     let lock = OwnerSlotLock::acquire(slot, true)?;
     let reclaimed = reclaim_dead_owner(&lock, Instant::now() + DEAD_OWNER_TIMEOUT)
         .wrap_err_with(|| format!("reclaim Inrou owner slot {index}"))?;

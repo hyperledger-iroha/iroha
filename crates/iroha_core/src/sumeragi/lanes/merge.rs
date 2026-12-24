@@ -956,6 +956,11 @@ fn merge_window_closed(record: &SumeragiLaneRecord, height: u64) -> bool {
         && record.retirement_height().is_some_and(|end| height > end)
 }
 
+/// The next merge rotation includes draining lanes until their final carrier.
+pub(super) fn in_merge_rotation(record: &SumeragiLaneRecord, height: u64) -> bool {
+    height > record.active_from && !merge_window_closed(record, height)
+}
+
 /// The merges a leader proposes at global height `height` over the committed state `view`
 /// (§4.2): per active lane, the next contiguous blocks its local store has committed, up to
 /// `max_merge_blocks` and the block's input slots ([`MergeBudget`]), and the slots they
@@ -986,7 +991,7 @@ pub fn propose<V: StateReadOnly>(
     let active = lanes
         .lanes
         .iter()
-        .filter(|record| height > record.active_from && !merge_window_closed(record, height))
+        .filter(|record| in_merge_rotation(record, height))
         .collect::<Vec<_>>();
     if active.is_empty() {
         return Ok(MergeProposal::default());

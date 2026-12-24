@@ -86,10 +86,11 @@ pub enum KaigiChannelEvent<E> {
 /// The transport between the members of one call.
 ///
 /// It names sessions by numbers and carries opaque payloads. `KaigiRelayChannel` (feature
-/// `kaigi-soranet`) is the one over a `SoraNet` relay and a Kaigi hub.
-pub trait KaigiChannel {
+/// `kaigi-soranet`) is the one over a `SoraNet` relay and a Kaigi hub. A call shares its channel
+/// between the futures it waits for, and an application can run the call in a task of its own.
+pub trait KaigiChannel: Send + Sync {
     /// Why a connection or the channel ended.
-    type Error: std::error::Error;
+    type Error: std::error::Error + Send;
 
     /// Wait for the next event. Nothing follows [`KaigiChannelEvent::Ended`]. Must be cancel-safe.
     fn recv(&self) -> impl Future<Output = Option<KaigiChannelEvent<Self::Error>>> + Send;

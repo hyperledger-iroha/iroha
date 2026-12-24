@@ -534,6 +534,140 @@ fn a_publisher_without_permission_stops_before_the_first_pin() {
 }
 
 #[test]
+fn a_delegate_cannot_change_the_capacity_of_a_service_before_the_first_pin() {
+    let (workspace, status) = ivm_workspace("revision_delegate_scope");
+    let key = soracloud_fixture_key_pair(0x68);
+    let (_, snapshot) = decode_network_control_plane_snapshot(&status).unwrap();
+    let deployed = revision::Deployed::find(&snapshot, &SERVICE.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let bundle = UnpublishedDeploymentBundleV1 {
+        container: load_json(&workspace.container).unwrap(),
+        service: load_json(&workspace.service).unwrap(),
+    };
+    let check = |authority, edit: &dyn Fn(&mut UnpublishedDeploymentBundleV1)| {
+        let mut next = bundle.clone();
+        edit(&mut next);
+        deployed
+            .check_scope(
+                authority,
+                &next.service,
+                &next.container.capabilities,
+                &next.container.resources,
+            )
+            .map_err(|error| error.to_string())
+    };
+    let (delegate, platform) = (
+        revision::ReleaseAuthority::ServiceGrants,
+        revision::ReleaseAuthority::Platform,
+    );
+    check(delegate, &|_| {}).expect("a delegate releases new code");
+    let edits: [(&str, &dyn Fn(&mut UnpublishedDeploymentBundleV1)); 4] = [
+        ("route", &|next| {
+            next.service.route.as_mut().unwrap().path_prefix = "/api/next".to_owned();
+        }),
+        ("replicas", &|next| {
+            next.service.replicas = next.service.replicas.checked_add(1).unwrap();
+        }),
+        ("resources", &|next| {
+            let cpu = &mut next.container.resources.cpu_millis;
+            *cpu = cpu.checked_add(1).unwrap();
+        }),
+        ("capabilities", &|next| {
+            next.container.capabilities.allow_model_training ^= true;
+        }),
+    ];
+    for (field, edit) in edits {
+        let error = check(delegate, edit).unwrap_err();
+        assert!(
+            error.contains(&format!("changing its {field} needs")),
+            "{error}"
+        );
+        check(platform, edit).expect("a manager may change it");
+    }
+
+    workspace.edit_container(|container| {
+        let cpu = &mut container.resources.cpu_millis;
+        *cpu = cpu.checked_add(1).unwrap();
+    });
+    let grant = ServiceOperation::Release.token(&SERVICE.parse().unwrap());
+    let server = MockHttpServer::start(BTreeMap::from([
+        (STATUS.to_owned(), page(&status)),
+        (
+            MOCK_PERMISSIONS_ROUTE.to_owned(),
+            mock_permission_page(&[grant]),
+        ),
+    ]));
+    let error = workspace
+        .release("upgrade", &key, "2000000000", &server.base_url, &[])
+        .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("changing its resources needs"), "{error}");
+    assert_only_reads(&server);
+}
+
+#[test]
+fn an_unanswered_pin_registration_names_its_transaction() {
+    let (workspace, _) = ivm_workspace("revision_pin_without_answer");
+    let key = soracloud_fixture_key_pair(0x73);
+    let absent = mock_control_plane_status_payload(&[]);
+    let pin = "/v1/sorafs/pin/register";
+    let fail = |status: &'static str| {
+        let server = MockHttpServer::start(BTreeMap::from([
+            (STATUS.to_owned(), page(&absent)),
+            (
+                pin.to_owned(),
+                MockHttpResponse {
+                    status,
+                    content_type: "text/plain",
+                    body: b"the gateway has no answer".to_vec(),
+                },
+            ),
+        ]));
+        let error = workspace
+            .release("deploy", &key, "2000000000", &server.base_url, &[])
+            .unwrap_err();
+        let sent = server
+            .requests()
+            .iter()
+            .filter(|request| request.path == pin)
+            .map(|request| {
+                let transaction = SignedTransaction::decode_all_versioned(&request.body).unwrap();
+                Hash::from(transaction.hash()).to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 1, "a registration is never sent twice");
+        (format!("{error:#}"), sent[0].clone())
+    };
+    let (error, sent) = fail("504 Gateway Timeout");
+    assert!(error.contains(&sent), "{error}");
+    assert!(error.contains("may still commit"), "{error}");
+    let (error, _) = fail("400 Bad Request");
+    assert!(!error.contains("may still commit"), "{error}");
+}
+
+#[test]
+fn release_permission_refuses_a_repeated_cursor_even_after_a_manager_grant() {
+    let key = soracloud_fixture_key_pair(0x68);
+    install_mock_submission_config(&AccountId::new(key.public_key().clone()), &key);
+    let mut page = iroha::collections::Page::last(vec![mock_platform_permission()]);
+    page.next_cursor = Some("same_cursor".into());
+    let server = MockHttpServer::start(BTreeMap::from([(
+        MOCK_PERMISSIONS_ROUTE.to_owned(),
+        MockHttpResponse::json(json::to_vec(&page).unwrap()),
+    )]));
+
+    let error = check_release_permission(SERVICE, &[], (&server.base_url, 5))
+        .expect_err("a partial permission set cannot authorize a release");
+    assert!(format!("{error:#}").contains("effective permission cursor did not advance"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| {
+        request.method == "POST" && request.path.ends_with(MOCK_PERMISSIONS_ROUTE)
+    }));
+}
+
+#[test]
 fn a_release_needs_the_platform_permission_or_every_grant_of_its_upgrade() {
     let key = soracloud_fixture_key_pair(0x68);
     let service: Name = SERVICE.parse().unwrap();
@@ -551,8 +685,15 @@ fn a_release_needs_the_platform_permission_or_every_grant_of_its_upgrade() {
         grant(ServiceOperation::Config),
         grant(ServiceOperation::Secret),
     );
-    check(&[mock_platform_permission()], &[]).expect("a manager releases everything");
-    check(&[release.clone()], &[release.clone()]).expect("a release grant");
+    assert_eq!(
+        check(&[mock_platform_permission(), release.clone()], &[]).unwrap(),
+        revision::ReleaseAuthority::Platform,
+        "a manager releases everything"
+    );
+    assert_eq!(
+        check(&[release.clone()], &[release.clone()]).unwrap(),
+        revision::ReleaseAuthority::ServiceGrants
+    );
     let error = check(&[release.clone()], &[release.clone(), config.clone()]).unwrap_err();
     let error = error.to_string();
     assert!(error.contains("\"config\""), "{error}");

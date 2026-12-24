@@ -639,6 +639,11 @@ fn sample_session_record(account_id: &AccountId) -> VpnSessionRecord {
         bytes_out: 0,
     }
 }
+/// Settlement period that a node with the default configuration signs into its quotes.
+///
+/// A lease keeps the quote that opened it, so a fixture that rebuilds a quote needs the same period.
+const SETTLEMENT_GRACE_MS: u64 =
+    iroha_config::parameters::defaults::soranet::vpn::SETTLEMENT_GRACE_SECS * 1_000;
 fn sample_quote_record(
     account_id: &AccountId,
     quote_id: String,
@@ -695,7 +700,7 @@ fn sample_quote_record(
             policy,
             valid_after_ms: 0,
             expires_at_ms: quote_expires_at_ms,
-            settlement_grace_ms: 60_000,
+            settlement_grace_ms: SETTLEMENT_GRACE_MS,
         },
         operator.private_key(),
     )
@@ -716,7 +721,7 @@ fn sample_quote_record(
         operator_account_id: session.operator_account_id,
         lease_fee: session.lease_fee,
         tariff: session.tariff,
-        settlement_grace_ms: 60_000,
+        settlement_grace_ms: SETTLEMENT_GRACE_MS,
         metering_public_key: session.metering_public_key,
         route_pushes: session.route_pushes,
         excluded_routes: session.excluded_routes,
@@ -842,7 +847,7 @@ fn lease_record_from_session_record(
                 .expires_at_ms
                 .saturating_sub(record.lease_secs.saturating_mul(1_000)),
             expires_at_ms: record.expires_at_ms,
-            settlement_grace_ms: 60_000,
+            settlement_grace_ms: SETTLEMENT_GRACE_MS,
         },
         operator.private_key(),
     )
@@ -866,7 +871,7 @@ fn lease_record_from_session_record(
         status,
         opened_at_ms: record.connected_at_ms,
         expires_at_ms: record.expires_at_ms,
-        settlement_grace_ms: 60_000,
+        settlement_grace_ms: SETTLEMENT_GRACE_MS,
         settled_at_ms: (status == VpnLeaseStatusV1::Settled).then(|| {
             relay_receipt
                 .as_ref()
@@ -874,7 +879,7 @@ fn lease_record_from_session_record(
                 .expect("settled fixture receipt")
         }),
         refunded_at_ms: (status == VpnLeaseStatusV1::Refunded)
-            .then(|| record.expires_at_ms.saturating_add(60_000)),
+            .then(|| record.expires_at_ms.saturating_add(SETTLEMENT_GRACE_MS)),
         highest_voucher_sequence: relay_receipt
             .as_ref()
             .map(|receipt| receipt.receipt.highest_voucher_sequence)

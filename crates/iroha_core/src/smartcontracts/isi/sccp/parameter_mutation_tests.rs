@@ -117,6 +117,12 @@ fn staking_policy_naming_a_route_escrow_is_refused_when_set_not_at_penalty_time(
     let state = super::test_support::blank_state_with_staking(Some(original.clone()));
     let mut block = state.block(header(2));
     let mut stx = block.transaction();
+    // After genesis a staking policy must name registered accounts; one account has both roles here.
+    assert_eq!(
+        original.stake_escrow_account_id,
+        original.slash_sink_account_id
+    );
+    super::recipients::ensure_registered(&mut stx, &original.stake_escrow_account_id).unwrap();
     // SCCP is not initialized: the escrow ids are fixed by the NetworkId alone.
     assert!(store::parameters::get(&*stx.world).is_none());
     let escrow =

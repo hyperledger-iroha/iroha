@@ -1058,7 +1058,7 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
             trace["transactions"][index] = trace_row(trace["seed"], "warmup", index + 1, start + index * period, NS)
         (directory / "trace.json").write_text(json.dumps(trace))
         record = run_record(pair, variant)
-        record.update(schema=gate.RUN_SCHEMA, seed=trace["seed"])
+        record.update(schema=gate.RUN_SCHEMA, seed=trace["seed"], block_cadence_ms=CEILING[1])
         record["lanes_before"] = lanes_snapshot({lane: 0 for lane in range(1, gate.LANES[variant])})
         record["lanes_after"] = lanes_snapshot({lane: 5 for lane in range(1, gate.LANES[variant])})
         record["lanes"]["applied_lane_blocks"] = {str(i): 5 for i in range(1, gate.LANES[variant])}
@@ -1068,9 +1068,21 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
             "event": "plan", "schema": gate.JOURNAL_SCHEMA, "pair_index": pair, "variant": variant,
             "seed": trace["seed"], "workload": "self_owned_account_metadata_insert_v1",
             "accounts": [{"authority": f"load{i}"} for i in range(plan_options.accounts)],
+            "account_selection": (
+                "(zero_based_cohort_sequence + first8le(sha256(scaling-account-offset-v1:seed))) modulo pool_length"
+            ),
+            "max_effects_per_account": 1024,
             "local_applied_required": True, "scheduled_requests": warmup + requests,
             "warmup_ns": plan_options.warmup_ns, "measurement_ns": plan_options.measurement_ns,
             "drain_ns": plan_options.drain_ns,
+            "submission_lag_bound_ns": int(Fraction(plan_options.max_submission_lag_ms) * 1_000_000),
+            "preparation_lookahead": plan_options.preparation_lookahead,
+            "preparation_concurrency": plan_options.preparation_concurrency,
+            "preparation_ahead_ns": plan_options.preparation_ahead_ms * 1_000_000,
+            "max_submissions": plan_options.max_submissions,
+            "max_in_flight": plan_options.max_in_flight,
+            "max_status_requests": plan_options.max_status_requests,
+            "poll_interval_ns": plan_options.poll_interval_ms * 1_000_000,
         }]
         for seq in range(geometry.captures_per_run):
             kind = "sample" if seq else "preflight"
@@ -1085,6 +1097,8 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
                 for role in ("status", "metrics"):
                     body = peer[role]["body"]
                     raw = f"sample {seq} {peer['peer_id']} {role}".encode()
+                    if kind == "preflight" and role == "metrics":
+                        raw = f"{gate.INPUT_SLOTS_METRIC} {CEILING[0]}\n".encode()
                     (captures / body["name"]).write_bytes(raw)
                     body.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
             name = f"{kind}-{seq:010}.json"
@@ -1154,6 +1168,21 @@ def test_analyze_rechecks_captures_and_output_identity_instead_of_trusting_run_s
     assert not verdict["criteria"]["runs_complete"]
 
 
+@pytest.mark.parametrize(("key", "value"), [("input_slots", 11), ("block_cadence_ms", 1100)])
+def test_analyze_rejects_ceiling_inconsistent_with_recorded_inputs(tmp_path, key, value):
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
+    # Change both summaries together so agreement between runs cannot catch the mismatch.
+    for variant in gate.VARIANTS:
+        path = gate.run_directory(tmp_path, 1, variant) / "run.json"
+        run = json.loads(path.read_text())
+        run["global_ceiling"][key] = value
+        path.write_text(json.dumps(run))
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    verdict = json.loads((tmp_path / "verdict.json").read_text())
+    assert not verdict["criteria"]["runs_complete"]
+    assert any("global ceiling differs" in failure for failure in verdict["failures"])
+
+
 def rewrite_journal_receipt(directory, events):
     journal = directory / "journal.jsonl"
     journal.write_text("".join(json.dumps(event) + "\n" for event in events))
@@ -1161,6 +1190,30 @@ def rewrite_journal_receipt(directory, events):
     record["load"]["receipt"].update(collector_journal_sha256=gate.sha256_file(journal),
                                      collector_journal_bytes=journal.stat().st_size)
     (directory / "run.json").write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize(("field", "replacement"), [
+    ("account_selection", "round_robin"), ("max_effects_per_account", 2048),
+    ("submission_lag_bound_ns", 12_500_001), ("preparation_lookahead", 255),
+    ("preparation_concurrency", 4), ("preparation_ahead_ns", NS),
+    ("max_submissions", 128), ("max_in_flight", 4095), ("max_status_requests", 32),
+    ("poll_interval_ns", 500_000_000), ("poll_interval_ns", 100_000_000.0),
+    ("poll_interval_ns", None), ("pair_index", True),
+])
+def test_analyze_rejects_different_collector_bounds_even_with_matching_receipt(tmp_path, field, replacement):
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
+    directory = gate.run_directory(tmp_path, 1, "four_lane")
+    events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
+    if replacement is None:
+        del events[0][field]
+    else:
+        events[0][field] = replacement
+    rewrite_journal_receipt(directory, events)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    verdict = json.loads((tmp_path / "verdict.json").read_text())
+    assert not verdict["criteria"]["runs_complete"]
+    assert verdict["p95_latency_ratio"] is None
+    assert any("collector plan differs" in failure for failure in verdict["failures"])
 
 
 @pytest.mark.parametrize("change", ["account_order", "early_finish", "missing_sample", "failed"])

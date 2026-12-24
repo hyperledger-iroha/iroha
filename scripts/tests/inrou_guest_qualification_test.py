@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import types
+from typing import Callable
 
 import pytest
 
@@ -662,6 +664,8 @@ class FakeNetwork:
         self.remains: dict[int, str] = {}
         self.alive: set[int] = set()
         self.commands: list[list[str]] = []
+        self.killed = False
+        self.while_stopping: Callable[[], None] = lambda: None
         cli = root / "cargo-target" / "x86_64-unknown-linux-gnu" / devnet.TAIRA_BUILD_PROFILE
         cli.mkdir(parents=True)
         self.cli = cli / "iroha"
@@ -684,8 +688,8 @@ class FakeNetwork:
         ):
             monkeypatch.setattr(devnet, name, self.step(name))
         monkeypatch.setattr(devnet, "up", self.step("up", self.start))
-        monkeypatch.setattr(devnet, "down", self.step("down"))
-        monkeypatch.setattr(devnet, "stop_network", self.step("stop_network", lambda: True))
+        monkeypatch.setattr(devnet, "down", self.step("down", lambda: self.while_stopping()))
+        monkeypatch.setattr(devnet, "stop_network", self.stop)
         monkeypatch.setattr(devnet, "_matching_taira_processes", lambda _target: {0: [], 1: []})
         monkeypatch.setattr(devnet, "require_running_cohort", lambda *_a: ({}, {}, {}, {}))
         monkeypatch.setattr(
@@ -704,6 +708,13 @@ class FakeNetwork:
             return result()
 
         return call
+
+    def stop(self, *_arguments: object, require_graceful: bool = False, **_options: object) -> bool:
+        self.calls.append("graceful stop" if require_graceful else "stop_network")
+        self.while_stopping()
+        if require_graceful and self.killed:
+            devnet.fail("peer2: bash failed: peer2 did not stop within 90 s after SIGTERM and was killed")
+        return True
 
     def start(self) -> dict:
         self.target.mkdir()
@@ -751,6 +762,7 @@ def test_a_complete_pass_runs_every_step_in_order(
         "require_inrou_live_continuity",
         "observe",
         "signed",
+        "graceful stop",
         "down",
         "remains",
     ]
@@ -782,6 +794,51 @@ def test_a_failed_step_stops_the_network_and_yields_no_evidence(
     stopped = network.calls.index("dump_logs")
     assert network.calls[stopped + 1] == "stop_network"
     assert set(network.calls[stopped + 2 :]) <= {"remains", "run"}
+
+
+def test_a_validator_that_had_to_be_killed_fails_the_final_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    network = FakeNetwork(tmp_path, monkeypatch)
+    network.killed = True
+    with pytest.raises(devnet.DevnetError, match="peer2 did not stop within 90 s.*was killed"):
+        network.qualify()
+    # Its logs say why, so the network is kept.
+    assert network.calls[-4:] == ["graceful stop", "dump_logs", "stop_network", "remains"]
+    assert f"Its files are kept in {network.target}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_the_first_signal_during_a_teardown_does_not_cut_it_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: bool
+) -> None:
+    network = FakeNetwork(tmp_path, monkeypatch)
+    network.while_stopping = lambda: os.kill(os.getpid(), signal.SIGTERM)
+    handlers = {number: signal.getsignal(number) for number in devnet.TERMINATION_SIGNALS}
+    try:
+        devnet.stop_peers_when_terminated()
+        if failed:
+            network.recovered = health(3, 2, "a")
+            network.remains = {}
+            observe = network.observe
+
+            def leave() -> list[dict]:
+                network.remains = {2: "worker cgroups of slot 2"}
+                return observe()
+
+            monkeypatch.setattr(module, "observe_network", network.step("observe", leave))
+            with pytest.raises(devnet.DevnetError, match="durable boot sequence"):
+                network.qualify()
+            assert network.commands[-1] == module.reclaim_command(network.cli, 2)
+        else:
+            assert network.qualify()["result"] == "passed"
+            assert network.calls[-3:] == ["graceful stop", "down", "remains"]
+    except KeyboardInterrupt:
+        pytest.fail(f"the teardown ended after {network.calls[-1]}")
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+    assert not network.remains
 
 
 @pytest.mark.parametrize("failure", [devnet.DevnetError("no restart"), KeyboardInterrupt()])

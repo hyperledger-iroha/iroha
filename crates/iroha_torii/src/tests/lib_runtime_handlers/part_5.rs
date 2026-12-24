@@ -474,6 +474,7 @@ fn pipeline_status_local_read_evicts_stale_queued_cache() {
         tx_hash,
         PipelineStatusEntry::fresh(PipelineStatusKind::Queued, None, None),
     );
+    assert!(live_queued_pipeline_hint(&app, &tx_hash).is_none());
     let response = execute_pipeline_status_local_read(
         &app,
         &PipelineStatusQuery {
@@ -526,6 +527,13 @@ async fn pipeline_status_local_read_keeps_live_pending_queued_cache() {
         tx_hash,
         PipelineStatusEntry::fresh(PipelineStatusKind::Queued, None, None),
     );
+    let hint = live_queued_pipeline_hint(&app, &tx_hash).expect("live uncommitted queue entry");
+    let (entry, source) = pipeline_status_local_entry_checked(&app, &tx_hash)
+        .expect("status")
+        .expect("pending");
+    assert_eq!(source, "cache");
+    assert_eq!(entry.kind, PipelineStatusKind::Queued);
+    assert_eq!(entry.observed_at, hint.observed_at);
     let response = execute_pipeline_status_local_read(
         &app,
         &PipelineStatusQuery {
@@ -538,6 +546,8 @@ async fn pipeline_status_local_read_keeps_live_pending_queued_cache() {
     .expect("local reads should keep genuinely pending queued cache entries");
     assert_eq!(response.status(), StatusCode::OK);
     assert!(app.pipeline_status_cache.lookup(&tx_hash).is_some());
+    app.pipeline_status_cache.invalidate_event_hints();
+    assert!(live_queued_pipeline_hint(&app, &tx_hash).is_none());
 }
 #[test]
 fn pipeline_status_both_scopes_keep_approved_cache() {
@@ -4347,6 +4357,7 @@ async fn pipeline_status_handler_prefers_state_over_stale_queued_cache() {
         tx_hash,
         PipelineStatusEntry::fresh(PipelineStatusKind::Queued, None, None),
     );
+    assert!(live_queued_pipeline_hint(&app, &tx_hash).is_none());
     let resp = pipeline_status_response(app.clone(), tx_hash.to_string(), None, "ok").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let payload = torii_json_body(resp).await;

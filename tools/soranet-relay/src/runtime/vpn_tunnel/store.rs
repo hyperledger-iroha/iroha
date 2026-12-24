@@ -323,15 +323,16 @@ pub(super) struct BusyLedger<'a> {
     _guard: std::sync::MutexGuard<'a, PersistentReplayLedger>,
 }
 
-/// Load the ledger of spent tickets of one relay.
+/// Load the ledger of spent tickets of one relay. No ticket may expire later than
+/// `max_remaining_ms` from now, which bounds how long a record is kept.
 pub(super) fn load_spent_tickets(
     path: &Path,
     relay_id: &[u8; 32],
     capacity: usize,
-    lease_secs: u32,
+    max_remaining_ms: u64,
     now_ms: u64,
 ) -> Result<PersistentReplayLedger, String> {
-    let limits = ReplayLedgerLimits::new(capacity, u64::from(lease_secs) * 1_000)
+    let limits = ReplayLedgerLimits::new(capacity, max_remaining_ms)
         .map_err(|error| format!("invalid VPN helper-ticket replay ledger settings: {error}"))?;
     let namespace = [REPLAY_NAMESPACE, relay_id].concat();
     let spent =
@@ -388,7 +389,7 @@ mod tests {
             &directory.join("spent.norito"),
             &relay_id,
             16,
-            600,
+            600_000,
             now_ms(),
         )
         .expect("load ledger");
@@ -458,7 +459,7 @@ mod tests {
         }
         drop(store);
         let path = directory.path().join("spent.norito");
-        let reason = load_spent_tickets(&path, &honest.relay_id, 16, 600, now_ms)
+        let reason = load_spent_tickets(&path, &honest.relay_id, 16, 600_000, now_ms)
             .expect_err("every honest ticket would be refused");
         assert!(names_the_ledger(&reason), "{reason}");
     }
@@ -487,9 +488,8 @@ mod tests {
         let directory = private_directory();
         let path = directory.path().join("spent.norito");
         fs::write(&path, b"not a replay ledger").expect("damaged ledger");
-        let error = load_spent_tickets(&path, &[0x33; 32], 16, 600, now_ms())
-            .err()
-            .expect("a relay that forgot its spent tickets must not start");
+        let error = load_spent_tickets(&path, &[0x33; 32], 16, 600_000, now_ms())
+            .expect_err("a relay that forgot its spent tickets must not start");
         assert!(error.contains("replay ledger"), "{error}");
     }
 

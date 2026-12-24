@@ -21,7 +21,7 @@ collects artefacts for the incident rehearsal log.
 - Nominal guard directory snapshot. Export a copy prior to the drill:
 
 ```bash
-sorafs_cli guard-directory fetch \
+iroha app sorafs guard-directory fetch \
   --url https://directory.soranet.dev/mainnet_snapshot.norito \
   --output ./artefacts/guard_directory_pre_drill.norito \
   --expected-snapshot-digest <snapshot-digest-hex>
@@ -55,69 +55,66 @@ soranet-directory rotate \
 
 - Change window approved by networking & observability on-call.
 
+- The orchestrator file (`orchestrator.json` below) is the client-side JSON document that
+  is passed with `--orchestrator-config`. No command edits it: change the field in the file
+  and restart the workload that reads it.
+
 ## Promotion Steps
 
 1. **Stage Audit**  
    Record the starting stage:
    ```bash
-   sorafs_cli config get --config orchestrator.json sorafs.anonymity_policy
+   jq -r .anonymity_policy orchestrator.json
    ```
    Expect `anon-guard-pq` before promotion.
 
 2. **Promote to Stage B (Majority PQ)**  
-   ```bash
-   sorafs_cli config set --config orchestrator.json \
-     sorafs.anonymity_policy anon-majority-pq
-   ```
+   Set `"anonymity_policy": "anon-majority-pq"` in the orchestrator file and restart.
    - Wait ≥5 minutes for manifests to refresh.
    - On Grafana: dashboard `SoraNet PQ Ratchet Drill` → confirm the
      “Policy Events” panel shows `outcome=met` for `stage=anon-majority-pq`.
    - Capture screenshot or panel JSON and attach to incident log.
 
 3. **Promote to Stage C (Strict PQ)**  
-   ```bash
-   sorafs_cli config set --config orchestrator.json \
-     sorafs.anonymity_policy anon-strict-pq
-   ```
+   Set `"anonymity_policy": "anon-strict-pq"` in the orchestrator file and restart.
    - Verify `sorafs_orchestrator_pq_ratio_*` histograms trend to 1.0.
    - Confirm brownout counter remains flat; otherwise follow demotion steps.
 
 ## Demotion / Brownout Drill
 
 1. **Induce Synthetic PQ Shortage**  
-   Disable PQ relays in the playground environment by trimming the guard
-   directory to classical entries only, then reload orchestrator cache:
-   ```bash
-   sorafs_cli guard-cache prune --config orchestrator.json --keep-classical-only
-   ```
+   Only in the playground: start the orchestrator with fewer PQ-capable providers than
+   the stage needs. No command trims a guard directory or a guard cache, because a
+   snapshot is authenticated as a whole. The automated test at the end of this runbook
+   covers the same shortage without a network.
 
 2. **Observe Brownout Telemetry**  
    - Dashboard: panel “Brownout Rate” spikes >0.
    - `promql`:  
      `sum(rate(sorafs_orchestrator_brownouts_total{region="$region"}[5m]))`
-   - Fetch^1 should report `anonymity_outcome="brownout"` with
+   - The fetch summary (`--json-out`) should report `anonymity_status="brownout"` with
      `anonymity_reason="missing_majority_pq"`.
 
 3. **Demote to Stage B / Stage A**  
-   ```bash
-   sorafs_cli config set --config orchestrator.json \
-     sorafs.anonymity_policy anon-majority-pq
-   ```
+   Set `"anonymity_policy": "anon-majority-pq"` in the orchestrator file and restart.
    If PQ supply is still insufficient, demote to `anon-guard-pq`. The drill
    completes once brownout counters settle and promotions can be reapplied.
 
 4. **Restore Guard Directory**  
+   Authenticate the snapshot from before the drill, then start the orchestrator with it
+   (`--guard-directory` and `--guard-directory-digest`):
    ```bash
-   sorafs_cli guard-directory import \
-     --config orchestrator.json \
-     --input ./artefacts/guard_directory_pre_drill.json
+   iroha app sorafs guard-directory verify \
+     --path ./artefacts/guard_directory_pre_drill.norito \
+     --expected-snapshot-digest <snapshot-digest-hex>
    ```
+   A snapshot whose validity window has passed is refused; fetch the current one instead.
 
 ## Telemetry & Artefacts
 
 - **Dashboard**: `dashboards/grafana/soranet_pq_ratchet.json`
 - **Prometheus Alerts**: Ensure `sorafs_orchestrator_policy_events_total` brownout alert stays below configured SLO (<5% / 10 min).
-- **Incident Log**: Append the captured telemetry snippets and operator notes to `fixtures/documentation/soranet_pq_ratchet_fire_drill.log`.
+- **Incident Log**: Append the captured telemetry snippets and operator notes to the drill log (`logs/pq_fire_drill.log` below).
 - **Signed Capture**: Use `cargo xtask soranet-rollout-capture` to copy the drill log and scoreboard into
   `artifacts/soranet_pq_rollout/<timestamp>/`, compute BLAKE3 digests, and produce a signed
   `rollout_capture.json`. Example:

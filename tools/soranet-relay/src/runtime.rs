@@ -20,7 +20,7 @@ mod uptime;
 mod vpn_tunnel;
 use bytes::Bytes;
 use iroha_crypto::{
-    Algorithm, KeyPair, PrivateKey, PublicKey,
+    Algorithm, KeyPair, PrivateKey,
     soranet::{
         certificate::{
             PRIVATE_READ_ENDPOINT_TAG, RelayCertificateBundleV2, RelayEndpointV2,
@@ -45,30 +45,20 @@ use iroha_crypto::{
         },
         puzzle::{self, ChallengeBinding as PuzzleBinding},
         record::{RecordEndpoint, RecordLayer, RecordStreamContext, RecordStreamKind},
-        replay::{PersistentReplayLedger, ReplayInsertStatus, ReplayLedgerLimits},
         token::{self, AdmissionToken, DecodeError as TokenDecodeError},
     },
 };
 use kaigi::{KAIGI_STREAM, KaigiCircuit, KaigiRoutes, serve_kaigi_stream};
-#[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::{
     collections::{HashMap, HashSet},
     fmt::{self, Write as _},
-    fs, io,
+    io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    pin::Pin,
     str::FromStr,
-    sync::{
-        Arc, LazyLock, Mutex as StdMutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    task::{Context, Poll},
+    sync::{Arc, LazyLock, Mutex as StdMutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-#[cfg(not(windows))]
-use std::{io::Write as _, sync::atomic::AtomicU64};
 iroha_crypto::define_soranet_record_io_adapters!(soranet_record_io);
 #[cfg(test)]
 use crate::metrics::normalize_downgrade_reason;
@@ -88,10 +78,7 @@ use crate::{
     constant_rate::ConstantRateProfileSpec,
     dos::{AttemptContext, DoSControls, ThrottleReason, TokenPolicyError},
     error::RelayError,
-    exit::{
-        ExitRouting, ExitRoutingState, ExitStreamTag, RouteOpenFrame, RouteOpenFrameError,
-        SensitiveBytes,
-    },
+    exit::{ExitRouting, ExitStreamTag, RouteOpenFrame, RouteOpenFrameError, SensitiveBytes},
     guard,
     incentive_log::IncentiveLogger,
     incentives::{
@@ -115,11 +102,8 @@ use iroha_data_model::soranet::{
 };
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
-use iroha_primitives::{json::Json, numeric::Quantity};
-use norito::{
-    DecodeLimits,
-    codec::{Decode, Encode},
-};
+use iroha_primitives::json::Json;
+use norito::{DecodeLimits, codec::Decode};
 use quinn::{
     ClosedStream, Connection, Dir, Endpoint, Incoming, RecvStream, SendStream, Side, StreamId,
     TransportConfig, VarInt, crypto::rustls::QuicServerConfig as QuinnRustlsServerConfig,
@@ -131,14 +115,12 @@ use shutdown::ShutdownSignal;
 use soranet_record_io::{RecordReader, RecordWriter};
 use strict_transport::*;
 use thiserror::Error;
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
     sync::{Mutex, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
-    time::{Instant as TokioInstant, MissedTickBehavior, interval, sleep, timeout},
+    time::{Instant as TokioInstant, timeout},
 };
 use tracing::{debug, info, warn};
 use vpn_tunnel::{PendingVpnOpen, VpnCircuit, VpnOpenError, VpnService, VpnTunnelIo};
@@ -320,7 +302,6 @@ struct MonitorCircuitResources {
     relay_id: RelayId,
     incentives: Option<Arc<IncentiveLogger>>,
     mode: RelayMode,
-    exit_routing: Arc<ExitRoutingState>,
     kaigi: Option<Arc<KaigiCircuit>>,
     compliance: Option<Arc<ComplianceLogger>>,
     metrics: Arc<Metrics>,
@@ -337,7 +318,6 @@ impl CircuitContext {
             relay_id: self.relay_id,
             incentives: self.incentives.clone(),
             mode: self.mode,
-            exit_routing: Arc::clone(&self.exit_routing),
             kaigi: self
                 .kaigi
                 .as_ref()
@@ -509,14 +489,12 @@ pub struct RelayRuntime {
     grease: Arc<Vec<GreaseEntry>>,
     descriptor_commit: Arc<Vec<u8>>,
     certificate_bundle: Arc<RelayCertificateBundleV2>,
-    identity_key: Arc<KeyPair>,
     relay_authentication_signer: Arc<RelayAuthenticationSignerV1>,
     dos: Arc<DoSControls>,
     congestion: Option<CongestionController>,
     compliance: Option<Arc<ComplianceLogger>>,
     performance: Arc<Mutex<RelayPerformanceAccumulator>>,
     relay_id: RelayId,
-    exit_routing: Arc<ExitRoutingState>,
     kaigi: Option<Arc<KaigiRoutes>>,
     incentives: Option<Arc<IncentiveLogger>>,
     constant_rate_profile: ConstantRateProfileSpec,
@@ -537,7 +515,6 @@ struct CircuitContext {
     padding_budget: Option<Arc<PaddingBudget>>,
     mode: RelayMode,
     descriptor_commit: Arc<Vec<u8>>,
-    identity_key: Arc<KeyPair>,
     relay_authentication_signer: Arc<RelayAuthenticationSignerV1>,
     dos: Arc<DoSControls>,
     congestion: Option<CongestionController>,
@@ -545,7 +522,6 @@ struct CircuitContext {
     performance: Arc<Mutex<RelayPerformanceAccumulator>>,
     relay_id: RelayId,
     transport_trust: Option<Arc<RelayTransportTrust>>,
-    exit_routing: Arc<ExitRoutingState>,
     kaigi: Option<Arc<KaigiRoutes>>,
     incentives: Option<Arc<IncentiveLogger>>,
     constant_rate_profile: ConstantRateProfileSpec,
@@ -1130,7 +1106,7 @@ impl RelayRuntime {
             })
             .transpose()?;
         let exit_routing_cfg = ExitRouting::from_config(config.exit_routing_config())?;
-        let exit_routing = Arc::new(exit_routing_cfg.prepare(relay_id));
+        let exit_routing = exit_routing_cfg.prepare(relay_id);
         let kaigi = match (
             config.exit_routing_config().kaigi_stream.as_ref(),
             exit_routing.kaigi_stream(),
@@ -1182,7 +1158,6 @@ impl RelayRuntime {
             grease: Arc::new(grease_entries),
             descriptor_commit,
             certificate_bundle: certificate_bundle_arc,
-            identity_key,
             relay_authentication_signer,
             dos,
             congestion: congestion_controller,
@@ -1193,7 +1168,6 @@ impl RelayRuntime {
                 incentive_max_measurements_per_epoch,
             ))),
             relay_id,
-            exit_routing,
             kaigi,
             incentives: incentive_logger,
             constant_rate_profile: profile_spec,
@@ -1235,7 +1209,6 @@ impl RelayRuntime {
             padding_budget: self.padding_budget.clone(),
             mode: self.config.mode,
             descriptor_commit: Arc::clone(&self.descriptor_commit),
-            identity_key: Arc::clone(&self.identity_key),
             relay_authentication_signer: Arc::clone(&self.relay_authentication_signer),
             dos: Arc::clone(&self.dos),
             congestion: self.congestion.clone(),
@@ -1243,7 +1216,6 @@ impl RelayRuntime {
             performance: Arc::clone(&self.performance),
             relay_id: self.relay_id,
             transport_trust: self.transport_trust.as_ref().map(Arc::clone),
-            exit_routing: Arc::clone(&self.exit_routing),
             kaigi: self.kaigi.clone(),
             incentives: self.incentives.clone(),
             constant_rate_profile: self.constant_rate_profile,

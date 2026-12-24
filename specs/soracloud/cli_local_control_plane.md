@@ -179,9 +179,11 @@ generic embedded store; a storage-disabled validator returns not found.
   replaces that file, running guests continue, but no guest can start until the
   daemon restarts. `last_error` and each waiting replica then say so. Restart the
   daemon soon after an update.
-- At shutdown the daemon does not finish the preparation of a guest. It stops
-  before the next artifact and before the next file of an archive, and keeps the
-  previous contents.
+- At shutdown the daemon does not finish the preparation of a guest, because the
+  running guests need the whole shutdown budget. Each copy, download and hash of
+  an artifact, guest image or root disk stops at its next block, keeps the
+  previous contents and counts as no failure. Only a running request to a remote
+  provider can still take up to its 30-second limit.
 - A guest that exits, loses its bridge or fails six health probes in a row is
   withdrawn from routing, stopped and started again. The first restart waits 5
   seconds. Each further failure doubles the wait, up to 5 minutes, until a
@@ -395,16 +397,35 @@ committed status. It stops if:
 - the version was already admitted
 - an upgrade changes a field that every revision in a lease keeps: runtime,
   execution plane, route, replica count, placement targets, lease volumes,
-  state bindings or guest images
-- a required config or secret is missing, or two names cannot share one file
-  layout
+  state bindings or guest images. Under the hosting rules an upgrade may move off
+  a route that cannot be served
+- a required config or secret is missing. Under the hosting rules it also stops
+  if a name in the config or secret file of the release has no valid file layout
+  beside the stored names
+- under the hosting rules, a canary has a baseline that they refuse, or repairs
+  the route of the service
 - the account that signs holds neither `CanManageSoracloud` nor the direct
   grants that replace it for an upgrade: `release`, `config` if the release
-  writes configs or is a public guest service, and `secret` if it writes secrets
+  writes configs or is a public guest service, and `secret` if it writes secrets.
+  An app release always needs `CanManageSoracloud`
+- the account holds only such grants and the upgrade changes the route, replica
+  count, resources, capabilities or economics of the service
 - the ledger state of the service is inconsistent
 
-Status lists only recent audit events. A version that left this list is
-rejected at admission, after its pins are paid for.
+Status does not hold everything that Core checks. Core can still reject a
+release, after its pins are paid for, if:
+
+- its version was admitted before the oldest audit event that status lists
+- a delegate changes the economics of an IVM service, or lowers those of a hosted
+  service
+- the baseline of a canary has handler, artifact or bundle paths that the hosting
+  rules refuse
+- a stored config name conflicts with the discovery document of a public guest
+  service, `soracloud/public_service_discovery`
+
+If a SoraFS registration or a mutation gets no conclusive answer, the CLI prints
+the transaction hash and does not send it again. The transaction may still
+commit.
 
 Every `HttpService + Inrou` publication qualifies the exact artifacts before
 the online mutation. The roster contains three or four distinct validator
@@ -761,12 +782,14 @@ configuration, damaged local state and failed signer qualification still prevent
 normal startup. Hosting on Linux still requires a root supervisor.
 
 Consensus never depends on a tenant's process. If the supervisor cannot prove
-that no earlier guest is left, the validator starts with hosting fenced. It then
+that no earlier guest is left, or cannot clean up its slot, the validator starts
+with hosting fenced. It then
 launches and advertises nothing, reports neither replica states nor final usage,
 and removes no guest file, because that guest may still use its disks and its
 slot. It requests host withdrawal, and `last_error` names the cause. The daemon
-repeats the check every 30 seconds. Once the check proves that no guest is left,
-the normal hosting checks run, and hosting starts without a restart if they pass.
+repeats the check every 30 seconds. Once the check proves that no guest is left
+and the slot is clean, the normal hosting checks run, and hosting starts without
+a restart if they pass.
 
 A daemon that crashes, or is killed before its guest stops, leaves a worker
 cgroup and a listener firewall chain in its slot. The guest is already dead:
@@ -777,8 +800,8 @@ each one that is proven empty. It then waits until no process has the dedicated
 identity, because a killed process keeps its entry until its parent reaps it, and
 removes the slot's own firewall chain. All of this takes at most 30 seconds. It
 never touches a sibling slot or anything it does not recognize, and reports what
-it could not resolve. Unproven worker death fences hosting until it is proven. An
-unresolved chain fences hosting until restart.
+it could not resolve. Unproven worker death or an unresolved chain fences hosting
+until a later check resolves it.
 
 On shutdown a hosting daemon unpublishes its local replicas, asks the guest to
 power down for `stop_grace`, then forces and verifies the stop within 60 seconds.
@@ -802,7 +825,9 @@ startup the node fences hosting and retries once without local Inrou workloads;
 an error that recurs aborts startup.
 `hosting` in the snapshot is `Disabled`, `Fenced`, `Hosting` or `Stopping`.
 `last_error` says why the node starts no guest. If it can start guests, it names
-the failed maintenance of the latest pass, if any.
+the failed maintenance of the latest pass, if any. Otherwise it names a
+transaction of this node, such as a replica report, that the network refused in
+the last 30 seconds. Without such reports no replica of the node becomes ready.
 Startup discards the snapshot of the previous process, because its claims are not
 evidence about the new one. Once no earlier guest is left, a fenced host recovers
 unreported usage from its durable counters. It submits a terminal report only
@@ -916,7 +941,8 @@ the harness drives stock daemons.
 1. `taira_devnet.py up` starts four `iroha3d_taira` validators, preseeds the
    authenticated artifacts, submits the signed deployment and proves four
    distinct routed replicas. It then restarts one validator gracefully and
-   proves the same durable data after a new guest boot. A replica reports
+   proves the same durable data after a new guest boot. A validator that does not
+   stop within 90 seconds of `SIGTERM` is killed, and that fails the run. A replica reports
    `Hydrating` with "the Inrou guest is starting" until its guest serves, so every
    step after a launch waits for four answering replicas first.
 2. For every validator the harness reads the worker's processes, cgroup limits,
@@ -939,13 +965,18 @@ the harness drives stock daemons.
    again from the authenticated store, so the kernel must have its signed digest
    again. The other three guests must keep running unchanged.
 5. It stops the network and requires that no Inrou process, cgroup or filter
-   rule remains.
+   rule remains. Here too a validator that has to be killed fails the run.
 
 The evidence file must not exist beforehand. It is written once, after every
 step has passed, and names the source revision, the program digests and what was
 observed on each host. A failed or interrupted run stops the network, keeps its
-files and writes no evidence. The first Ctrl-C, `SIGTERM` or `SIGHUP` starts that
-teardown and later ones do not cut it short. Linux/AArch64 has no guest
+files and writes no evidence. The first Ctrl-C, `SIGTERM` or `SIGHUP` ends the run
+and starts that teardown. A signal that arrives during a teardown changes nothing:
+the harness and `taira_devnet.py down` finish it and report the result. If the
+harness itself is killed, run `taira_devnet.py down`. It stops every validator
+whose record binds its running process, and it can be run again if it was itself
+killed. It names a validator that had to be killed, but still removes the network.
+Linux/AArch64 has no guest
 qualification yet, because the Taira canary image is x86_64 only.
 
 A validator that is killed cannot release its owner slot. Its next start does
@@ -956,8 +987,12 @@ same rule:
 iroha taira stopped-owner-maintenance --dead-owner-slot 2
 ```
 
-It runs as root and takes the slot's lock first, so it refuses the slot of a
-validator that is still alive. It kills what is left of the worker, then removes
+It runs as root and takes the slot's lock first. A validator holds that lock while
+it checks its host at startup and while it has a worker, so the command refuses the
+slot of a worker that is still owned. It does not refuse the slot of a validator
+that runs without a worker, and a launch that this validator attempts meanwhile
+fails: use it only when the validator is dead. It kills what is left of the worker,
+then removes
 its cgroup and filter chain, and refuses a chain that somebody else has changed. A
 failed qualification runs it for every slot that is still occupied and reports
 what remains.
@@ -1085,7 +1120,7 @@ pass. None names a tenant.
 | Series | Meaning |
 |---|---|
 | `soracloud_hosting_state{state}` | 1 for the current state: `disabled`, `fenced`, `hosting` or `stopping` |
-| `soracloud_last_clean_pass_timestamp_seconds` | End of the last pass without a node-wide error |
+| `soracloud_last_clean_pass_timestamp_seconds` | End of the last pass without a node-wide error, after which the network also accepted the node's own transactions |
 | `soracloud_runtime_passes_total{result}` | Passes that ended with `success` or `failure` |
 | `soracloud_failed_workloads{kind}` | Services and apartments that this node could not run |
 | `soracloud_local_replicas{health}` | Replicas assigned to this node, by last observed health |
@@ -1123,6 +1158,8 @@ A client sends a hosted request to any Torii node. Torii matches the host and
 the longest route prefix first, and then checks whether that service can serve.
 A service with an exhausted lease or inactive volumes keeps its paths and
 answers 503. Its paths never fall through to a shorter route of another service.
+Neither do the paths of a deterministic service: Torii answers 404 to a method
+that none of its handlers there serves.
 A service whose lease has lapsed holds no route, neither here nor on the ledger.
 Its paths go to the next holder, and without one Torii answers 404.
 
@@ -1164,8 +1201,9 @@ CORS policy.
 The operator's `torii.cors` applies to every response that Torii itself writes,
 also under `/api`. A page can then read the status and `x-iroha-reject-code` of
 a refusal. A preflight goes to the application if its service can receive
-requests, and Torii never answers in its place. If no service owns the path, or
-its lease or volumes are inactive, Torii answers under its own policy.
+requests, and Torii never answers in its place. While the lease or a volume of
+that service is inactive, the preflight fails with 503. Torii answers under its
+own policy if no service owns the path or a deterministic service owns it.
 
 The application receives three headers that only Torii writes:
 
@@ -1214,9 +1252,9 @@ have working defaults:
 | `soracloud_hosted_http.max_inflight_per_client` | 8 at the gateway and in each direction between nodes |
 | `soracloud_hosted_http.body_read_timeout_ms` | 10 seconds |
 | `soracloud_hosted_http.body_hold_timeout_ms` | 120 seconds |
-| `soracloud_hosted_http.proxy_max_inflight` | 32 in each direction |
+| `soracloud_hosted_http.proxy_max_inflight` | 128 in each direction |
 | `soracloud_hosted_http.proxy_max_inflight_per_service` | 16 in each direction |
-| `soracloud_hosted_http.proxy_max_inflight_per_peer` | 16 in each direction |
+| `soracloud_hosted_http.proxy_max_inflight_per_peer` | 32 in each direction |
 | `soracloud_hosted_http.proxy_body_timeout_ms` | 15 seconds |
 
 A peer message carries at most 960 KiB of body. Torii applies this ceiling to
@@ -1281,7 +1319,8 @@ process ids, listener addresses or environment values. `hosting` is `Disabled`,
 runs no guest, because the network has not activated the hosting rules or the
 node cannot prove that hosting is safe. `failed_services` and
 `failed_apartments` name what the node cannot run. `last_pass_clean` is false
-after an error of the node itself and while the node cannot start a guest. The
+after an error of the node itself, while the node cannot start a guest, and
+after the network refused one of the node's own transactions. The
 reasons can name host paths, so only the node's log and its local snapshot file
 show them.
 

@@ -119,6 +119,111 @@ fn observed_within(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
 }
 
 #[test]
+fn shorter_merge_rotation_wakes_the_original_waiting_lane() {
+    use crate::{
+        state::WorldReadOnly as _,
+        sumeragi::lanes::{
+            executor::AnchorSource,
+            global::GlobalAnchors,
+            lane_policy,
+            merge::{advance_retirement, paid_instruction, retirement_fixture},
+        },
+    };
+    use iroha_data_model::{isi::SetParameter, parameter::Parameter};
+
+    let committed = crate::sumeragi::threads::sumeragi_thread_builder("lane-merge-window")
+        .spawn(|| {
+            let (mut chain, _replay, _stores, governor, _) = retirement_fixture();
+            let state = Arc::clone(chain.state());
+            let policy = lane_policy(state.view().world()).unwrap().unwrap();
+            let mut expanded = policy.clone();
+            let mut sibling = expanded.fixed[0].clone();
+            sibling.lane = LaneId::new(sibling.lane.as_u32() + 1);
+            expanded.fixed.push(sibling);
+            for (time, change) in [(20_000, expanded), (21_000, policy)] {
+                let tx = paid_instruction(
+                    &chain,
+                    &governor,
+                    SetParameter::new(Parameter::Custom(change.into_custom_parameter())).into(),
+                    time - 1,
+                );
+                assert_eq!(chain.commit_at(time, vec![tx]), [true]);
+            }
+            let lanes = state.view().world().sumeragi_lanes().clone();
+            let [original, closing] = lanes.lanes.as_slice() else {
+                panic!("the original and the draining sibling share a merge rotation")
+            };
+            let last = closing.retirement_height().unwrap();
+            while chain.height() + 1 < last {
+                advance_retirement(&mut chain);
+            }
+            let anchors = GlobalAnchors::new(
+                Arc::clone(&state),
+                Arc::new(AppliedWatch::new(
+                    chain.height(),
+                    state.view().latest_block_hash(),
+                )),
+            );
+            let blocked = original.merged.height + original.anchor_freshness / 2 + 1;
+            assert_eq!(anchors.proposal_tip(original, blocked).unwrap(), None);
+
+            let directory = tempfile::tempdir().unwrap();
+            let attempts = Arc::new(StartupAttempts(AtomicUsize::new(0)));
+            let runner = runner(&chain, directory.path(), Arc::clone(&attempts));
+            let clock = Arc::new(FakeClock::default());
+            let live = spawn_instance(248, Arc::clone(&clock), |_| {});
+            let retiring = spawn_instance(249, Arc::clone(&clock), |_| {});
+            let handle = live.handle();
+            let retired = retiring.handle();
+            clock.advance(params().block_time);
+            assert!(observed_within(Duration::from_secs(5), || handle
+                .waiting_after_empty_for_test()));
+            runner.install_retirement_driver_for_test(
+                (original.lane, original.incarnation),
+                live.instance,
+                live.running,
+            );
+            runner.install_retirement_driver_for_test(
+                (closing.lane, closing.incarnation),
+                retiring.instance,
+                retiring.running,
+            );
+            // Observe the full window, then leave the local clock frozen. Neither
+            // an admission wake nor a payload retry can service this queued work.
+            runner.drive_retirement_for_test();
+            live.fakes.exec.add_tx(1);
+            runner.drive_retirement_for_test();
+            assert!(
+                handle.waiting_after_empty_for_test(),
+                "an unchanged window stays asleep"
+            );
+
+            advance_retirement(&mut chain);
+            assert_eq!(chain.height(), last);
+            assert!(anchors.proposal_tip(original, blocked).unwrap().is_some());
+            runner.drive_retirement_for_test();
+            let committed = observed_within(Duration::from_secs(5), || {
+                handle
+                    .status()
+                    .is_some_and(|status| status.applied_height == 1)
+                    && live.fakes.exec.state.lock().txs.is_empty()
+            });
+            runner.shutdown();
+            assert_driver_retired(&handle, &live.fakes);
+            assert_driver_retired(&retired, &retiring.fakes);
+            assert_eq!(attempts.0.load(Ordering::SeqCst), 0);
+            committed
+        })
+        .unwrap()
+        .join()
+        .expect("merge window fixture");
+    assert!(
+        committed,
+        "reopened merge capacity must wake the original waiting lane"
+    );
+}
+
+#[test]
 fn retiring_executor_does_not_block_other_lane_transaction_delivery() {
     let (chain, record, _epoch) =
         crate::sumeragi::runtime_availability::tests::npos_fixed_lane_chain_at(4);

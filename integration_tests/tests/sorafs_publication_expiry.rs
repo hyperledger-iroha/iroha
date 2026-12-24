@@ -11,7 +11,7 @@
 use super::{
     replacement::{
         ISSUER_PEER, LOSS_TICKET, Roles, accounts, ask_for_source, fail_repair, issuer_permission,
-        open_repair, replacements, routed,
+        lose_provider, open_repair, replacements, routed,
     },
     *,
 };
@@ -104,7 +104,7 @@ async fn nothing_is_served(
     Ok(())
 }
 
-async fn qualify_expiry(published: &PublishedNetwork) -> Result<()> {
+async fn qualify_expiry(published: &mut PublishedNetwork) -> Result<()> {
     let roles = Roles::new(&published.assigned)?;
     let Roles {
         lost,
@@ -118,6 +118,8 @@ async fn qualify_expiry(published: &PublishedNetwork) -> Result<()> {
 
     refresh_adverts(published).await?;
     ensure!(routed(published, survivor).await? == BTreeSet::from([lost, survivor]));
+    // Three validators must stay up, so the lost provider is back before the spare stops.
+    lose_provider(published, lost).await?;
     let spare_run = stop_provider(published, spare).await?;
     open_repair(published, lost).await?;
     fail_repair(published).await?;
@@ -259,7 +261,7 @@ fn four_peer_ended_admission_gets_no_copy_source_or_route() -> Result<()> {
     crate::sorafs_network::run("sorafs-expiry", || async {
         let rules =
             SetParameter::new(Parameter::Custom(sorafs_reliability_genesis_parameter_v1()?));
-        let published = Box::pin(create_publication_network(
+        let mut published = Box::pin(create_publication_network(
             |builder| {
                 builder
                     .with_genesis_instruction(rules)
@@ -273,7 +275,7 @@ fn four_peer_ended_admission_gets_no_copy_source_or_route() -> Result<()> {
             |_, _, _| {},
         ))
         .await?;
-        qualify_expiry(&published)
+        qualify_expiry(&mut published)
             .await
             .wrap_err("end every provider admission")?;
         timeout(wire::DEADLINE, published.network.shutdown()).await?;

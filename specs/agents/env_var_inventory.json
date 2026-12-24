@@ -127,7 +127,7 @@
       },
       "paths": [
         {
-          "context": "let authority = match std::env::var(\"BOI_OFFLINE_AUTHORITY\").as_deref() {",
+          "context": "std::env::var(\"BOI_OFFLINE_AUTHORITY\").as_deref().ok(),",
           "path": "crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/tests/boi_tests.rs",
           "scope": "test"
         }
@@ -830,8 +830,8 @@
         "bench": 3,
         "build": 4,
         "example": 2,
-        "prod": 55,
-        "test": 646,
+        "prod": 57,
+        "test": 648,
         "tool": 9
       },
       "paths": [
@@ -1147,6 +1147,16 @@
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/policy/staking.rs",
+          "scope": "prod"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/policy/staking.rs",
+          "scope": "prod"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/sccp/tests.rs",
           "scope": "test"
         },
@@ -1373,6 +1383,11 @@
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_cli/src/soracloud/tests/part_01.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_cli/src/soracloud/tests/revision.rs",
           "scope": "test"
         },
         {
@@ -2702,6 +2717,11 @@
         },
         {
           "context": "let repo_root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");",
+          "path": "crates/iroha_genesis/src/lib.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let manifest_path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_genesis/src/lib.rs",
           "scope": "test"
         },
@@ -6327,7 +6347,7 @@
     },
     "IROHA_RUN_IGNORED": {
       "counts": {
-        "test": 17
+        "test": 13
       },
       "paths": [
         {
@@ -6392,27 +6412,7 @@
         },
         {
           "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "integration_tests/tests/permissions.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "integration_tests/tests/permissions.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "integration_tests/tests/permissions.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
           "path": "integration_tests/tests/pipeline_block_rejected.rs",
-          "scope": "test"
-        },
-        {
-          "context": "if std::env::var(\"IROHA_RUN_IGNORED\").ok().as_deref() != Some(\"1\") {",
-          "path": "integration_tests/tests/sorting.rs",
           "scope": "test"
         }
       ]

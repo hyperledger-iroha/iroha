@@ -104,15 +104,13 @@ impl Fixture {
     }
 }
 
+/// Names only: a strict inventory would refuse the files that these tests link on purpose.
 fn names(directory: &PrivateDirectory) -> Vec<String> {
-    let mut names = Vec::new();
-    directory
-        .visit_private_files(4096, |name, _| {
-            names.push(name.to_str().unwrap().to_owned());
-            Ok(())
-        })
-        .unwrap();
+    let names = directory.entries(4096).unwrap();
     names
+        .into_iter()
+        .map(|name| name.into_string().unwrap())
+        .collect()
 }
 
 #[test]
@@ -209,6 +207,37 @@ fn a_refused_removal_stays_listed_and_finishes_later() {
     fixture.retire(3).unwrap();
     assert!(fixture.private(0).is_empty());
     assert_eq!(fixture.ledger().rounds.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_or_foreign_staged_file_blocks_only_its_own_round() {
+    let fixture = Fixture::new("pq-retention-staged-link", 4);
+    for current in 0..3 {
+        drop(fixture.open(current).unwrap());
+        fixture.publish(current, true);
+    }
+    // A backup tool links one public frame, and an operator leaves a readable note.
+    let input = &fixture.inbox.input;
+    let linked = beacon_name(fixture.rounds[0].boundary() - 2);
+    let backup = fixture.home.path().with_file_name("backup");
+    std::fs::hard_link(input.path().join(linked), &backup).unwrap();
+    std::fs::write(input.path().join("notes.txt"), b"operator").unwrap();
+    assert!(fixture.retire(3).is_err());
+    // No secret of either round remains, and the other round's frames are gone.
+    assert!(fixture.private(0).is_empty());
+    assert!(fixture.private(1).is_empty());
+    assert!(fixture.staged(0) > 0);
+    assert_eq!(fixture.staged(1), 0);
+    assert_eq!(fixture.staged(2), 5);
+    let listed: Vec<_> = fixture.ledger().rounds.iter().map(|e| e.boundary).collect();
+    assert_eq!(listed, [3 * LENGTH, LENGTH]);
+    // The next attempt completes the removal and keeps the operator's file.
+    std::fs::remove_file(backup).unwrap();
+    fixture.retire(3).unwrap();
+    assert_eq!(fixture.staged(0), 0);
+    assert_eq!(fixture.ledger().rounds.len(), 1);
+    assert!(names(input).contains(&"notes.txt".to_owned()));
 }
 
 #[test]

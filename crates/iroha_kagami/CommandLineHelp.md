@@ -843,6 +843,14 @@ Generate a Sora network bundle without starting validators
   Default value: `1337`
 * `-o`, `--out-dir <DIR>` — Output directory for configs/genesis/scripts
 * `--block-cadence-ms <MILLISECONDS>` — Override the immutable signed block cadence in milliseconds. Leave unset to use the one-second default cadence
+* `--runtime-foundation <FOUNDATION>` — Found the network on one compiled runtime addition instead of the plain baseline. Inrou guests require `soracloud-hosting`
+
+  Possible values:
+  - `private-swap`:
+    The baseline and the isolated private swap module
+  - `sorafs-reliability`:
+    The baseline and the complete SoraFS reliability rules
+
 
 
 
@@ -969,6 +977,14 @@ Generate a genesis configuration and standard-output in JSON format
   Possible values: `permissioned`, `npos`
 
 * `--lane-policy <PATH>` — Optional path to a JSON Sumeragi lane policy (fixed lanes, routes, autoscale) to set in genesis. If omitted, the chain has lane 0 only until governance sets a policy
+* `--runtime-foundation <FOUNDATION>` — Found a new global network on one compiled runtime addition instead of the plain baseline. A running network adopts the same addition through a governed change set
+
+  Possible values:
+  - `private-swap`:
+    The baseline and the isolated private swap module
+  - `sorafs-reliability`:
+    The baseline and the complete SoraFS reliability rules
+
 * `--allowed-signing <ALGO>` — Explicit ordinary signing/controller algorithms in ascending canonical tag order. Repeat this flag for every selected member; duplicates and omissions are not filled in
 
 

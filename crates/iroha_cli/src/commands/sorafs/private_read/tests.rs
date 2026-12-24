@@ -134,7 +134,10 @@ fn fetch(root: &Path, options: &str) -> clap::error::Result<PrivateFetchArgs> {
 fn a_fetch_takes_only_the_object_that_its_trusted_digest_names() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let (object, other) = (PinnedObject::new(&[7; 90_000]), PinnedObject::new(&[8; 10]));
+    let (object, other) = (
+        PinnedObject::new(&vec![7; 90_000]),
+        PinnedObject::new(&[8; 10]),
+    );
     let write = |name: &str, bytes: &[u8]| fs::write(root.join(name), bytes).unwrap();
     write("manifest", &object.manifest);
     write("plan", &object.plan);

@@ -12,7 +12,9 @@ use std::{
 
 use iroha_crypto::HashOf;
 use iroha_data_model::{
-    NetworkId, block::BlockHeader, sumeragi_lanes::SumeragiLaneRecord,
+    NetworkId,
+    block::BlockHeader,
+    sumeragi_lanes::{SumeragiLaneRecord, SumeragiLaneState},
     transaction::TransactionEntrypoint,
 };
 use iroha_model_base::topology::LaneId;
@@ -150,6 +152,26 @@ impl AnchorView for GlobalAnchors {
     }
 }
 
+/// Number of lanes sharing the next Global merge rotation, including final carriers.
+pub(super) fn merge_rotation_width(lanes: &SumeragiLaneState, applied: u64) -> usize {
+    let next = applied.saturating_add(1);
+    lanes
+        .lanes
+        .iter()
+        .filter(|lane| super::merge::in_merge_rotation(lane, next))
+        .count()
+}
+
+/// Highest fresh lane height the current merged frontier can service (§4.4).
+pub(super) fn proposal_ceiling(record: &SumeragiLaneRecord, rotation: usize) -> u64 {
+    // At one first slot per rotation, d frames need at most d * L Global
+    // heights. Always permit the next frame, even for a short freshness
+    // window. Never outrun the recovered dedup history.
+    let width = u64::try_from(rotation).unwrap_or(u64::MAX).max(1);
+    let lead = (record.anchor_freshness / width).clamp(1, super::LANE_DEDUP_WINDOW as u64);
+    record.merged.height.saturating_add(lead)
+}
+
 impl AnchorSource for GlobalAnchors {
     fn admits_applied_anchor(
         &self,
@@ -184,13 +206,27 @@ impl AnchorSource for GlobalAnchors {
         self.watch.wait_for(height, timeout)
     }
 
-    fn tip(&self) -> (u64, HashOf<BlockHeader>) {
-        let view = self.state.view();
+    fn proposal_tip(
+        &self,
+        record: &SumeragiLaneRecord,
+        lane_height: u64,
+    ) -> Result<Option<(u64, HashOf<BlockHeader>)>, crate::sumeragi::driver::traits::PublicationError>
+    {
+        let view = self.state.try_view_once()?;
         let height = u64::try_from(view.height()).unwrap_or(0);
-        let hash = view.latest_block_hash().unwrap_or_else(|| {
-            HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0; 32]))
-        });
-        (height, hash)
+        let lanes = view.world().sumeragi_lanes();
+        let Some(current) = lanes
+            .lane(record.lane)
+            .filter(|lane| lane.incarnation == record.incarnation && lane.admits_anchor(height))
+        else {
+            return Ok(None);
+        };
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1065"))
+            && lane_height > proposal_ceiling(current, merge_rotation_width(lanes, height))
+        {
+            return Ok(None);
+        }
+        Ok(view.latest_block_hash().map(|hash| (height, hash)))
     }
 }
 

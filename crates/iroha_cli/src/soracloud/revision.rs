@@ -8,6 +8,15 @@ use iroha_core::soracloud_runtime::validate_soracloud_service_revision_identity;
 
 use super::*;
 
+/// What the signer of a release may change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReleaseAuthority {
+    /// The account holds `CanManageSoracloud`.
+    Platform,
+    /// The account holds only direct grants for the service.
+    ServiceGrants,
+}
+
 /// The deployed service that an upgrade replaces.
 #[derive(Clone, Copy)]
 pub(super) struct Deployed<'a> {
@@ -111,6 +120,62 @@ impl<'a> Deployed<'a> {
             candidate,
         )
         .map_err(|reason| eyre!("cannot upgrade service `{name}`: {reason}"))
+    }
+
+    /// Refuse what Core lets only the holder of `CanManageSoracloud` change in an upgrade.
+    ///
+    /// Status does not name the terms of a service without a lease, and a lease keeps the highest
+    /// deposit, balance and duration of its revisions. Core still refuses a change of those terms
+    /// that this check cannot see.
+    pub(super) fn check_scope(
+        &self,
+        authority: ReleaseAuthority,
+        service: &SoraServiceManifestV1,
+        capabilities: &SoraCapabilityPolicyV1,
+        resources: &SoraResourceLimitsV1,
+    ) -> Result<()> {
+        if authority == ReleaseAuthority::Platform {
+            return Ok(());
+        }
+        let deployed = self.revision;
+        let same_capabilities = capabilities.network == deployed.network
+            && capabilities.allow_state_writes == deployed.allow_state_writes
+            && capabilities.allow_model_inference == deployed.allow_model_inference
+            && capabilities.allow_model_training == deployed.allow_model_training;
+        let same_resources = resources.cpu_millis.get() == deployed.cpu_millis
+            && resources.memory_bytes.get() == deployed.memory_bytes
+            && resources.ephemeral_storage_bytes.get() == deployed.ephemeral_storage_bytes
+            && resources.max_open_files_per_process.get() == deployed.max_open_files_per_process
+            && resources.max_tasks.get() == deployed.max_tasks;
+        let terms = &service.economics;
+        let same_terms = self.service.service_lease.as_ref().is_none_or(|lease| {
+            let lease = &lease.authoritative_state;
+            let duration = lease
+                .lease_expires_height
+                .saturating_sub(lease.lease_started_height);
+            terms.quota_class == lease.quota_class
+                && terms.deployment_deposit <= lease.deployment_deposit
+                && terms.prepaid_runtime_balance <= lease.prepaid_runtime_balance
+                && terms.lease_duration_blocks.get() <= duration
+        });
+        let changed = [
+            ("route", deployed_route(deployed)? == service.route),
+            ("replicas", service.replicas.get() == deployed.replicas),
+            ("resources", same_resources),
+            ("capabilities", same_capabilities),
+            ("economics", same_terms),
+        ]
+        .into_iter()
+        .filter_map(|(field, same)| (!same).then_some(field))
+        .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        Err(eyre!(
+            "cannot upgrade service `{}`: the account holds only grants for this service, and changing its {} needs the `CanManageSoracloud` permission",
+            self.service.service_name,
+            changed.join(", ")
+        ))
     }
 
     /// A version names one immutable revision. Core rejects it again, even after a rollback.

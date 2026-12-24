@@ -288,7 +288,7 @@ impl KaigiStatementV1 {
 impl KaigiStatementOutputsV1 {
     /// Concatenate the commitment, the nullifier and the pre-state digest.
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; KAIGI_OUTPUTS_BYTES_V1] {
+    pub fn to_bytes(self) -> [u8; KAIGI_OUTPUTS_BYTES_V1] {
         let mut bytes = [0; KAIGI_OUTPUTS_BYTES_V1];
         bytes[..32].copy_from_slice(self.commitment.as_bytes());
         bytes[32..64].copy_from_slice(self.nullifier.as_bytes());
@@ -451,7 +451,7 @@ pub fn derive_kaigi_outputs_bytes_v1(
 ) -> Result<[u8; KAIGI_OUTPUTS_BYTES_V1], KaigiClientErrorV1> {
     let witness = take_kaigi_blinding_v1(blinding)?;
     derive_kaigi_statement_v1(&KaigiStatementV1::from_frame(statement)?, &witness)
-        .map(|outputs| outputs.to_bytes())
+        .map(KaigiStatementOutputsV1::to_bytes)
 }
 
 /// Byte form of [`prove_kaigi_statement_v1`]. The blinding is always cleared.

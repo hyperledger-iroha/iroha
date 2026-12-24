@@ -226,6 +226,32 @@ async fn fin_drains_a_whole_window_before_the_handler_sees_the_end() {
     assert_eq!(circuit.answer().await, frame(1, MuxFlags::FIN, b""));
 }
 
+/// The relay itself produces a response, so a full queue makes it wait and never ends the circuit.
+#[tokio::test]
+async fn a_response_larger_than_every_queue_arrives_whole() {
+    let response: Vec<u8> = (0..200 * 1024).map(|index| (index % 251) as u8).collect();
+    let expected = response.clone();
+    let mut circuit = Circuit::new(1);
+    circuit
+        .open(1, |mut io| async move { io.write_all(&response).await })
+        .unwrap();
+    let request = MuxFlags::OPEN | MuxFlags::FIN;
+    circuit.route(frame(1, request, b"")).unwrap();
+    let mut received = Vec::new();
+    loop {
+        let answer = circuit.answer().await;
+        assert!(!answer.flags.is_reset());
+        received.extend_from_slice(&answer.payload);
+        if answer.flags.is_fin() {
+            break;
+        }
+        // The cover of the peer reports what has arrived, which gives the relay new credit.
+        let (cover, _) = circuit.peer.0.seal_tick(|_| MuxFrame::cover()).unwrap();
+        assert!(circuit.opener.open(&cover.encode()).unwrap().is_empty());
+    }
+    assert!(received == expected, "{} bytes arrived", received.len());
+}
+
 #[tokio::test]
 async fn a_failed_handler_resets_its_lane_and_spares_the_circuit() {
     let mut circuit = Circuit::new(2);

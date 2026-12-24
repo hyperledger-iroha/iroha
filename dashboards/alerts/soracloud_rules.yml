@@ -23,7 +23,9 @@ groups:
           description: |
             No runtime pass has ended cleanly for 15 minutes, which is longer
             than the slowest permitted guest start. Health reports and usage
-            checkpoints of this node are out of date. Check the node's log.
+            checkpoints of this node are out of date. `last_error` in the
+            runtime snapshot of the node and its log name the cause. It can be
+            a fee sponsor that does not cover the node's own transactions.
       - alert: SoracloudWorkloadFailed
         expr: soracloud_failed_workloads > 0
         for: 10m
@@ -106,15 +108,17 @@ groups:
         expr: max by (job) (soracloud_service_leases{status="exhausted"}) > 0
         for: 5m
         labels:
-          severity: critical
+          severity: warning
         annotations:
           summary: "A SoraCloud service has used its whole egress allowance"
           description: |
             The service answers 503 everywhere. An upgrade to a revision with a
             higher `prepaid_runtime_balance` restores it while its lease runs.
             The status route names the service.
+      # More than half of the nodes must have seen the lease end. A new node that replays old blocks
+      # sees the end of every old lease, and must not raise this alert.
       - alert: SoracloudServiceExpired
-        expr: quantile by (job) (0.5, delta(soracloud_service_leases{status="expired"}[1d])) > 0
+        expr: 2 * count by (job) (delta(soracloud_service_leases{status="expired"}[1d]) > 0) > count by (job) (soracloud_service_leases{status="expired"})
         for: 0m
         labels:
           severity: warning

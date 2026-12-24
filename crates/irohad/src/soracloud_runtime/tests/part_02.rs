@@ -1009,6 +1009,40 @@ fn operator_preseed_bundle_hydration_requires_exact_iroha_hash() -> Result<()> {
 }
 #[cfg(unix)]
 #[test]
+fn a_shutdown_ends_a_started_hydration_and_blames_no_service() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let store = test_operator_preseed_store(&temp_dir);
+    let payload = b"application-bundle";
+    let (plan, manifest) = build_sorafs_manifest(payload)?;
+    ingest_operator_preseed_payload(&store, &plan, &manifest, payload)?;
+    let services = BTreeMap::from([("web_portal".to_owned(), 1_u64 << 20)]);
+    for shuts_down in [false, true] {
+        let manager = SoracloudRuntimeManager::new(
+            test_runtime_manager_config(temp_dir.path().join(format!("state-{shuts_down}"))),
+            test_state(),
+        )
+        .with_operator_preseed_store(
+            Arc::clone(&store),
+            qualified_test_operator_preseed_manifests(&store),
+        )?;
+        let task = RequiredArtifactHydration {
+            cache_path: temp_dir.path().join(format!("bundle-{shuts_down}")),
+            artifact_hash: Hash::new(payload),
+            artifact_path: "/bundle".to_owned(),
+            preseeded_services: services.clone(),
+            hydrated_services: BTreeMap::new(),
+        };
+        if shuts_down {
+            manager.shutdown_signal.send();
+        }
+        manager.hydrate_for_services(&[], &task, &services, true);
+        assert_eq!(task.cache_path.exists(), !shuts_down);
+        assert_eq!(manager.failures.lock().count(), 0);
+    }
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
 fn live_preseed_publishes_complete_qualification_without_mutating_inflight_reads() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let store = test_operator_preseed_store(&temp_dir);
@@ -1315,6 +1349,17 @@ fn operator_preseed_inrou_directory_hydration_requires_exact_manifest_binding() 
             fs::read(bundle_root.path().join("inrou").join(path))?,
             expected
         );
+    }
+
+    manager.shutdown_signal.send();
+    assert_report_contains(
+        &manager
+            .hydrate_published_inrou_guest_image_artifact(&bundle_root, &bundle, &plan)
+            .expect_err("a shutdown must not wait for a guest image"),
+        "the daemon is shutting down",
+    );
+    for (path, _) in files {
+        assert!(!bundle_root.path().join("inrou").join(path).exists());
     }
     Ok(())
 }
@@ -2638,6 +2683,32 @@ fn committed_remote_hydration_rejects_case_variant_digest_and_chunker() -> Resul
     );
     Ok(())
 }
+#[test]
+fn a_shutdown_ends_remote_hydration() -> Result<()> {
+    let provider_id = [0x95; 32];
+    let fixture = build_remote_manifest_fixture(b"remote-hydration-at-shutdown", provider_id, 1)?;
+    let server = spawn_remote_hydration_fixture(std::slice::from_ref(&fixture))?;
+    let cache = test_provider_cache(&server.base_url, provider_id)?;
+    let state = test_state();
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        Arc::clone(&state),
+    )
+    .with_test_remote_stream_token_operator(*state.network_id_ref())
+    .with_sorafs_provider_cache(cache);
+    let source = remote_hydration_source_for_fixture(&fixture);
+    let hydrate = || {
+        manager.read_committed_remote_sorafs_payload(
+            std::slice::from_ref(&source),
+            Hash::new(&fixture.payload),
+        )
+    };
+    assert_eq!(hydrate().as_deref(), Some(fixture.payload.as_slice()));
+    manager.shutdown_signal.send();
+    assert_eq!(hydrate(), None);
+    Ok(())
+}
 fn ed25519_public_key_payload(public_key: &PublicKey) -> Result<[u8; 32]> {
     let (algorithm, payload) = public_key
         .try_to_bytes()
@@ -2851,6 +2922,21 @@ fn test_runtime_handle(
         ivm_runtime_cache: Arc::new(SoracloudPreparedRuntimeCache::from_config(&manager.config)),
     }
 }
+/// Check a cache in a process that does not shut down.
+fn artifact_cache_check<'a>(
+    root: &'a Path,
+    budgets: &'a iroha_config::parameters::actual::SoracloudRuntimeCacheBudgets,
+) -> ArtifactCacheCheck<'a> {
+    static NEVER_SENT: std::sync::LazyLock<ShutdownSignal> =
+        std::sync::LazyLock::new(ShutdownSignal::new);
+    ArtifactCacheCheck {
+        root,
+        budgets,
+        shutdown: &NEVER_SENT,
+    }
+}
+/// Accepts nothing, like a ledger whose fee sponsor does not cover the instruction.
+struct RefusingRuntimeMutationSink;
 #[derive(Default)]
 struct RecordingRuntimeMutationSink {
     instructions: parking_lot::Mutex<Vec<InstructionBox>>,

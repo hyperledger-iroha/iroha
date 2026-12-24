@@ -4379,7 +4379,6 @@ fn replay_soracloud_service_lease_usage(
 ) -> Result<iroha_data_model::soracloud::SoraServiceLeaseStateV1, String> {
     use iroha_data_model::soracloud::{
         SoraServiceLeaseEgressCheckpointV1, SoraServiceLeaseReporterAssignmentV1,
-        SoraServiceLeaseStatusV1,
     };
 
     if !usage.finalize_reporter

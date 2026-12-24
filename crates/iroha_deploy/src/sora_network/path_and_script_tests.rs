@@ -737,7 +737,58 @@ fn taira_lifecycle_is_exact_process_record_and_pidfd_only() {
     // A hosting validator needs its guest grace and the bounded forced stop before SIGKILL.
     assert!(stop.contains("_pidfd_wait(descriptor, _GRACEFUL_STOP_SECONDS)"));
     assert!(stop.contains("_GRACEFUL_STOP_SECONDS = 90.0"));
+    assert!(stop.contains("s after SIGTERM and was killed"));
     assert!(!stop.contains("ps -p"));
+}
+
+#[cfg(unix)]
+#[test]
+fn taira_stop_script_asks_every_peer_and_tells_a_kill_from_a_failure() {
+    let temp = crate::sora_network::localnet_test_helpers::private_tempdir().expect("tmp dir");
+    write_scripts(
+        temp.path(),
+        4,
+        true,
+        &localnet_client_account_literal(Some(369)),
+        &localnet_xor_asset_literal(),
+    )
+    .expect("write Taira scripts");
+    for peer in 0..4 {
+        fs::write(temp.path().join(format!("peer{peer}.process.json")), b"{}")
+            .expect("write process record");
+    }
+    // This function stands in for Python: it logs the peer and ends with the status of the case.
+    let harness = r#"python3() {
+  grep -q '^raise SystemExit(stop_taira_process(' || return 0
+  printf '%s ' "$IROHA_PEER_INDEX" >> "$STOPPED"
+  local name="STATUS_$IROHA_PEER_INDEX"
+  return "${!name:-0}"
+}
+. "$0"
+"#;
+    let stopped = temp.path().join("stopped");
+    for (statuses, expected) in [
+        (vec![], 0),
+        (vec![("STATUS_1", "3")], 3),
+        (vec![("STATUS_0", "1")], 1),
+        (vec![("STATUS_0", "1"), ("STATUS_2", "3")], 1),
+        (vec![("STATUS_0", "3"), ("STATUS_3", "1")], 1),
+    ] {
+        fs::write(&stopped, b"").expect("clear log");
+        let status = std::process::Command::new("/bin/bash")
+            .args(["-c", harness])
+            .arg(temp.path().join("stop.sh"))
+            .env("STOPPED", &stopped)
+            .envs(statuses.iter().copied())
+            .status()
+            .expect("run Taira stop script");
+        assert_eq!(status.code(), Some(expected), "{statuses:?}");
+        assert_eq!(
+            fs::read_to_string(&stopped).expect("read log"),
+            "0 1 2 3 ",
+            "{statuses:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
