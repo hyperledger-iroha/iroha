@@ -24,11 +24,11 @@ const DEFAULT_TTL_SECS: u64 = 900;
 const ADMISSION_TOKEN_V1_FIXED_FRAME_BYTES: usize = 4 + 1 + 1 + 8 + 8 + 32 + 32 + 16 + 32 + 2;
 const ADMISSION_TOKEN_V1_MAX_FILE_BYTES: usize =
     ADMISSION_TOKEN_V1_FIXED_FRAME_BYTES + u16::MAX as usize;
-// ML-DSA-87 is the largest suite supported by this CLI. Keep these literals
-// source-coupled to `MlDsaSuite` with the boundary test below so backend width
-// changes cannot silently widen file-backed inputs.
-const ML_DSA_MAX_PUBLIC_KEY_BYTES_V1: usize = 2_592;
-const ML_DSA_MAX_SECRET_KEY_BYTES_V1: usize = 4_896;
+// Relays accept ML-DSA-44 only. Keep these literals source-coupled to
+// `MlDsaSuite` with the boundary test below so backend width changes cannot
+// silently widen file-backed inputs.
+const ML_DSA_MAX_PUBLIC_KEY_BYTES_V1: usize = 1_312;
+const ML_DSA_MAX_SECRET_KEY_BYTES_V1: usize = 2_560;
 const ML_DSA_MAX_PUBLIC_KEY_HEX_BYTES_V1: usize = ML_DSA_MAX_PUBLIC_KEY_BYTES_V1 * 2;
 const ML_DSA_MAX_SECRET_KEY_HEX_BYTES_V1: usize = ML_DSA_MAX_SECRET_KEY_BYTES_V1 * 2;
 // Key files are single-value operator artifacts. This corridor preserves trim
@@ -383,8 +383,6 @@ struct MintArgs {
     format: OutputFormat,
     #[arg(long)]
     output: Option<PathBuf>,
-    #[arg(long, value_enum, default_value_t = SuiteArg::MlDsa44)]
-    suite: SuiteArg,
 }
 #[derive(Args, Debug)]
 struct InspectArgs {
@@ -419,21 +417,8 @@ enum OutputFormat {
     Json,
     Base64,
     Hex,
-}
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum SuiteArg {
-    MlDsa44,
-    MlDsa65,
-    MlDsa87,
-}
-impl From<SuiteArg> for MlDsaSuite {
-    fn from(value: SuiteArg) -> Self {
-        match value {
-            SuiteArg::MlDsa44 => MlDsaSuite::MlDsa44,
-            SuiteArg::MlDsa65 => MlDsaSuite::MlDsa65,
-            SuiteArg::MlDsa87 => MlDsaSuite::MlDsa87,
-        }
-    }
+    /// The raw frame that `inspect` and `revoke --token-file` read.
+    Binary,
 }
 fn main() {
     if let Err(err) = run() {
@@ -477,10 +462,10 @@ fn command_mint(args: MintArgs) -> Result<(), String> {
             .checked_add(Duration::from_secs(ttl))
             .ok_or_else(|| "expiry timestamp overflowed SystemTime".to_owned())?
     };
-    let suite: MlDsaSuite = args.suite.into();
     let issuer_secret = load_secret_hex_source(&args.issuer_secret_file)?;
     let request = MintRequest {
-        suite,
+        // Relays accept no other suite.
+        suite: MlDsaSuite::MlDsa44,
         issuer_public_key: &issuer_public,
         issuer_secret_key: issuer_secret.as_slice(),
         relay_id,
@@ -516,7 +501,7 @@ fn command_revoke(args: RevokeArgs) -> Result<(), String> {
         bundle.metadata.token_id
     };
     let inserted = if args.dry_run {
-        let mut list = RevocationList::load_or_default(&args.list)
+        let mut list = RevocationList::load(&args.list)
             .map_err(|err| format!("failed to load {}: {err}", args.list.display()))?;
         list.insert(token_id)
             .map_err(|err| format!("failed to preview revocation: {err}"))?
@@ -623,6 +608,7 @@ fn render_bundle(bundle: &TokenBundle, format: OutputFormat) -> Result<SecretByt
             text.push('\n');
             text
         }
+        OutputFormat::Binary => return Ok(SecretBytes::new(bundle.token.encode())),
     };
     Ok(SecretBytes::new(text.into_bytes()))
 }
@@ -712,8 +698,11 @@ fn write_owner_private_new_file(path: &Path, data: &[u8]) -> io::Result<()> {
         .mode(0o600)
         .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags())
         .open(path)?;
-    file.write_all(data)?;
-    file.sync_all()?;
+    if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
+        // A part of a token is useless, and it would block the next attempt.
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     let opened = FileMetadata::of(&file)?;
     let path_metadata = FileMetadata::symlink_metadata(path)?;
     validate_token_file_metadata(&opened, "admission-token output", Some(owner))?;
@@ -956,20 +945,10 @@ mod tests {
         assert_eq!(secret.0.capacity(), 64);
     }
     #[test]
-    fn key_file_limits_match_largest_supported_mldsa_suite() {
-        let suites = [
-            MlDsaSuite::MlDsa44,
-            MlDsaSuite::MlDsa65,
-            MlDsaSuite::MlDsa87,
-        ];
-        assert_eq!(
-            suites.iter().copied().map(MlDsaSuite::public_key_len).max(),
-            Some(ML_DSA_MAX_PUBLIC_KEY_BYTES_V1)
-        );
-        assert_eq!(
-            suites.iter().copied().map(MlDsaSuite::secret_key_len).max(),
-            Some(ML_DSA_MAX_SECRET_KEY_BYTES_V1)
-        );
+    fn key_file_limits_match_the_suite_of_the_relays() {
+        let suite = MlDsaSuite::MlDsa44;
+        assert_eq!(suite.public_key_len(), ML_DSA_MAX_PUBLIC_KEY_BYTES_V1);
+        assert_eq!(suite.secret_key_len(), ML_DSA_MAX_SECRET_KEY_BYTES_V1);
     }
     #[test]
     fn key_files_accept_exact_payload_and_whitespace_limits() {
@@ -1167,6 +1146,18 @@ mod tests {
         assert!(!output.contains("token_base64"));
         assert!(!output.contains("token_hex"));
         assert!(!output.contains(&hex::encode(encoded)));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_minted_binary_token_can_be_inspected() {
+        let frame = encoded_token_fixture();
+        let bundle = inspect_token(&frame).expect("inspect fixture token");
+        let output = render_bundle(&bundle, OutputFormat::Binary).expect("render");
+        let dir = tempdir().expect("tmp");
+        let path = dir.path().join("minted.token");
+        write_secret_output(Some(&path), output.as_slice()).expect("write");
+        let read = read_admission_token_source(&path).expect("read");
+        assert_eq!(read.as_slice(), frame);
     }
     #[cfg(unix)]
     #[test]

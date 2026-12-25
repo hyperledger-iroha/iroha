@@ -1922,7 +1922,10 @@ mod tests {
         let context = runtime.circuit_context();
         assert_eq!(context.dos.current_puzzle_parameters().difficulty(), 6);
         let replay_state = context.ticket_replays.lock().expect("ticket replay lock");
-        assert_eq!(replay_state.capacity, 8_192);
+        assert_eq!(
+            replay_state.capacity,
+            pow::TICKET_REVOCATION_STORE_MAX_ENTRIES_V1
+        );
     }
     #[cfg(unix)]
     #[test]

@@ -825,6 +825,16 @@ impl RelayRuntime {
                 "enabled global padding budget"
             );
         }
+        let circuits = config.congestion_config().max_active_circuits;
+        if let Some(covered) = padding.covered_circuits()
+            && u64::try_from(circuits).is_ok_and(|circuits| circuits > covered)
+        {
+            warn!(
+                covered,
+                circuits,
+                "padding.global_rate_limit_bytes_per_sec cannot cover congestion.max_active_circuits; circuits will skip padding cells"
+            );
+        }
         let policy = config.handshake_policy().clone();
         let certificate_bundle = policy.load_certificate_bundle_at(validation_time)?;
         let manual_descriptor = policy.descriptor_commit_bytes()?;

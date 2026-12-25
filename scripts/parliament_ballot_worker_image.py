@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Structure of a compiled canonical worker: functions, blocks, calls, landing pads.
+
+Prerequisites: Python 3.11+ and Xcode's llvm-objdump and dyld_info for a macOS
+ARM64 executable. Nothing is built or run. The other accounting scripts import
+this module; the command line prints a short summary of one executable.
+
+The model covers every function of the executable, reached or not. It decodes no
+pointer values: an indirect call is an edge to every function whose address the
+executable takes. Anything that the model cannot represent is refused.
+"""
+from __future__ import annotations
+
+import argparse
+from bisect import bisect_right
+from collections import defaultdict
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import subprocess
+
+if __package__:
+    from . import parliament_ballot_exception_coverage as eh, parliament_ballot_stack_audit as audit
+else:
+    import parliament_ballot_exception_coverage as eh
+    import parliament_ballot_stack_audit as audit
+
+require, digest = eh.require, eh.digest
+CONDITIONAL = audit.CONDITIONAL
+TRAPS = {"brk", "udf", "hlt"}
+
+
+def tool(name: str, *arguments: str) -> str:
+    """Return the text output of one read-only Xcode tool."""
+    return subprocess.run(["xcrun", name, *arguments], check=True, capture_output=True, text=True).stdout
+
+
+def split(operands: str) -> list[str]:
+    """Split operands at the commas outside brackets and braces."""
+    parts, depth, current = [], 0, ""
+    for character in operands:
+        depth += (character in "[{") - (character in "]}")
+        if character == "," and not depth:
+            parts.append(current.strip())
+            current = ""
+        else:
+            current += character
+    return [*parts, current.strip()] if current.strip() or parts else []
+
+
+def number(text: str) -> int:
+    """Read one immediate operand."""
+    return int(text.lstrip("#"), 0)
+
+
+@dataclass
+class Function:
+    """One function with its blocks. Edges stay inside the function."""
+    start: int
+    end: int
+    name: str
+    blocks: dict[int, list[int]] = field(default_factory=dict)
+    edges: dict[int, set[int]] = field(default_factory=dict)
+    calls: list[tuple[int, int, str]] = field(default_factory=list)   # address, target, call|tail
+    indirect: list[int] = field(default_factory=list)
+    frame: int = 0
+    largest_step: int = 0
+    pads: set[int] = field(default_factory=set)
+    protected: list[tuple[int, int, int | None]] = field(default_factory=list)
+
+
+class Image:
+    """A parsed executable. `functions` maps every function start to its model."""
+
+    def __init__(self, data: bytes, disassembly: str, starts: str, stubs: str, fixups: str):
+        self.sha256 = digest(data)
+        image = eh.parse_macho(data)
+        text = image["sections"][("__TEXT", "__text")]
+        self.text = range(text["address"], text["address"] + text["size"])
+        listed = sorted(audit.parse_starts(starts))
+        require(listed == sorted(image["function_starts"]), "tool and executable disagree on function starts")
+        raw, names = audit.parse_disassembly(disassembly)
+        # Symbols inside operands are display text only. Keep the address.
+        self.code = {address: (op, re.sub(r"(0x[0-9a-f]+) <.*$", r"\1", operands))
+                     for address, (op, operands) in raw.items()}
+        self.names, self.starts, self.stubs = names, listed, audit.parse_stubs(stubs)
+        self.pointers, self.imports = self._fixups(fixups)
+        self.sections = image["sections"]
+        self.constants: list[tuple[int, int]] = []
+        self.functions: dict[int, Function] = {}
+        for index, start in enumerate(listed):
+            end = listed[index + 1] if index + 1 < len(listed) else self.text.stop
+            if self._is_constant(start, end):
+                self.constants.append((start, end))
+            else:
+                self.functions[start] = Function(start, end, names.get(start, f"function_{start:x}"))
+        self._landing_pads(data, image)
+        for function in self.functions.values():
+            self._blocks(function)
+        self._addresses_taken()
+
+    @classmethod
+    def load(cls, path: Path) -> "Image":
+        """Disassemble one executable and refuse a file that changes meanwhile."""
+        path = Path(path)
+        data = path.read_bytes()
+        image = cls(data, tool("llvm-objdump", "--disassemble", "--disassemble-zeroes", "--demangle",
+                               "--no-show-raw-insn", str(path)),
+                    tool("llvm-objdump", "--macho", "--function-starts=both", str(path)),
+                    tool("llvm-objdump", "--macho", "--indirect-symbols", str(path)),
+                    tool("dyld_info", "-fixups", "-imports", str(path)))
+        require(digest(path.read_bytes()) == image.sha256, "executable changed while it was read")
+        return image
+
+    @staticmethod
+    def _fixups(text: str) -> tuple[set[int], set[str]]:
+        """Collect relocated pointers and the names of all imported symbols."""
+        pointers, imports = set(), set()
+        for line in text.splitlines():
+            fields = line.split()
+            if len(fields) >= 5 and fields[2].startswith("0x"):
+                if fields[3] == "rebase":
+                    pointers.add(int(fields[4], 16))
+                elif "bind" in fields[3]:
+                    imports.add(re.sub(r"^.*/", "", " ".join(fields[4:])).split(" ")[0])
+        require(pointers and imports, "executable has no relocations")
+        return pointers, imports
+
+    def function_at(self, address: int) -> int:
+        """Return the start of the function that contains an address."""
+        require(address in self.text, "address outside the text section")
+        return self.starts[bisect_right(self.starts, address) - 1]
+
+    def _is_constant(self, start: int, end: int) -> bool:
+        """Recognize a table inside the text section, such as SHA-256 constants.
+
+        Decoding data as code produces unknown words or branches that leave the
+        section. The caller later refuses any control edge into such a range.
+        """
+        for address in range(start, end, 4):
+            if address not in self.code or self.code[address][0] in ("<unknown>", ".long", ".word"):
+                return True
+            op, operands = self.code[address]
+            if op in ("b", "bl") or op in CONDITIONAL:
+                target = split(operands)[-1]
+                if not re.fullmatch(r"0x[0-9a-f]+", target) or not (
+                        int(target, 16) in self.text or int(target, 16) in self.stubs):
+                    return True
+        return False
+
+    def _landing_pads(self, data: bytes, image: dict) -> None:
+        """Attach the protected intervals and landing pads of the exception tables."""
+        table = image["sections"][("__TEXT", "__gcc_except_tab")]
+        for entry in eh.parse_unwind(data, image)["entries"]:
+            if entry["lsda"] is None:
+                continue
+            offset = entry["lsda"] - table["address"]
+            require(0 <= offset < table["size"], "exception table outside its section")
+            raw = eh.bounded_range(data, table["offset"] + offset, table["size"] - offset)
+            require(entry["start"] in self.functions, "exception table without a function")
+            function = self.functions[entry["start"]]
+            for row in eh.parse_lsda(raw, entry["start"], entry["end"])["rows"]:
+                function.protected.append((row["start"], row["end"], row["landing_pad"]))
+                if row["landing_pad"] is not None:
+                    function.pads.add(row["landing_pad"])
+
+    def _blocks(self, function: Function) -> None:
+        """Split one function into blocks and record calls and stack use."""
+        inside = range(function.start, function.end)
+        heads, stops = {function.start, *function.pads}, {}
+        for address in range(function.start, function.end, 4):
+            op, operands = self.code[address]
+            targets: tuple[int, ...] = ()
+            if op in ("b", "bl") or op in CONDITIONAL:
+                target = int(split(operands)[-1], 16)
+                if target in inside and op != "bl":
+                    targets = (target,)
+                else:
+                    function.calls.append((address, target, "call" if op == "bl" else "tail"))
+                if op == "bl":
+                    continue
+                stops[address] = targets + (() if op == "b" else (address + 4,))
+            elif op in ("ret", "br") or op in TRAPS:
+                stops[address] = ()
+                if op == "br":
+                    function.indirect.append(address)
+            elif op.startswith(("ret", "bra", "blra", "eret", "drps")):
+                raise ValueError(f"unsupported branch {op} at {address:#x}")
+            else:
+                if op == "blr":
+                    function.indirect.append(address)
+                self._stack(function, address, op, operands)
+                continue
+            heads.update(targets)
+            heads.add(address + 4)
+        ordered = sorted(head for head in heads if head in inside)
+        require(all(head % 4 == 0 for head in ordered), "misaligned block")
+        for index, head in enumerate(ordered):
+            end = ordered[index + 1] if index + 1 < len(ordered) else function.end
+            members = list(range(head, end, 4))
+            following = stops.get(members[-1], (end,))
+            function.blocks[head] = members
+            # A call that never returns can end the function. There is no edge then.
+            function.edges[head] = {target for target in following if target in inside}
+
+    @staticmethod
+    def _stack(function: Function, address: int, op: str, operands: str) -> None:
+        """Add every stack decrement, in any block. Refuse a variable one."""
+        parts = split(operands)
+        size = 0
+        if parts and parts[0] == "sp" and op == "sub":
+            require(parts[1] == "sp" and re.fullmatch(r"#(0x[0-9a-f]+|\d+)", parts[2]) is not None
+                    and parts[3:] in ([], ["lsl #12"], ["lsl #0xc"]), f"variable stack frame at {address:#x}")
+            size = number(parts[2]) << (12 if len(parts) > 3 else 0)
+        elif parts and parts[0] == "sp" and op not in ("add", "cmp", "cmn", "tst"):
+            require(op == "mov" and parts[1] == "x29", f"unsupported stack write at {address:#x}")
+        elif "[sp" in operands and operands.endswith("]!"):
+            match = re.search(r"\[sp, #(-?(?:0x[0-9a-f]+|\d+))\]!$", operands)
+            require(match is not None, f"unsupported stack update at {address:#x}")
+            size = max(0, -int(match[1], 0))
+        function.frame += size
+        function.largest_step = max(function.largest_step, size)
+
+    def _addresses_taken(self) -> None:
+        """Find every function whose address reaches a register or static data."""
+        self.taken = {pointer for pointer in self.pointers if pointer in self.functions}
+        for function in self.functions.values():
+            pages: dict[str, int] = {}
+            for address in range(function.start, function.end, 4):
+                op, operands = self.code[address]
+                parts = split(operands)
+                if op == "adr":
+                    self.taken.add(int(parts[1], 16) if parts[1].startswith("0x") else address + number(parts[1]))
+                elif op == "adrp":
+                    pages[parts[0]] = int(parts[1], 16) & ~0xFFF
+                elif op == "add" and len(parts) == 3 and parts[1] in pages and parts[2].startswith("#"):
+                    # Pages stay valid across blocks. More candidates are harmless.
+                    self.taken.add(pages[parts[1]] + number(parts[2]))
+        self.taken &= self.functions.keys()
+        for function in self.functions.values():
+            for address, target, _ in function.calls:
+                require(target in self.stubs or target in self.text, f"call outside the text at {address:#x}")
+                require(not any(start <= target < end for start, end in self.constants), "call into constants")
+
+    # Derived relations -------------------------------------------------------
+
+    def callees(self, function: Function) -> set[int]:
+        """Direct targets inside the executable. A jump into a body counts as its owner."""
+        return {self.function_at(target) for _, target, _ in function.calls if target not in self.stubs}
+
+    def callers(self) -> dict[int, list[tuple[int, int]]]:
+        """Map each function to the functions and addresses that call it directly."""
+        result = defaultdict(list)
+        for function in self.functions.values():
+            for address, target, _ in function.calls:
+                if target not in self.stubs:
+                    result[self.function_at(target)].append((function.start, address))
+        return result
+
+    def block_of(self, address: int) -> tuple[Function, int]:
+        """Return the function and block head that contain an instruction."""
+        function = self.functions[self.function_at(address)]
+        heads = sorted(function.blocks)
+        return function, heads[bisect_right(heads, address) - 1]
+
+
+def components(graph: dict[int, set[int]]) -> list[list[int]]:
+    """Strongly connected components in reverse topological order, without recursion."""
+    index, low, stack, member, result = {}, {}, [], set(), []
+    for root in graph:
+        if root in index:
+            continue
+        work = [(root, iter(graph[root]))]
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        member.add(root)
+        while work:
+            node, edges = work[-1]
+            for target in edges:
+                if target not in index:
+                    index[target] = low[target] = len(index)
+                    stack.append(target)
+                    member.add(target)
+                    work.append((target, iter(graph[target])))
+                    break
+                if target in member:
+                    low[node] = min(low[node], index[target])
+            else:
+                work.pop()
+                if work:
+                    low[work[-1][0]] = min(low[work[-1][0]], low[node])
+                if low[node] == index[node]:
+                    group = []
+                    while not group or group[-1] != node:
+                        group.append(stack.pop())
+                        member.discard(group[-1])
+                    result.append(group)
+    return result
+
+
+def repeated(function: Function) -> dict[int, int]:
+    """Loop depth of every block. Zero means at most one execution per call.
+
+    Each cyclic group adds one level. Its header, the group's entry blocks, is
+    then removed to expose inner loops.
+    """
+    depth = dict.fromkeys(function.blocks, 0)
+
+    def visit(nodes: set[int]) -> None:
+        graph = {node: function.edges[node] & nodes for node in nodes}
+        for group in components(graph):
+            inside = set(group)
+            if len(group) == 1 and group[0] not in graph[group[0]]:
+                continue
+            for node in group:
+                depth[node] += 1
+            entries = {node for node in group if node == function.start or node in function.pads
+                       or any(node in function.edges[other] for other in function.blocks if other not in inside)}
+            require(entries, "cycle without an entry")
+            visit(inside - entries)
+
+    visit(set(function.blocks))
+    return depth
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print a summary of one executable."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=Path)
+    image = Image.load(parser.parse_args(argv).executable)
+    print(json.dumps({
+        "sha256": image.sha256, "functions": len(image.functions), "constant_ranges": len(image.constants),
+        "blocks": sum(len(function.blocks) for function in image.functions.values()),
+        "indirect_calls": sum(len(function.indirect) for function in image.functions.values()),
+        "functions_with_address_taken": len(image.taken), "imports": sorted(image.imports),
+        "largest_frame": max(function.frame for function in image.functions.values()),
+    }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

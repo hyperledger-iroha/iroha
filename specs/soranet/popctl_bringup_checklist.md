@@ -59,6 +59,8 @@ Current checks cover:
 - At least one anycast prefix (IPv4 or IPv6).
 - Non-empty secret rotation intervals.
 - Health checks with explicit expected status labels and declared service targets.
+  `expect` can name `healthy` and `degraded`.
+- No unknown setting: a misspelled name is an error.
 - Promotion gates that target declared services.
 - Sigstore endpoints (`fulcio_url`, `rekor_url`).
 
@@ -69,7 +71,12 @@ The validation helper is CI-friendly and intended to gate configuration reviews.
 `soranet-popctl` consumes the JSON feed exported by the orchestrator and
 compares it against the configured probes. Missing services or unknown status
 labels raise errors; degraded checks cause a non-zero exit unless the operator
-explicitly allows them.
+explicitly allows them. A check may be degraded if its `expect` list names
+`degraded`. A check with a `latency_threshold_ms` also fails when the report gives
+no latency for it.
+
+A report must describe the present. The command refuses one that is older than ten
+minutes (`--max-age-secs`), and one from the future.
 
 ```bash
 cargo run -p soranet-relay --features dev-tools --bin soranet-popctl -- \

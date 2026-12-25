@@ -14,6 +14,8 @@
 
 use std::borrow::Cow;
 
+use zeroize::Zeroizing;
+
 use super::error::CrtError;
 
 /// Number of `u64` words that hold `bits` bits.
@@ -333,6 +335,94 @@ impl<'a> BitMatrix<'a> {
         self.xor_selected(out, columns, width)
     }
 
+    /// Multiply every row of a column matrix by this matrix. `columns` is
+    /// [`Self::cols`] strings of `width` bytes each: bit `j` of string `c` is
+    /// coordinate `c` of the vector `x_j`. Element `j` of `out`, `rows / 8` bytes,
+    /// is the matrix times `x_j`.
+    ///
+    /// The number of elements is given by the length of `out`. It is a multiple of
+    /// eight, as is the number of rows; vectors beyond it are left out.
+    ///
+    /// The columns are taken in strips of [`STRIP`] bytes. The sums of every subset
+    /// of four neighbouring columns are tabulated, so that a row of the matrix adds
+    /// one table entry where it would have added up to four columns, and
+    /// [`TABLES`] entries with one store. The strip of all `rows` sums is then
+    /// transposed into the elements.
+    ///
+    /// The columns may be secret: the entries added are chosen by the matrix alone.
+    ///
+    /// # Errors
+    /// [`CrtError::Shape`] if `width` is zero, the number of rows or of elements is
+    /// not a multiple of eight, a buffer has the wrong length, or there are more
+    /// elements than vectors.
+    pub(crate) fn lift_byte_columns(
+        &self,
+        out: &mut [u8],
+        columns: &[u8],
+        width: usize,
+    ) -> Result<(), CrtError> {
+        let shape = |what, expected, actual| CrtError::Shape {
+            what,
+            expected,
+            actual,
+        };
+        if width == 0 {
+            return Err(shape("column width", 1, 0));
+        }
+        let overflow = || shape("column buffer", usize::MAX, columns.len());
+        check_len(
+            "column buffer",
+            self.cols.checked_mul(width).ok_or_else(overflow)?,
+            columns.len(),
+        )?;
+        if !self.rows.is_multiple_of(8) {
+            return Err(shape(
+                "matrix rows",
+                self.rows.next_multiple_of(8),
+                self.rows,
+            ));
+        }
+        let element = self.rows / 8;
+        // Eight elements take one byte of every column.
+        let tile_row = 8 * element;
+        if !out.len().is_multiple_of(tile_row) {
+            let expected = out.len().next_multiple_of(tile_row);
+            return Err(shape("lifted elements", expected, out.len()));
+        }
+        if out.len() / tile_row > width {
+            let expected = width.saturating_mul(tile_row);
+            return Err(shape("lifted elements", expected, out.len()));
+        }
+
+        // Sums of the columns. Secret if the columns are.
+        let mut tables = Zeroizing::new(vec![[[0u8; STRIP]; SUBSETS]; TABLES]);
+        let mut sums = Zeroizing::new(vec![[0u8; STRIP]; self.rows]);
+        for (strip, out) in out.chunks_mut(STRIP * tile_row).enumerate() {
+            let start = strip * STRIP;
+            let end = width.min(start + STRIP);
+            sums.fill([0; STRIP]);
+            for (position, columns) in columns.chunks(TABLES * TABLE_BITS * width).enumerate() {
+                // A row has zeros beyond its last column, so a table without columns
+                // is only read at the empty sum.
+                for (table, columns) in tables.iter_mut().zip(columns.chunks(TABLE_BITS * width)) {
+                    tabulate(table, columns, width, &(start..end));
+                }
+                let Some(tables) = tables.first_chunk::<TABLES>() else {
+                    break;
+                };
+                for (sum, row) in sums
+                    .iter_mut()
+                    .zip(self.data.chunks_exact(self.words_per_row))
+                {
+                    let word = row.get(position / 2).copied().unwrap_or(0);
+                    add_entries(sum, tables, word >> (32 * (position % 2)));
+                }
+            }
+            transpose_strip(out, &sums, element);
+        }
+        Ok(())
+    }
+
     /// The shared body of the column products.
     fn xor_selected<T>(&self, out: &mut [T], columns: &[T], width: usize) -> Result<(), CrtError>
     where
@@ -380,6 +470,91 @@ impl<'a> BitMatrix<'a> {
         }
         Ok(())
     }
+}
+
+/// Bytes of a column handled together by [`BitMatrix::lift_byte_columns`]. The
+/// tables and the sums of a strip fit the first-level data cache.
+const STRIP: usize = 64;
+/// Columns tabulated together, and the number of their subsets.
+const TABLE_BITS: usize = 4;
+const SUBSETS: usize = 1 << TABLE_BITS;
+/// Tables added at once: the columns of half a matrix word.
+const TABLES: usize = 32 / TABLE_BITS;
+
+/// The sums of the subsets of up to [`TABLE_BITS`] neighbouring columns, restricted
+/// to the bytes `strip` of each column and extended by zeros: entry `s` is the sum
+/// of the columns whose bit is set in `s`. A column that does not exist is zero.
+fn tabulate(
+    table: &mut [[u8; STRIP]; SUBSETS],
+    columns: &[u8],
+    width: usize,
+    strip: &std::ops::Range<usize>,
+) {
+    // Entry 0 is the empty sum.
+    table[0] = [0; STRIP];
+    let mut columns = columns.chunks_exact(width);
+    for bit in 0..TABLE_BITS {
+        let (known, new) = table.split_at_mut(1 << bit);
+        let new = &mut new[..1 << bit];
+        // Entry `2^bit` holds the column itself, the others add it to a known sum.
+        let (alone, sums) = new.split_at_mut(1);
+        let alone = &mut alone[0];
+        *alone = [0; STRIP];
+        if let Some(column) = columns.next() {
+            let bytes = &column[strip.clone()];
+            alone[..bytes.len()].copy_from_slice(bytes);
+        }
+        for (sum, known) in sums.iter_mut().zip(&known[1..]) {
+            for ((sum, known), byte) in sum.iter_mut().zip(known).zip(alone.iter()) {
+                *sum = known ^ byte;
+            }
+        }
+    }
+}
+
+/// Add entry `selection[4 t, 4 t + 4)` of every table `t` to `sum`. The selection
+/// is a part of a public matrix row.
+#[inline]
+fn add_entries(sum: &mut [u8; STRIP], tables: &[[[u8; STRIP]; SUBSETS]; TABLES], selection: u64) {
+    let entries: [&[u8; STRIP]; TABLES] = std::array::from_fn(|table| {
+        let index = selection >> (TABLE_BITS * table);
+        &tables[table][usize::from(index.to_le_bytes()[0]) % SUBSETS]
+    });
+    for (index, byte) in sum.iter_mut().enumerate() {
+        *byte ^= entries.iter().fold(0, |acc, entry| acc ^ entry[index]);
+    }
+}
+
+/// Write bit `j` of sum `r` to bit `r` of element `j`, for every whole element in
+/// `out`. `sums` has eight strings for every byte of an element.
+fn transpose_strip(out: &mut [u8], sums: &[[u8; STRIP]], element: usize) {
+    for (byte, sums) in sums.as_chunks::<8>().0.iter().enumerate() {
+        for (index, group) in out.chunks_exact_mut(8 * element).enumerate().take(STRIP) {
+            let tile = std::array::from_fn(|row| sums[row][index]);
+            for (row, value) in group.chunks_exact_mut(element).zip(transpose_tile(tile)) {
+                row[byte] = value;
+            }
+        }
+    }
+}
+
+/// Transpose an 8 by 8 bit tile, least-significant bit first: bit `c` of byte `r` of
+/// the result is bit `r` of byte `c` of `columns`. At each stage swap one bit of the
+/// row index with the same bit of the column index. The offsets and masks are
+/// independent of the column values.
+#[inline]
+#[must_use]
+pub fn transpose_tile(columns: [u8; 8]) -> [u8; 8] {
+    let mut x = u64::from_le_bytes(columns);
+    for (shift, mask) in [
+        (7, 0x00aa_00aa_00aa_00aa),
+        (14, 0x0000_cccc_0000_cccc),
+        (28, 0x0000_0000_f0f0_f0f0),
+    ] {
+        let swap = (x ^ (x >> shift)) & mask;
+        x ^= swap ^ (swap << shift);
+    }
+    x.to_le_bytes()
 }
 
 #[cfg(test)]
@@ -604,6 +779,144 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lifted_columns_are_the_products_with_every_row() {
+        let mut state = 0x2545_f491_4f6c_dd1d;
+        for (rows, cols) in [(8, 1), (8, 64), (64, 65), (128, 120), (72, 200), (256, 248)] {
+            let matrix = random_matrix(&mut state, rows, cols);
+            for width in [1usize, 5, 63, 64, 65, 130] {
+                let columns: Vec<u8> = (0..cols * width)
+                    .map(|_| next(&mut state).to_le_bytes()[5])
+                    .collect();
+                // The last bytes of every column may be left out.
+                for bytes in [0, width / 2, width - 1, width] {
+                    let mut out = vec![0xa5u8; bytes * rows];
+                    matrix
+                        .lift_byte_columns(&mut out, &columns, width)
+                        .expect("lengths");
+                    let mut image = vec![0u64; rows.div_ceil(64)];
+                    for (position, element) in out.chunks_exact(rows / 8).enumerate() {
+                        let mut vector = vec![0u64; matrix.words_per_row()];
+                        for (col, column) in columns.chunks_exact(width).enumerate() {
+                            vector[col / 64] |= u64::from(byte_bit(column, position)) << (col % 64);
+                        }
+                        matrix.mul_vec(&mut image, &vector).expect("lengths");
+                        for row in 0..rows {
+                            assert_eq!(byte_bit(element, row), word_bit(&image, row));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tables_hold_the_sums_of_every_subset() {
+        let mut state = 0x1357_9bdf_0246_8ace;
+        let width = 100;
+        for count in 0..=TABLE_BITS {
+            let columns: Vec<u8> = (0..count * width)
+                .map(|_| next(&mut state).to_le_bytes()[1])
+                .collect();
+            for strip in [0..STRIP, STRIP..width, 7..9] {
+                // Whatever the tables held before is replaced.
+                let mut table = [[0x5au8; STRIP]; SUBSETS];
+                tabulate(&mut table, &columns, width, &strip);
+                for (subset, entry) in table.iter().enumerate() {
+                    for (index, byte) in entry.iter().enumerate() {
+                        let expected = (0..count)
+                            .filter(|bit| (subset >> bit) & 1 == 1 && index < strip.len())
+                            .fold(0, |acc, bit| {
+                                acc ^ columns[bit * width + strip.start + index]
+                            });
+                        assert_eq!(*byte, expected, "{count} {strip:?} {subset} {index}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_adds_one_entry_of_every_table() {
+        let mut state = 0x0bad_cafe_dead_beef;
+        let tables: [[[u8; STRIP]; SUBSETS]; TABLES] = std::array::from_fn(|_| {
+            std::array::from_fn(|_| std::array::from_fn(|_| next(&mut state).to_le_bytes()[2]))
+        });
+        for selection in [0, 0x7654_3210, 0xffff_ffff_89ab_cdef, u64::MAX] {
+            let before: [u8; STRIP] = std::array::from_fn(|_| next(&mut state).to_le_bytes()[4]);
+            let mut sum = before;
+            add_entries(&mut sum, &tables, selection);
+            for index in 0..STRIP {
+                let expected = (0..TABLES).fold(before[index], |acc, table| {
+                    let entry = usize::try_from((selection >> (4 * table)) & 15).expect("small");
+                    acc ^ tables[table][entry][index]
+                });
+                assert_eq!(sum[index], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn strips_are_transposed_into_whole_elements() {
+        let mut state = 0x4242_4242_1717_1717;
+        let sums: Vec<[u8; STRIP]> = (0..24)
+            .map(|_| std::array::from_fn(|_| next(&mut state).to_le_bytes()[6]))
+            .collect();
+        for groups in [1, 20, STRIP] {
+            let mut out = vec![0u8; groups * 24];
+            transpose_strip(&mut out, &sums, 3);
+            for (position, element) in out.chunks_exact(3).enumerate() {
+                for (row, sum) in sums.iter().enumerate() {
+                    assert_eq!(byte_bit(element, row), byte_bit(sum, position));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transpose_tile_routes_every_bit_and_preserves_combined_bits() {
+        for column in 0..8 {
+            for row in 0..8 {
+                let mut input = [0u8; 8];
+                let mut expected = [0u8; 8];
+                input[column] = 1 << row;
+                expected[row] = 1 << column;
+                assert_eq!(transpose_tile(input), expected);
+            }
+        }
+        let tile = [0, 0xff, 0x23, 0xae, 0xd5, 0x11, 0x81, 0x42];
+        assert_eq!(transpose_tile(transpose_tile(tile)), tile);
+    }
+
+    #[test]
+    fn lifts_reject_wrong_lengths() {
+        let matrix = BitMatrix::zero(16, 70).expect("non-empty");
+        let mut out = [0u8; 48];
+        assert_eq!(matrix.lift_byte_columns(&mut out, &[0; 210], 3), Ok(()));
+        assert_eq!(matrix.lift_byte_columns(&mut [], &[0; 210], 3), Ok(()));
+        for (out, columns, width) in [
+            (48, 0, 0),
+            (48, 209, 3),
+            (48, 210, usize::MAX),
+            (8, 210, 3),
+            (64, 210, 3),
+        ] {
+            assert!(matches!(
+                matrix.lift_byte_columns(&mut vec![0; out], &vec![0; columns], width),
+                Err(CrtError::Shape { .. })
+            ));
+        }
+        let odd = BitMatrix::zero(12, 70).expect("non-empty");
+        assert_eq!(
+            odd.lift_byte_columns(&mut out, &[0; 210], 3),
+            Err(CrtError::Shape {
+                what: "matrix rows",
+                expected: 16,
+                actual: 12
+            })
+        );
     }
 
     #[test]

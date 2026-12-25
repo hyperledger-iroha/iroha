@@ -1906,6 +1906,49 @@ mod tests {
         assert_eq!(reloaded.len(now).expect("len"), 0);
     }
     #[test]
+    fn a_full_revocation_store_can_be_reopened() {
+        fn fingerprint(index: usize) -> [u8; 32] {
+            *blake3::hash(&index.to_be_bytes()).as_bytes()
+        }
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let expires_at = now + Duration::from_secs(300);
+        let directory = tempdir().expect("tempdir");
+        for capacity in [1, 100, TICKET_REVOCATION_STORE_MAX_ENTRIES_V1] {
+            let path = directory.path().join(format!("full-{capacity}.norito"));
+            let limits = TicketRevocationStoreLimits::new(capacity, Duration::from_secs(300))
+                .expect("limits");
+            let mut store = TicketRevocationStore::load(&path, limits, now).expect("create");
+            // One write for each entry would take minutes. The last one writes them all.
+            store.records.extend(
+                (1..capacity).map(|index| (fingerprint(index), RevokedTicketRecord { expires_at })),
+            );
+            let status = |store: &mut TicketRevocationStore, index| {
+                store
+                    .insert(fingerprint(index), expires_at, now)
+                    .expect("insert")
+                    .status
+            };
+            assert_eq!(
+                status(&mut store, 0),
+                TicketRevocationInsertStatus::Accepted
+            );
+            drop(store);
+            let mut reopened = TicketRevocationStore::load(&path, limits, now)
+                .unwrap_or_else(|error| panic!("reopen {capacity} entries: {error}"));
+            assert_eq!(reopened.len(now).expect("len"), capacity);
+            for index in [0, capacity - 1] {
+                assert_eq!(
+                    status(&mut reopened, index),
+                    TicketRevocationInsertStatus::Duplicate
+                );
+            }
+            assert_eq!(
+                status(&mut reopened, capacity),
+                TicketRevocationInsertStatus::Capacity
+            );
+        }
+    }
+    #[test]
     fn a_reopened_store_reports_a_clock_that_was_ahead() {
         let directory = tempdir().expect("tempdir");
         let path = directory.path().join("clock-lead.norito");

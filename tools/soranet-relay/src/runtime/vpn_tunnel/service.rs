@@ -341,6 +341,9 @@ impl VpnService {
         if identity_bytes != (iroha_crypto::Algorithm::Ed25519, relay_id.as_slice()) {
             return Err("the relay identity key does not match the relay id".to_owned());
         }
+        let backend = config
+            .try_backend_endpoint()
+            .map_err(|error| error.to_string())?;
         for (present, name) in [
             (
                 overlay.helper_ticket_issuer_public_key().is_some(),
@@ -350,7 +353,7 @@ impl VpnService {
                 overlay.backend_bootstrap_secret().is_some(),
                 "vpn.backend_bootstrap_secret_path",
             ),
-            (config.backend_endpoint().is_some(), "vpn.backend_endpoint"),
+            (backend.is_some(), "vpn.backend_endpoint"),
             (
                 config.backend_expected_peer_ids().is_some(),
                 "vpn.backend_expected_uid and vpn.backend_expected_gid",
@@ -982,7 +985,7 @@ impl VpnService {
     ) -> Result<backend::BackendStream, backend::BackendError> {
         let config = self.overlay.config();
         let missing = || backend::BackendError::Refused("the backend is not configured".to_owned());
-        let endpoint = config.backend_endpoint().ok_or_else(missing)?;
+        let endpoint = config.try_backend_endpoint()?.ok_or_else(missing)?;
         let (uid, gid) = config.backend_expected_peer_ids().ok_or_else(missing)?;
         let secret = self
             .overlay

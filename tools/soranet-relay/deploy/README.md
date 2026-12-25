@@ -21,7 +21,7 @@ All manifests consume the same Norito JSON configuration file and rely on the
 
 The first-release loader admits relay configuration JSON up to 1 MiB, with at
 most 8,192 entries in one collection, 32 levels of nesting, and 128 KiB in one
-decoded string (the latter preserves the maximum legal GREASE payload). It
+decoded string. It
 admits descriptor-manifest JSON up to 16 KiB, with at most 8 entries in one
 collection, 16 entries overall, 4 levels of nesting, 8 KiB in one decoded
 string, and 12 KiB of decoded strings in total. SRCv2 certificate bundles use
@@ -597,7 +597,9 @@ of any of them. Its traffic stays blocked until the ticket expires. Therefore:
    has no ticket yet gets the whole fee back after the grace time.
 2. Wait `network.soranet_vpn.lease_secs`, 10 minutes by default. Every lease ends by
    then, because its time counts from the quote. When `vpn.receipt_spool_dir` has no
-   `.vpn-settlement-live-*.wal` file any more, the relay has settled all sessions.
+   `.vpn-settlement-live-*.wal` file any more, the relay has settled all sessions. If one
+   stays, look in the log for `a paid VPN session has no valid receipt`: the relay cannot
+   settle that session and keeps its record for you.
 3. Rotate the snapshot, the certificate and the TLS identity on the relay, and the
    guard directory of the Torii nodes. Restart both and enable the offer again.
 

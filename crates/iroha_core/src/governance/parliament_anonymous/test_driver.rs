@@ -355,6 +355,16 @@ impl Driver {
         proposal: ProposalKind,
         risk: RiskTierV1,
     ) -> Self {
+        Self::for_policy_and_proposal(purpose, policy(), proposal, risk)
+    }
+
+    /// [`Self::for_purpose_and_proposal`] under an explicit frozen policy.
+    pub(super) fn for_policy_and_proposal(
+        purpose: ParliamentBallotPurposeV1,
+        policy: FrozenParliamentAttemptPolicyV1,
+        proposal: ProposalKind,
+        risk: RiskTierV1,
+    ) -> Self {
         let snapshot =
             AnonymousGovernanceAttemptV1::new_v1(ProposalContentId::derive_v1(&proposal), 0, risk);
         let expected = GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {
@@ -363,7 +373,7 @@ impl Driver {
         let state = AnonymousParliamentAttemptStateV1::try_new(
             purpose,
             snapshot,
-            policy(),
+            policy,
             proposal,
             expected,
             AnonymousAttemptOriginV1 {

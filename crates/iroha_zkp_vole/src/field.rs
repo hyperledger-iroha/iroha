@@ -21,7 +21,8 @@
 //! # Constant time
 //!
 //! No operation branches on, or indexes memory by, element values. With `accel`,
-//! public CPU capabilities select PMULL or PCLMULQDQ where available.
+//! public CPU capabilities select PMULL or PCLMULQDQ where available, and the
+//! products of [`Gf256`] and their reduction then stay in vector registers.
 //! Portable multiplication of 64-bit words uses integer multiplication of operands with
 //! three-bit holes, so it is constant time wherever the target's 64-bit integer
 //! multiplier is, which holds on the 64-bit targets this workspace builds for.
@@ -313,6 +314,48 @@ pub trait BinaryField:
     }
 }
 
+/// Products a field can take from a CPU-specific kernel of its own. `None` leaves
+/// the call to the limb schedule every field shares.
+trait Kernel: Sized {
+    /// `sum_i a[i] * b[i]`.
+    #[inline]
+    fn kernel_dot<const N: usize>(_a: &[Self; N], _b: &[Self; N]) -> Option<Self> {
+        None
+    }
+
+    /// `self` times the polynomial `value`.
+    #[inline]
+    fn kernel_mul_u64(&self, _value: u64) -> Option<Self> {
+        None
+    }
+}
+
+impl Kernel for Gf128 {}
+impl Kernel for Gf192 {}
+impl Kernel for Gf384 {}
+impl Kernel for Gf576 {}
+impl Kernel for Gf768 {}
+
+impl Kernel for Gf256 {
+    #[cfg(all(
+        feature = "accel",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    fn kernel_dot<const N: usize>(a: &[Self; N], b: &[Self; N]) -> Option<Self> {
+        accel::dot(a, b)
+    }
+
+    #[cfg(all(
+        feature = "accel",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    fn kernel_mul_u64(&self, value: u64) -> Option<Self> {
+        accel::mul_word(self, value)
+    }
+}
+
 /// One of the three `lambda`-bit fields, with the embeddings the protocol uses.
 pub trait LambdaField: BinaryField {
     /// The security level whose `lambda` is [`BinaryField::BITS`].
@@ -330,6 +373,10 @@ pub trait LambdaField: BinaryField {
     /// `self * Self::from_u64(value)`.
     #[must_use]
     fn mul_u64(self, value: u64) -> Self;
+
+    /// `sum_i a[i] * b[i]`, reduced once.
+    #[must_use]
+    fn dot<const N: usize>(a: &[Self; N], b: &[Self; N]) -> Self;
 
     /// `ByteCombine` of the bits of `byte`: the image of the `GF(2^8)` element
     /// `byte` under the field embedding that sends its generator to `alpha_8`.
@@ -418,6 +465,7 @@ macro_rules! binary_field {
             };
             type Bytes = [u8; $limbs * 8];
 
+            #[inline]
             fn from_bytes(bytes: &[u8]) -> Result<Self, FieldError> {
                 if bytes.len() != Self::BYTES {
                     return Err(FieldError::InvalidLength {
@@ -426,11 +474,8 @@ macro_rules! binary_field {
                     });
                 }
                 let mut limbs = [0u64; $limbs];
-                for (limb, chunk) in limbs.iter_mut().zip(bytes.chunks_exact(8)) {
-                    let mut word = [0u8; 8];
-                    word.copy_from_slice(chunk);
-                    *limb = u64::from_le_bytes(word);
-                    word.zeroize();
+                for (limb, word) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                    *limb = u64::from_le_bytes(*word);
                 }
                 Ok(Self(limbs))
             }
@@ -443,6 +488,7 @@ macro_rules! binary_field {
                 bytes
             }
 
+            #[inline]
             fn mul_bit(self, bit: u8) -> Self {
                 let mask = mask64(bit);
                 Self(self.0.map(|limb| limb & mask))
@@ -523,7 +569,11 @@ macro_rules! binary_field {
         impl Mul for $name {
             type Output = Self;
 
+            #[inline]
             fn mul(self, rhs: Self) -> Self {
+                if let Some(product) = Self::kernel_dot(&[self], &[rhs]) {
+                    return product;
+                }
                 let mut buf = [0u64; 2 * $limbs];
                 mul_limbs(&self.0, &rhs.0, &mut buf);
                 Self::reduced(&mut buf)
@@ -531,6 +581,7 @@ macro_rules! binary_field {
         }
 
         impl MulAssign for $name {
+            #[inline]
             fn mul_assign(&mut self, rhs: Self) {
                 *self = *self * rhs;
             }
@@ -576,9 +627,25 @@ macro_rules! lambda_field {
                 Self(limbs)
             }
 
+            #[inline]
             fn mul_u64(self, value: u64) -> Self {
+                if let Some(product) = self.kernel_mul_u64(value) {
+                    return product;
+                }
                 let mut buf = [0u64; $limbs + 1];
                 mul_limbs(&self.0, &[value], &mut buf);
+                Self::reduced(&mut buf)
+            }
+
+            #[inline]
+            fn dot<const N: usize>(a: &[Self; N], b: &[Self; N]) -> Self {
+                if let Some(sum) = Self::kernel_dot(a, b) {
+                    return sum;
+                }
+                let mut buf = [0u64; 2 * $limbs];
+                for (a, b) in a.iter().zip(b) {
+                    mul_limbs(&a.0, &b.0, &mut buf);
+                }
                 Self::reduced(&mut buf)
             }
 
@@ -1215,6 +1282,22 @@ mod tests {
             assert!(embedded.to_bytes().as_ref()[8..].iter().all(|b| *b == 0));
             assert_eq!(x.mul_u64(t), x * embedded);
         }
+        // Sums of products.
+        assert_eq!(F::dot::<0>(&[], &[]), F::ZERO);
+        for _ in 0..8 {
+            let a: [F; 8] = core::array::from_fn(|_| rng.element());
+            let b: [F; 8] = core::array::from_fn(|_| rng.element());
+            assert_eq!(F::dot(&[a[0]], &[b[0]]), mul_reference(a[0], b[0]));
+            assert_eq!(
+                F::dot(&[a[0], a[1]], &[b[0], b[1]]),
+                a[0] * b[0] + a[1] * b[1]
+            );
+            let mut sum = F::ZERO;
+            for (a, b) in a.iter().zip(b) {
+                sum += mul_reference(*a, b);
+            }
+            assert_eq!(F::dot(&a, &b), sum);
+        }
         // Widening and the rectangular product.
         for _ in 0..8 {
             let x: F = rng.element();
@@ -1264,6 +1347,47 @@ mod tests {
             ],
             23,
         );
+    }
+
+    /// Whatever [`Kernel`] an element runs on, products are those of the portable limb
+    /// schedule, at the extremes of both operands and of the reduction too.
+    #[test]
+    fn kernels_agree_with_the_portable_limb_schedule() {
+        fn portable<const N: usize>(a: &[Gf256; N], b: &[Gf256; N]) -> Gf256 {
+            let mut buf = [0u64; 8];
+            for (a, b) in a.iter().zip(b) {
+                accumulate(&a.0, &b.0, &mut buf, clmul64);
+            }
+            Gf256::reduced(&mut buf)
+        }
+        let mut rng = SplitMix(41);
+        let top = 1 << 63;
+        let mut elements = vec![
+            Gf256::ZERO,
+            Gf256::ONE,
+            Gf256([u64::MAX; 4]),
+            Gf256([0, 0, 0, top]),
+            Gf256([0, 0, 0, u64::MAX]),
+            Gf256([top, 0, top, 0]),
+            Gf256([0, top, 0, 1]),
+        ];
+        elements.extend((0..9).map(|_| rng.element::<Gf256>()));
+        for &a in &elements {
+            for &b in &elements {
+                assert_eq!(a * b, portable(&[a], &[b]));
+                assert_eq!(Gf256::dot(&[a, b], &[b, b]), portable(&[a, b], &[b, b]));
+                for value in [b.0[0], b.0[3]] {
+                    let mut buf = [0u64; 5];
+                    accumulate(&a.0, &[value], &mut buf, clmul64);
+                    assert_eq!(a.mul_u64(value), Gf256::reduced(&mut buf));
+                }
+            }
+        }
+        let (all, one) = ([Gf256([u64::MAX; 4]); 9], [Gf256([u64::MAX; 4]); 9]);
+        assert_eq!(Gf256::dot(&all, &one), portable(&all, &one));
+        // Fields without a kernel take the shared schedule.
+        assert_eq!(Gf128::kernel_dot(&[Gf128::ONE], &[Gf128::ONE]), None);
+        assert_eq!(Gf192::ONE.kernel_mul_u64(1), None);
     }
 
     #[test]
