@@ -294,6 +294,8 @@ pub(super) fn convert_hidden_in(
 
 #[cfg(test)]
 mod tests {
+    use zeroize::ZeroizeOnDrop;
+
     use super::*;
     use crate::{
         params::{FAEST_128F, FAEST_EM_192S, SecurityLevel},
@@ -369,6 +371,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_fold_buffer_erases_itself() {
+        fn erases_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+        let Workspace { strings, stack } = Workspace::new(5, 173).expect("small");
+        assert_eq!((strings.len(), stack.len()), (4 * 22, 3 * 22));
+        erases_on_drop(&strings);
+        erases_on_drop(&stack);
     }
 
     /// Instances of every depth from one to seven, in buffers that still hold what an

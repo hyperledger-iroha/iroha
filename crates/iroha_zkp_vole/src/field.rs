@@ -21,8 +21,8 @@
 //! # Constant time
 //!
 //! No operation branches on, or indexes memory by, element values. With `accel`,
-//! public CPU capabilities select PMULL or PCLMULQDQ where available, and the
-//! products of [`Gf256`] and their reduction then stay in vector registers.
+//! public CPU capabilities select PMULL or PCLMULQDQ where available; the products of
+//! [`Gf256`] are then formed and reduced in vector registers.
 //! Portable multiplication of 64-bit words uses integer multiplication of operands with
 //! three-bit holes, so it is constant time wherever the target's 64-bit integer
 //! multiplier is, which holds on the 64-bit targets this workspace builds for.
@@ -41,6 +41,7 @@ pub mod poly;
 
 #[cfg(all(
     feature = "accel",
+    target_endian = "little",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[allow(unsafe_code)]
@@ -143,6 +144,7 @@ fn mul_limbs<const A: usize, const B: usize, const N: usize>(
 ) {
     #[cfg(all(
         feature = "accel",
+        target_endian = "little",
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     if accel::try_mul(a, b, out) {
@@ -339,6 +341,7 @@ impl Kernel for Gf768 {}
 impl Kernel for Gf256 {
     #[cfg(all(
         feature = "accel",
+        target_endian = "little",
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     #[inline]
@@ -348,6 +351,7 @@ impl Kernel for Gf256 {
 
     #[cfg(all(
         feature = "accel",
+        target_endian = "little",
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     #[inline]
@@ -1349,17 +1353,8 @@ mod tests {
         );
     }
 
-    /// Whatever [`Kernel`] an element runs on, products are those of the portable limb
-    /// schedule, at the extremes of both operands and of the reduction too.
-    #[test]
-    fn kernels_agree_with_the_portable_limb_schedule() {
-        fn portable<const N: usize>(a: &[Gf256; N], b: &[Gf256; N]) -> Gf256 {
-            let mut buf = [0u64; 8];
-            for (a, b) in a.iter().zip(b) {
-                accumulate(&a.0, &b.0, &mut buf, clmul64);
-            }
-            Gf256::reduced(&mut buf)
-        }
+    /// Operands at the extremes of the product and of the reduction, and random ones.
+    fn kernel_operands() -> Vec<Gf256> {
         let mut rng = SplitMix(41);
         let top = 1 << 63;
         let mut elements = vec![
@@ -1372,22 +1367,75 @@ mod tests {
             Gf256([0, top, 0, 1]),
         ];
         elements.extend((0..9).map(|_| rng.element::<Gf256>()));
+        elements
+    }
+
+    /// Products, sums of products and products with a word are the bit-serial ones,
+    /// whichever implementation the build and the CPU select.
+    #[test]
+    fn combined_products_are_their_definitions() {
+        let elements = kernel_operands();
         for &a in &elements {
             for &b in &elements {
-                assert_eq!(a * b, portable(&[a], &[b]));
-                assert_eq!(Gf256::dot(&[a, b], &[b, b]), portable(&[a, b], &[b, b]));
+                let product = mul_reference(a, b);
+                assert_eq!(a * b, product);
+                let square = mul_reference(b, b);
+                assert_eq!(Gf256::dot(&[a, b], &[b, b]), product + square);
                 for value in [b.0[0], b.0[3]] {
-                    let mut buf = [0u64; 5];
-                    accumulate(&a.0, &[value], &mut buf, clmul64);
-                    assert_eq!(a.mul_u64(value), Gf256::reduced(&mut buf));
+                    let expected = mul_reference(a, Gf256::from_u64(value));
+                    assert_eq!(a.mul_u64(value), expected);
                 }
             }
         }
-        let (all, one) = ([Gf256([u64::MAX; 4]); 9], [Gf256([u64::MAX; 4]); 9]);
-        assert_eq!(Gf256::dot(&all, &one), portable(&all, &one));
+        // An odd number of equal terms leaves one of them.
+        let all = [Gf256([u64::MAX; 4]); 9];
+        assert_eq!(Gf256::dot(&all, &all), mul_reference(all[0], all[0]));
+        assert_eq!(Gf256::dot::<0>(&[], &[]), Gf256::ZERO);
         // Fields without a kernel take the shared schedule.
         assert_eq!(Gf128::kernel_dot(&[Gf128::ONE], &[Gf128::ONE]), None);
         assert_eq!(Gf192::ONE.kernel_mul_u64(1), None);
+    }
+
+    /// The instruction kernels against the portable limb schedule. Only a build with
+    /// the kernels has this test.
+    #[cfg(all(
+        feature = "accel",
+        target_endian = "little",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn kernels_agree_with_the_portable_limb_schedule() {
+        fn portable<const N: usize>(a: &[Gf256; N], b: &[Gf256; N]) -> Gf256 {
+            let mut buf = [0u64; 8];
+            for (a, b) in a.iter().zip(b) {
+                accumulate(&a.0, &b.0, &mut buf, clmul64);
+            }
+            Gf256::reduced(&mut buf)
+        }
+        let Some(one) = accel::dot(&[Gf256::ONE], &[Gf256::ONE]) else {
+            // Every CPU that runs macOS has the instructions.
+            assert_ne!(std::env::consts::OS, "macos");
+            return;
+        };
+        assert_eq!(one, Gf256::ONE);
+        let elements = kernel_operands();
+        for &a in &elements {
+            for &b in &elements {
+                assert_eq!(accel::dot(&[a], &[b]), Some(portable(&[a], &[b])));
+                assert_eq!(
+                    accel::dot(&[a, b], &[b, b]),
+                    Some(portable(&[a, b], &[b, b]))
+                );
+                for value in [b.0[0], b.0[3]] {
+                    let mut buf = [0u64; 5];
+                    accumulate(&a.0, &[value], &mut buf, clmul64);
+                    let expected = Gf256::reduced(&mut buf);
+                    assert_eq!(accel::mul_word(&a, value), Some(expected));
+                }
+            }
+        }
+        let all = [Gf256([u64::MAX; 4]); 9];
+        assert_eq!(accel::dot(&all, &all), Some(portable(&all, &all)));
     }
 
     #[test]

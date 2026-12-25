@@ -16,18 +16,26 @@
 //! ciphers of the `aes` crate. [`Prg::new_portable`] always uses the portable AES.
 //! Both produce identical bytes.
 //!
-//! The key schedule is held in the generator itself: keying one allocates nothing.
-//! It is erased on drop. [`prg`] keys, runs and erases a generator in one call,
-//! which is how the trees and the small VOLEs use it.
+//! The switch `--cfg aes_backend="soft"` of the `aes` crate does not reach this
+//! crate's AES-256 schedule. A build without `accel` is portable throughout.
+//!
+//! # Secrets
+//!
+//! A key schedule exists only inside the call that uses it: it is expanded in the
+//! frame of that call, never allocated, returned or moved by this module, and erased
+//! before the call returns. [`Prg`] keeps the seed and expands it again in every call;
+//! [`prg`], which the trees and the small VOLEs use, does so once per seed. Copies in
+//! registers, spills and the frames of the `aes` crate's own key expansion are the
+//! compiler's and are not erased.
 
 use core::fmt;
 
 use aes::{
     Block,
-    cipher::{BlockCipherEncrypt, KeyInit},
+    cipher::{BlockCipherEncrypt, Key, KeyInit, consts::U16},
 };
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::params::{IV_BYTES, SecurityLevel};
 
@@ -39,8 +47,8 @@ use crate::params::{IV_BYTES, SecurityLevel};
 #[allow(unsafe_code)]
 mod accel;
 
-/// The same interface on targets without an AES instruction path: no schedule
-/// exists, so every caller takes the portable cipher.
+/// The same interface on targets without an AES instruction path: no value exists, so
+/// every caller takes the portable cipher.
 #[cfg(not(all(
     feature = "accel",
     target_endian = "little",
@@ -55,11 +63,16 @@ mod accel {
     pub(super) struct Aes256(Infallible);
 
     impl Aes256 {
-        pub(super) const fn new(_seed: &[u8; 32]) -> Option<Self> {
+        pub(super) const fn blank() -> Option<Self> {
             None
         }
 
-        pub(super) const fn fill(&self, _block: &[u8; BLOCK_BYTES], _out: &mut [u8]) {
+        pub(super) const fn fill(
+            &mut self,
+            _seed: &[u8; 32],
+            _block: &[u8; BLOCK_BYTES],
+            _out: &mut [u8],
+        ) {
             match self.0 {}
         }
     }
@@ -118,84 +131,65 @@ impl Backend {
     };
 }
 
-/// The key schedule of one seed. **Secret**; every variant erases itself on drop.
-enum Cipher {
-    Portable128(aes::soft::Aes128),
-    Portable192(aes::soft::Aes192),
-    Portable256(aes::soft::Aes256),
-    #[cfg(feature = "accel")]
-    Detected128(aes::Aes128Enc),
-    #[cfg(feature = "accel")]
-    Detected192(aes::Aes192Enc),
-    #[cfg(feature = "accel")]
-    Hardware256(accel::Aes256),
-}
-
-impl Cipher {
-    /// The portable cipher of `seed`, or `None` for another seed length.
-    fn portable(seed: &[u8]) -> Option<Self> {
-        match seed.len() {
-            16 => aes::soft::Aes128::new_from_slice(seed)
-                .ok()
-                .map(Self::Portable128),
-            24 => aes::soft::Aes192::new_from_slice(seed)
-                .ok()
-                .map(Self::Portable192),
-            32 => aes::soft::Aes256::new_from_slice(seed)
-                .ok()
-                .map(Self::Portable256),
-            _ => None,
-        }
-    }
-
-    /// The fastest cipher this CPU has for `seed`, or `None` for another seed
-    /// length.
-    #[cfg(feature = "accel")]
-    fn detected(seed: &[u8]) -> Option<Self> {
-        match seed.len() {
-            16 => aes::Aes128Enc::new_from_slice(seed)
-                .ok()
-                .map(Self::Detected128),
-            24 => aes::Aes192Enc::new_from_slice(seed)
-                .ok()
-                .map(Self::Detected192),
-            _ => hardware_256(seed)
-                .map(Self::Hardware256)
-                .or_else(|| Self::portable(seed)),
-        }
-    }
-
-    /// Encrypt `block`, `block + 1`, ... into `out`, adding the count to the
-    /// little-endian word at bytes `[0, 4)` modulo `2^32`. The last block is
-    /// truncated.
-    fn fill(&self, block: &[u8; BLOCK_BYTES], out: &mut [u8]) {
-        match self {
-            Self::Portable128(cipher) => counter_mode(cipher, block, out),
-            Self::Portable192(cipher) => counter_mode(cipher, block, out),
-            Self::Portable256(cipher) => counter_mode(cipher, block, out),
-            #[cfg(feature = "accel")]
-            Self::Detected128(cipher) => counter_mode(cipher, block, out),
-            #[cfg(feature = "accel")]
-            Self::Detected192(cipher) => counter_mode(cipher, block, out),
-            #[cfg(feature = "accel")]
-            Self::Hardware256(cipher) => cipher.fill(block, out),
-        }
-    }
-}
-
-/// The AES-256 instruction schedule of a 32-byte `seed`, where the build and the
-/// CPU have one.
-fn hardware_256(seed: &[u8]) -> Option<accel::Aes256> {
-    let seed: &[u8; 32] = seed.try_into().ok()?;
-    accel::Aes256::new(seed)
-}
-
-/// [`Cipher::fill`] for a block cipher of the `aes` crate.
-fn counter_mode(
-    cipher: &impl BlockCipherEncrypt<BlockSize = aes::cipher::consts::U16>,
+/// Encrypt `block`, `block + 1`, ... into `out` with AES under `seed`, adding the
+/// count to the little-endian word at bytes `[0, 4)` modulo `2^32`. The last block is
+/// truncated. The seed length selects the cipher.
+fn encrypt_counters(
+    backend: Backend,
+    seed: &[u8],
     block: &[u8; BLOCK_BYTES],
     out: &mut [u8],
-) {
+) -> Result<(), PrgError> {
+    match (backend, level_of(seed)?) {
+        (Backend::Portable, SecurityLevel::L128) => {
+            counter_mode::<aes::soft::Aes128>(seed, block, out)
+        }
+        (Backend::Portable, SecurityLevel::L192) => {
+            counter_mode::<aes::soft::Aes192>(seed, block, out)
+        }
+        (Backend::Portable, SecurityLevel::L256) => {
+            counter_mode::<aes::soft::Aes256>(seed, block, out)
+        }
+        // These detect the CPU's instructions with `accel` only.
+        (Backend::Accelerated, SecurityLevel::L128) => {
+            counter_mode::<aes::Aes128Enc>(seed, block, out)
+        }
+        (Backend::Accelerated, SecurityLevel::L192) => {
+            counter_mode::<aes::Aes192Enc>(seed, block, out)
+        }
+        (Backend::Accelerated, SecurityLevel::L256) => {
+            if hardware_256(seed, block, out) {
+                Ok(())
+            } else {
+                counter_mode::<aes::soft::Aes256>(seed, block, out)
+            }
+        }
+    }
+}
+
+/// [`encrypt_counters`] on the AES instructions of the CPU. Nothing is written and the
+/// result is `false` for a seed of another length than 32 bytes, and where the build or
+/// the CPU has no such instructions.
+fn hardware_256(seed: &[u8], block: &[u8; BLOCK_BYTES], out: &mut [u8]) -> bool {
+    let Ok(seed) = <&[u8; 32]>::try_from(seed) else {
+        return false;
+    };
+    // The value is blank when it is moved here, and keyed in its place.
+    let Some(mut cipher) = accel::Aes256::blank() else {
+        return false;
+    };
+    cipher.fill(seed, block, out);
+    true
+}
+
+/// [`encrypt_counters`] for a cipher of the `aes` crate.
+fn counter_mode<C>(seed: &[u8], block: &[u8; BLOCK_BYTES], out: &mut [u8]) -> Result<(), PrgError>
+where
+    C: KeyInit + BlockCipherEncrypt<BlockSize = U16> + ZeroizeOnDrop,
+{
+    let key = <&Key<C>>::try_from(seed).map_err(|_| invalid_seed(seed))?;
+    // The schedule is used where the constructor writes it and erased by its drop.
+    let cipher = C::new(key);
     let [w0, w1, w2, w3, rest @ ..] = *block;
     let low = u32::from_le_bytes([w0, w1, w2, w3]);
     let mut counter = 0u32;
@@ -222,6 +216,7 @@ fn counter_mode(
         tail.copy_from_slice(&bytes[..tail.len()]);
         bytes.zeroize();
     }
+    Ok(())
 }
 
 /// The first counter block of `PRG(., iv, tweak; .)`.
@@ -268,9 +263,10 @@ fn clear_spare_bits(bits: usize, out: &mut [u8]) {
     }
 }
 
-/// The FAEST pseudorandom generator keyed by one seed.
+/// The FAEST pseudorandom generator of one seed. The seed is **secret** and erased on
+/// drop. Every call expands it again: use one call for one long output.
 pub struct Prg {
-    cipher: Cipher,
+    seed: Zeroizing<Vec<u8>>,
     level: SecurityLevel,
     backend: Backend,
 }
@@ -293,40 +289,29 @@ fn invalid_seed(seed: &[u8]) -> PrgError {
 }
 
 impl Prg {
-    /// Key the generator with `seed`, whose length selects AES-128, AES-192 or
-    /// AES-256, on the default backend of this build ([`Backend::DEFAULT`]).
+    /// The generator of `seed`, whose length selects AES-128, AES-192 or AES-256, on
+    /// the default backend of this build ([`Backend::DEFAULT`]).
     ///
     /// # Errors
     /// Returns [`PrgError::InvalidSeedLength`] unless `seed` is 16, 24 or 32 bytes.
     pub fn new(seed: &[u8]) -> Result<Self, PrgError> {
-        #[cfg(feature = "accel")]
-        {
-            let level = level_of(seed)?;
-            let cipher = Cipher::detected(seed).ok_or_else(|| invalid_seed(seed))?;
-            Ok(Self {
-                cipher,
-                level,
-                backend: Backend::Accelerated,
-            })
-        }
-        #[cfg(not(feature = "accel"))]
-        {
-            Self::new_portable(seed)
-        }
+        Self::on(Backend::DEFAULT, seed)
     }
 
-    /// Key the generator with `seed` on the portable constant-time AES, whatever
-    /// features are enabled.
+    /// The generator of `seed` on the portable constant-time AES, whatever features
+    /// are enabled.
     ///
     /// # Errors
     /// Returns [`PrgError::InvalidSeedLength`] unless `seed` is 16, 24 or 32 bytes.
     pub fn new_portable(seed: &[u8]) -> Result<Self, PrgError> {
-        let level = level_of(seed)?;
-        let cipher = Cipher::portable(seed).ok_or_else(|| invalid_seed(seed))?;
+        Self::on(Backend::Portable, seed)
+    }
+
+    fn on(backend: Backend, seed: &[u8]) -> Result<Self, PrgError> {
         Ok(Self {
-            cipher,
-            level,
-            backend: Backend::Portable,
+            level: level_of(seed)?,
+            seed: Zeroizing::new(seed.to_vec()),
+            backend,
         })
     }
 
@@ -347,8 +332,7 @@ impl Prg {
     /// Returns [`PrgError::OutputTooLong`] if `out` is longer than `2^32` blocks.
     pub fn fill(&self, iv: &[u8; IV_BYTES], tweak: u32, out: &mut [u8]) -> Result<(), PrgError> {
         check_output(out.len())?;
-        self.cipher.fill(&first_block(iv, tweak), out);
-        Ok(())
+        encrypt_counters(self.backend, &self.seed, &first_block(iv, tweak), out)
     }
 
     /// Write `PRG(sd, iv, tweak; bits)` to `out`: `ceil(bits / 8)` bytes, with the
@@ -385,13 +369,10 @@ pub fn prg(
     bits: usize,
     out: &mut [u8],
 ) -> Result<(), PrgError> {
-    // The schedule is used where it is built: no generator is moved.
-    let Some(cipher) = hardware_256(seed) else {
-        return Prg::new(seed)?.fill_bits(iv, tweak, bits, out);
-    };
+    level_of(seed)?;
     check_bits(bits, out.len())?;
     check_output(out.len())?;
-    cipher.fill(&first_block(iv, tweak), out);
+    encrypt_counters(Backend::DEFAULT, seed, &first_block(iv, tweak), out)?;
     clear_spare_bits(bits, out);
     Ok(())
 }
@@ -690,33 +671,61 @@ mod tests {
     }
 
     /// A 256-bit seed runs on the CPU's AES instructions where the build has them;
-    /// every other seed length has no such schedule.
+    /// every other seed length has no such path and leaves the output alone.
     #[test]
-    fn hardware_schedules_exist_for_256_bit_seeds_only() {
-        for level in [SecurityLevel::L128, SecurityLevel::L192] {
-            assert!(hardware_256(&seed(level)).is_none());
+    fn the_instruction_path_serves_256_bit_seeds_only() {
+        let block = first_block(&IV, 9);
+        for len in [16, 24, 31, 33] {
+            let mut out = [0xa5; 20];
+            assert!(!hardware_256(&vec![0; len], &block, &mut out));
+            assert_eq!(out, [0xa5; 20]);
         }
-        assert!(hardware_256(&[0; 33]).is_none());
         let key = seed(SecurityLevel::L256);
         let portable = Prg::new_portable(&key).expect("valid seed");
-        if let Some(cipher) = hardware_256(&key) {
-            assert_eq!(Backend::DEFAULT, Backend::Accelerated);
-            for len in [0, 1, 16, 64, 144, 6_698] {
-                let mut out = vec![0u8; len];
-                cipher.fill(&first_block(&IV, 9), &mut out);
+        for len in [0, 1, 16, 64, 144, 6_698] {
+            let mut out = vec![0xa5u8; len];
+            if hardware_256(&key, &block, &mut out) {
+                assert_eq!(Backend::DEFAULT, Backend::Accelerated);
                 assert_eq!(out, output(&portable, &IV, 9, len), "{len}");
+            } else {
+                assert!(out.iter().all(|byte| *byte == 0xa5));
             }
         }
-        assert!(Cipher::portable(&[0; 20]).is_none());
-        #[cfg(feature = "accel")]
-        assert!(Cipher::detected(&[0; 20]).is_none());
     }
 
-    /// The generator is held by value: the fold and the trees key 19,133 of them in
-    /// one vote verification and none reaches the allocator.
     #[test]
-    fn a_generator_holds_its_schedule_inline() {
-        assert!(size_of::<Prg>() >= size_of::<aes::soft::Aes256>());
-        assert!(size_of::<Prg>() <= size_of::<aes::soft::Aes256>() + 64);
+    fn a_cipher_rejects_the_seeds_of_another_cipher() {
+        let mut out = [0xa5; 3];
+        for len in [0, 16, 31, 33] {
+            assert_eq!(
+                counter_mode::<aes::soft::Aes256>(&vec![0; len], &IV, &mut out),
+                Err(PrgError::InvalidSeedLength { actual: len })
+            );
+        }
+        for backend in [Backend::Portable, Backend::Accelerated] {
+            assert_eq!(
+                encrypt_counters(backend, &[0; 20], &IV, &mut out),
+                Err(PrgError::InvalidSeedLength { actual: 20 })
+            );
+        }
+        assert_eq!(out, [0xa5; 3]);
+    }
+
+    /// A generator owns its seed and nothing else that is secret: a schedule never
+    /// leaves the call that expands it.
+    #[test]
+    fn a_generator_keeps_the_seed_only_and_erases_it() {
+        fn erases_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+        for level in SecurityLevel::ALL {
+            let generator = Prg::new(&seed(level)).expect("valid seed");
+            let Prg {
+                seed: held,
+                level: _,
+                backend: _,
+            } = &generator;
+            erases_on_drop(held);
+            assert_eq!(held.as_slice(), seed(level));
+        }
+        assert!(size_of::<Prg>() < 64);
     }
 }

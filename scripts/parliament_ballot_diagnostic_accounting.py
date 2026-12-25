@@ -2,8 +2,10 @@
 """Bound diagnostic String storage on specific V1 canonical worker failures.
 
 Python 3.11+, standard library only. Run from the checkout. --output accepts
-a new file. --require-complete refuses the partial result. No build, worker
-execution or production qualification is performed.
+a new file. --workers DIR adds the finished canonical workers and the evidence of
+their runs. --require-complete fails while an obligation of the workspace term is
+open, and always without them. No build, worker execution or production
+qualification is performed.
 """
 
 from __future__ import annotations
@@ -372,13 +374,16 @@ def report(repo: Path = ROOT) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Print the partial inventory or write a new receipt, refusing a complete certificate."""
+    """Print the inventory or write a new receipt. Only finished workers can complete it."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workers", type=Path, help="evidence directory of parliament_ballot_worker_obligations.py")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--require-complete", action="store_true")
     args = parser.parse_args(argv)
     try:
-        encoded = json.dumps(report(), indent=2, sort_keys=True) + "\n"
+        result = report()
+        result.update(context_owners.workspace_certificate(args.workers))
+        encoded = json.dumps(result, indent=2, sort_keys=True) + "\n"
         if args.output:
             with args.output.open("x", encoding="utf-8") as stream:
                 stream.write(encoded)
@@ -387,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, KeyError, TypeError, ValueError) as error:
         print(f"diagnostic accounting unavailable: {error}", file=sys.stderr)
         return 2
-    return 1 if args.require_complete else 0
+    return int(args.require_complete and not result["complete_workspace_certificate"])
 
 
 if __name__ == "__main__":

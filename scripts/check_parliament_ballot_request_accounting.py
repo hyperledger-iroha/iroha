@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_PATH = Path("scripts/check_parliament_ballot_resource_accounting.py")
+PRODUCTS_PATH = Path("scripts/parliament_ballot_field_products.py")  # Imported by the model.
 INTERCEPT = 4096
 SLOPE = Fraction(2_750_672 + 65_536, 740)
 # The current review preserves the logical PRG-input/hash-dispatch schedule.
@@ -30,7 +31,7 @@ REVIEWED_SOURCE_SHA256 = "012f6b4ade19a339983da868fbbf136fcdb51dd6e548c514227d3a
 
 def source_inventory(root: Path) -> dict[str, str]:
     """Hash the reviewed protocol/provider sources and imported count formulas."""
-    paths = {MODEL_PATH.as_posix()}
+    paths = {MODEL_PATH.as_posix(), PRODUCTS_PATH.as_posix()}
     for directory in ("crates/iroha_parliament_ballot_proof/src",
                       "crates/iroha_zkp_vole/src", "vendor/aes/src"):
         paths.update(path.relative_to(root).as_posix()
@@ -48,10 +49,15 @@ def inventory_digest(inventory: dict[str, str]) -> str:
 
 def load_model(root: Path):
     """Load only the already reviewed pure count functions, without its CLI."""
-    spec = importlib.util.spec_from_file_location("request_count_model", root / MODEL_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    loaded = []
+    for name, path in (("request_count_model", MODEL_PATH), ("request_field_products", PRODUCTS_PATH)):
+        spec = importlib.util.spec_from_file_location(name, root / path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        loaded.append(module)
+    model, products = loaded
+    model.field_products = lambda: products
+    return model
 
 
 def rational(value: Fraction | int) -> dict[str, int]:

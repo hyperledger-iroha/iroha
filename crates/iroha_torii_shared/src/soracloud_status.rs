@@ -92,7 +92,8 @@ pub struct SoracloudRevisionStatus {
     pub desired_replica_count: u16,
     /// Health of the revision on this node.
     pub health_status: SoraServiceHealthStatusV1,
-    /// Load in basis points.
+    /// Load in basis points from the last report about the service on the ledger, or 0 without one.
+    /// The node does not measure it.
     pub load_factor_bps: u16,
     /// Mailbox messages that wait in ledger state.
     pub authoritative_pending_mailbox_messages: u32,

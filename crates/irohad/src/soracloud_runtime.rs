@@ -6174,7 +6174,9 @@ impl SoracloudRuntimeManager {
                     peer_id: assignment.peer_id.clone(),
                     selected_guest_isa: assignment.selected_guest_isa,
                     health_status,
-                    load_factor_bps: plan.load_factor_bps,
+                    // Nothing measures the load of a replica. The plan mirrors a report about the
+                    // whole service that may be old, so it is no observation of this replica.
+                    load_factor_bps: 0,
                     materialized_bundle_hash: bundle.container.bundle_hash,
                     process_generation: deployment.process_generation,
                     config_generation: plan.config_generation,

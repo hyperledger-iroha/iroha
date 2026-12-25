@@ -2,8 +2,12 @@
 //!
 //! The generator keys one cipher per tree node and one per leaf, so key setup
 //! counts as much as encryption. Only the 15 encryption round keys are derived
-//! (FIPS 197 section 5.2). They stay in one array of the caller's frame and are
-//! erased with 15 vector writes. Nothing is allocated.
+//! (FIPS 197 section 5.2). Nothing is allocated.
+//!
+//! The round keys and the blocks being encrypted are secret. Both live in one
+//! [`Aes256`], which is made blank, is written in place, is never moved once it holds
+//! a secret and is erased on drop. Copies the compiler keeps in registers or spills
+//! from them are outside the reach of this code.
 //!
 //! Every instruction used runs in constant time. Lengths and counters are public.
 
@@ -75,25 +79,21 @@ mod lanes {
         vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(block), one))
     }
 
-    /// Encrypt `N` blocks. `AESE` adds its key before `SubBytes` and `ShiftRows`.
+    /// Encrypt `N` blocks in place. `AESE` adds its key before `SubBytes` and `ShiftRows`.
     #[inline]
     #[target_feature(enable = "neon,aes")]
-    pub(super) fn encrypt<const N: usize>(
-        keys: &[Lane; ROUND_KEYS],
-        mut blocks: [Lane; N],
-    ) -> [Lane; N] {
+    pub(super) fn encrypt<const N: usize>(keys: &[Lane; ROUND_KEYS], blocks: &mut [Lane; N]) {
         for key in &keys[..ROUND_KEYS - 2] {
-            for block in &mut blocks {
+            for block in &mut *blocks {
                 *block = vaesmcq_u8(vaeseq_u8(*block, *key));
             }
         }
-        for block in &mut blocks {
+        for block in blocks {
             *block = veorq_u8(
                 vaeseq_u8(*block, keys[ROUND_KEYS - 2]),
                 keys[ROUND_KEYS - 1],
             );
         }
-        blocks
     }
 
     /// `SubWord(w3)` in every word, for `key = w0 || w1 || w2 || w3`.
@@ -173,25 +173,21 @@ mod lanes {
         _mm_add_epi32(block, _mm_set_epi32(0, 0, 0, 1))
     }
 
-    /// Encrypt `N` blocks. `AESENC` adds its key after `MixColumns`.
+    /// Encrypt `N` blocks in place. `AESENC` adds its key after `MixColumns`.
     #[inline]
     #[target_feature(enable = "aes")]
-    pub(super) fn encrypt<const N: usize>(
-        keys: &[Lane; ROUND_KEYS],
-        mut blocks: [Lane; N],
-    ) -> [Lane; N] {
-        for block in &mut blocks {
+    pub(super) fn encrypt<const N: usize>(keys: &[Lane; ROUND_KEYS], blocks: &mut [Lane; N]) {
+        for block in &mut *blocks {
             *block = _mm_xor_si128(*block, keys[0]);
         }
         for key in &keys[1..ROUND_KEYS - 1] {
-            for block in &mut blocks {
+            for block in &mut *blocks {
                 *block = _mm_aesenc_si128(*block, *key);
             }
         }
-        for block in &mut blocks {
+        for block in blocks {
             *block = _mm_aesenclast_si128(*block, keys[ROUND_KEYS - 1]);
         }
-        blocks
     }
 
     /// `SubWord(w3)` in every word, for `key = w0 || w1 || w2 || w3`.
@@ -230,35 +226,49 @@ fn available() -> bool {
     available
 }
 
-/// The encryption key schedule of AES-256. Exists only on a CPU with AES
-/// instructions. **Secret**; erased on drop.
-pub(super) struct Aes256([Lane; ROUND_KEYS]);
+/// The working memory of AES-256 in counter mode: the encryption key schedule and the
+/// blocks being encrypted. Exists only on a CPU with AES instructions. **Secret** once
+/// used; erased on drop.
+pub(super) struct Aes256 {
+    keys: [Lane; ROUND_KEYS],
+    lanes: [Lane; LANES],
+}
 
 impl Aes256 {
-    /// Expand `seed`, or `None` on a CPU without AES instructions.
+    /// Zeros, or `None` on a CPU without AES instructions. There is no secret in the
+    /// value yet, so it may be moved.
     #[inline]
-    pub(super) fn new(seed: &[u8; 32]) -> Option<Self> {
+    pub(super) fn blank() -> Option<Self> {
         if !available() {
             return None;
         }
-        // SAFETY: `available` has checked the target features of `expand`.
-        Some(Self(unsafe { expand(seed) }))
+        // SAFETY: `available` has checked the target features of `zero`.
+        let zero = unsafe { zero() };
+        Some(Self {
+            keys: [zero; ROUND_KEYS],
+            lanes: [zero; LANES],
+        })
     }
 
-    /// Encrypt `block`, `block + 1`, ... into `out`, the counter being the
-    /// little-endian word at bytes `[0, 4)` of the block, modulo `2^32`. The last
-    /// block is truncated.
+    /// Expand `seed` in place and encrypt `block`, `block + 1`, ... into `out`, the
+    /// counter being the little-endian word at bytes `[0, 4)` of the block, modulo
+    /// `2^32`. The last block is truncated.
     #[inline]
-    pub(super) fn fill(&self, block: &[u8; BLOCK_BYTES], out: &mut [u8]) {
-        // SAFETY: a schedule is made by `new` only, after `available` has checked
-        // the target features of `stream`.
-        unsafe { stream(&self.0, block, out) }
+    pub(super) fn fill(&mut self, seed: &[u8; 32], block: &[u8; BLOCK_BYTES], out: &mut [u8]) {
+        // SAFETY: a value is made by `blank` only, after `available` has checked the
+        // target features of both functions.
+        unsafe {
+            expand(&mut self.keys, seed);
+            stream(&self.keys, &mut self.lanes, block, out);
+        }
     }
 }
 
 impl Drop for Aes256 {
+    #[inline]
     fn drop(&mut self) {
-        self.0.zeroize();
+        self.keys.zeroize();
+        self.lanes.zeroize();
     }
 }
 
@@ -268,9 +278,8 @@ impl ZeroizeOnDrop for Aes256 {}
 #[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,aes"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "aes"))]
-fn expand(seed: &[u8; 32]) -> [Lane; ROUND_KEYS] {
+fn expand(keys: &mut [Lane; ROUND_KEYS], seed: &[u8; 32]) {
     let (words, _) = seed.as_chunks::<8>();
-    let mut keys = [zero(); ROUND_KEYS];
     keys[0] = load(words[0], words[1]);
     keys[1] = load(words[2], words[3]);
     let mut constant = 1;
@@ -284,13 +293,17 @@ fn expand(seed: &[u8; 32]) -> [Lane; ROUND_KEYS] {
         };
         keys[index] = xor(prefix_xor(keys[index - 2]), word);
     }
-    keys
 }
 
-/// The body of [`Aes256::fill`].
+/// Counter mode under the round keys `keys`, with the blocks in `lanes`.
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,aes"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "aes"))]
-fn stream(keys: &[Lane; ROUND_KEYS], block: &[u8; BLOCK_BYTES], out: &mut [u8]) {
+fn stream(
+    keys: &[Lane; ROUND_KEYS],
+    lanes: &mut [Lane; LANES],
+    block: &[u8; BLOCK_BYTES],
+    out: &mut [u8],
+) {
     #[inline]
     #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,aes"))]
     #[cfg_attr(target_arch = "x86_64", target_feature(enable = "aes"))]
@@ -302,29 +315,33 @@ fn stream(keys: &[Lane; ROUND_KEYS], block: &[u8; BLOCK_BYTES], out: &mut [u8]) 
     }
 
     let (words, _) = block.as_chunks::<8>();
+    // Counter blocks are public. At most 2^32 are used, so the wrap never repeats one.
     let mut next = load(words[0], words[1]);
     let (blocks, tail) = out.as_chunks_mut::<BLOCK_BYTES>();
     let (batches, rest) = blocks.as_chunks_mut::<LANES>();
     for batch in batches {
-        let mut lanes = [next; LANES];
-        for lane in &mut lanes {
+        for lane in &mut *lanes {
             *lane = next;
-            // At most 2^32 blocks are produced, so the wrap never repeats a block.
             next = increment(next);
         }
-        for (out, lane) in batch.iter_mut().zip(encrypt(keys, lanes)) {
-            write(out, lane);
+        encrypt(keys, lanes);
+        for (out, lane) in batch.iter_mut().zip(&*lanes) {
+            write(out, *lane);
         }
     }
+    let [lane, ..] = lanes;
+    let single = std::array::from_mut(lane);
     for out in rest {
-        let [lane] = encrypt(keys, [next]);
+        single[0] = next;
         next = increment(next);
-        write(out, lane);
+        encrypt(keys, single);
+        write(out, single[0]);
     }
     if !tail.is_empty() {
-        let [lane] = encrypt(keys, [next]);
+        single[0] = next;
+        encrypt(keys, single);
         let mut last = [0u8; BLOCK_BYTES];
-        write(&mut last, lane);
+        write(&mut last, single[0]);
         tail.copy_from_slice(&last[..tail.len()]);
         last.zeroize();
     }
@@ -332,6 +349,8 @@ fn stream(keys: &[Lane; ROUND_KEYS], block: &[u8; BLOCK_BYTES], out: &mut [u8]) 
 
 #[cfg(test)]
 mod tests {
+    use std::mem::ManuallyDrop;
+
     use super::*;
 
     fn bytes(hex: &str) -> Vec<u8> {
@@ -354,21 +373,57 @@ mod tests {
             "749c47ab18501ddae2757e4f7401905acafaaae3e4d59b349adf6acebd10190d",
             "fe4890d1e6188d0b046df344706c631e",
         ));
-        let Some(cipher) = Aes256::new(seed.as_slice().try_into().expect("32 bytes")) else {
+        let Some(mut cipher) = Aes256::blank() else {
             assert!(!available());
             return;
         };
-        for (key, expected) in cipher.0.iter().zip(expected.chunks(16)) {
-            // SAFETY: `new` returned a schedule, so the CPU has the features.
+        cipher.fill(
+            seed.as_slice().try_into().expect("32 bytes"),
+            &[0; 16],
+            &mut [],
+        );
+        for (key, expected) in cipher.keys.iter().zip(expected.chunks(16)) {
+            // SAFETY: `blank` returned a value, so the CPU has the features.
             let (low, high) = unsafe { store(*key) };
             assert_eq!([low, high].concat(), expected);
+        }
+    }
+
+    /// Every length leaves round keys and output behind in the working memory. After
+    /// the drop all of it is zero.
+    #[test]
+    fn the_schedule_and_the_blocks_are_erased_on_drop() {
+        const BYTES: usize = size_of::<Aes256>();
+        assert_eq!(BYTES, 16 * (ROUND_KEYS + LANES));
+        for len in [0, 1, 16, 64, 128, 144] {
+            let Some(cipher) = Aes256::blank() else {
+                assert!(!available());
+                return;
+            };
+            let mut cipher = ManuallyDrop::new(cipher);
+            let mut out = vec![0; len];
+            cipher.fill(&[0x5a; 32], &[1; 16], &mut out);
+            let storage = &raw mut cipher;
+            let content = storage.cast::<[u8; BYTES]>();
+            // SAFETY: `storage` is a live local: registers without padding, all of them
+            // written. It stays live when the value in it is dropped, which happens
+            // once, and any content is valid as bytes.
+            let (used, dropped) = unsafe {
+                let used = content.read();
+                ManuallyDrop::drop(&mut *storage);
+                (used, content.read())
+            };
+            let (keys, lanes) = used.split_at(16 * ROUND_KEYS);
+            assert!(keys.as_chunks::<16>().0.iter().all(|key| *key != [0; 16]));
+            assert_eq!(lanes.iter().any(|byte| *byte != 0), len > 0, "{len}");
+            assert_eq!(dropped, [0; BYTES], "{len}");
         }
     }
 
     #[test]
     fn the_stream_is_the_block_by_block_encryption_across_a_counter_wrap() {
         let seed: [u8; 32] = core::array::from_fn(|index| u8::try_from(index).expect("small"));
-        let Some(cipher) = Aes256::new(&seed) else {
+        let Some(mut cipher) = Aes256::blank() else {
             assert!(!available());
             return;
         };
@@ -376,7 +431,7 @@ mod tests {
         let block: [u8; 16] =
             core::array::from_fn(|index| u8::try_from(index).expect("small") * 0x11);
         let mut out = [0u8; 16];
-        cipher.fill(&block, &mut out);
+        cipher.fill(&seed, &block, &mut out);
         assert_eq!(out.to_vec(), bytes("8ea2b7ca516745bfeafc49904b496089"));
 
         let mut start = block;
@@ -386,12 +441,12 @@ mod tests {
             let mut one = start;
             one[..4].copy_from_slice(&(u32::MAX - 10).wrapping_add(count).to_le_bytes());
             let mut out = [0u8; 16];
-            cipher.fill(&one, &mut out);
+            cipher.fill(&seed, &one, &mut out);
             expected.extend(out);
         }
         for len in 0..=expected.len() {
             let mut out = vec![0xa5u8; len + 1];
-            cipher.fill(&start, &mut out[..len]);
+            cipher.fill(&seed, &start, &mut out[..len]);
             assert_eq!(out[..len], expected[..len], "{len}");
             assert_eq!(out[len], 0xa5);
         }

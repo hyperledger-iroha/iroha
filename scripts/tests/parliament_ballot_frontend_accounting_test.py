@@ -290,7 +290,7 @@ def test_bound_inputs_and_charge_modes_are_validated():
 def test_source_drift_and_missing_inputs_fail_closed(monkeypatch, tmp_path):
     source = MODULE.source_inventory(ROOT)
     inventory = source["files"]
-    assert len(inventory) == 91 and "Cargo.lock" not in inventory
+    assert len(inventory) == 92 and "Cargo.lock" not in inventory
     assert source["locked_packages"] == MODULE.model.reviewed_source_inventory(ROOT)["locked_packages"]
     assert "crates/iroha_zkp_vole/src/field/accel.rs" in inventory
     with pytest.raises(ValueError, match="missing"):

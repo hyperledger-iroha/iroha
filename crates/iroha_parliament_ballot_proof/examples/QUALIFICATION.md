@@ -64,6 +64,13 @@ GPU allocation and RSS are excluded. Any unrelated concurrent Rust allocation ca
 contaminate these process-wide counters. These observations cannot establish a
 64 MiB verifier ceiling for a production adapter or a whole process.
 
+Each phase also has `scheduling`: the growth of the process counters over the phase,
+read before its clock starts and after it stops. Time on a CPU is `user_ns + system_ns`;
+on macOS `runnable_ns` minus that is time spent waiting for a CPU, and
+`instructions` and `cycles` compare builds independently of the load. Faults and
+context switches complete the picture. These counters explain an elapsed time. A
+verdict uses `elapsed_ns` alone.
+
 ## Malformed encoding observations
 
 `parliament_ballot_qualify malformed` accepts the same options and measures malformed encodings
@@ -106,8 +113,9 @@ malformed-observation runner. The standalone `qualify` example uses this same
 dispatch; temporary hosts need only the existing `qualification::run` entry point.
 
 It installs a global Rust counting allocator; the host must not install a second
-one. The host needs the ballot/backend dependencies and workspace Norito with its
-`json` feature. Its own `accel` feature must forward acceleration consistently so
+one. The host needs the backend, the ballot crate with its `diagnostics` feature,
+workspace Norito with its `json` feature and, on a Unix system (iOS and Android
+included), `libc` for the process counters. Its own `accel` feature must forward acceleration consistently so
 the report label agrees with its build. The entry point does not access arguments,
 environment variables or files itself. Device thermals, battery, resident footprint
 and operating-system state require separate host instrumentation. The caller must
