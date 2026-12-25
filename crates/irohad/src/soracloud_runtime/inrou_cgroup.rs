@@ -23,7 +23,7 @@ use std::{
 
 use eyre::WrapErr as _;
 use iroha_crypto::Hash;
-use iroha_data_model::soracloud::SoraResourceLimitsV1;
+use iroha_data_model::soracloud::{SORA_INROU_MAX_VCPUS_V1, SoraResourceLimitsV1};
 use iroha_inrou_owner::OwnerSlot;
 
 #[path = "inrou_cgroup/io_device.rs"]
@@ -36,12 +36,18 @@ const INROU_CGROUP_WORKER_PREFIX: &str = "worker-";
 const INROU_CGROUP_REQUIRED_CONTROLLERS: [&str; 4] = ["cpu", "io", "memory", "pids"];
 const INROU_CGROUP_PROC_MAX_BYTES: u64 = 64 * 1024;
 const INROU_CGROUP_CONTROL_MAX_BYTES: u64 = 1024 * 1024;
-const INROU_CGROUP_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const INROU_CGROUP_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const INROU_CGROUP_BARRIER_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const INROU_CGROUP_CPU_PERIOD_MICROS: u64 = 100_000;
 // This bounds only host-side bubblewrap/QEMU processes and threads. The guest
 // workload's task contract is independently enforced by `TasksMax=`.
-const INROU_CGROUP_QEMU_PIDS_MAX: u64 = 64;
+const INROU_CGROUP_QEMU_PIDS_MAX: u64 = 96;
+// QEMU starts one thread for each open disk request, up to this number. It aborts, and the guest
+// with it, when it cannot start a thread, so a busy disk must never reach the limit above.
+const QEMU_BLOCK_THREADS_MAX: u64 = 64;
+// The watchdog, two bubblewrap processes, and the main, RCU, signal and vCPU threads of QEMU.
+const QEMU_OTHER_TASKS_MAX: u64 = 6 + SORA_INROU_MAX_VCPUS_V1 as u64;
+const _: () = assert!(QEMU_BLOCK_THREADS_MAX + QEMU_OTHER_TASKS_MAX <= INROU_CGROUP_QEMU_PIDS_MAX);
 // Guest ephemeral storage is a capacity contract, not a throughput signal.
 // Use explicit host-safety ceilings for QEMU block-device traffic instead.
 const INROU_CGROUP_QEMU_IO_BYTES_PER_SEC_MAX: u64 = 64 * 1024 * 1024;

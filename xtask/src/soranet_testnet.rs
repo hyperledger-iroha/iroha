@@ -21,9 +21,14 @@ const KIT_FILES: &[(&str, &str)] = &[
         "02-checklist.md",
         include_str!("../templates/soranet_testnet/02-checklist.md"),
     ),
+    // The samples that the tests of the relay and of the orchestrator parse.
     (
-        "03-config-example.toml",
-        include_str!("../templates/soranet_testnet/03-config-example.toml"),
+        "03-relay.entry.json",
+        include_str!("../../tools/soranet-relay/deploy/config/relay.entry.json"),
+    ),
+    (
+        "03-orchestrator.json",
+        include_str!("../../fixtures/documentation/sorafs_compliance_policy.json"),
     ),
     (
         "04-telemetry.md",

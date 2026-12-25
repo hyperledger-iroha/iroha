@@ -72,6 +72,8 @@ network, a shipping client, or more than one host.
 A host is *quiet* when its load average is at most half its CPU count and a
 bare 5 ms timer misses no slot, with a 99th percentile interval of at most
 6 ms. On any other host T1 and T2 stay undecided. They are never passed.
+On Linux, `net.core.rmem_max` must have the value of the deployment guide. A relay that
+warns about its receive buffer gives no evidence.
 
 | Id | Criterion |
 |----|-----------|

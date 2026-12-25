@@ -2553,6 +2553,8 @@ drafts are separate. A candidate certificate cannot authorize enactment.
   uses `--resume` to persist a confirmed envelope before sending it. Until the
   nullifier and choice appear in the whole board, it can relay exactly those
   bytes after checking the seal, durable intent, proof and stamp again. The
+  driver casts the outstanding seats of a round in a random order, because the
+  corpus keeps the cast order and the seat order is public. The
   driver records each send opportunity under the seat lock and rotates from
   the original peer through repeated `--ballot-peer` arguments. Attempts are
   spaced by a quarter of the casting window, clamped to one through sixty

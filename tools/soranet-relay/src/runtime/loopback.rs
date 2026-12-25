@@ -10,7 +10,7 @@ use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime};
 use std::{
     future::pending,
     io,
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr},
     sync::Arc,
 };
 use tokio::{
@@ -67,7 +67,8 @@ impl RelayRuntime {
             .enable_all()
             .build()
             .map_err(quic)?;
-        let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).map_err(quic)?;
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let socket = crate::udp_socket::bind(address).map_err(quic)?;
         let address = socket.local_addr().map_err(quic)?;
         let endpoint = {
             let _entered = executor.enter();

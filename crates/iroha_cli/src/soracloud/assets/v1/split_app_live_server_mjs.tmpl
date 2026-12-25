@@ -29,12 +29,20 @@ function readJsonBody(req) {
     let raw = "";
     req.setEncoding("utf8");
     req.on("data", (chunk) => {
+      if (raw === null) {
+        return;
+      }
       raw += chunk;
       if (raw.length > 1024 * 1024) {
+        // Keep nothing of the rest.
+        raw = null;
         reject(new Error("request body exceeds 1 MiB"));
       }
     });
     req.on("end", () => {
+      if (raw === null) {
+        return;
+      }
       if (raw.trim().length === 0) {
         resolve({});
         return;
@@ -157,8 +165,18 @@ function buildSearchEvents(sessionId, record) {
   ];
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+// The path and query of a request, or null when it names none. A client chooses this text and the
+// Host header, and neither may end the server.
+function requestUrl(req) {
+  return req.url.startsWith("/") ? new URL(`http://localhost${req.url}`) : null;
+}
+
+async function handleRequest(req, res) {
+  const url = requestUrl(req);
+  if (!url) {
+    sendJson(res, 400, { error: "invalid request target" });
+    return;
+  }
   const pathname = url.pathname;
 
   if ((req.method === "GET" || req.method === "HEAD") && pathname === "/health") {
@@ -266,6 +284,17 @@ const server = http.createServer(async (req, res) => {
   }
 
   sendJson(res, 404, { error: "not found", path: pathname });
+}
+
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((error) => {
+    console.error(error);
+    if (res.headersSent) {
+      res.destroy();
+    } else {
+      sendJson(res, 500, { error: "internal error" });
+    }
+  });
 });
 
 server.listen(PORT, "0.0.0.0", () => {

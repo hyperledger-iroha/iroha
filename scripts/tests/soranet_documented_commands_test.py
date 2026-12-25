@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import subprocess
 from pathlib import Path
@@ -11,8 +12,11 @@ SORAFS_CLI = ROOT / "crates/sorafs_orchestrator/src/bin/sorafs_cli.rs"
 IROHA_SORAFS = ROOT / "crates/iroha_cli/src/commands/sorafs.rs"
 RELAY = ROOT / "tools/soranet-relay/src/main.rs"
 RELAY_CONFIG = ROOT / "tools/soranet-relay/src/config.rs"
+VPN_BACKEND = ROOT / "tools/sora-vpn-backend/src/daemon.rs"
+DEPLOY = ROOT / "tools/soranet-relay/deploy"
 
 
+@functools.cache
 def documents() -> dict[str, str]:
     listed = subprocess.run(
         ["git", "ls-files", "-z", "--", "specs/*.md", "docs/*.md", "tools/*.md"],
@@ -48,6 +52,39 @@ def unknown_sorafs_cli_commands(texts: dict[str, str], known: set[str]) -> list[
         for command in used.findall(text)
         if command not in known
     ]
+
+
+def unit_settings(name: str) -> dict[str, str]:
+    lines = (DEPLOY / "systemd" / name).read_text(encoding="utf-8").splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line and line[0] != "#")
+
+
+def test_the_unit_of_the_vpn_exit_fits_the_backend() -> None:
+    source = VPN_BACKEND.read_text(encoding="utf-8")
+    unit = unit_settings("sora-vpn-backend.service")
+    example = (DEPLOY / "systemd/vpn-backend.env.example").read_text(encoding="utf-8")
+    named = set(re.findall(r"\bSORANET_VPN_BACKEND_\w+(?==)", example))
+    assert "SORANET_VPN_BACKEND_BOOTSTRAP_SECRET_PATH" in named
+    assert named <= set(re.findall(r'env = "(\w+)"', source))
+
+    # The relay opens the socket through this group.
+    assert unit["Group"] == unit_settings("soranet-relay.service")["Group"]
+    defaults = re.findall(r'const DEFAULT_\w+: &str = "(?:unix:)?(/[^"]+)";', source)
+    assert len(defaults) == 2
+    assert unit["ProtectSystem"] == "strict"
+    for path in defaults:
+        assert Path(unit["ReadWritePaths"]) in Path(path).parents, path
+
+    # The backend sets `net.*.forwarding` in the network of the host, and needs `/dev/net/tun`.
+    assert unit["CapabilityBoundingSet"].split() == ["CAP_NET_ADMIN", "CAP_NET_RAW"]
+    assert unit["DeviceAllow"] == "/dev/net/tun rw"
+    broken_by = {"ProtectKernelTunables", "PrivateNetwork", "PrivateDevices", "PrivateUsers"}
+    assert broken_by.isdisjoint(unit)
+
+    # A session has a socket, an interface and at times a command with up to seven descriptors.
+    sessions = re.search(r"MAX_CONCURRENT_SESSIONS_V1: usize = (\d+);", source)
+    assert sessions is not None
+    assert int(unit["LimitNOFILE"]) >= 2 * 9 * int(sessions.group(1))
 
 
 def test_sorafs_cli_commands_exist() -> None:
@@ -155,3 +192,66 @@ def test_relay_settings_exist() -> None:
     # The orchestrator has its own section `compliance`. The handshake text calls the filter rejected.
     allowed = {"compliance.attestations", "pow.replay_filter"}
     assert {entry for entry in found if entry[1] not in allowed} == set()
+
+
+def unknown_test_filters(texts: dict[str, str], known: str) -> list[str]:
+    """Return the name filters of `cargo test` that select nothing: such a command succeeds."""
+    with_value = {"-p", "--package", "--features", "--test", "--bin"}
+    unknown = []
+    for name, text in texts.items():
+        joined = re.sub(r"\\\n\s*", " ", text)
+        for command in re.findall(r"cargo test ([^`\n|&;#]*)", joined):
+            words = command.rstrip(" .,)").split()
+            for before, word in zip(["", *words], words):
+                is_filter = re.fullmatch(r"[a-z][a-z0-9_:]*", word) is not None
+                if is_filter and before not in with_value and word.split("::")[-1] not in known:
+                    unknown.append(f"{name}: {word}")
+    return unknown
+
+
+def test_documented_tests_exist() -> None:
+    texts = {name: text for name, text in documents().items() if "soranet" in name}
+    kit = ROOT / "xtask/templates/soranet_testnet"
+    texts |= {path.name: path.read_text(encoding="utf-8") for path in kit.glob("*.md")}
+    sources = [
+        path.read_text(encoding="utf-8")
+        for folder in ("crates", "tools")
+        for package in (ROOT / folder).iterdir()
+        if re.search("soranet|sorafs|vpn|crypto|data_model", package.name)
+        for path in package.glob("**/*.rs")
+    ]
+    names = re.findall(r"\b(?:fn|mod) ([a-z][a-z0-9_]+)", "\n".join(sources))
+    assert unknown_test_filters(texts, "\n".join(names)) == []
+
+
+def test_a_filter_without_a_test_is_found() -> None:
+    texts = {
+        "a.md": "`cargo test -p relay -- --ignored smoke` and\n"
+        "cargo test -p relay --test whole \\\n  routes::real\n"
+    }
+    assert unknown_test_filters(texts, "real\nwhole_session") == ["a.md: smoke"]
+
+
+def test_the_rendered_testnet_kit_is_current() -> None:
+    source = ROOT / "xtask/src/soranet_testnet.rs"
+    listed = re.findall(
+        r'\(\s*"([^"]+)",\s*include_str!\("([^"]+)"\)', source.read_text(encoding="utf-8")
+    )
+    kit = ROOT / "fixtures/documentation/soranet_testnet_operator_kit"
+    assert sorted(name for name, _ in listed) == sorted(path.name for path in kit.iterdir())
+    for name, template in listed:
+        assert (kit / name).read_bytes() == (source.parent / template).read_bytes(), name
+
+
+def test_the_testnet_dashboard_reads_histograms_by_their_series() -> None:
+    metrics = (ROOT / "crates/iroha_telemetry/src/metrics.rs").read_text(encoding="utf-8")
+    kinds = dict(re.findall(r"pub ([a-z0-9_]+): ([a-z_]+)\(", metrics))
+    for path in (
+        "dashboard_templates/soranet_testnet_overview.json",
+        "alert_templates/soranet_testnet_rules.yml",
+    ):
+        text = (ROOT / path).read_text(encoding="utf-8")
+        for metric in re.findall(r"(?<!:)\b(?:soranet|sorafs)_[a-z0-9_]+(?=\{)", text):
+            stem = re.sub(r"_(bucket|sum|count)$", "", metric)
+            assert stem in kinds, f"{path}: nothing produces {metric}"
+            assert (stem != metric) == kinds[stem].startswith("histogram"), f"{path}: {metric}"

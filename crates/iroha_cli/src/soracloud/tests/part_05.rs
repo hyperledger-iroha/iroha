@@ -35,8 +35,7 @@ fn upgrade_returns_manifest_backed_service_projection() {
     let bundle_file = prepare_http_service_bundle(&dir, "upgrade");
     let key_pair = soracloud_fixture_key_pair(0x3F);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let upgrade_response =
-        mock_soracloud_draft_response("/v1/soracloud/upgrade", &authority, &key_pair);
+    let upgrade_response = mock_soracloud_draft_response(&authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -474,7 +473,7 @@ fn init_pii_app_template_scaffolds_private_policy_workflows() {
     assert!(
         service.state_bindings.iter().any(|binding| {
             binding.binding_name.as_ref() == "pii_records"
-                && binding.encryption == SoraStateEncryptionV1::FheCiphertext
+                && binding.encryption == SoraStateEncryptionV1::ClientCiphertext
                 && binding.key_prefix == "/state/pii/records"
         }),
         "pii_records private binding missing from pii-app template"
@@ -782,6 +781,170 @@ fn app_init_split_app_existing_repo_template_omits_starter_sources() {
         manifest.services.len(),
         2,
         "existing-repo mode must still wire both services into the app manifest"
+    );
+}
+#[test]
+fn app_init_existing_repo_keeps_the_files_of_the_repository() {
+    let dir = temp_dir("split_app_existing_repo_files");
+    fs::write(dir.join("README.md"), "our readme").unwrap();
+    fs::write(dir.join(".gitignore"), "our ignore\n").unwrap();
+    let init = |overwrite| {
+        AppInitArgs {
+            existing_repo: true,
+            overwrite,
+            ..app_scaffold_args(dir.clone(), "travel_ops", AppInitTemplate::SplitApp)
+        }
+        .run()
+    };
+    for overwrite in [false, true] {
+        let output = init(overwrite).unwrap();
+        assert_eq!(output.notes.len(), 2, "{:?}", output.notes);
+        assert_notes_contain(&output.notes, "services/live/build/, services/live/tmp/");
+        assert_notes_contain(&output.notes, "README.md");
+        assert!(
+            !output
+                .template_artifacts
+                .iter()
+                .any(|path| path.ends_with("README.md") || path.ends_with(".gitignore"))
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("README.md")).unwrap(),
+            "our readme"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            "our ignore\n"
+        );
+        assert!(dir.join("release.sh").exists());
+    }
+}
+#[test]
+fn a_new_workspace_names_every_existing_file_and_writes_nothing() {
+    let list = |dir: &Path| {
+        let mut names = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    for (template, existing) in [
+        (
+            AppInitTemplate::SplitApp,
+            ["README.md", "app_manifest.json", "release.sh"],
+        ),
+        (
+            AppInitTemplate::SingleApi,
+            ["README.md", "app_manifest.json", "doctor.sh"],
+        ),
+    ] {
+        let dir = temp_dir("workspace_conflicts");
+        for name in existing {
+            fs::write(dir.join(name), "ours").unwrap();
+        }
+        let error = app_scaffold_args(dir.clone(), "travel_ops", template)
+            .run()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing was written"), "{error}");
+        for name in existing {
+            assert!(error.contains(name), "{error}");
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), "ours");
+        }
+        assert_eq!(list(&dir), existing);
+    }
+    let dir = temp_dir("service_workspace_conflicts");
+    fs::write(dir.join("service_manifest.json"), "ours").unwrap();
+    let error = InitArgs {
+        output_dir: dir.clone(),
+        service_name: "echo_console".to_owned(),
+        service_version: "1.0.0".to_owned(),
+        template: InitTemplate::HttpService,
+        overwrite: false,
+    }
+    .run()
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("service_manifest.json"), "{error}");
+    assert_eq!(list(&dir), ["service_manifest.json"]);
+}
+/// Every generated file below `root`, by its path.
+fn generated_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+#[test]
+fn every_file_that_a_generated_readme_publishes_has_a_documented_source() {
+    let mut roots = [
+        InitTemplate::Site,
+        InitTemplate::Webapp,
+        InitTemplate::PiiApp,
+        InitTemplate::HayahiApp,
+        InitTemplate::HttpService,
+    ]
+    .map(|template| service_fixture("readme_sources", template).0)
+    .to_vec();
+    roots.push(single_api_fixture("readme_sources").0);
+    roots.push(split_app_fixture("readme_sources").0);
+    let (mut bundles, mut sites) = (0, 0);
+    for root in roots {
+        let files = generated_files(&root);
+        let scripts = files
+            .iter()
+            .filter(|path| path.extension().is_some_and(|extension| extension == "sh"))
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect::<String>();
+        for readme in files.iter().filter(|path| path.ends_with("README.md")) {
+            let body = fs::read_to_string(readme).unwrap();
+            for line in body.lines() {
+                let argument = |option: &str| {
+                    line.split_once(option)
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                };
+                if let Some(bundle) = argument("--bundle-file ") {
+                    bundles += 1;
+                    let name = Path::new(bundle).file_name().unwrap().to_str().unwrap();
+                    assert!(
+                        scripts.contains(name)
+                            || body.contains(&format!("compile it to `build/{name}`")),
+                        "{}: nothing builds {bundle}",
+                        readme.display()
+                    );
+                }
+                if let Some(site) = argument("sorafs toolkit pack ") {
+                    sites += 1;
+                    let project = readme.parent().unwrap().join(site);
+                    let package = project.parent().unwrap().join("package.json");
+                    assert!(
+                        package.exists(),
+                        "{}: nothing builds {site}",
+                        readme.display()
+                    );
+                }
+                if line.contains("KOTO_BIN=") {
+                    assert!(
+                        line.contains("KOTO_BIN_SHA256="),
+                        "{}: {line}",
+                        readme.display()
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        bundles >= 4 && sites >= 2,
+        "{bundles} bundles, {sites} sites"
     );
 }
 #[test]
@@ -1165,7 +1328,7 @@ fn app_doctor_validates_split_app_release_contract() {
     fs::create_dir_all(dir.join("services/vault/build")).expect("create vault build dir");
     fs::write(
         dir.join("services/live/build/live-api.tgz"),
-        b"doctor-live-bundle",
+        pack_test_inrou_bundle("app/server.mjs", 0o755, b"doctor-live-bundle"),
     )
     .expect("write live bundle");
     fs::write(
@@ -1211,6 +1374,26 @@ fn app_doctor_validates_split_app_release_contract() {
             .all(|check| check.name != "app_infra_manifest"),
         "local doctor must not claim that the post-publication app-infra manifest was validated"
     );
+    let archive_check = || {
+        let output = AppDoctorArgs {
+            manifest: dir.join("app_manifest.json"),
+        }
+        .run()
+        .expect("doctor should produce a report");
+        let check = output
+            .checks
+            .into_iter()
+            .find(|check| check.name == "bundle_archive:travel-ops_live")
+            .expect("the archive of an Inrou service is checked");
+        (output.ok, check.status, check.detail)
+    };
+    assert_eq!(archive_check().1, "pass");
+    fs::write(dir.join("services/live/build/live-api.tgz"), b"no archive")
+        .expect("break live bundle");
+    let (ok, status, detail) = archive_check();
+    assert!(!ok);
+    assert_eq!(status, "fail");
+    assert!(detail.contains("bundle-pack"), "{detail}");
     assert!(output.notes.iter().all(|note| !note.contains("deferred")));
     assert!(output.routes.iter().any(
         |route| route.service_name == "travel-ops_vault" && route.path == "/api/auth/challenge"
@@ -1265,7 +1448,7 @@ fn app_doctor_rejects_any_hosted_live_route_outside_api_v1() {
     fs::create_dir_all(dir.join("services/vault/build")).expect("create vault build dir");
     fs::write(
         dir.join("services/live/build/live-api.tgz"),
-        b"doctor-live-bundle",
+        pack_test_inrou_bundle("app/server.mjs", 0o755, b"doctor-live-bundle"),
     )
     .expect("write live bundle");
     fs::write(
@@ -1280,7 +1463,11 @@ fn app_doctor_rejects_any_hosted_live_route_outside_api_v1() {
     let artifact_dir = dir.join("artifacts");
     let admin_bundle_path = artifact_dir.join("admin-api.tgz");
     fs::create_dir_all(&artifact_dir).expect("create artifact dir");
-    fs::write(&admin_bundle_path, b"doctor-admin-bundle").expect("write admin bundle");
+    fs::write(
+        &admin_bundle_path,
+        pack_test_inrou_bundle("app/server.mjs", 0o755, b"doctor-admin-bundle"),
+    )
+    .expect("write admin bundle");
     let admin_container: UnpublishedContainerManifestV1 =
         load_json(&dir.join("services/live/container_manifest.json")).expect("live container");
     let mut admin_service: SoraServiceManifestV1 =
@@ -1400,8 +1587,7 @@ fn exercise_split_app_readiness(ready: bool) {
     }
     let key_pair = soracloud_fixture_key_pair(0x41);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response =
-        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         Some(&key_pair),
@@ -1566,8 +1752,7 @@ fn app_release_rejects_prepublished_inrou_guest_image_artifacts() {
         mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]);
     let key_pair = soracloud_fixture_key_pair(0x42);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response =
-        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         None,
@@ -1603,6 +1788,51 @@ fn app_release_rejects_prepublished_inrou_guest_image_artifacts() {
         server.requests().is_empty(),
         "draft decoding must fail before pin, register, or mutation requests"
     );
+}
+/// The ledger refuses these fields, and it would do so after the release had paid for its pins.
+#[test]
+fn app_manifest_fields_that_the_ledger_refuses_stop_the_release_offline() {
+    let (dir, _) = single_api_fixture("app_release_ledger_fields");
+    let path = dir.join("app_manifest.json");
+    let valid: SoracloudAppManifestV1 = load_json(&path).expect("app manifest");
+    valid.validate().expect("the template is valid");
+    let key_pair = soracloud_fixture_key_pair(0x47);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    install_mock_submission_config(&authority, &key_pair);
+    let server = MockHttpServer::start(BTreeMap::new());
+    let refused = |field: &str, edit: &dyn Fn(&mut SoracloudAppManifestV1)| {
+        let mut manifest = valid.clone();
+        edit(&mut manifest);
+        write_json(&path, &manifest).expect("write refused app manifest");
+        let error = AppReleaseMutationArgs {
+            manifest: path.clone(),
+            sorafs_retention_epoch: test_sorafs_retention_epoch(),
+            inrou_preseed_receipt: None,
+            receipt_out: None,
+            inrou_host_receipts: Vec::new(),
+            torii_url: Some(server.base_url.clone()),
+            api_token: None,
+            api_token_file: None,
+            timeout_secs: 5,
+        }
+        .run(MutationMode::Deploy, &authority, &key_pair)
+        .expect_err("the ledger refuses this field");
+        let error = format!("{error:#}");
+        assert!(error.contains(field), "{field}: {error}");
+    };
+    refused("public_url", &|app| {
+        app.public_url = "https://app.example/".to_owned();
+    });
+    refused("public_url", &|app| {
+        app.public_url = "https://App.example".to_owned();
+    });
+    refused("app_version", &|app| {
+        app.app_version = Some("1.0 beta".to_owned());
+    });
+    refused("mount_path", &|app| {
+        app.static_site.as_mut().expect("static site").mount_path = "/site/".to_owned();
+    });
+    assert!(server.requests().is_empty(), "nothing was sent or paid for");
 }
 #[test]
 fn app_local_plan_rejects_app_service_name_mismatch() {
@@ -2005,7 +2235,7 @@ fn init_hayahi_app_template_scaffolds_real_ivm_api_project() {
     assert!(
         service.state_bindings.iter().any(|binding| {
             binding.binding_name.as_ref() == "user_saved_searches"
-                && binding.encryption == SoraStateEncryptionV1::FheCiphertext
+                && binding.encryption == SoraStateEncryptionV1::ClientCiphertext
                 && binding.key_prefix == "/state/hayahi/users/saved_searches"
         }),
         "user_saved_searches private binding missing from hayahi-app template"
@@ -2013,7 +2243,7 @@ fn init_hayahi_app_template_scaffolds_real_ivm_api_project() {
     assert!(
         service.state_bindings.iter().any(|binding| {
             binding.binding_name.as_ref() == "user_preferences"
-                && binding.encryption == SoraStateEncryptionV1::FheCiphertext
+                && binding.encryption == SoraStateEncryptionV1::ClientCiphertext
                 && binding.key_prefix == "/state/hayahi/users/preferences"
         }),
         "user_preferences private binding missing from hayahi-app template"
@@ -2365,6 +2595,7 @@ fn app_status_filters_control_plane_status_to_split_app_services() {
         manifest: dir.join("app_manifest.json"),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run()
@@ -2514,6 +2745,7 @@ fn app_status_keeps_missing_manifest_services_visible() {
         manifest: dir.join("app_manifest.json"),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run()
@@ -2581,6 +2813,7 @@ fn app_status_projects_single_api_frontend_root_binding_url() {
         manifest: dir.join("app_manifest.json"),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run()
@@ -2625,6 +2858,70 @@ fn app_status_projects_single_api_frontend_root_binding_url() {
     );
 }
 #[test]
+fn an_app_release_that_status_cannot_confirm_names_its_transaction() {
+    if !bash_available() {
+        return;
+    }
+    let (dir, _) = single_api_fixture("single_api_release_unconfirmed");
+    let build_script = dir.join("build-and-sync.sh");
+    fs::write(&build_script, STATIC_ASSETS_V1[5]).expect("write release build script");
+    mark_template_file_executable(&build_script).expect("mark release build script executable");
+    fs::create_dir_all(dir.join("web/dist")).expect("create web dist dir");
+    fs::write(dir.join("web/dist/index.html"), "<!doctype html>").expect("write web index");
+    fs::create_dir_all(dir.join("services/api/build")).expect("create api build dir");
+    fs::write(dir.join("services/api/build/api-service.to"), b"api bundle")
+        .expect("write api bundle");
+    sync_test_app_manifests(&dir);
+    let key_pair = soracloud_fixture_key_pair(0x74);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let route = "/v1/soracloud/apps/deploy";
+    let server = mock_bundle_mutation_server_with_later_status(
+        &dir,
+        None,
+        route,
+        &mock_soracloud_draft_response(&authority, &key_pair),
+        (
+            &mock_control_plane_status_payload(&["travel-ops_api"]),
+            MockHttpResponse {
+                status: "503 Service Unavailable",
+                content_type: "text/plain",
+                body: b"catching up".to_vec(),
+            },
+        ),
+        "encode pin register response",
+        "encode deploy draft response",
+    );
+    let sent = Hash::new(b"accepted app transaction");
+    install_mock_submission_config(&authority, &key_pair);
+    SORACLOUD_TEST_SUBMISSION.with(|slot| *slot.borrow_mut() = Some(Ok(sent)));
+    let error = AppReleaseArgs {
+        mutation: AppReleaseMutationArgs {
+            manifest: dir.join("app_manifest.json"),
+            sorafs_retention_epoch: test_sorafs_retention_epoch(),
+            torii_url: Some(server.base_url.clone()),
+            api_token: None,
+            timeout_secs: 5,
+            inrou_preseed_receipt: None,
+            receipt_out: None,
+            inrou_host_receipts: Vec::new(),
+            api_token_file: None,
+        },
+        dry_run: false,
+    }
+    .run(MutationMode::Deploy, &authority, &key_pair)
+    .expect_err("an unavailable status page cannot confirm a release");
+    install_mock_submission_config(&authority, &key_pair);
+    let error = format!("{error:#}");
+    assert!(error.contains(&sent.to_string()), "{error}");
+    assert!(
+        error.contains("Check app status before retrying"),
+        "{error}"
+    );
+    let posts = server.requests();
+    let posts = posts.iter().filter(|request| request.path == route);
+    assert_eq!(posts.count(), 1);
+}
+#[test]
 fn app_deploy_single_api_root_binding_injects_reserved_static_site_config() {
     let (dir, _) = single_api_fixture("single_api_root_binding_deploy");
     fs::create_dir_all(dir.join("web/dist")).expect("create web dist dir");
@@ -2643,8 +2940,7 @@ fn app_deploy_single_api_root_binding_injects_reserved_static_site_config() {
     let key_pair = soracloud_fixture_key_pair(0x43);
     let authority = AccountId::new(key_pair.public_key().clone());
     let status_payload = mock_control_plane_status_payload(&["travel-ops_api"]);
-    let draft_response =
-        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         None,

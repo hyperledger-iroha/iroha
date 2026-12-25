@@ -62,6 +62,13 @@ the VPN alone for them.
   to it. `connect` refuses a host whose `/etc/resolv.conf` names another server than
   its stub, but the file can change during a session, and a program can ask a server
   of its own choice. One in the local network is reachable.
+- **Search domains of another network.** systemd-resolved sends a name to the
+  interface with the most specific matching domain. If the local network announces the
+  search domain `com`, its name server gets every query below `com`, outside the
+  tunnel. Single-label names are also asked in the local network with LLMNR. A user who
+  does not trust the local network must ignore its domains and name servers, for
+  example with `UseDomains=no` in systemd-networkd or `ipv4.ignore-auto-dns` and
+  `ipv6.ignore-auto-dns` in NetworkManager.
 - **Removed routes.** If other software removes routes of the VPN, traffic can leave
   until the next [check](#changes-of-the-host), at most about 5 seconds later. After a
   session has failed, nothing checks the routes any more.
@@ -332,9 +339,11 @@ that is older than 60 seconds or was used before, also after a restart.
 - It changes the forwarding settings of the host once, records the previous values,
   and restores them when it stops or after a crash at the next start. It does not
   know whether another program has come to depend on forwarding in the meantime.
-- One client address can have 512 connections at a time. The kernel would otherwise
-  let one client fill the connection table of the host. New connections above the
-  limit are dropped.
+- One client address can have 512 connections at a time, and it can open 512 at once
+  and 16 per second after that. The kernel would otherwise let one client fill the
+  connection table of the host, also with closed connections, which stay there for two
+  minutes. The first packets of further connections are dropped. An answered UDP
+  exchange, for example a name query, counts as open for 30 seconds or longer.
 - It serves 128 sessions at once.
 
 ## Linux controller
@@ -483,15 +492,11 @@ network matters.
 | Processes, messages between them, and the system-call filter | `cargo test -p sora-vpn-helper` |
 | Rights of the worker, also one that root has made inheritable, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored privilege` |
 | Children of system programs, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored command` |
-| Interface of the client, also a persistent one, as root | `unshare --net cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored tun` |
+| Interface of the client, also a persistent one, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored tun` in a network and mount namespace of its own, with `/sys` mounted there again |
+| Routes of a whole session with three kinds of router: preparation, `ip route flush`, roaming, a crash and the clean-up, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored kernel` in the same way |
 | Interface, firewall, limit of connections and flows of the exit | `sudo -E unshare --net cargo test -p sora-vpn-backend --lib -- --ignored` |
 
 No test exists yet for a `connect` of the installed program, a complete session between
-two hosts, or the routes and name servers of a real host. The last one has to include:
+two hosts, or the name servers of a real host. Still to check there:
 
-- a router that is `onlink`, and an IPv6 router for IPv4: `ip route` must accept, list
-  and delete the exempt route as the controller writes it, with the protocol number 222;
-- `ip route flush` during a session, after which the routes must be back;
-- `install-check` with the `/etc/resolv.conf` of the common distributions; and
-- a client of the exit that opens and closes many short connections, which must not
-  reach the limit of 512.
+- `install-check` with the `/etc/resolv.conf` of the common distributions.

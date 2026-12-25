@@ -4,7 +4,8 @@ use super::*;
 use crate::soranet::{RelayId, governance::DirectoryChain};
 use iroha_crypto::soranet::certificate::{PRIVATE_READ_ENDPOINT_TAG, leaf_certificate_spki_sha256};
 use quinn::{
-    Incoming, ServerConfig, crypto::rustls::QuicServerConfig, rustls::pki_types::PrivateKeyDer,
+    Incoming, NoneTokenLog, ServerConfig, ValidationTokenConfig, crypto::rustls::QuicServerConfig,
+    rustls::pki_types::PrivateKeyDer,
 };
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ const MAX_INCOMING: usize = 64;
 const INCOMING_BYTES: u64 = 64 * 1024;
 
 /// TLS identity of a private-read listener with its QUIC settings: one ordered
-/// stream per connection, no early data, resumption, datagrams or migration.
+/// stream per connection, no early data, resumption, reusable tokens, datagrams or migration.
 pub struct ReadIdentity {
     config: ServerConfig,
     spki: [u8; 32],
@@ -42,8 +43,12 @@ impl ReadIdentity {
         tls.max_early_data_size = 0;
         tls.send_tls13_tickets = 0;
         let crypto = QuicServerConfig::try_from(tls).map_err(|_| invalid())?;
+        // A token that a reader can reuse would replace the proof of its address for two weeks.
+        let mut tokens = ValidationTokenConfig::default();
+        tokens.sent(0).log(Arc::new(NoneTokenLog));
         let mut config = ServerConfig::with_crypto(Arc::new(crypto));
         config
+            .validation_token_config(tokens)
             .transport_config(transport(1)?)
             .max_incoming(MAX_INCOMING)
             .incoming_buffer_size(INCOMING_BYTES)

@@ -6604,7 +6604,7 @@ impl SoranetHandshakePow {
         actual::SoranetPow::DEFAULT_PUZZLE_WORK_CAPACITY_PER_DIRECTION
     }
     const fn default_revocation_store_capacity() -> u64 {
-        8_192
+        iroha_crypto::soranet::pow::TICKET_REVOCATION_STORE_MAX_ENTRIES_V1 as u64
     }
     const fn default_revocation_store_ttl() -> u64 {
         900

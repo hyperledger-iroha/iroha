@@ -456,3 +456,26 @@ def test_the_systemd_samples_use_the_spool_of_the_relay() -> None:
     relay_unit = (deploy / "systemd/soranet-relay.service").read_text(encoding="utf-8")
     for account in ("User=soranet", "Group=soranet", "UMask=0077"):
         assert account in relay_unit and account in unit
+
+
+def test_the_relay_unit_lets_the_relay_write_every_path_of_the_sample() -> None:
+    deploy = MODULE_PATH.parents[1] / "tools/soranet-relay/deploy"
+    relay = json.loads((deploy / "config/relay.entry.json").read_text(encoding="utf-8"))
+    unit = (deploy / "systemd/soranet-relay.service").read_text(encoding="utf-8")
+    settings = dict(
+        line.split("=", 1) for line in unit.splitlines() if "=" in line and line[0] != "#"
+    )
+    assert settings["ProtectSystem"] == "strict"
+    assert settings["CapabilityBoundingSet"] == ""
+    writable = [
+        Path("/var/lib") / settings["StateDirectory"],
+        Path("/var/log") / settings["LogsDirectory"],
+    ]
+    for path in (
+        relay["pow"]["revocation_store_path"],
+        relay["pow"]["token"]["replay_store_path"],
+        relay["compliance"]["log_path"],
+        relay["compliance"]["pipeline_spool_dir"],
+        relay["guard_directory"]["pinning_proof_path"],
+    ):
+        assert any(parent in Path(path).parents for parent in writable), path

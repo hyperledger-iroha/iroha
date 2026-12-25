@@ -268,7 +268,8 @@ The relay component enforces these bounds on its dormant transport path.
   `descriptor_commit_hex` (array) and optional `cooldown_secs`; the relay merges the file with
   any statically configured entries and refreshes the set every `refresh_secs`. A document
   without `cooldown_secs` uses the configured cooldown. A document that cannot be read at a
-  refresh leaves the last policy in force.
+  refresh, or that has one invalid entry, leaves the last policy in force. At startup, it is
+  an error.
 - **Slowloris detection.** Clients that repeatedly time out or take longer than
   `pow.slowloris.max_handshake_millis` accrue penalty points. Hitting the threshold applies
   the same throttle path so padding/congestion resources are not tied up by intentionally
@@ -424,7 +425,8 @@ admission commitment described above, and carry an issuance/expiry window constr
 tokens whose revocation digest appears in either inline configuration or the
 external revocation list loaded from disk.
 
-- **Minting.** The `soranet-admission-token` binary (new in SNNet-16D) replaces the
+- **Minting.** The `soranet_admission_token` binary mints a token for one relay and one
+  admission transcript. It uses ML-DSA-44, the only suite that relays accept:
 
   ```bash
   cargo run -p soranet-relay --features dev-tools --bin soranet_admission_token -- mint \
@@ -438,17 +440,17 @@ external revocation list loaded from disk.
 
   The command emits a Norito JSON object with one base64 bearer encoding, token
   identifier, issuer fingerprint, flags, and RFC3339 timestamps. Set `--output`
-  to persist the JSON bundle or switch `--format` to `base64`/`hex` for a single
-  raw-frame encoding. File output is owner-private and refuses to replace an
+  to persist the JSON bundle or switch `--format` to `base64`/`hex`/`binary` for the
+  raw frame alone. `inspect` and `revoke --token-file` read the `binary` form. File output
+  is owner-private and refuses to replace an
   existing path. The issuer-secret file must be owned by the invoking user,
   have no group/other permissions, and have exactly one link. Use
   `--issuer-secret-file -` for bounded standard-input delivery.
 
   The general `iroha app sorafs handshake token issue` command applies the same
   non-argv rule: `--issuer-secret-key` names an owner-private, single-link raw
-  key file whose length must exactly match `--suite`; the public-key file is
-  opened without following links and must match that suite's exact public-key
-  width. `--output` is mandatory, creates a new mode-0600 file without
+  ML-DSA-44 key file of exactly 2,560 bytes; the public-key file is
+  opened without following links and must have exactly 1,312 bytes. `--output` is mandatory, creates a new mode-0600 file without
   clobbering an existing path, and the command reports only token metadata on
   stdout. `iroha app sorafs handshake token id` likewise accepts bearer bytes only
   from an owner-private bounded binary `--token` file. `issue` writes base64url
@@ -479,9 +481,10 @@ external revocation list loaded from disk.
   prints the merged set. Revocation updates hold a stable, owner-private, no-follow
   sibling lock across the full read-modify-replace transaction, use a
   same-directory atomic replacement, refuse linked or writable-by-others state,
-  and durably sync any newly created parent chain, the file, and its custodied
-  parent directory. Concurrent helpers therefore cannot silently lose an
-  accepted revocation. The new file keeps the group and mode of the old one, so an
+  and durably sync the file and its custodied parent directory. Concurrent helpers
+  therefore cannot silently lose an accepted revocation. The command extends an
+  existing list and never creates one: after a loss, a list with only the new entry
+  would make every earlier revoked token valid again. The new file keeps the group and mode of the old one, so an
   administrator can revoke tokens while the relay reads the list under its own
   account.
 
@@ -752,7 +755,7 @@ The complete encoded vector is limited to 4,096 bytes.
 | 0x0201     | `snnet.role`         | `role_bits:u8` (`0x01` guard, `0x02` middle, `0x04` exit)                      | Relays MUST emit exactly one entry; clients omit. |
 | 0x0202     | `snnet.padding`      | `u16` padded cell size (little-endian)                                         | Used to negotiate circuit padding buckets. |
 | 0x0203     | `snnet.constant_rate` | Exactly four bytes: `version:u8` `flags:u8` `cell_bytes:u16` (little-endian) | Advertises SNNet-17A pacing support; v1 requires `cell_bytes = 1024`, and `flags & 0x01` requires strict constant-rate transport. |
-| 0x7Fxx     | GREASE fillers       | Arbitrary bytes                                                                | Implementations MUST ignore and preserve order. Clients emit ≥2 per handshake. |
+| 0x7Fxx     | GREASE fillers       | Arbitrary bytes                                                                | Implementations MUST ignore and preserve order. Clients emit ≥2 per handshake. The relay repeats them in its reply, whose vector is also limited to 4,096 bytes, and leaves at least 1,024 bytes for them. |
 
 For `snnet.pqkem`, `snnet.pqsig`, and `snnet.constant_rate`, bit `0x01` is the
 only defined first-release flag; parsers reject every reserved flag bit. The
@@ -1157,7 +1160,9 @@ Both paths remain behind the relay QUIC gate.
 - **Best-effort cover** sends one fixed-size DATAGRAM of zeros at a fixed interval. A circuit that
   negotiated best-effort constant rate uses the 1,024-byte cell and the tick of the relay's profile.
   Any other circuit uses `padding.cell_size` and `padding.max_idle_millis`, and skips a cell when the
-  optional budget that all circuits share is empty. No circuit runs both. Application data stays on
+  optional budget that all circuits share is empty. The relay warns at startup if
+  `padding.global_rate_limit_bytes_per_sec` cannot cover `congestion.max_active_circuits`.
+  No circuit runs both. Application data stays on
   variable-length SNR1 streams next to the cover, so its volume and timing remain visible.
 - **Strict V1** has its own activation gate. Each side sends one 1,024-byte DATAGRAM per tick, which
   carries payload, a repair or cover, and always a receipt for what arrived. A slot that the host or

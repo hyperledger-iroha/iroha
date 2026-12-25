@@ -25,7 +25,7 @@ block times and do not verify snapshot I/O or native startup.
 
 ## A receipt can register an account ID again that a rekey gave up
 
-**Source review** on 2026-12-23: confirmed by reading, not reproduced on a node. **Fixed** by `iroha.kaigi.sessions.v1` (rows 1 and 2 below; a root is exposed until its governance activates that addition) and by the restore checks of the same change (row 3, for every root). Rust tests: `a_transfer_cannot_bring_a_given_up_id_back` and `a_given_up_id_that_came_back_is_nobody_in_the_call` in `crates/iroha_core/src/smartcontracts/isi/kaigi/session/tests.rs`; their run is **Pending**.
+**Source review** on 2026-12-23: confirmed by reading, not reproduced on a node. **Fixed** by `iroha.kaigi.sessions.v1` (rows 1 and 2 below; a root is exposed until its governance activates that addition) and by the restore checks of the same change (row 3, for every root). Rust tests: `a_transfer_cannot_bring_a_given_up_id_back` and `a_given_up_id_that_came_back_is_nobody_in_the_call` in `crates/iroha_core/src/smartcontracts/isi/kaigi/session/tests.rs`. Both **passed** on 2026-12-24, on commit `537c567343` with the Kaigi changes that were committed after it.
 
 A rekey keeps the old ID in the persisted history, and registration by instruction refuses that ID
 (`ensure_account_id_is_not_retired_rekey_predecessor`, `kaigi.rs`). Implicit creation does not ask:

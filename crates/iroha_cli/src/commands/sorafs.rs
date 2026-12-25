@@ -177,7 +177,7 @@ use soranet_pq::MlDsaSuite;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     convert::TryFrom,
-    fmt::{self, Write as _},
+    fmt::Write as _,
     fs,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -327,32 +327,6 @@ macro_rules! test_items {
 
 #[cfg(test)]
 const ML_KEM_768_PUBLIC_LEN: usize = 1184;
-#[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
-enum MlDsaSuiteArg {
-    #[default]
-    #[value(name = "mldsa44")]
-    MlDsa44,
-    #[value(name = "mldsa65")]
-    MlDsa65,
-    #[value(name = "mldsa87")]
-    MlDsa87,
-}
-impl MlDsaSuiteArg {
-    fn as_suite(self) -> MlDsaSuite {
-        match self {
-            Self::MlDsa44 => MlDsaSuite::MlDsa44,
-            Self::MlDsa65 => MlDsaSuite::MlDsa65,
-            Self::MlDsa87 => MlDsaSuite::MlDsa87,
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            Self::MlDsa44 => "ML-DSA-44",
-            Self::MlDsa65 => "ML-DSA-65",
-            Self::MlDsa87 => "ML-DSA-87",
-        }
-    }
-}
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum StorageClassArg {
     #[value(name = "hot")]
@@ -503,11 +477,6 @@ mod telemetry_summary_tests {
         let mut summary = norito::json::Map::new();
         insert_summary_telemetry_region(&mut summary, None);
         assert!(!summary.contains_key("telemetry_region"));
-    }
-}
-impl fmt::Display for MlDsaSuiteArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label())
     }
 }
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
@@ -9086,18 +9055,18 @@ impl_run_for_subcommand!(HandshakeTokenCommand => Issue, Id, Fingerprint);
 // signature the frame can structurally advertise.
 const HANDSHAKE_TOKEN_FILE_MAX_BYTES_V1: usize = 65_671;
 const HANDSHAKE_MLDSA_PUBLIC_KEY_MAX_BYTES_V1: usize = 2_592;
+// Relays and the puzzle service verify admission tokens with this suite only.
+const ADMISSION_TOKEN_SUITE: MlDsaSuite = MlDsaSuite::MlDsa44;
+const ADMISSION_TOKEN_SUITE_LABEL: &str = "ML-DSA-44";
 #[derive(clap::Args, Debug)]
 pub struct HandshakeTokenIssueArgs {
-    /// ML-DSA suite used to sign the token (mldsa44, mldsa65, mldsa87).
-    #[arg(long = "suite", value_enum, default_value_t = MlDsaSuiteArg::default())]
-    suite: MlDsaSuiteArg,
-    /// Path to the issuer ML-DSA secret key (raw bytes).
+    /// Path to the issuer ML-DSA-44 secret key (raw bytes).
     ///
     /// The file must be owner-private, single-link, and opened without following
     /// symbolic links. Secret key bytes are never accepted directly on argv.
     #[arg(long = "issuer-secret-key", value_name = "PATH")]
     issuer_secret_key: PathBuf,
-    /// Path to the issuer ML-DSA public key (raw bytes).
+    /// Path to the issuer ML-DSA-44 public key (raw bytes).
     #[arg(
         long = "issuer-public-key",
         value_name = "PATH",
@@ -9146,7 +9115,6 @@ pub struct HandshakeTokenIssueArgs {
 struct TokenIssueArtifacts {
     token: AdmissionToken,
     token_bytes: Vec<u8>,
-    suite: MlDsaSuiteArg,
     issued_dt: OffsetDateTime,
     expires_dt: OffsetDateTime,
     ttl_secs: u64,
@@ -9182,11 +9150,10 @@ impl HandshakeTokenIssueArgs {
         C: RunContext,
         R: Rng + CryptoRng,
     {
-        let suite = self.suite;
         let secret_key = read_owner_private_handshake_file(
             &self.issuer_secret_key,
-            suite.as_suite().secret_key_len(),
-            Some(suite.as_suite().secret_key_len()),
+            ADMISSION_TOKEN_SUITE.secret_key_len(),
+            Some(ADMISSION_TOKEN_SUITE.secret_key_len()),
             "--issuer-secret-key",
         )?;
         let public_key = materialise_key_bytes(
@@ -9194,8 +9161,8 @@ impl HandshakeTokenIssueArgs {
             self.issuer_public_hex.as_deref(),
             "--issuer-public-key",
             "--issuer-public-hex",
-            suite.as_suite().public_key_len(),
-            Some(suite.as_suite().public_key_len()),
+            ADMISSION_TOKEN_SUITE.public_key_len(),
+            Some(ADMISSION_TOKEN_SUITE.public_key_len()),
         )?;
         let relay_id = parse_hex_array::<32>(&self.relay_id, "--relay-id")?;
         let transcript_hash = parse_hex_array::<32>(&self.transcript_hash, "--transcript-hash")?;
@@ -9238,7 +9205,7 @@ impl HandshakeTokenIssueArgs {
             })?);
         let flags = self.flags.unwrap_or(0);
         let token = AdmissionToken::mint(
-            suite.as_suite(),
+            ADMISSION_TOKEN_SUITE,
             &secret_key,
             issuer_fingerprint,
             relay_id,
@@ -9253,7 +9220,6 @@ impl HandshakeTokenIssueArgs {
         Ok(TokenIssueArtifacts {
             token,
             token_bytes,
-            suite,
             issued_dt,
             expires_dt,
             ttl_secs,
@@ -9285,7 +9251,7 @@ impl HandshakeTokenIssueArgs {
             .format(&Rfc3339)
             .map_err(|err| eyre!("failed to format expires_at: {err}"))?;
         let mut obj = Map::new();
-        obj.insert("suite".into(), Value::from(artifacts.suite.to_string()));
+        obj.insert("suite".into(), Value::from(ADMISSION_TOKEN_SUITE_LABEL));
         obj.insert(
             "token_length".into(),
             Value::from(artifacts.token_bytes.len() as u64),
@@ -9387,7 +9353,7 @@ fn render_token_issue_text(
         .unwrap_or(artifacts.ttl_secs);
     let mut out = String::new();
     let _ = writeln!(out, "SoraNet admission token issued");
-    let _ = writeln!(out, "suite: {}", artifacts.suite);
+    let _ = writeln!(out, "suite: {ADMISSION_TOKEN_SUITE_LABEL}");
     let _ = writeln!(out, "token_id_hex: {token_id_hex}");
     let _ = writeln!(out, "issuer_fingerprint_hex: {fingerprint_hex}");
     let _ = writeln!(out, "relay_id_hex: {relay_id_hex}");

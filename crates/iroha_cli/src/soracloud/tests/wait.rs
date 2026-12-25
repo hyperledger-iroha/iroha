@@ -471,3 +471,67 @@ fn wait_ends_when_the_network_refused_the_transaction() {
         }
     }
 }
+
+#[test]
+fn wait_ends_when_a_later_change_replaced_the_committed_release() {
+    let (dir, _) = service_fixture("wait_replaced", InitTemplate::HttpService);
+    let (path, ready) = saved_release(&dir, &soracloud_fixture_key_pair(0x4A));
+    let mut payload: Value = json::from_slice(&ready.body).unwrap();
+    for report in ["latest_revision", "inrou_readiness"] {
+        *payload
+            .pointer_mut(&format!(
+                "/control_plane/services/0/{report}/process_generation"
+            ))
+            .unwrap() = Value::from(2_u64);
+    }
+    let receipt: Value = json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let hash: Hash = json::from_value(
+        receipt
+            .pointer("/release/submission/submitted_tx_hash")
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    let hash = HashOf::<SignedTransaction>::from_untyped_unchecked(hash).to_string();
+    // Without the committed state, the later revision may be what made the transaction fail.
+    for (resolved_from, ends) in [("state", true), ("queue", false)] {
+        let status = PipelineTransactionStatusResponse::new(
+            hash.clone(),
+            iroha_torii_shared::PipelineTransactionStatus {
+                kind: "Applied".to_owned(),
+                block_height: ends.then_some(7),
+            },
+            "global".to_owned(),
+            resolved_from.to_owned(),
+        );
+        let server = MockHttpServer::start(BTreeMap::from([
+            (
+                "/v1/soracloud/status".to_owned(),
+                MockHttpResponse::json(json::to_vec(&payload).unwrap()),
+            ),
+            (
+                format!("/v1/pipeline/transactions/status?hash={hash}&scope=global"),
+                MockHttpResponse::json(json::to_vec(&status).unwrap()),
+            ),
+        ]));
+        let output = parse_wait(&path, &server.base_url, if ends { "60" } else { "1" })
+            .unwrap()
+            .execute()
+            .unwrap();
+        let output = json::to_value(&output).unwrap();
+        assert_eq!(output["ready"], Value::from(false));
+        assert_eq!(output["replaced"], Value::from(ends));
+        assert_eq!(output["timed_out"], Value::from(!ends));
+        assert_eq!(
+            output.pointer("/services/0/replaced_by_generation"),
+            Some(&Value::from(2_u64))
+        );
+        if ends {
+            assert_eq!(
+                server.requests().len(),
+                2,
+                "a replaced release ends the wait at once"
+            );
+        }
+    }
+}

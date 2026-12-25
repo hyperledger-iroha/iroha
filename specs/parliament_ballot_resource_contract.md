@@ -236,8 +236,24 @@ checks the ordinary movement of the provider pair from the constructor
 through each of the five direct fill calls to the two encryption call
 sites in each rebuilt image. This assumes the selected constructor
 path, correct relocation, ABI preservation and no unmodeled entry.
-Allocator bodies, actual runtime selection, alternate builds and
-exceptional exits remain open.
+The [drop audit](../scripts/parliament_ballot_worker_drop.py) checks the
+exception tables for all five calls. The cleanup paths converge on three
+calls to the provider drop wrapper. A fourth call handles an ordinary
+leaf drop. For an intact provider pair with nonzero size, either ordinary
+return or cleanup after the indirect drop reaches one deallocation of the
+same 960-byte box. The wrapper executes 18 instructions on the ordinary
+path. On unwind it executes ten through the drop call and eight from the
+cleanup entry through the call to resume unwinding. These counts exclude
+the bodies reached by the calls.
+
+With one consuming drop per constructed box, 19,133 candidate constructions
+allow at most 344,394 ordinary wrapper instructions. Inlined drops do not
+enter the wrapper. The 18,367,680 cumulative bytes released refer to the
+boxes already charged above. The check assumes register restoration and
+ordinary completion of scratch cleanup and deallocation. It leaves actual
+runtime selection, inlined release paths, the unwinder and allocator bodies
+open. A separate capture needs fresh stack and component reports and
+`--recompute`. The reference measurement keeps its own timing verdict.
 
 Charging every outer schema request as a cache miss gives 1,180 bytes
 across 16 SHA-256 inputs for registration and 1,711 bytes across 20
@@ -320,16 +336,36 @@ from outside the backend during its trace.
   overlap during growth and errors. Byte totals still charge all scratch
   allocations in each stage together.
 
+The [context owner calculation](../scripts/parliament_ballot_context_owners.py)
+refines the ordinary decode stage. Each list has at most 1,000 elements
+and they share a cumulative 1,010-element limit. The decoder reserves
+each list after checking its count and releases its span plan before
+starting the next field. Both lists can overlap the bond magnitude.
+Across 511,456 count pairs and zero to 64 native limbs, these allocations
+need at most three simultaneous blocks, 160,000 requested bytes and
+180,224 buddy bytes. The two byte maxima can occur at different counts.
+Including both input copies, three hook owners and two decoder counters
+gives 586,224 requested bytes and 704,960 buddy bytes on the assumed
+64-bit layout. These bounds include raw data before structural validation.
+
 The [diagnostic inventory](../scripts/parliament_ballot_diagnostic_accounting.py)
-also bounds the error text on six envelope header failures and eighteen
-Norito failures. A malformed envelope retains the inner codec string
-while formatting the block rejection. At most three buffers overlap
-during growth. At full numeric widths they cost at most 543 requested
-bytes or 640 buddy bytes. The canonical worker drops a context error
-without formatting a block rejection. A local refusal retains its
-typed owner before either formatting step. These are alternative
-paths. They cover only the named strings under the pinned append
-algorithm. Other errors, formatting internals and unwind remain open.
+counts the six envelope header errors, fixed and numeric Norito errors,
+the network hash marker and owned enum and bond diagnostics. A malformed
+envelope retains the codec string while formatting the block rejection.
+An original owned message drops before the rejection is built. The worker
+drops a context error without building a rejection. Moving a classified
+local refusal can retain one already charged counter owner and requires
+no further heap request. Each failing call stops at one stage.
+
+| Terminal stage | Additional diagnostic buffers | Additional requested bytes | Additional buddy bytes | Total named buddy bytes | Simultaneous named blocks |
+|---|---:|---:|---:|---:|---:|
+| Context decode | 3 | 350 | 640 | 705,600 | 13 |
+| Envelope decode | 3 | 543 | 640 | 1,052,800 | 17 |
+
+Including these errors in the simultaneous count leaves room for 63
+other live blocks in the first 80 bins under the same placement assumptions.
+This requires the pinned string growth policy and ordinary serial decoding.
+Other errors, formatting internals, preparation and unwind remain open.
 
 The actual excluded allocations still require evidence. The
 [worker measurements](../docs/validation/parliament_ballot_resource_bindings_20261222/README.md)
@@ -362,6 +398,14 @@ give one 56-byte System request per constructor reaching the allocation.
 The two System drops each free the object at most once per slow
 drop entry. Actual call counts, pointer provenance, thread names,
 semaphore storage and allocator overhead still need evidence.
+The [relocation comparison](../scripts/parliament_ballot_worker_relocation.py)
+replays those original checks and recomputes routing on a separate
+capture. For each canonical mode it checks 310 instruction words across
+nine windows. It accepts precisely the reviewed moves of 11 calls,
+two branches and one callback address calculation. Each must still
+resolve to the same named destination, including the unwind resume
+stub. All other words must match. These conditional TLS and thread
+costs apply only to images whose comparison succeeds.
 The [codec inventory](../docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope.json)
 tracks subsequent source changes separately from the measured images.
 

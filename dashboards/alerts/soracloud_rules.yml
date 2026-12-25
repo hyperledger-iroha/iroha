@@ -12,7 +12,9 @@ groups:
           description: |
             This node is configured to host Inrou guests but cannot prove that
             hosting is safe, so it runs none. Read `last_error` in the runtime
-            snapshot on the host, repair the cause and restart the node.
+            snapshot on the host. If the startup check of the host failed,
+            repair the cause and restart the node. The node checks again by itself
+            whether an earlier guest has ended.
       - alert: SoracloudRuntimeStalled
         expr: time() - soracloud_last_clean_pass_timestamp_seconds > 900 and on (job, instance) soracloud_hosting_state == 1
         for: 5m

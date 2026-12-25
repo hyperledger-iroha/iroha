@@ -6,12 +6,13 @@ use crate::{
         shutdown::Circuits,
         tests::{
             compliance_log_in, compliance_records, secure_test_tempdir, strict_test_identity,
-            strict_test_quic_pair,
+            strict_test_quic_pair, test_quic_endpoints, validated_attempt,
         },
     },
 };
+use futures_util::FutureExt as _;
 use iroha_crypto::SessionKey;
-use std::any::Any;
+use std::{any::Any, pin::pin};
 
 /// Longer than any test should take, so only a hang reaches it.
 const HANG: Duration = Duration::from_secs(120);
@@ -368,5 +369,44 @@ fn a_refusal_tells_the_client_no_limit_of_the_relay() {
         assert!(refusal.category.starts_with("throttle."));
         let paced = refusal.scope == ThrottleScope::Cooldown;
         assert_eq!(refusal.audit.is_some(), paced, "{}", refusal.reason);
+    }
+}
+
+/// The TLS handshake of a client can end in the moment in which the relay begins to stop.
+#[tokio::test]
+async fn a_client_that_connects_while_the_relay_stops_learns_why() {
+    let dialer = Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).expect("client");
+    let transport = RelayRuntime::quic_transport_config(true);
+    let (server, dialer) = test_quic_endpoints(dialer, true, transport);
+    let relay = server.local_addr().expect("relay address");
+    let client = tokio::spawn(dialer.connect(relay, "relay.test").expect("valid client"));
+    let incoming = validated_attempt(&server).await;
+    let pending = preauth::PendingHandshakes::new(1);
+    let slot = pending.acquire(incoming.remote_address());
+    let circuits = Circuits::new();
+    let mut attempt = pin!(RelayRuntime::handle_incoming(
+        incoming,
+        strict_test_identity([7; 32]).circuit_context(),
+        slot.expect("a pending slot"),
+        circuits.signal(),
+    ));
+    // The relay accepts the client and does not look again before the stop. Its endpoint
+    // completes the handshake meanwhile.
+    assert!(attempt.as_mut().now_or_never().is_none());
+    let client = timeout(HANG, client).await.expect("an answer");
+    let client = client.expect("client task").expect("client QUIC handshake");
+    let confirmed = async {
+        while client.stats().frame_rx.handshake_done == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(HANG, confirmed).await.expect("the handshake ends");
+    circuits.drain(Duration::ZERO).await;
+    timeout(HANG, attempt).await.expect("the attempt ends");
+    match timeout(HANG, client.closed()).await.expect("closed") {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(&close.reason[..], STOPPING);
+        }
+        other => panic!("the relay did not close the connection: {other}"),
     }
 }

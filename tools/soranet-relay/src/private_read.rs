@@ -15,6 +15,7 @@ use crate::{
     error::RelayError,
     metrics::PrivateReadMetrics,
     runtime::RelayRuntime,
+    udp_socket,
 };
 use feed::Feed;
 use iroha_crypto::{Algorithm, KeyPair, PrivateKey, soranet::replay::ReplayLedgerLimits};
@@ -214,7 +215,7 @@ impl Prepared {
     }
 
     fn bind(&self) -> Result<Endpoint, RelayError> {
-        Endpoint::server(self.identity.server_config(), self.config.listen_addr()?)
+        udp_socket::listen(self.identity.server_config(), self.config.listen_addr()?)
             .map_err(|error| RelayError::Quic(error.to_string()))
     }
 

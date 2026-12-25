@@ -4932,7 +4932,7 @@
    "crates/iroha_cli/src/soracloud/tests/part_02.rs": ["blake3", "iroha-hash", "sha2-256", "sha3"],
    "crates/iroha_cli/src/soracloud/tests/part_03.rs": ["blake3", "hmac", "iroha-hash", "sha2-256", "sha3"],
    "crates/iroha_cli/src/soracloud/tests/part_04.rs": ["iroha-hash"],
-   "crates/iroha_cli/src/soracloud/tests/part_05.rs": ["iroha-hash"],
+   "crates/iroha_cli/src/soracloud/tests/part_05.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_cli/src/soracloud/tests/part_06.rs": ["sha2-256"],
    "crates/iroha_cli/src/soracloud/tests/publisher.rs": ["sha2-256"],
    "crates/iroha_cli/src/soracloud/tests/readiness.rs": ["iroha-hash"],

@@ -103,27 +103,22 @@ impl LogFile {
         sync_parent(&self.path)
     }
 
+    /// Move the log and its backups one name further, up to the first free name.
+    ///
+    /// An interrupted rotation leaves a name free. The backups behind it have moved already, so the
+    /// oldest one stays. Without a free name it is replaced.
     fn shift_backups(&self) -> Result<(), ComplianceError> {
-        let oldest = self.backup_path(self.max_backups);
-        if self.is_private_file(&oldest)? {
-            fs::remove_file(&oldest).map_err(|source| failed(&oldest, source))?;
+        let mut last = 1;
+        while self.is_private_file(&self.backup_path(last))? && last < self.max_backups {
+            last += 1;
         }
-        for index in (0..self.max_backups).rev() {
+        for index in (0..last).rev() {
             let from = if index == 0 {
                 self.path.clone()
             } else {
                 self.backup_path(index)
             };
             let to = self.backup_path(index + 1);
-            if !self.is_private_file(&from)? {
-                continue;
-            }
-            if self.is_private_file(&to)? {
-                return Err(ComplianceError::Config(format!(
-                    "refusing to overwrite unexpected compliance backup `{}`",
-                    to.display()
-                )));
-            }
             fs::rename(&from, &to).map_err(|source| failed(&to, source))?;
         }
         Ok(())
@@ -551,6 +546,24 @@ mod tests {
         log.append(&records(&["d"]), 0).expect("append");
         assert_eq!(fixture.read("log.1"), records(&["a", "b", "c"]));
         assert_eq!(fixture.read("log"), records(&["d"]));
+    }
+
+    #[test]
+    fn an_interrupted_rotation_costs_no_further_backup() {
+        // Each file holds one record.
+        let fixture = Fixture::new(4, 3, false);
+        let mut log = fixture.open();
+        log.append(&records(&["a", "b", "c", "d"]), 0)
+            .expect("append");
+        assert_eq!(fixture.read("log.3"), records(&["a"]));
+        // The relay was killed after the first rename.
+        let path = |name| fixture.directory.path().join(name);
+        fs::rename(path("log.2"), path("log.3")).expect("first step of a rotation");
+
+        log.append(&records(&["e"]), 0).expect("append");
+        for (name, record) in [("log.3", "b"), ("log.2", "c"), ("log.1", "d"), ("log", "e")] {
+            assert_eq!(fixture.read(name), records(&[record]), "{name}");
+        }
     }
 
     #[test]

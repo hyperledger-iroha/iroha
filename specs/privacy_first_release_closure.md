@@ -339,6 +339,13 @@ and two validator restarts. A separate [Torii loopback test](../crates/iroha_tor
 used a fixture with an initial private roster and keyed State. Three SDK readers
 signed HTTP requests and verified the returned row proofs against certified
 Global blocks. The test covered missing and revoked grants, stale height, access restoration
-and exclusion from the new encrypted stream after eviction. Four-daemon reads
-after governed keyed State activation and SoraNet transport remain open.
+and exclusion from the new encrypted stream after eviction.
+
+[Typed calls](kaigi_sessions.md) are a governed addition with bounded tables, a
+membership epoch, one media key per seat and settlement from prepaid deposits.
+Their component and SDK suites pass locally. The
+[four-validator run after Parliament's vote](kaigi_four_validator_lifecycle_v1.md#typed-calls-after-parliaments-vote),
+which reads certified rosters on every daemon, and the
+[end-to-end media run](soranet/kaigi_over_soranet.md#tests) through a relay and a hub
+remain open. The relay's public QUIC listener is not qualified.
 Release evidence requires the final signed candidate.

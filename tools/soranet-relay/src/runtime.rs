@@ -825,6 +825,16 @@ impl RelayRuntime {
                 "enabled global padding budget"
             );
         }
+        let circuits = config.congestion_config().max_active_circuits;
+        if let Some(covered) = padding.covered_circuits()
+            && u64::try_from(circuits).is_ok_and(|circuits| circuits > covered)
+        {
+            warn!(
+                covered,
+                circuits,
+                "padding.global_rate_limit_bytes_per_sec cannot cover congestion.max_active_circuits; circuits will skip padding cells"
+            );
+        }
         let policy = config.handshake_policy().clone();
         let certificate_bundle = policy.load_certificate_bundle_at(validation_time)?;
         let manual_descriptor = policy.descriptor_commit_bytes()?;
@@ -2093,8 +2103,13 @@ impl RelayRuntime {
         let tls = Self::tls_server_config(certs, key)?;
         let crypto = QuinnRustlsServerConfig::try_from(Arc::new(tls))
             .map_err(|error| RelayError::Tls(error.to_string()))?;
+        // A token that a client can reuse would replace the retry for two weeks,
+        // and whoever forges the address of its holder could spend it.
+        let mut tokens = quinn::ValidationTokenConfig::default();
+        tokens.sent(0).log(Arc::new(quinn::NoneTokenLog));
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         config
+            .validation_token_config(tokens)
             .transport_config(Self::quic_transport_config(strict))
             .max_incoming(QUIC_MAX_INCOMING_V1)
             .incoming_buffer_size(QUIC_INCOMING_BUFFER_BYTES_V1)

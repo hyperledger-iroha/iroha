@@ -1,6 +1,13 @@
 // Exact-network Soracloud HTTP authentication regressions included by the parent test module.
 use base64::Engine as _;
 
+/// A request without signatures. These tests fail before any draft is read.
+impl SignedMutation for Value {
+    fn provenances(&self) -> Vec<&ManifestProvenance> {
+        Vec::new()
+    }
+}
+
 #[test]
 fn post_torii_mutation_rejects_invalid_url() {
     install_mock_protected_read_signer();

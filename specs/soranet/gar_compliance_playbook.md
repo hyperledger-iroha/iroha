@@ -63,7 +63,7 @@ log.
      their deployment-specific manifests, ensuring the digests match the signed
      paperwork.
 2. **Validate**
-   - Run `cargo test -p sorafs_orchestrator -- compliance_policy_parses_from_json`
+   - Run `cargo test -p sorafs_orchestrator -- canonical_compliance_catalog_is_valid`
      to confirm the updated lists parse correctly.
    - Run `cargo test -p sorafs_orchestrator -- compliance_example_config_parses`
      to ensure the example configuration (including attestations) remains valid.

@@ -2582,6 +2582,9 @@ fn app_scaffold_args(
         overwrite: false,
     }
 }
+fn write_json<T: JsonSerialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    write_json_files(&[(path.to_path_buf(), json_file_bytes(value)?)])
+}
 fn single_api_fixture(temp_name: &str) -> (PathBuf, AppInitOutput) {
     app_fixture(temp_name, AppInitTemplate::SingleApi)
 }

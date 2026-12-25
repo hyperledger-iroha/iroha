@@ -2,19 +2,43 @@
 //!
 //! Torii drafts the instructions of a mutation and the CLI signs them with the account key. An
 //! endpoint must not obtain that signature for anything else, such as a transfer or the mutation
-//! of another endpoint, so this table names the exact instruction types of each one.
+//! of another endpoint, so this table names the exact instruction types of each one. It also reads
+//! the signature inside each of them, which must be one that the request itself carried.
 
 use iroha::data_model::isi::{soracloud, wire_id_of};
 
-use super::MutationMode;
+use super::{InstructionBox, ManifestProvenance, MutationMode};
+
+/// One instruction type that a draft may contain.
+#[derive(Clone, Copy, Debug)]
+struct Drafted {
+    /// Reads the registered wire ID.
+    wire_id: fn() -> Option<&'static str>,
+    /// Reads the signature that authorizes an instruction of this type.
+    provenance: fn(&InstructionBox) -> Option<&ManifestProvenance>,
+}
+
+macro_rules! drafted {
+    ($instruction:ty) => {
+        Drafted {
+            wire_id: wire_id_of::<$instruction>,
+            provenance: |drafted| {
+                drafted
+                    .as_any()
+                    .downcast_ref::<$instruction>()
+                    .map(|typed| &typed.provenance)
+            },
+        }
+    };
+}
 
 /// One mutating endpoint.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MutationEndpoint {
     /// Path below the Torii base URL.
     pub(super) path: &'static str,
-    /// Reads the registered wire ID of each instruction type that a draft may contain.
-    instructions: &'static [fn() -> Option<&'static str>],
+    /// The instruction types that a draft may contain.
+    instructions: &'static [Drafted],
 }
 
 impl MutationEndpoint {
@@ -22,7 +46,14 @@ impl MutationEndpoint {
     pub(super) fn drafts(self, wire_id: &str) -> bool {
         self.instructions
             .iter()
-            .any(|registered| registered() == Some(wire_id))
+            .any(|drafted| (drafted.wire_id)() == Some(wire_id))
+    }
+
+    /// The signature that authorizes one drafted instruction of this endpoint.
+    pub(super) fn provenance(self, instruction: &InstructionBox) -> Option<&ManifestProvenance> {
+        self.instructions
+            .iter()
+            .find_map(|drafted| (drafted.provenance)(instruction))
     }
 }
 
@@ -32,7 +63,7 @@ macro_rules! endpoints {
             #[doc = concat!("`/", $path, "`.")]
             pub(super) const $name: MutationEndpoint = MutationEndpoint {
                 path: $path,
-                instructions: &[$(wire_id_of::<$instruction>),+],
+                instructions: &[$(drafted!($instruction)),+],
             };
         )+
         #[cfg(test)]
@@ -137,8 +168,8 @@ mod tests {
     fn every_endpoint_names_registered_instructions() {
         for endpoint in all() {
             assert!(endpoint.path.starts_with("v1/soracloud/"));
-            for registered in endpoint.instructions {
-                let wire_id = registered().expect(endpoint.path);
+            for drafted in endpoint.instructions {
+                let wire_id = (drafted.wire_id)().expect(endpoint.path);
                 assert!(is_instruction_wire_id_registered(wire_id), "{wire_id}");
                 assert!(endpoint.drafts(wire_id), "{wire_id}");
             }

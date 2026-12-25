@@ -1,4 +1,3 @@
-# TODO: Not checked on Linux yet: systemd-analyze verify soranet-audit-shipper.service soranet-audit-shipper.timer
 [Unit]
 Description=Ship the compliance records of the SoraNet relay
 After=soranet-relay.service network-online.target

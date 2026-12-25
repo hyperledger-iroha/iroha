@@ -4,6 +4,10 @@
 //! before QEMU answers. The next command must neither read the rest of an abandoned message as a
 //! new one nor accept the answer to an abandoned command. The channel therefore keeps a partly
 //! read message, and each command has an id of its own.
+//!
+//! The description of the network has one line for each connection of the guest, so its length is in
+//! the hands of the clients of the service. An answer over the limit fails its own command and no
+//! other: the channel must still be able to shut the guest down.
 
 use std::{
     io::{self, BufRead as _, BufReader, Write as _},
@@ -16,9 +20,8 @@ use std::{
 use eyre::WrapErr as _;
 use norito::json::Value;
 
-const MAX_MESSAGE_BYTES: usize = 64 * 1024;
-/// Events and abandoned answers that one command skips before it gives up.
-const MAX_MESSAGES_PER_COMMAND: usize = 32;
+/// Room for the description of about 40,000 connections.
+const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const IO_POLL: Duration = Duration::from_millis(100);
 
 /// Exclusive client of one QEMU control socket.
@@ -26,7 +29,11 @@ pub(super) struct QmpChannel {
     stream: BufReader<UnixStream>,
     /// The part of the next message that has arrived.
     message: Vec<u8>,
+    /// The next message is over the limit. Its bytes are dropped as they arrive.
+    oversized: bool,
     commands: u64,
+    /// The last command that QEMU has answered. It answers them in order.
+    answered: u64,
 }
 
 impl QmpChannel {
@@ -34,7 +41,12 @@ impl QmpChannel {
     pub(super) fn open(stream: UnixStream, deadline: Instant) -> eyre::Result<Self> {
         let mut channel = Self::new(stream);
         let greeting = channel.read_message(deadline, None)?;
-        if greeting.get("QMP").and_then(Value::as_object).is_none() {
+        if greeting
+            .as_ref()
+            .and_then(|greeting| greeting.get("QMP"))
+            .and_then(Value::as_object)
+            .is_none()
+        {
             eyre::bail!("Inrou QMP endpoint did not send a canonical greeting");
         }
         Ok(channel)
@@ -45,7 +57,9 @@ impl QmpChannel {
         Self {
             stream: BufReader::new(stream),
             message: Vec::new(),
+            oversized: false,
             commands: 0,
+            answered: 0,
         }
     }
 
@@ -95,6 +109,9 @@ impl QmpChannel {
     }
 
     /// Run one command. `arguments` is a JSON object from this module.
+    ///
+    /// Nobody reads between two commands, and a guest can cause events. The deadline alone bounds
+    /// how many of them a command skips, so events cannot make it fail.
     fn execute(
         &mut self,
         command: &str,
@@ -111,11 +128,28 @@ impl QmpChannel {
         wait_time(deadline, stop)
             .and_then(|_| self.write(request.as_bytes()))
             .wrap_err_with(|| format!("send Inrou QMP `{command}`"))?;
-        for _ in 0..MAX_MESSAGES_PER_COMMAND {
+        loop {
             let message = self
                 .read_message(deadline, stop)
                 .wrap_err_with(|| format!("await Inrou QMP `{command}`"))?;
-            if message.get("id").and_then(Value::as_str) != Some(id.as_str()) {
+            let Some(message) = message else {
+                // Only an answer can be this long, and only to the oldest open command.
+                self.answered += 1;
+                if self.answered < self.commands {
+                    continue;
+                }
+                eyre::bail!(
+                    "the Inrou QMP answer to `{command}` exceeds {MAX_MESSAGE_BYTES} bytes"
+                );
+            };
+            let answered = message
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|answered| answered.strip_prefix("inrou-")?.parse().ok());
+            if let Some(answered) = answered {
+                self.answered = answered;
+            }
+            if answered != Some(self.commands) {
                 continue;
             }
             if let Some(error) = message.get("error") {
@@ -126,7 +160,6 @@ impl QmpChannel {
                 .cloned()
                 .ok_or_else(|| eyre::eyre!("Inrou QMP `{command}` omitted `return`"));
         }
-        eyre::bail!("Inrou QMP did not answer `{command}` within its bounded message window")
     }
 
     /// Requests fit the socket buffer of a live QEMU. After a partial request the stream has no
@@ -142,11 +175,12 @@ impl QmpChannel {
         Ok(written?)
     }
 
+    /// Read the next message, or `None` for one that was over the limit.
     fn read_message(
         &mut self,
         deadline: Instant,
         stop: Option<&AtomicBool>,
-    ) -> eyre::Result<Value> {
+    ) -> eyre::Result<Option<Value>> {
         loop {
             let wait = wait_time(deadline, stop)?;
             self.stream
@@ -173,14 +207,20 @@ impl QmpChannel {
             let end = available.iter().position(|byte| *byte == b'\n');
             let taken = end.map_or(available.len(), |end| end + 1);
             if self.message.len() + taken > MAX_MESSAGE_BYTES {
-                let _ = self.stream.get_ref().shutdown(Shutdown::Both);
-                eyre::bail!("an Inrou QMP message exceeds {MAX_MESSAGE_BYTES} bytes");
+                self.oversized = true;
+                self.message = Vec::new();
             }
-            self.message.extend_from_slice(&available[..taken]);
+            if !self.oversized {
+                self.message.extend_from_slice(&available[..taken]);
+            }
             self.stream.consume(taken);
             if end.is_some() {
                 let message = std::mem::take(&mut self.message);
+                if std::mem::take(&mut self.oversized) {
+                    return Ok(None);
+                }
                 return norito::json::from_slice(message.trim_ascii_end())
+                    .map(Some)
                     .wrap_err("decode an Inrou QMP message");
             }
         }
@@ -317,14 +357,74 @@ mod tests {
             .expect_err("silent QEMU");
         assert!(format!("{error:#}").contains("deadline"), "{error:#}");
 
+        // A message that never ends takes no more memory than one within the limit.
         let (mut channel, qemu) = self::channel();
         let flood = thread::spawn(move || {
-            let chunk = [b' '; 4 * 1024];
+            let chunk = [b' '; 64 * 1024];
             while qemu.get_ref().write_all(&chunk).is_ok() {}
         });
-        let error = channel.query_kvm(soon()).expect_err("endless message");
-        assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+        while !channel.oversized {
+            assert!(
+                channel
+                    .query_kvm(Instant::now() + 10 * IO_POLL)
+                    .is_err_and(|error| format!("{error:#}").contains("deadline"))
+            );
+            assert!(channel.message.capacity() <= 2 * MAX_MESSAGE_BYTES);
+        }
+        assert_eq!(channel.message.capacity(), 0);
         drop(channel);
         flood.join().expect("QMP flood");
+    }
+
+    fn network_answer(id: &str, connections: usize) -> String {
+        let connection =
+            "  TCP[TIME_WAIT]   14       127.0.0.1 51234       10.0.2.15  8080     0     0\\r\\n";
+        format!(
+            "{{\"return\":\"{}\",\"id\":\"{id}\"}}\n",
+            connection.repeat(connections)
+        )
+    }
+
+    #[test]
+    fn a_guest_cannot_take_the_control_channel_from_its_supervisor() {
+        let (mut channel, mut qemu) = channel();
+        let server = thread::spawn(move || {
+            // More connections than the old limit of 64 KiB had room for.
+            assert!(request(&mut qemu).contains("info usernet"));
+            answer(&qemu, &network_answer("inrou-1", 2_000));
+            // More than any limit: only this command fails.
+            assert!(request(&mut qemu).contains("info usernet"));
+            let endless = network_answer("inrou-2", MAX_MESSAGE_BYTES / 64);
+            answer(&qemu, &endless);
+            // The guest set its clock again and again since the last command.
+            let events = "{\"event\":\"RTC_CHANGE\",\"data\":{\"offset\":1}}\n".repeat(200);
+            assert!(request(&mut qemu).contains("system_powerdown"));
+            answer(
+                &qemu,
+                &format!("{events}{{\"return\":{{}},\"id\":\"inrou-3\"}}\n"),
+            );
+            // An answer over the limit that arrives after its command was given up belongs to no
+            // later command.
+            assert!(request(&mut qemu).contains("info usernet"));
+            assert!(request(&mut qemu).contains("system_powerdown"));
+            answer(&qemu, &endless);
+            answer(&qemu, "{\"return\":{},\"id\":\"inrou-5\"}\n");
+            qemu
+        });
+        let described = channel.describe_network(soon(), None).expect("network");
+        assert_eq!(described.lines().count(), 2_000);
+        let error = channel
+            .describe_network(soon(), None)
+            .expect_err("an answer over the limit");
+        assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+        channel.power_down(soon()).expect("powerdown");
+
+        channel
+            .describe_network(Instant::now() + 10 * IO_POLL, None)
+            .expect_err("QEMU does not answer in time");
+        channel
+            .power_down(soon())
+            .expect("powerdown after an abandoned command");
+        server.join().expect("QMP server");
     }
 }

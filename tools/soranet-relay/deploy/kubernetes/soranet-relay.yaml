@@ -21,15 +21,14 @@ data:
       },
       "pow": {
         "difficulty": 6,
-        "max_future_skew_secs": 600,
+        "max_future_skew_secs": 300,
         "min_ticket_ttl_secs": 45,
         "revocation_store_path": "/var/lib/soranet-relay/ticket_revocations.norito"
       },
       "padding": {
         "cell_size": 1024,
         "max_idle_millis": 200,
-        "global_rate_limit_bytes_per_sec": 262144,
-        "burst_bytes": 524288
+        "global_rate_limit_bytes_per_sec": 20971520
       },
       "congestion": {
         "max_circuits_per_client": 12,

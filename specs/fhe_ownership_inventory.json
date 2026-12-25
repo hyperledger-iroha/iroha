@@ -15974,7 +15974,8 @@
    "files": [
     {"path": "crates/connect_norito_bridge/src/bin/soracloud_request_signer.rs", "patterns": ["fhe"]},
     {"path": "crates/iroha_cli/src/soracloud.rs", "patterns": ["fhe"]},
-    {"path": "crates/iroha_cli/src/soracloud/tests/part_05.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_cli/src/soracloud/revision.rs", "patterns": ["fhe"]},
+    {"path": "crates/iroha_cli/src/soracloud/tests/revision.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/irohad/src/soracloud_runtime.rs", "patterns": ["fhe"]},
     {"path": "crates/irohad/src/soracloud_runtime/response_bounds_tests.rs", "patterns": ["bfv", "fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/irohad/src/soracloud_runtime/tests/part_01.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},

@@ -251,6 +251,14 @@ execution work outside the quoted byte and gas bounds. The remaining
 transaction change affects JSON output for IVM proofs. The crypto crate
 adds a network helper export. Neither changes the ballot wire format.
 
+Commit `6552c1d625` changed four of these sources again, and the delta
+carries their digests. Three changes are comments, in the gas schedule, the
+instruction registry and one transaction doc comment. The crypto crate adds
+an error type for local codec refusals. Contract admission now asks for an
+enacted proposal only when a protected namespace covers the contract, and
+passes a local decode refusal on. A registration is not a contract call. The
+combined logical report differs from the previous one only in these digests.
+
 Of the 92 standalone verifier inputs, only the workspace manifest and
 lockfile changed. The provider dependencies and schedule are unchanged.
 The tests reconstruct the original 92 digests from the measured manifest.

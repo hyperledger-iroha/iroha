@@ -846,6 +846,22 @@ async fn sessions_outlast_the_former_limit_of_256_vouchers() {
 }
 
 #[tokio::test]
+async fn a_backend_whose_folder_has_gone_ends_the_circuit() {
+    let relay = Relay::start_with(|config| {
+        let spool = config.receipt_spool_dir.as_ref().expect("spool");
+        let folder = spool.with_file_name("run");
+        create_private_directory(&folder);
+        config.backend_endpoint = Some(format!("unix:{}", folder.join("backend").display()));
+    });
+    fs::remove_dir(relay.directory.path().join("run")).expect("remove the folder");
+    let ticket = ticket(now_ms());
+    let (circuit, mut client) = relay.open(&ticket, 1).await.expect("open");
+    client.attach().await;
+    client.pay(1, 1_000, 1_000, 30_000).await;
+    assert_eq!(circuit.ended().await, CircuitEnd::BackendUnavailable);
+}
+
+#[tokio::test]
 async fn a_silent_backend_ends_the_circuit_after_the_start_limit() {
     let mut relay = Relay::start();
     // Replace the accepting backend by one that never answers.

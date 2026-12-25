@@ -1110,7 +1110,6 @@ use std::os::unix::fs::MetadataExt as _;
     let output_dir = TempDir::new().expect("token output directory");
     let output_path = output_dir.path().join("admission.token");
     let args = HandshakeTokenIssueArgs {
-        suite: MlDsaSuiteArg::MlDsa44,
         issuer_secret_key: secret_file.path().to_path_buf(),
         issuer_public_key: None,
         issuer_public_hex: Some(public_hex.clone()),
@@ -1194,7 +1193,6 @@ fn handshake_token_issue_rejects_explicit_subsecond_timestamps() {
         .expect("write secret key");
     let output_dir = TempDir::new().expect("token output directory");
     let mut args = HandshakeTokenIssueArgs {
-        suite: MlDsaSuiteArg::MlDsa44,
         issuer_secret_key: secret_file.path().to_path_buf(),
         issuer_public_key: None,
         issuer_public_hex: Some(hex::encode(keypair.public_key())),
@@ -1233,7 +1231,6 @@ fn handshake_token_issue_floors_only_default_wall_clock_time() {
         .expect("write secret key");
     let output_dir = TempDir::new().expect("token output directory");
     let args = HandshakeTokenIssueArgs {
-        suite: MlDsaSuiteArg::MlDsa44,
         issuer_secret_key: secret_file.path().to_path_buf(),
         issuer_public_key: None,
         issuer_public_hex: Some(hex::encode(keypair.public_key())),
@@ -1271,7 +1268,6 @@ fn handshake_token_id_reports_expected_digest() {
     let public_hex = hex::encode(keypair.public_key());
     let output_dir = TempDir::new().expect("token output directory");
     let args = HandshakeTokenIssueArgs {
-        suite: MlDsaSuiteArg::MlDsa44,
         issuer_secret_key: secret_file.path().to_path_buf(),
         issuer_public_key: None,
         issuer_public_hex: Some(public_hex),
@@ -1344,6 +1340,10 @@ fn handshake_token_cli_rejects_secret_and_bearer_argv_inputs() {
     ])
     .expect_err("inline issuer secret must be unknown");
     assert_eq!(issue_error.kind(), clap::error::ErrorKind::UnknownArgument);
+    // Relays refuse every suite but ML-DSA-44, so there is nothing to choose.
+    let suite_error = Parser::try_parse_from(["token-test", "issue", "--suite", "mldsa65"])
+        .expect_err("a suite must be unknown");
+    assert_eq!(suite_error.kind(), clap::error::ErrorKind::UnknownArgument);
     let id_error = Parser::try_parse_from(["token-test", "id", "--token-hex", "00"])
         .expect_err("inline bearer token must be unknown");
     assert_eq!(id_error.kind(), clap::error::ErrorKind::UnknownArgument);

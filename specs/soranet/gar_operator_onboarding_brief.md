@@ -26,7 +26,7 @@ snippets, validation commands, and evidence capture so rollouts stay auditable.
    - Keep the attestation digests identical to the signed memos; do not trim
      trailing zeros or change casing.
 2. **Validate**
-   - Run `cargo test -p sorafs_orchestrator -- compliance_policy_parses_from_json`.
+   - Run `cargo test -p sorafs_orchestrator -- canonical_compliance_catalog_is_valid`.
    - Run `cargo test -p sorafs_orchestrator -- compliance_example_config_parses`.
    - Optional: run `cargo xtask soranet-privacy-report --max-suppression-ratio 0.2 --ndjson <privacy-log.ndjson>` if you want to attach a suppression budget snapshot alongside the attestation.
 3. **Record evidence**

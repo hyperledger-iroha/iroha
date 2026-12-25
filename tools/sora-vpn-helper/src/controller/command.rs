@@ -28,6 +28,11 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 /// The rest of a longer message is dropped.
 const MAX_ERROR_BYTES: usize = 4 * 1024;
 
+/// All commands of the host share one kernel group, and each one ends what is left in it. A process
+/// of the controller holds the lock of the store meanwhile. Tests that run commands hold this one.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) static COMMAND_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Run a command to its end and return its output.
 #[cfg(target_os = "linux")]
 pub(crate) fn run(program: &str, arguments: &[String]) -> Result<String, ControllerError> {
@@ -403,6 +408,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and control groups of version 2"]
     fn a_descendant_in_a_new_session_does_not_survive() {
+        let _alone = COMMAND_TESTS.lock();
         let dir = TestDir::new();
         let file = dir.path().join("pid");
         let script = format!(

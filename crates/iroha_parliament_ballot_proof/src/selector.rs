@@ -17,12 +17,11 @@
 //! the list can be selected. The list is public: its bits choose which products
 //! are added and never multiply anything.
 
-use iroha_zkp_vole::quicksilver::ConstraintSystem;
-use zeroize::Zeroize;
+use iroha_zkp_vole::{crt::matrix::transpose_tile, quicksilver::ConstraintSystem};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     framing::COMMITMENT_BYTES,
-    keccak_relation::bit_of,
     layout::{SELECTOR_A_OFFSET, SELECTOR_B_OFFSET, SELECTOR_BITS},
 };
 
@@ -78,22 +77,54 @@ pub fn emit_selectors<C: ConstraintSystem>(cs: &mut C, size: usize, products: &m
     range.zeroize();
 }
 
-/// The multiplexer value `sum_{i<size, C_i[t] = 1} p_i` for output bit `t`, where
-/// `list` is the concatenation of the 128-byte entries. An empty sum is the
-/// constant 0.
+/// List entries whose products are summed together: one bit of each makes a byte.
+const GROUP: usize = 8;
+
+/// The multiplexer values `sum_{i<size, C_i[t] = 1} p_i` for the output bits
+/// `t = 0 .. selected.len()`, at most 1,024 of them, where `list` is the
+/// concatenation of the 128-byte entries. An empty sum is the constant 0.
+///
+/// The sums of all 256 subsets of eight neighbouring products are formed once; an
+/// output bit then adds the one that its eight list bits name. The list is public,
+/// so it may choose what is added.
 pub fn multiplex<C: ConstraintSystem>(
     cs: &C,
     list: &[u8],
-    t: usize,
     products: &[C::Value],
-) -> C::Value {
-    let mut sum = cs.zero();
-    for (entry, product) in list.as_chunks::<COMMITMENT_BYTES>().0.iter().zip(products) {
-        if bit_of(entry, t) {
-            sum = cs.add(sum, *product);
+    selected: &mut [C::Value],
+) {
+    selected.fill(cs.zero());
+    // Entry `s` is the sum of the products whose bit is set in `s`.
+    let mut sums = Zeroizing::new(vec![cs.zero(); 1 << GROUP]);
+    for (entries, products) in list
+        .as_chunks::<COMMITMENT_BYTES>()
+        .0
+        .chunks(GROUP)
+        .zip(products.chunks(GROUP))
+    {
+        for (bit, product) in products.iter().enumerate() {
+            let (known, new) = sums.split_at_mut(1 << bit);
+            for (index, (sum, known)) in new.iter_mut().zip(known).enumerate() {
+                *sum = if index == 0 {
+                    *product
+                } else {
+                    cs.add(*known, *product)
+                };
+            }
+        }
+        for (byte, selected) in (0..COMMITMENT_BYTES).zip(selected.chunks_mut(8)) {
+            // An entry without a product selects nothing.
+            let mut rows = [0u8; GROUP];
+            for ((row, entry), _) in rows.iter_mut().zip(entries).zip(products) {
+                *row = entry[byte];
+            }
+            for (value, subset) in selected.iter_mut().zip(transpose_tile(rows)) {
+                if subset != 0 {
+                    *value = cs.add(*value, sums[usize::from(subset)]);
+                }
+            }
         }
     }
-    sum
 }
 
 #[cfg(test)]
@@ -102,10 +133,12 @@ mod tests {
         field::Gf256,
         quicksilver::{Relation, violated_constraints},
     };
-    use zeroize::Zeroizing;
 
     use super::*;
-    use crate::layout::VOTE_WITNESS_BITS;
+    use crate::{
+        keccak_relation::bit_of,
+        layout::{COMMITMENT_BITS, VOTE_WITNESS_BITS},
+    };
 
     #[test]
     fn selector_words_are_one_hot_for_every_encodable_position() {
@@ -142,9 +175,10 @@ mod tests {
         fn emit<C: ConstraintSystem<Field = Gf256>>(&self, public: &Self::PublicInput, cs: &mut C) {
             let mut products = Zeroizing::new(vec![cs.zero(); self.size]);
             emit_selectors(cs, self.size, &mut products);
-            for t in 0..TEST_BITS {
-                let selected = multiplex(cs, &public.0, t, &products);
-                let constraint = cs.add_bit(selected, bit_of(&public.1, t));
+            let mut selected = Zeroizing::new(vec![cs.zero(); TEST_BITS]);
+            multiplex(cs, &public.0, &products, &mut selected);
+            for (t, selected) in selected.iter().enumerate() {
+                let constraint = cs.add_bit(*selected, bit_of(&public.1, t));
                 cs.constrain(constraint);
             }
         }
@@ -251,6 +285,109 @@ mod tests {
             violated(size, 0x8000_0001, 1 << 5, (5 + 1) ^ (997 + 1)),
             vec![31, A_SUM, RANGE]
         );
+    }
+
+    /// The definition of the multiplexer, one output bit and one entry at a time.
+    fn multiplex_bit<C: ConstraintSystem>(
+        cs: &C,
+        list: &[u8],
+        t: usize,
+        products: &[C::Value],
+    ) -> C::Value {
+        let mut sum = cs.zero();
+        for (entry, product) in list.as_chunks::<COMMITMENT_BYTES>().0.iter().zip(products) {
+            if bit_of(entry, t) {
+                sum = cs.add(sum, *product);
+            }
+        }
+        sum
+    }
+
+    /// Emits the difference of the multiplexer and its definition for every output
+    /// bit, then the value itself: the first 1,024 constraints hold for every
+    /// witness and the rest tell the outputs apart.
+    struct Multiplexer {
+        /// Products formed; the list may have more or fewer entries.
+        products: usize,
+        outputs: usize,
+    }
+
+    impl Relation<Gf256> for Multiplexer {
+        type PublicInput = Vec<u8>;
+
+        fn witness_bits(&self) -> usize {
+            1024
+        }
+
+        fn constraints(&self) -> usize {
+            2 * self.outputs
+        }
+
+        fn emit<C: ConstraintSystem<Field = Gf256>>(&self, list: &Vec<u8>, cs: &mut C) {
+            // Values of different degrees: the sums must not depend on it.
+            let products: Vec<_> = (0..self.products)
+                .map(|index| match index % 3 {
+                    0 => cs.mul(cs.witness(index), cs.witness((index + 1) % 1024)),
+                    1 => cs.witness(index),
+                    _ => cs.bit(index % 2 == 0),
+                })
+                .collect();
+            // Whatever the output buffer held is replaced.
+            let mut selected = vec![cs.one(); self.outputs];
+            multiplex(cs, list, &products, &mut selected);
+            for (t, value) in selected.iter().enumerate() {
+                let constraint = cs.add(*value, multiplex_bit(cs, list, t, &products));
+                cs.constrain(constraint);
+            }
+            for value in &selected {
+                cs.constrain(*value);
+            }
+        }
+    }
+
+    #[test]
+    fn the_multiplexer_is_its_definition_for_every_output_bit_and_list_length() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut bytes = |count: usize| -> Vec<u8> {
+            (0..count)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state.to_le_bytes()[3]
+                })
+                .collect()
+        };
+        for (entries, products, outputs) in [
+            (0, 0, COMMITMENT_BITS),
+            (1, 1, COMMITMENT_BITS),
+            (7, 7, COMMITMENT_BITS),
+            (8, 8, 13),
+            (9, 9, COMMITMENT_BITS),
+            (20, 17, COMMITMENT_BITS),
+            (17, 20, COMMITMENT_BITS),
+            (1000, 1000, COMMITMENT_BITS),
+        ] {
+            let relation = Multiplexer { products, outputs };
+            let list = bytes(entries * COMMITMENT_BYTES);
+            let witness = bytes(128);
+            let violated = violated_constraints::<Gf256, _>(&relation, &list, &witness)
+                .expect("well-formed relation");
+            let expected: Vec<usize> = (0..outputs)
+                .filter(|t| {
+                    (0..entries.min(products)).fold(false, |sum, index| {
+                        let product = match index % 3 {
+                            0 => bit_of(&witness, index) && bit_of(&witness, (index + 1) % 1024),
+                            1 => bit_of(&witness, index),
+                            _ => index % 2 == 0,
+                        };
+                        sum ^ (product && bit_of(&list[index * COMMITMENT_BYTES..], *t))
+                    })
+                })
+                .map(|t| 1024 + outputs + t)
+                .collect();
+            assert_eq!(violated, expected, "{entries} entries, {products} products");
+        }
     }
 
     #[test]
