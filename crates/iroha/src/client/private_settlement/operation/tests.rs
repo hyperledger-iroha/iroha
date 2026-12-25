@@ -15,7 +15,10 @@ use iroha_data_model::{
         output_budget::ExecutionOutputLimits,
     },
     nexus::{
-        AxtPolicySnapshot, PrivateSettlementAuditPolicyV1, private_settlement_proof_digest_v1,
+        AxtPolicySnapshot, PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1,
+        PrivateSettlementAuditPolicyV1, PrivateSettlementMemberSignatureV1,
+        PrivateSettlementMlDsa65QuorumV1, PrivateSettlementQuorumSignatureV1,
+        private_settlement_proof_digest_v1,
     },
     sumeragi_finality::{VerifiedSumeragiBlock, test_fixtures::NativeFinalityFixture},
     transaction::{
@@ -151,10 +154,7 @@ pub(super) fn availability(
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             body: material.availability_body,
             signer: material.committee_authority.validators[index].clone(),
-            signature: Signature::try_new(keys[index].private_key(), &preimage)
-                .unwrap()
-                .payload()
-                .to_vec(),
+            signature: PrivateSettlementMemberSignatureV1::sign(&keys[index], &preimage).unwrap(),
         })
         .collect::<Vec<_>>();
     aggregate_availability_shares_v1(
@@ -366,7 +366,9 @@ fn private_settlement_prepared_legs_reuse_only_immutable_material_bindings() {
     );
     assert_eq!(resumed.manifest_with(&certificates).unwrap(), expected);
     let mut changed = certificates.clone();
-    changed[0].aggregate_signature[0] ^= 1;
+    crate::client::private_settlement::tests::corrupt_quorum_signature_v1(
+        &mut changed[0].quorum_signature,
+    );
     assert!(resumed.manifest_with(&changed).is_err());
     assert!(resumed.manifest_with(&certificates[1..]).is_err());
     changed = certificates.clone();
@@ -430,12 +432,42 @@ fn private_settlement_fixed_certificate_maximum_and_plan_fit_original_journal_ca
     let (request, certificates) = prepared(&client);
     let journal = checkpoint(&request, &certificates);
     let barrier = request.barrier(&journal).unwrap();
-    for bytes in [
-        norito::encode_canonical(&vec![certificates[0].clone(); 255]).unwrap(),
-        norito::encode_canonical(&vec![barrier.prepare_certificates[0].clone(); 255]).unwrap(),
-    ] {
-        assert!(bytes.len() < CERTIFICATE_TRANSCRIPT_BYTES as usize);
+    let mut availability = certificates[0].clone();
+    let mut prepare = barrier.prepare_certificates[0].clone();
+    let sizes = |availability: &PrivateSettlementSidecarAvailabilityV1,
+                 prepare: &PrivateSettlementPhaseCertificateV1,
+                 legs: usize| {
+        [
+            norito::encode_canonical(&vec![availability.clone(); legs])
+                .unwrap()
+                .len(),
+            norito::encode_canonical(&vec![prepare.clone(); legs])
+                .unwrap()
+                .len(),
+        ]
+    };
+    for bytes in sizes(&availability, &prepare, 255) {
+        assert!(bytes < CERTIFICATE_TRANSCRIPT_BYTES as usize);
     }
+    let ml_dsa = PrivateSettlementQuorumSignatureV1::MlDsa65(PrivateSettlementMlDsa65QuorumV1 {
+        signatures: core::array::from_fn(|_| {
+            [0x5A; PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1].into()
+        }),
+    });
+    availability.quorum_signature = ml_dsa.clone();
+    prepare.quorum_signature = ml_dsa;
+    let fits = |legs| {
+        sizes(&availability, &prepare, legs)
+            .iter()
+            .all(|bytes| *bytes <= CERTIFICATE_TRANSCRIPT_BYTES as usize)
+    };
+    // Both rounds stop at the same leg count, so the first (availability) round refuses a
+    // bundle whose later certificates could not be retained.
+    assert!(fits(102));
+    for bytes in sizes(&availability, &prepare, 103) {
+        assert!(bytes > CERTIFICATE_TRANSCRIPT_BYTES as usize);
+    }
+    assert_eq!(sizes(&availability, &prepare, 255), [2_597_988, 2_614_818]);
     assert!(
         request.plan().journal_bytes_bound()
             <= crate::workflow::contract::MAX_WORKFLOW_JOURNAL_BYTES_V1
@@ -1042,12 +1074,11 @@ fn promotion_with_returning_replica(returning: bool, substituted_signer: bool) {
                     version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                     body: material.availability_body,
                     signer: material.committee_authority.validators[signer_index].clone(),
-                    signature: Signature::try_new(
-                        keys[signer_index].private_key(),
+                    signature: PrivateSettlementMemberSignatureV1::sign(
+                        &keys[signer_index],
                         &material.availability_body.signature_preimage()?,
-                    )?
-                    .payload()
-                    .to_vec(),
+                    )
+                    .map_err(|_| eyre!("fixture availability signature"))?,
                 };
                 (
                     200,

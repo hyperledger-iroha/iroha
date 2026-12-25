@@ -1,36 +1,85 @@
 //! One portable native lane/committee rule shared by execution and context authentication.
 use crate::{
     nexus::{
-        PRIVATE_SETTLEMENT_BLS_BYTES_V1, PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1,
-        PrivateSettlementCommitteeAuthorityV1, PrivateSettlementRouteV1,
+        PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1, PrivateSettlementCommitteeAuthorityV1,
+        PrivateSettlementCommitteeSuiteV1, PrivateSettlementRouteV1,
         PrivateSettlementValidationError,
     },
-    sumeragi_lanes::{SumeragiLaneRecord, SumeragiLaneState},
+    sumeragi_lanes::{SumeragiLaneMember, SumeragiLaneRecord, SumeragiLaneState},
 };
-use iroha_crypto::{Algorithm, Hash};
+use iroha_crypto::{Hash, HashOf};
 
-/// Validate the exact fixed roster and BLS proofs of possession.
+/// Build the settlement authority that a native lane committee assigns to `route`.
+///
+/// The suite comes from the members' keys first. A BLS-normal authority carries the lane's
+/// four proofs of possession in roster order; an ML-DSA-65 authority carries none, since its
+/// certificates hold individual signatures and the lane record already admitted each
+/// member's consensus proof of possession. Every authority a lane record yields goes through
+/// this one rule.
+///
+/// This checks structure only. Callers verify BLS proofs of possession and the committed
+/// assignment with [`validate_private_settlement_committee_assignment_v1`].
+/// # Errors
+/// A committee that is not four distinct members of one settlement suite, or whose
+/// BLS proofs of possession have the wrong width.
+pub fn private_settlement_authority_from_lane_committee_v1(
+    route: PrivateSettlementRouteV1,
+    committee: &[SumeragiLaneMember],
+) -> Result<PrivateSettlementCommitteeAuthorityV1, PrivateSettlementValidationError> {
+    let validators: Vec<_> = committee.iter().map(|member| member.peer.clone()).collect();
+    let suite = PrivateSettlementCommitteeSuiteV1::of_validators(&validators)
+        .map_err(|_| PrivateSettlementValidationError::InvalidCommitteeAuthority)?;
+    let validator_pops = match suite {
+        PrivateSettlementCommitteeSuiteV1::BlsNormal => {
+            committee.iter().map(|member| member.pop.clone()).collect()
+        }
+        PrivateSettlementCommitteeSuiteV1::MlDsa65 => Vec::new(),
+    };
+    let authority = PrivateSettlementCommitteeAuthorityV1 {
+        route,
+        validator_set_hash: HashOf::new(&validators),
+        validators,
+        validator_pops,
+    };
+    authority.validate()?;
+    Ok(authority)
+}
+
+/// Validate the exact fixed roster, its single suite and, for BLS, its proofs of possession.
+///
+/// A BLS-normal roster carries one verified proof of possession per member, which guards its
+/// same-message aggregates against rogue keys. An ML-DSA-65 roster carries none: its
+/// certificates hold individual signatures.
 ///
 /// This checks cryptography only; it does not establish a committed assignment.
 /// # Errors
-/// Invalid geometry, ordering, validator hash, algorithm or proof of possession.
+/// Invalid geometry, ordering, validator hash, suite or proof of possession.
 pub fn validate_private_settlement_authority_cryptography_v1(
     authority: &PrivateSettlementCommitteeAuthorityV1,
 ) -> Result<(), PrivateSettlementValidationError> {
     authority.validate()?;
-    if authority.validators.len() != PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1
-        || authority.validator_pops.len() != PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1
-        || authority
-            .validators
-            .iter()
-            .zip(&authority.validator_pops)
-            .any(|(validator, pop)| {
-                validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-                    || pop.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
-                    || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-            })
-    {
+    if authority.validators.len() != PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1 {
         return Err(PrivateSettlementValidationError::InvalidCommitteeAuthority);
+    }
+    match authority.suite()? {
+        PrivateSettlementCommitteeSuiteV1::BlsNormal => {
+            if authority.validator_pops.len() != PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1
+                || authority
+                    .validators
+                    .iter()
+                    .zip(&authority.validator_pops)
+                    .any(|(validator, pop)| {
+                        iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
+                    })
+            {
+                return Err(PrivateSettlementValidationError::InvalidCommitteeAuthority);
+            }
+        }
+        PrivateSettlementCommitteeSuiteV1::MlDsa65 => {
+            if !authority.validator_pops.is_empty() {
+                return Err(PrivateSettlementValidationError::InvalidCommitteeAuthority);
+            }
+        }
     }
     Ok(())
 }
@@ -57,8 +106,10 @@ pub fn private_settlement_native_route_v1(
         .ok_or(PrivateSettlementValidationError::InvalidCommitteeAuthority)
 }
 
-/// Compare the complete ordered roster and proofs of possession against one committed lane record.
+/// Compare the complete ordered roster against one committed lane record.
 ///
+/// A BLS-normal roster must also carry the record's proofs of possession. An ML-DSA-65 roster
+/// carries none; the lane record admitted its members' proofs when the committee was set.
 /// Lifecycle of each Committee-role registry key must also be checked at the same height.
 /// # Errors
 /// Invalid roster cryptography, route or any ordered member/PoP substitution.
@@ -69,14 +120,21 @@ pub fn validate_private_settlement_committee_assignment_v1(
 ) -> Result<(), PrivateSettlementValidationError> {
     validate_private_settlement_authority_cryptography_v1(authority)?;
     let record = private_settlement_native_route_v1(lanes, authority.route, height)?;
-    if record.committee.len() != PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1
-        || record
+    let members_match = record.committee.len() == PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1
+        && record
             .committee
             .iter()
             .zip(&authority.validators)
+            .all(|(member, validator)| member.peer == *validator);
+    let pops_match = match authority.suite()? {
+        PrivateSettlementCommitteeSuiteV1::BlsNormal => record
+            .committee
+            .iter()
             .zip(&authority.validator_pops)
-            .any(|((member, validator), pop)| member.peer != *validator || member.pop != *pop)
-    {
+            .all(|(member, pop)| member.pop == *pop),
+        PrivateSettlementCommitteeSuiteV1::MlDsa65 => true,
+    };
+    if !members_match || !pops_match {
         return Err(PrivateSettlementValidationError::InvalidCommitteeAuthority);
     }
     Ok(())

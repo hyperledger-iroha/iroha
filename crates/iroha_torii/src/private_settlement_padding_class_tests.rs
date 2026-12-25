@@ -30,7 +30,7 @@ use iroha_core::{
         install_private_settlement_committee_and_pools_v1,
     },
 };
-use iroha_crypto::{Algorithm, HashOf, HybridKeyPair, KeyPair, Signature};
+use iroha_crypto::{Algorithm, HashOf, HybridKeyPair, KeyPair};
 use iroha_data_model::{
     asset::AssetDefinitionId,
     nexus::{
@@ -41,9 +41,10 @@ use iroha_data_model::{
         PrivateSettlementCommitteeAuthorityV1, PrivateSettlementHybridPublicKeyV1,
         PrivateSettlementPoolGovernanceLifecycleV1, PrivateSettlementPoolGovernanceV1,
         PrivateSettlementProofProfileV1, PrivateSettlementProofStatementV1,
-        PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementSidecarAvailabilityBodyV1,
-        PrivateSettlementSidecarAvailabilityV1, PrivateSettlementValidationError,
-        PrivateSettlementWrappedDekV1, private_settlement_capsule_canonical_upper_bound_v1,
+        PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementQuorumSignatureV1,
+        PrivateSettlementSidecarAvailabilityBodyV1, PrivateSettlementSidecarAvailabilityV1,
+        PrivateSettlementValidationError, PrivateSettlementWrappedDekV1,
+        private_settlement_capsule_canonical_upper_bound_v1,
     },
     parameter::Parameter,
     privacy::{
@@ -456,21 +457,14 @@ fn certified_upload_signed_by(
         .availability_body
         .signature_preimage()
         .expect("availability preimage");
-    let signatures = signers
-        .iter()
-        .map(|&index| {
-            Signature::try_new(fixture.committee[index].private_key(), &preimage)
-                .expect("availability signature")
-                .payload()
-                .to_vec()
-        })
-        .collect::<Vec<_>>();
-    let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let payload = material.payload_with_certificate(PrivateSettlementSidecarAvailabilityV1 {
         body: material.availability_body,
         signers_bitmap: 0b0111,
-        aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-            .expect("availability aggregate"),
+        quorum_signature: PrivateSettlementQuorumSignatureV1::sign_by_members(
+            signers.map(|index| &fixture.committee[index]),
+            &preimage,
+        )
+        .expect("availability quorum"),
     });
     let mut manifest = material.manifest.clone();
     for (ordinal, leg) in (0_u8..).zip(&mut manifest.legs) {

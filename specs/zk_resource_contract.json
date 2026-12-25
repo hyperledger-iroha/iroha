@@ -30329,6 +30329,16 @@
             }
           }
         ]
+      },
+      {
+        "reason": "Exact roster size of one private-settlement participant committee: four validators, with a certificate by exactly three of them. Validation requires equality, and the vote and bitmap checks reject an index or a bit outside the four. It is committee geometry, a protocol structure rule, and bounds no bytes, work or resource of its own; a receipt that repeats it stays inside transaction.private_settlement_native_receipt_bytes and transaction.private_settlement_native_max_legs.",
+        "path": "crates/iroha_data_model/src/nexus/private_settlement.rs",
+        "symbols": [
+          "PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1"
+        ],
+        "exprs": {
+          "PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1": "4"
+        }
       }
     ],
     "literals": {

@@ -2389,20 +2389,33 @@ pub mod tests {
         validator_keys: &[KeyPair],
     ) -> PrivateSettlementReceiptV1 {
         let mut ordered_keys = validator_keys.to_vec();
-        ordered_keys.sort_by_cached_key(|key| {
-            crate::sumeragi::schedule::consensus_key(&PeerId::from(key.public_key().clone()))
-                .expect("native committee key")
-        });
+        let bls = ordered_keys
+            .iter()
+            .all(|key| key.public_key().algorithm() == iroha_crypto::Algorithm::BlsNormal);
+        if bls {
+            ordered_keys.sort_by_cached_key(|key| {
+                crate::sumeragi::schedule::consensus_key(&PeerId::from(key.public_key().clone()))
+                    .expect("native committee key")
+            });
+        } else {
+            // An ML-DSA-65 committee has no BLS consensus-key order; any fixed order the
+            // installed lane record repeats is the roster order.
+            ordered_keys.sort_by_cached_key(|key| PeerId::from(key.public_key().clone()));
+        }
         let validators = ordered_keys
             .iter()
             .map(|key| PeerId::from(key.public_key().clone()))
             .collect::<Vec<_>>();
-        let validator_pops = ordered_keys
-            .iter()
-            .map(|key| {
-                iroha_crypto::bls_normal_pop_prove(key.private_key()).expect("validator PoP")
-            })
-            .collect::<Vec<_>>();
+        let validator_pops = if bls {
+            ordered_keys
+                .iter()
+                .map(|key| {
+                    iroha_crypto::bls_normal_pop_prove(key.private_key()).expect("validator PoP")
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let authorities = receipt
             .manifest
             .legs
@@ -2561,15 +2574,24 @@ pub mod tests {
             }
             peers.apply();
         }
+        // Each member's consensus proof of possession in its own suite, as registration and
+        // lane admission require (`consensus_pop_verify`).
+        let pops: BTreeMap<PeerId, Vec<u8>> = validator_keys
+            .iter()
+            .map(|key| {
+                let pop = iroha_crypto::consensus_pop_prove(key.private_key())
+                    .expect("authority fixture PoP");
+                iroha_crypto::consensus_pop_verify(key.public_key(), &pop)
+                    .expect("authority fixture PoP verifies");
+                (PeerId::from(key.public_key().clone()), pop)
+            })
+            .collect();
         for key in validator_keys {
             let id = derive_committee_key_id(key.public_key());
             let record = ConsensusKeyRecord {
                 id: id.clone(),
                 public_key: key.public_key().clone(),
-                pop: Some(
-                    iroha_crypto::bls_normal_pop_prove(key.private_key())
-                        .expect("authority fixture PoP"),
-                ),
+                pop: Some(pops[&PeerId::from(key.public_key().clone())].clone()),
                 activation_height: 0,
                 expiry_height: None,
                 replaces: None,
@@ -2595,8 +2617,13 @@ pub mod tests {
                 committee: authority
                     .validators
                     .into_iter()
-                    .zip(authority.validator_pops)
-                    .map(|(peer, pop)| SumeragiLaneMember { peer, pop })
+                    .map(|peer| SumeragiLaneMember {
+                        pop: pops
+                            .get(&peer)
+                            .expect("fixture authority member has a key")
+                            .clone(),
+                        peer,
+                    })
                     .collect(),
                 created_at: 1,
                 active_from: 3,
@@ -2870,6 +2897,75 @@ pub mod tests {
             &prepare_barrier_from_receipt_v1(receipt)?,
             receipt.manifest.authority_context_height,
         )
+    }
+
+    #[test]
+    fn an_ml_dsa_committee_settles_a_receipt_end_to_end() {
+        use iroha_data_model::nexus::PrivateSettlementQuorumSignatureV1;
+
+        let (mut state, receipt, sidecar) = fixture();
+        let bls = recertify_receipt_with_validator_keys(receipt.clone(), &sidecar.validator_keys);
+        let ml_dsa_keys = (0xC1_u8..=0xC4)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::MlDsa))
+            .collect::<Vec<_>>();
+        let receipt = recertify_receipt_with_validator_keys(receipt, &ml_dsa_keys);
+        for leg in &receipt.legs {
+            for certificate in [&leg.prepare, &leg.commit] {
+                assert!(matches!(
+                    certificate.quorum_signature,
+                    PrivateSettlementQuorumSignatureV1::MlDsa65(_)
+                ));
+            }
+        }
+        assert!(
+            receipt
+                .authority_catalog
+                .rosters
+                .iter()
+                .all(|roster| roster.validator_pops.is_empty()),
+            "ML-DSA rosters carry no proofs of possession"
+        );
+        verify_private_settlement_receipt_v1(&receipt).expect("the ML-DSA receipt verifies");
+
+        let mut mixed = receipt.clone();
+        mixed.legs[1].commit.quorum_signature = bls.legs[1].commit.quorum_signature.clone();
+        assert!(
+            verify_private_settlement_receipt_v1(&mixed).is_err(),
+            "a BLS certificate cannot stand in for an ML-DSA committee's"
+        );
+
+        assert_eq!(
+            register_receipt_prepare(&mut state, &receipt),
+            Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
+        );
+        assert_eq!(
+            state.apply_receipt(receipt.clone(), 20),
+            Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
+        );
+        assert_eq!(state.receipt(&receipt.manifest.bundle_id), Some(&receipt));
+        state
+            .validate()
+            .expect("state validates after an ML-DSA settlement");
+
+        let bytes = |receipt: &PrivateSettlementReceiptV1| {
+            (
+                norito::encode_canonical(
+                    &prepare_barrier_from_receipt_v1(receipt).expect("Prepare barrier"),
+                )
+                .expect("barrier encodes")
+                .len(),
+                norito::encode_canonical(receipt)
+                    .expect("receipt encodes")
+                    .len(),
+            )
+        };
+        let ((bls_barrier, bls_receipt), (ml_dsa_barrier, ml_dsa_receipt)) =
+            (bytes(&bls), bytes(&receipt));
+        eprintln!(
+            "two-leg settlement: Prepare barrier {bls_barrier} B (BLS) -> {ml_dsa_barrier} B \
+             (ML-DSA-65); receipt {bls_receipt} B -> {ml_dsa_receipt} B"
+        );
+        assert!(ml_dsa_receipt > bls_receipt);
     }
 
     #[test]

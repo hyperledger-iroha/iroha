@@ -398,7 +398,7 @@ pub(super) mod tests {
         let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
         assert_eq!(
             hex::encode(profile.digest().as_ref()),
-            "0d2a0fafe8ca7c5368fc146b56160386a7b618f24812c1f33514ce462fda8695"
+            "904cb6442b06e364d1881c89222e1ebec8177baadd6e65df8672a59d3c3da07b"
         );
         let digest = proof_managed_note_stark_profile_digest_v1(
             &SETTLEMENT_DOMAINS_V1,

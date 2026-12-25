@@ -249,7 +249,8 @@ fn torii_receipt_signer_or_derived(
     Ok(key)
 }
 /// Retain both private-settlement signing capabilities from the original node key.
-/// Torii owns Emergency Fast refusal and durable-store admission; key custody is always validated.
+/// The key signs in its own committee suite (BLS-normal or ML-DSA-65). Torii owns
+/// Emergency Fast refusal and durable-store admission; key custody is always validated.
 fn private_settlement_signers_from_node_key(
     node_key_pair: &KeyPair,
 ) -> ReportResult<
@@ -4919,12 +4920,10 @@ impl Iroha {
         } else {
             None
         };
-        // Atomic private sidecars have their own BLS-only certificate protocol.
-        // Never derive a BLS identity or offer those routes on an ML-DSA node.
-        let private_signers = match config.common.key_pair.algorithm() {
-            Algorithm::MlDsa => None,
-            _ => Some(private_settlement_signers_from_node_key(&config.common.key_pair)?),
-        };
+        // Private settlement certificates follow the committee's suite, so the
+        // node key signs them directly on BLS-normal and ML-DSA-65 nodes alike.
+        let (private_availability_signer, private_phase_signer) =
+            private_settlement_signers_from_node_key(&config.common.key_pair)?;
         // Keep the late by-value builder scratch in a separate synchronous call frame
         // instead of the activation poll; no State observation or startup stage moves.
         #[allow(clippy::redundant_closure_call)]
@@ -4949,12 +4948,9 @@ impl Iroha {
         } else {
             runtime_deps
         };
-        let runtime_deps = match private_signers {
-            Some((availability, phase)) => runtime_deps
-                .with_private_settlement_availability_signer(availability)
-                .with_private_settlement_phase_signer(phase),
-            None => runtime_deps.with_ml_dsa_consensus(),
-        };
+        let runtime_deps = runtime_deps
+            .with_private_settlement_availability_signer(private_availability_signer)
+            .with_private_settlement_phase_signer(private_phase_signer);
         let runtime_deps = if let Some(inventory) = native_provider_attestation_inventory.as_ref() {
             runtime_deps.with_sorafs_provider_attestation_inventory(Arc::clone(inventory))
         } else {
@@ -11794,9 +11790,13 @@ mod tests {
 
         #[test]
         fn both_signers_retain_each_original_node_identity() {
-            for seed in [0xA1, 0xA2] {
-                let node = KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic BLS node key");
+            for (seed, algorithm) in [
+                (0xA1, Algorithm::BlsNormal),
+                (0xA2, Algorithm::BlsNormal),
+                (0xA4, Algorithm::MlDsa),
+            ] {
+                let node = KeyPair::try_from_seed(vec![seed; 32], algorithm)
+                    .expect("deterministic committee node key");
                 let (availability, phase) = private_settlement_signers_from_node_key(&node)
                     .expect("both node-owned signing capabilities");
                 assert_eq!(availability.peer_id().public_key(), node.public_key());
@@ -11807,7 +11807,7 @@ mod tests {
         #[test]
         fn invalid_node_algorithm_preserves_startup_failure_and_signer_error() {
             let node = KeyPair::try_from_seed(vec![0xA3; 32], Algorithm::Ed25519)
-                .expect("deterministic non-BLS node key");
+                .expect("deterministic node key outside both committee suites");
             let error = private_settlement_signers_from_node_key(&node)
                 .expect_err("invalid custody must fail daemon startup");
             assert!(matches!(error.current_context(), StartError::StartTorii));

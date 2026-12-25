@@ -115,6 +115,92 @@ function attestationNetworkId() {
   return fixture.responses.auditor_capsule.responder_attestation.body.network_id;
 }
 
+function leb128Hex(value) {
+  const bytes = [];
+  let remaining = value;
+  do {
+    const low = remaining & 0x7f;
+    remaining = Math.floor(remaining / 128);
+    bytes.push(remaining === 0 ? low : low | 0x80);
+  } while (remaining !== 0);
+  return Buffer.from(bytes).toString("hex");
+}
+
+// Canonical ML-DSA-65 PeerId: multicodec 0xee and the payload length as
+// lowercase LEB128 hex, then the 1952-byte key in uppercase hex.
+function mlDsa65Responder({ prefix = "ml-dsa:", fill = 0x5a } = {}) {
+  const payload = Buffer.alloc(1952, fill).toString("hex").toUpperCase();
+  return `${prefix}${leb128Hex(0xee)}${leb128Hex(1952)}${payload}`;
+}
+
+function memberSignature(suite, length) {
+  return { suite, signature: { bytes: Buffer.alloc(length, 1).toString("base64") } };
+}
+
+function withResponder(valid, responder, signature) {
+  const candidate = cloneJson(valid);
+  candidate.responder_attestation.body.responder = responder;
+  candidate.responder_attestation.signature = signature;
+  return candidate;
+}
+
+// Suite-tagged signatures the syntax preflight refuses before native verification.
+function malformedMemberSignatureCandidates(valid) {
+  const blsResponder = valid.responder_attestation.body.responder;
+  const blsBytes = valid.responder_attestation.signature.signature.bytes;
+  const mlDsa = memberSignature("ml_dsa65", 3309);
+  const candidates = [];
+  for (const signature of [
+    // The bare base64 string used before suite tags.
+    blsBytes,
+    "AQ==",
+    null,
+    [],
+    { suite: "ml_dsa87", signature: { bytes: blsBytes } },
+    { suite: "BLS_NORMAL", signature: { bytes: blsBytes } },
+    { suite: 1, signature: { bytes: blsBytes } },
+    { suite: "bls_normal", signature: { bytes: blsBytes }, extra: 1 },
+    { suite: "bls_normal" },
+    { signature: { bytes: blsBytes } },
+    { suite: "bls_normal", signature: { bytes: blsBytes, extra: 1 } },
+    { suite: "bls_normal", signature: {} },
+    { suite: "bls_normal", signature: blsBytes },
+    memberSignature("bls_normal", 95),
+    memberSignature("bls_normal", 97),
+    memberSignature("bls_normal", 3309),
+    // Non-canonical alphabets and spellings of 96 bytes.
+    { suite: "bls_normal", signature: { bytes: `${blsBytes.slice(0, -1)}-` } },
+    { suite: "bls_normal", signature: { bytes: `${blsBytes.slice(0, -1)}_` } },
+    { suite: "bls_normal", signature: { bytes: ` ${blsBytes.slice(1)}` } },
+    { suite: "bls_normal", signature: { bytes: `${blsBytes.slice(0, -4)}AQE=` } },
+  ]) {
+    candidates.push(withResponder(valid, blsResponder, signature));
+  }
+  for (const signature of [
+    memberSignature("ml_dsa65", 3308),
+    memberSignature("ml_dsa65", 3310),
+    memberSignature("ml_dsa65", 96),
+    { suite: "ml_dsa65", signature: { bytes: `${mlDsa.signature.bytes.slice(0, -1)}_` } },
+    { suite: "ml_dsa65", signature: { bytes: `${mlDsa.signature.bytes.slice(0, -4)}AQE=` } },
+  ]) {
+    candidates.push(withResponder(valid, mlDsa65Responder(), signature));
+  }
+  // The responder key must be in the signature's suite.
+  candidates.push(withResponder(valid, blsResponder, mlDsa));
+  candidates.push(withResponder(valid, mlDsa65Responder(), memberSignature("bls_normal", 96)));
+  for (const responder of [
+    mlDsa65Responder({ prefix: "ml-dsa-87:" }),
+    mlDsa65Responder({ prefix: "bls_normal:" }),
+    mlDsa65Responder({ fill: 0 }),
+    mlDsa65Responder().toLowerCase(),
+    mlDsa65Responder().slice(0, -2),
+    ` ${mlDsa65Responder()}`,
+  ]) {
+    candidates.push(withResponder(valid, responder, mlDsa));
+  }
+  return candidates;
+}
+
 function auditApprovalRequest(networkId = attestationNetworkId()) {
   return new AtomicPrivateSettlementPreparedRequestV1(
     AtomicPrivateSettlementOperationV1.AUDIT_APPROVAL,
@@ -688,9 +774,7 @@ test("auditor capsule attestation rejects substitutions and malformed scalar typ
     candidates.push(candidate);
   }
 
-  const wrongSignature = cloneJson(valid);
-  wrongSignature.responder_attestation.signature = "AQ==";
-  candidates.push(wrongSignature);
+  candidates.push(...malformedMemberSignatureCandidates(valid));
 
   const booleanHeight = cloneJson(valid);
   booleanHeight.authoritative_height = 1;
@@ -800,9 +884,7 @@ test("approval acknowledgement binds the prepared request and rejects substituti
     candidates.push(candidate);
   }
 
-  const wrongSignature = cloneJson(valid);
-  wrongSignature.responder_attestation.signature = "AQ==";
-  candidates.push(wrongSignature);
+  candidates.push(...malformedMemberSignatureCandidates(valid));
 
   const booleanHeight = cloneJson(valid);
   booleanHeight.authoritative_height = 1;
@@ -883,6 +965,37 @@ test("approval acknowledgement binds the prepared request and rejects substituti
     /differs from the configured networkId/u,
   );
   assert.equal(fetched, false);
+});
+
+test("responder attestations admit an ML-DSA-65 member signature from an ML-DSA-65 responder", async () => {
+  const signature = memberSignature("ml_dsa65", 3309);
+  assert.equal(signature.signature.bytes.length, 4412);
+  for (const responder of [mlDsa65Responder(), mlDsa65Responder({ prefix: "" })]) {
+    const capsule = withResponder(fixture.responses.auditor_capsule, responder, signature);
+    const approval = withResponder(fixture.responses.audit_approval, responder, signature);
+    const nativeCalls = { committee: [], capsule: [], approval: [] };
+    const client = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {
+      networkId: attestationNetworkId(),
+      nativeVerifier: acceptingNativeVerifier(nativeCalls),
+      async fetchImpl(target) {
+        return response(target.endsWith("/audit-capsule") ? capsule : approval, target);
+      },
+    });
+    const receivedCapsule = await client.getAuditorCapsule(
+      fixture.identifiers.payload_hex,
+      auditorCapsuleRequest(),
+      { roleHeaderProvider: roleHeaders },
+    );
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(receivedCapsule.bytes())), capsule);
+    const receivedApproval = await client.submitAuditApproval(
+      fixture.identifiers.payload_hex,
+      auditApprovalRequest(),
+      { roleHeaderProvider: roleHeaders },
+    );
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(receivedApproval.bytes())), approval);
+    assert.equal(nativeCalls.capsule.length, 1);
+    assert.equal(nativeCalls.approval.length, 1);
+  }
 });
 
 test("an approval body naming a successor root pair fails closed before fetch", async () => {

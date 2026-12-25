@@ -1,7 +1,9 @@
 //! Binary priced settlement transport. Every destination gets its own signed POST.
 
 use super::*;
-use iroha_torii_shared::private_swap::{PRICED_RESPONSE_MAX_BYTES_V1, PrivateSwapRequestV1};
+use iroha_torii_shared::private_swap::{
+    PRICED_RESPONSE_MAX_BYTES_V1, PrivateSwapRequestV1, PrivateSwapTallyV1,
+};
 
 /// Redacted status of a non-successful priced settlement POST.
 ///
@@ -88,7 +90,8 @@ impl PrivateSwapQuorumPatienceV1 {
 /// The quorum of one priced operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateSwapQuorumV1<T> {
-    /// The first three accepted responses with their roster indices, in roster order.
+    /// The first three accepted responses over one body, with their roster
+    /// indices, in roster order.
     pub accepted: Vec<(usize, T)>,
     /// Repeated requests over all four members when the quorum formed.
     pub asked_again: u32,
@@ -193,13 +196,18 @@ impl Client {
     ///
     /// Supply the endpoints of the receiving committee in authenticated roster
     /// order, under the same restrictions as [`Self::private_swap_committee_v1`].
-    /// `accept` receives each member's roster index and decoded response and
-    /// decides whether it counts. It must check everything the certificate
-    /// needs from one member: the signer identity at that index, the signed
-    /// body and the signature. A refused response makes that member unavailable.
+    /// `accept` receives each member's roster index and decoded response, and
+    /// returns the body it certifies when it counts. It must check everything
+    /// the certificate needs from one member: the signer identity at that index,
+    /// the signature, and every body field the caller can derive from its own
+    /// request. A member may answer with a genuine signature over another
+    /// settlement. A refused response makes that member unavailable.
     ///
-    /// The call returns the first three accepted responses, in roster order,
-    /// as soon as they exist. A certificate carries exactly three signatures,
+    /// The call returns the first three accepted responses over one body, in
+    /// roster order, as soon as they exist ([`PrivateSwapTallyV1`]). Accepted
+    /// responses over different bodies never count together, so one member
+    /// cannot spoil the quorum through a field `accept` could not check. A
+    /// certificate carries exactly three signatures,
     /// so the fourth answer cannot change it, and one slow, stopped or faulty
     /// member neither delays nor fails the phase. The request to the remaining
     /// member is not cancelled. Its worker completes in the background and its
@@ -212,9 +220,11 @@ impl Client {
     ///
     /// # Errors
     /// Invalid endpoints or an invalid body prevent dispatch. After dispatch the
-    /// call fails as soon as two members are unavailable, with the first
-    /// failure as its cause. No executed POST is replayed.
-    pub fn private_swap_committee_quorum_v1<R, A>(
+    /// call fails as soon as the members still to answer cannot complete three
+    /// responses over one body, with the first member failure as its cause. In
+    /// particular it fails once two members are unavailable. No executed POST is
+    /// replayed.
+    pub fn private_swap_committee_quorum_v1<R, A, B>(
         &self,
         endpoints: &[Url],
         request: &R,
@@ -224,7 +234,8 @@ impl Client {
     where
         R: PrivateSwapRequestV1 + 'static,
         R::Response: Send + 'static,
-        A: Fn(usize, &R::Response) -> bool,
+        A: Fn(usize, &R::Response) -> Option<B>,
+        B: PartialEq,
     {
         use std::sync::{
             Arc,
@@ -239,7 +250,6 @@ impl Client {
             }
         }
 
-        let quorum = usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1);
         validate_private_settlement_committee_endpoints_v1(endpoints)?;
         let body = Arc::new(Self::encode_private_swap_v1(request)?);
         let runtime = tokio::runtime::Handle::try_current().ok();
@@ -280,49 +290,70 @@ impl Client {
                 .map_err(|_| eyre!("priced committee request worker could not start"))?;
         }
         drop(results);
-        let mut accepted = Vec::with_capacity(quorum);
+        let mut tally = PrivateSwapTallyV1::default();
         let mut failure = None;
         let mut unavailable = Vec::with_capacity(endpoints.len());
         // A worker that panics drops its sender without a result. The loop then
         // ends once every other member has answered.
         while let Ok((index, reply)) = inbox.recv() {
-            match reply {
-                Ok(response) if accept(index, &response) => accepted.push((index, response)),
-                Ok(_) => {
-                    unavailable.push(format!("member {index}: refused response"));
-                    failure.get_or_insert_with(|| {
+            let (answer, cause) = match reply {
+                Ok(response) => match accept(index, &response) {
+                    Some(certified) => {
+                        if let Some(accepted) = tally.count(index, certified, response) {
+                            return Ok(PrivateSwapQuorumV1 {
+                                accepted,
+                                asked_again: asked_again.load(Ordering::Relaxed),
+                            });
+                        }
+                        if tally.can_complete() {
+                            continue;
+                        }
+                        break;
+                    }
+                    None => (
+                        "refused response".to_owned(),
                         eyre!(
                             "priced operation {:?} member {index} returned a refused response",
                             R::ROUTE
-                        )
-                    });
-                }
-                Err(cause) => {
-                    unavailable.push(format!("member {index}: {}", priced_member_answer(&cause)));
-                    failure.get_or_insert_with(|| {
-                        cause.wrap_err(format!("priced operation {:?} member {index}", R::ROUTE))
-                    });
-                }
-            }
-            if accepted.len() == quorum {
-                accepted.sort_unstable_by_key(|(index, _)| *index);
-                return Ok(PrivateSwapQuorumV1 {
-                    accepted,
-                    asked_again: asked_again.load(Ordering::Relaxed),
-                });
-            }
-            if unavailable.len() > endpoints.len() - quorum {
+                        ),
+                    ),
+                },
+                Err(cause) => (
+                    priced_member_answer(&cause),
+                    cause.wrap_err(format!("priced operation {:?} member {index}", R::ROUTE)),
+                ),
+            };
+            tally.exclude(index);
+            unavailable.push(format!("member {index}: {answer}"));
+            failure.get_or_insert(cause);
+            if !tally.can_complete() {
                 break;
             }
         }
         // Overload, a late block and a lost quorum differ only in what every
         // member answered and for how long, so the error keeps all of it.
+        if tally.bodies() > 1 {
+            unavailable.push(format!(
+                "accepted replies certified {} different bodies",
+                tally.bodies()
+            ));
+        }
         Err(failure
-            .unwrap_or_else(|| eyre!("priced committee request worker stopped"))
+            .unwrap_or_else(|| {
+                if tally.can_complete() {
+                    eyre!("priced committee request worker stopped")
+                } else {
+                    eyre!(
+                        "priced operation {:?} members certified different bodies",
+                        R::ROUTE
+                    )
+                }
+            })
             .wrap_err(format!(
-                "priced operation {:?} accepted {} of {quorum} required members after {} ms and {} repeated requests ({})",
+                "priced operation {:?} accepted {} of {} required members after {} ms and {} repeated requests ({})",
                 R::ROUTE,
-                accepted.len(),
+                tally.leading(),
+                PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1,
                 dispatched.elapsed().as_millis(),
                 asked_again.load(Ordering::Relaxed),
                 unavailable.join(", ")
@@ -548,7 +579,7 @@ mod tests {
                         &endpoints,
                         &payload,
                         PrivateSwapQuorumPatienceV1::ONCE,
-                        |index, reply| u64::try_from(index) == Ok(*reply),
+                        |index, reply| (u64::try_from(index) == Ok(*reply)).then_some(()),
                     )
                     .unwrap();
                 assert_eq!(rows.accepted, vec![(0, 0), (1, 1), (3, 3)]);
@@ -557,6 +588,70 @@ mod tests {
                 *open.lock().unwrap() = true;
                 signal.notify_all();
             },
+        );
+    }
+
+    #[test]
+    fn priced_quorum_never_mixes_accepted_replies_over_different_bodies() {
+        use crate::client::evidence_http_tests::with_mock_http;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        // Members of `first` answer before the others are answered at all. The
+        // reply is the body it certifies; `accept` cannot tell the bodies apart.
+        let collect = |bodies: [u64; 4], first: &'static [usize]| {
+            let endpoints = (0..4)
+                .map(|i| base_url().join(&format!("member{i}/")).unwrap())
+                .collect::<Vec<_>>();
+            let counted = Arc::new((Mutex::new(0_usize), Condvar::new()));
+            let gate = Arc::clone(&counted);
+            with_mock_http(
+                move |snapshot| {
+                    let i = (0..4)
+                        .find(|i| snapshot.url.path().starts_with(&format!("/member{i}/")))
+                        .unwrap();
+                    if !first.contains(&i) {
+                        let (seen, signal) = &*gate;
+                        let mut seen = seen.lock().unwrap();
+                        while *seen < first.len() {
+                            seen = signal.wait(seen).unwrap();
+                        }
+                    }
+                    Ok(Response::builder()
+                        .header("content-type", APPLICATION_NORITO)
+                        .body(norito::encode_canonical(&bodies[i]).unwrap())
+                        .unwrap())
+                },
+                |transport| {
+                    client_with_base_url(base_url())
+                        .with_test_http_transport(transport)
+                        .private_swap_committee_quorum_v1(
+                            &endpoints,
+                            &Selector(vec![7; 32]),
+                            PrivateSwapQuorumPatienceV1::ONCE,
+                            |_, body| {
+                                *counted.0.lock().unwrap() += 1;
+                                counted.1.notify_all();
+                                Some(*body)
+                            },
+                        )
+                },
+            )
+        };
+        // One member certifies another body and answers first. The other three
+        // still form the quorum, at every roster position.
+        assert_eq!(
+            collect([9, 5, 5, 5], &[0]).unwrap().accepted,
+            vec![(1, 5), (2, 5), (3, 5)]
+        );
+        assert_eq!(
+            collect([5, 5, 5, 9], &[3]).unwrap().accepted,
+            vec![(0, 5), (1, 5), (2, 5)]
+        );
+        // Two bodies with two members each can never form a certificate.
+        let split = collect([9, 5, 9, 5], &[0, 2]).unwrap_err();
+        assert!(
+            format!("{split:#}").contains("certified different bodies"),
+            "{split:#}"
         );
     }
 
@@ -594,21 +689,23 @@ mod tests {
                 for invalid in [&duplicate[..], &endpoints[..3]] {
                     assert!(
                         client
-                            .private_swap_committee_quorum_v1(invalid, &payload, once, |_, _| true)
+                            .private_swap_committee_quorum_v1(invalid, &payload, once, |_, _| {
+                                Some(())
+                            })
                             .is_err()
                     );
                 }
                 assert_eq!(count.load(Ordering::Relaxed), 0);
                 // One overloaded member leaves exactly the quorum.
                 let rows = client
-                    .private_swap_committee_quorum_v1(&endpoints, &payload, once, |_, _| true)
+                    .private_swap_committee_quorum_v1(&endpoints, &payload, once, |_, _| Some(()))
                     .unwrap();
                 assert_eq!(rows.accepted, vec![(0, 0), (2, 2), (3, 3)]);
                 assert_eq!(rows.asked_again, 0);
                 // A response the caller refuses counts as a second unavailable member.
                 let err = client
                     .private_swap_committee_quorum_v1(&endpoints, &payload, once, |index, _| {
-                        index != 3
+                        (index != 3).then_some(())
                     })
                     .unwrap_err();
                 let text = format!("{err:#}");
@@ -699,7 +796,7 @@ mod tests {
                         &endpoints(case),
                         &payload,
                         patience,
-                        |_, _| true,
+                        |_, _| Some(()),
                     )
                 };
                 let seen = |case: usize| calls.lock().unwrap()[case];

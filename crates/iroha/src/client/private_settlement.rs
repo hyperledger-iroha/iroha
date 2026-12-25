@@ -39,16 +39,16 @@ use iroha_data_model::{
     },
     nexus::{
         ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, AtomicPrivateSettlementV1,
-        PRIVATE_SETTLEMENT_BLS_BYTES_V1, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1,
-        PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1, PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1,
-        PrivateSettlementAbortReasonV1, PrivateSettlementAuthorityCatalogV1,
-        PrivateSettlementAvailabilityShareV1, PrivateSettlementCommitBundleV1,
-        PrivateSettlementCommitteeAuthorityV1, PrivateSettlementDeltaV1,
-        PrivateSettlementLegReceiptV1, PrivateSettlementPhaseBodyV1,
+        PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1, PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1,
+        PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1, PrivateSettlementAbortReasonV1,
+        PrivateSettlementAuthorityCatalogV1, PrivateSettlementAvailabilityShareV1,
+        PrivateSettlementCommitBundleV1, PrivateSettlementCommitteeAuthorityV1,
+        PrivateSettlementDeltaV1, PrivateSettlementLegReceiptV1, PrivateSettlementPhaseBodyV1,
         PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1,
         PrivateSettlementPhaseVoteV1, PrivateSettlementPrepareBarrierV1,
-        PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementSidecarAvailabilityBodyV1,
-        PrivateSettlementSidecarAvailabilityV1,
+        PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementQuorumSignatureV1,
+        PrivateSettlementSidecarAvailabilityBodyV1, PrivateSettlementSidecarAvailabilityV1,
+        validate_private_settlement_authority_cryptography_v1,
     },
     transaction::Executable,
 };
@@ -1206,8 +1206,7 @@ fn validate_availability_certificate_v1(
     certificate
         .validate_shape()
         .map_err(|_| eyre!("private-settlement availability certificate is invalid"))?;
-    authority
-        .validate()
+    validate_private_settlement_authority_cryptography_v1(authority)
         .map_err(|_| eyre!("private-settlement availability certificate is invalid"))?;
     let authority_digest = authority
         .digest()
@@ -1219,36 +1218,16 @@ fn validate_availability_certificate_v1(
             "private-settlement availability certificate is invalid"
         ));
     }
-    let mut signer_keys = Vec::with_capacity(3);
-    let mut signer_pops = Vec::with_capacity(3);
-    for (index, (validator, pop)) in authority
-        .validators
-        .iter()
-        .zip(&authority.validator_pops)
-        .enumerate()
-    {
-        if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-            || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-        {
-            return Err(eyre!(
-                "private-settlement availability certificate is invalid"
-            ));
-        }
-        if certificate.signers_bitmap & (1_u8 << index) != 0 {
-            signer_keys.push(validator.public_key());
-            signer_pops.push(pop.as_slice());
-        }
-    }
     let preimage = certificate
         .signature_preimage()
         .map_err(|_| eyre!("private-settlement availability certificate is invalid"))?;
-    iroha_crypto::bls_normal_verify_preaggregated_same_message(
-        &preimage,
-        &certificate.aggregate_signature,
-        &signer_keys,
-        &signer_pops,
-    )
-    .map_err(|_| eyre!("private-settlement availability certificate is invalid"))
+    authority
+        .verify_quorum_signature(
+            &certificate.quorum_signature,
+            certificate.signers_bitmap,
+            &preimage,
+        )
+        .map_err(|_| eyre!("private-settlement availability certificate is invalid"))
 }
 
 fn validate_availability_share_v1(
@@ -1259,40 +1238,26 @@ fn validate_availability_share_v1(
     share
         .validate_shape()
         .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
-    authority
-        .validate()
+    validate_private_settlement_authority_cryptography_v1(authority)
         .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
     let authority_digest = authority
         .digest()
         .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
-    let index = authority
-        .validators
-        .iter()
-        .position(|validator| validator == &share.signer)
-        .ok_or_else(|| eyre!("private-settlement availability share is invalid"))?;
-    let pop = authority
-        .validator_pops
-        .get(index)
-        .ok_or_else(|| eyre!("private-settlement availability share is invalid"))?;
     if &share.body != body
         || body.route != authority.route
         || body.authority_digest != authority_digest
-        || share.signer.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-        || iroha_crypto::bls_normal_pop_verify(share.signer.public_key(), pop).is_err()
     {
         return Err(eyre!("private-settlement availability share is invalid"));
     }
-    let signature = Signature::try_from_bytes(&share.signature)
-        .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
-    signature
-        .verify(
-            share.signer.public_key(),
+    authority
+        .verify_member_signature(
+            &share.signer,
+            &share.signature,
             &body
                 .signature_preimage()
                 .map_err(|_| eyre!("private-settlement availability share is invalid"))?,
         )
-        .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
-    Ok(index)
+        .map_err(|_| eyre!("private-settlement availability share is invalid"))
 }
 
 fn aggregate_availability_shares_v1(
@@ -1310,20 +1275,13 @@ fn aggregate_availability_shares_v1(
             return Err(eyre!("private-settlement availability share is invalid"));
         }
     }
-    let mut signers_bitmap = 0_u8;
-    let signatures = indexed
-        .into_iter()
-        .map(|(index, signature)| {
-            signers_bitmap |= 1_u8 << index;
-            signature
-        })
-        .collect::<Vec<_>>();
-    let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let (signers_bitmap, quorum_signature) =
+        PrivateSettlementQuorumSignatureV1::from_indexed_members(&indexed)
+            .map_err(|_| eyre!("private-settlement availability share is invalid"))?;
     let certificate = PrivateSettlementSidecarAvailabilityV1 {
         body,
         signers_bitmap,
-        aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-            .map_err(|_| eyre!("private-settlement availability share is invalid"))?,
+        quorum_signature,
     };
     validate_availability_certificate_v1(&certificate, authority)?;
     Ok(certificate)
@@ -1441,35 +1399,18 @@ fn validate_phase_vote_v1(
 ) -> Result<usize> {
     vote.validate_shape()
         .map_err(|_| eyre!("private-settlement phase vote is invalid"))?;
-    authority
-        .validate()
+    validate_private_settlement_authority_cryptography_v1(authority)
         .map_err(|_| eyre!("private-settlement phase vote is invalid"))?;
-    let index = authority
-        .validators
-        .iter()
-        .position(|validator| validator == &vote.signer)
-        .ok_or_else(|| eyre!("private-settlement phase vote is invalid"))?;
-    let pop = authority
-        .validator_pops
-        .get(index)
-        .ok_or_else(|| eyre!("private-settlement phase vote is invalid"))?;
-    if &vote.body != expected_body
-        || vote.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
-        || vote.signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
-        || vote.signer.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-        || iroha_crypto::bls_normal_pop_verify(vote.signer.public_key(), pop).is_err()
-    {
+    if &vote.body != expected_body || vote.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1 {
         return Err(eyre!("private-settlement phase vote is invalid"));
     }
-    let signature = Signature::try_from_bytes(&vote.signature)
-        .map_err(|_| eyre!("private-settlement phase vote is invalid"))?;
-    signature
-        .verify(
-            vote.signer.public_key(),
+    authority
+        .verify_member_signature(
+            &vote.signer,
+            &vote.signature,
             &phase_signature_preimage_v1(&vote.body)?,
         )
-        .map_err(|_| eyre!("private-settlement phase vote is invalid"))?;
-    Ok(index)
+        .map_err(|_| eyre!("private-settlement phase vote is invalid"))
 }
 
 // A certificate kept from an earlier read of one leg is checked again against that leg's
@@ -1506,31 +1447,15 @@ fn validate_phase_certificate_v1(
     {
         return Err(eyre!("private-settlement phase certificate is invalid"));
     }
-    let mut signer_keys = Vec::with_capacity(usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1));
-    let mut signer_pops = Vec::with_capacity(usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1));
-    for (index, (validator, pop)) in authority
-        .validators
-        .iter()
-        .zip(&authority.validator_pops)
-        .enumerate()
-    {
-        if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-            || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-        {
-            return Err(eyre!("private-settlement phase certificate is invalid"));
-        }
-        if certificate.signers_bitmap & (1_u8 << index) != 0 {
-            signer_keys.push(validator.public_key());
-            signer_pops.push(pop.as_slice());
-        }
-    }
-    iroha_crypto::bls_normal_verify_preaggregated_same_message(
-        &phase_signature_preimage_v1(expected_body)?,
-        &certificate.aggregate_signature,
-        &signer_keys,
-        &signer_pops,
-    )
-    .map_err(|_| eyre!("private-settlement phase certificate is invalid"))
+    validate_private_settlement_authority_cryptography_v1(authority)
+        .map_err(|_| eyre!("private-settlement phase certificate is invalid"))?;
+    authority
+        .verify_quorum_signature(
+            &certificate.quorum_signature,
+            certificate.signers_bitmap,
+            &phase_signature_preimage_v1(expected_body)?,
+        )
+        .map_err(|_| eyre!("private-settlement phase certificate is invalid"))
 }
 
 #[derive(Clone, Copy)]
@@ -1677,21 +1602,14 @@ fn aggregate_phase_votes_v1(
             return Err(eyre!("private-settlement phase vote is duplicated"));
         }
     }
-    let mut signers_bitmap = 0_u8;
-    let signatures = indexed
-        .into_iter()
-        .map(|(index, signature)| {
-            signers_bitmap |= 1_u8 << index;
-            signature
-        })
-        .collect::<Vec<_>>();
-    let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let (signers_bitmap, quorum_signature) =
+        PrivateSettlementQuorumSignatureV1::from_indexed_members(&indexed)
+            .map_err(|_| eyre!("private-settlement phase aggregation failed"))?;
     let certificate = PrivateSettlementPhaseCertificateV1 {
         body: *body,
         authority_catalog_index,
         signers_bitmap,
-        aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-            .map_err(|_| eyre!("private-settlement phase aggregation failed"))?,
+        quorum_signature,
     };
     validate_phase_certificate_v1(&certificate, body, authority_catalog_index, authority)?;
     Ok(certificate)
@@ -4256,18 +4174,8 @@ impl Client {
     {
         validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         if let Some(authority) = expected_authority {
-            authority
-                .validate()
+            validate_private_settlement_authority_cryptography_v1(authority)
                 .map_err(|_| eyre!("private-settlement expected committee authority is invalid"))?;
-            for (validator, pop) in authority.validators.iter().zip(&authority.validator_pops) {
-                if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-                    || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-                {
-                    return Err(eyre!(
-                        "private-settlement expected committee authority is invalid"
-                    ));
-                }
-            }
             if authority.validators.len() != committee_endpoints.len() {
                 return Err(eyre!(
                     "private-settlement auditor endpoints must match the expected authority roster"
@@ -4471,18 +4379,8 @@ impl Client {
     {
         validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         if let Some(authority) = expected_authority {
-            authority
-                .validate()
+            validate_private_settlement_authority_cryptography_v1(authority)
                 .map_err(|_| eyre!("private-settlement expected committee authority is invalid"))?;
-            for (validator, pop) in authority.validators.iter().zip(&authority.validator_pops) {
-                if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-                    || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-                {
-                    return Err(eyre!(
-                        "private-settlement expected committee authority is invalid"
-                    ));
-                }
-            }
             if authority.validators.len() != committee_endpoints.len() {
                 return Err(eyre!(
                     "private-settlement approval endpoints must match the expected authority roster"
@@ -4717,7 +4615,42 @@ mod tests {
         SnapshotStore, base_url, client_with_base_url, respond_with, with_mock_http,
     };
     use crate::client::tests::assert_canonical_account_signed_request;
-    use iroha_data_model::nexus::PrivateSettlementRouteV1;
+    use iroha_data_model::nexus::{
+        PRIVATE_SETTLEMENT_BLS_BYTES_V1, PrivateSettlementBlsSignatureV1,
+        PrivateSettlementMemberSignatureV1, PrivateSettlementMlDsa65SignatureV1,
+        PrivateSettlementRouteV1,
+    };
+
+    fn corrupt_bls_v1(signature: &mut PrivateSettlementBlsSignatureV1) {
+        let mut bytes = signature.as_bytes().to_vec();
+        bytes[0] ^= 1;
+        *signature = PrivateSettlementBlsSignatureV1::try_from_slice(&bytes).expect("same width");
+    }
+
+    fn corrupt_ml_dsa_v1(signature: &mut PrivateSettlementMlDsa65SignatureV1) {
+        let mut bytes = signature.as_bytes().to_vec();
+        bytes[0] ^= 1;
+        *signature =
+            PrivateSettlementMlDsa65SignatureV1::try_from_slice(&bytes).expect("same width");
+    }
+
+    /// Flip one bit of a member signature in whichever suite it is.
+    pub(super) fn corrupt_member_signature_v1(signature: &mut PrivateSettlementMemberSignatureV1) {
+        match signature {
+            PrivateSettlementMemberSignatureV1::BlsNormal(signature) => corrupt_bls_v1(signature),
+            PrivateSettlementMemberSignatureV1::MlDsa65(signature) => corrupt_ml_dsa_v1(signature),
+        }
+    }
+
+    /// Flip one bit of a quorum signature in whichever suite it is.
+    pub(super) fn corrupt_quorum_signature_v1(signature: &mut PrivateSettlementQuorumSignatureV1) {
+        match signature {
+            PrivateSettlementQuorumSignatureV1::BlsNormal(signature) => corrupt_bls_v1(signature),
+            PrivateSettlementQuorumSignatureV1::MlDsa65(quorum) => {
+                corrupt_ml_dsa_v1(&mut quorum.signatures[0]);
+            }
+        }
+    }
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
     use iroha_test_samples::private_settlement::{
         availability_material_fixture_v1, finalization_authority_v1, finalization_manifest_v1,
@@ -4990,7 +4923,7 @@ mod tests {
                 .map(|(index, vote)| {
                     let mut vote = vote.clone();
                     if case == 2 && index == 0 {
-                        vote.signature[0] ^= 1;
+                        corrupt_member_signature_v1(&mut vote.signature);
                     }
                     if case == 3 && index == 0 {
                         // Valid cryptography from the wrong roster endpoint is excluded;
@@ -5349,6 +5282,8 @@ mod tests {
         Aligned,
         /// Another roster member's genuine vote over the same body.
         SignedBy(usize),
+        /// Its own genuine vote over another bundle, claimed for this one.
+        OtherBundle,
         /// The vote request fails.
         Unavailable,
         /// Its own valid vote, then the certificate handoff request fails.
@@ -5456,6 +5391,12 @@ mod tests {
         )
         .expect("scripted phase body");
         let votes = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2, 3]);
+        let elsewhere = PrivateSettlementPhaseBodyV1 {
+            bundle_id: Hash::new(b"another bundle"),
+            manifest_digest: Hash::new(b"another manifest"),
+            ..body
+        };
+        let elsewhere = phase_votes_v1(&authority, &keys, &elsewhere, &[0, 1, 2, 3]);
         let recovery = PrivateSettlementPhaseCertificatesResponseV1 {
             bundle_id: barrier.manifest.bundle_id,
             payload_digest,
@@ -5500,6 +5441,7 @@ mod tests {
                             return Err(eyre!("scripted vote unavailable"));
                         }
                         ScriptedMemberV1::SignedBy(signer) => votes[signer].clone(),
+                        ScriptedMemberV1::OtherBundle => elsewhere[index].clone(),
                         ScriptedMemberV1::MissedPrepare
                         | ScriptedMemberV1::MissedPrepareRepairFails
                             if lacks_prepare(index) =>
@@ -5572,6 +5514,7 @@ mod tests {
                         ScriptedMemberV1::AcknowledgesWithoutPersisting => {}
                         ScriptedMemberV1::Aligned
                         | ScriptedMemberV1::SignedBy(_)
+                        | ScriptedMemberV1::OtherBundle
                         | ScriptedMemberV1::Unavailable
                         | ScriptedMemberV1::MissedPrepare
                         | ScriptedMemberV1::MissedPrepareRepairFails => {
@@ -5720,6 +5663,84 @@ mod tests {
     #[test]
     fn commit_collector_excludes_a_substituted_vote_and_still_requires_three_aligned() {
         assert_substituted_vote_is_excluded_and_never_counted_v1(PrivateSettlementPhaseV1::Commit);
+    }
+
+    // A member of the same committee answers with its own genuine vote for another bundle.
+    #[test]
+    fn phase_collectors_refuse_a_vote_for_another_bundle_and_certify_the_other_three() {
+        use ScriptedMemberV1::{Aligned, OtherBundle, Unavailable};
+        for phase in [
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        ] {
+            for (members, bitmap, responders) in [
+                ([OtherBundle, Aligned, Aligned, Aligned], 0b1110, [1, 2, 3]),
+                ([Aligned, Aligned, Aligned, OtherBundle], 0b0111, [0, 1, 2]),
+            ] {
+                let round = scripted_phase_round_v1(phase, members, false);
+                let certificate = round.result.as_ref().unwrap_or_else(|error| {
+                    panic!("{phase:?}: one vote for another bundle blocked the round: {error:#}")
+                });
+                validate_phase_certificate_v1(certificate, &round.body, 0, &round.authority)
+                    .expect("returned QC cryptographically validates");
+                assert_eq!(certificate.signers_bitmap, bitmap);
+                assert_eq!(round.asked("handoff"), BTreeSet::from(responders));
+            }
+            let round =
+                scripted_phase_round_v1(phase, [OtherBundle, Aligned, Aligned, Unavailable], false);
+            let error = round
+                .result
+                .as_ref()
+                .expect_err("two votes are not a quorum");
+            let typed = error
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .expect("typed phase quorum error");
+            assert_eq!(typed.verified_votes(), 2);
+        }
+    }
+
+    #[test]
+    fn member_replies_for_another_bundle_are_refused_in_both_committee_suites() {
+        let (bls, bls_keys, body) = phase_fixture_v1();
+        let ml_dsa_keys = (0xB1_u8..=0xB4)
+            .map(|seed| iroha_crypto::KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa))
+            .collect::<Vec<_>>();
+        let validators = ml_dsa_keys
+            .iter()
+            .map(|key| iroha_model_base::peer::PeerId::from(key.public_key().clone()))
+            .collect::<Vec<_>>();
+        let ml_dsa = PrivateSettlementCommitteeAuthorityV1 {
+            route: bls.route,
+            validator_set_hash: iroha_crypto::HashOf::new(&validators),
+            validators,
+            validator_pops: Vec::new(),
+        };
+        for (authority, keys) in [(&bls, &bls_keys), (&ml_dsa, &ml_dsa_keys)] {
+            let body = PrivateSettlementPhaseBodyV1 {
+                authority_digest: authority.digest().expect("authority digest"),
+                ..body
+            };
+            let foreign = PrivateSettlementPhaseBodyV1 {
+                bundle_id: Hash::new(b"another bundle"),
+                ..body
+            };
+            let vote = &phase_votes_v1(authority, keys, &foreign, &[2])[0];
+            assert_eq!(
+                validate_phase_vote_v1(vote, &foreign, authority).expect("genuine elsewhere"),
+                2
+            );
+            assert!(validate_phase_vote_v1(vote, &body, authority).is_err());
+
+            let share = &availability_shares_v1(authority, keys)[2];
+            let mut requested = share.body;
+            requested.bundle_id = Hash::new(b"requested bundle");
+            assert_eq!(
+                validate_availability_share_v1(share, &share.body, authority)
+                    .expect("genuine elsewhere"),
+                2
+            );
+            assert!(validate_availability_share_v1(share, &requested, authority).is_err());
+        }
     }
 
     // One leg collector's certificate-handoff threshold, with and without the reread.
@@ -7014,10 +7035,8 @@ mod tests {
                 version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                 body: *body,
                 signer: authority.validators[*index].clone(),
-                signature: Signature::try_new(keys[*index].private_key(), &preimage)
-                    .expect("phase signature")
-                    .payload()
-                    .to_vec(),
+                signature: PrivateSettlementMemberSignatureV1::sign(&keys[*index], &preimage)
+                    .expect("phase signature"),
             })
             .collect()
     }
@@ -7049,10 +7068,8 @@ mod tests {
                 version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                 body,
                 signer: authority.validators[index].clone(),
-                signature: Signature::try_new(key.private_key(), &preimage)
-                    .expect("availability signature")
-                    .payload()
-                    .to_vec(),
+                signature: PrivateSettlementMemberSignatureV1::sign(key, &preimage)
+                    .expect("availability signature"),
             })
             .collect()
     }
@@ -7472,7 +7489,7 @@ mod tests {
         duplicate[1] = duplicate[0].clone();
         assert!(aggregate_phase_votes_v1(&body, 0, &authority, &duplicate).is_err());
         let mut malformed = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2]);
-        malformed[2].signature[0] ^= 1;
+        corrupt_member_signature_v1(&mut malformed[2].signature);
         assert!(aggregate_phase_votes_v1(&body, 0, &authority, &malformed).is_err());
 
         let all_four = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2, 3]);
@@ -8320,7 +8337,7 @@ mod tests {
         );
 
         let mut unauthenticated = commits;
-        unauthenticated[0].aggregate_signature[0] ^= 1;
+        corrupt_quorum_signature_v1(&mut unauthenticated[0].quorum_signature);
         assert!(
             client
                 .build_private_settlement_finalization_request_v1(
@@ -8685,6 +8702,55 @@ mod tests {
         assert_eq!(certificate, expected);
         assert_eq!(certificate.signers_bitmap, 0b1101);
         assert_eq!(snapshots.lock().expect("snapshot lock").len(), 4);
+    }
+
+    #[test]
+    fn availability_public_certifier_refuses_a_share_for_another_bundle() {
+        let client = client_with_base_url(base_url());
+        let (material, mut shares) =
+            availability_material_fixture_v1(&client.network_id, &client.account);
+        let (authority, keys) = finalization_authority_v1(material.statement.route, 0);
+        assert_eq!(authority, material.committee_authority);
+        let expected =
+            aggregate_availability_shares_v1(material.availability_body, &authority, &shares[1..])
+                .expect("the other three members' certificate");
+        // The first member's genuine share for another bundle, claimed for this one.
+        let claimed = availability_response_fixture_v1(shares[0].clone());
+        shares[0].body.bundle_id = Hash::new(b"another bundle");
+        shares[0].signature = PrivateSettlementMemberSignatureV1::sign(
+            &keys[0],
+            &shares[0].body.signature_preimage().expect("preimage"),
+        )
+        .expect("availability signature");
+        validate_availability_share_v1(&shares[0], &shares[0].body, &authority)
+            .expect("genuine elsewhere");
+        let endpoints = availability_endpoints_fixture_v1();
+        let hosts = endpoints.clone();
+        let certificate = with_mock_http(
+            move |request| {
+                let index = hosts
+                    .iter()
+                    .position(|endpoint| endpoint.host_str() == request.url.host_str())
+                    .expect("requested fixture endpoint");
+                let response = PrivateSettlementAvailabilityShareResponseV1 {
+                    share: shares[index].clone(),
+                    ..claimed.clone()
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .header("Content-Type", APPLICATION_JSON)
+                    .body(norito::json::to_vec(&response)?)?)
+            },
+            |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .certify_private_settlement_leg_availability_v1(&endpoints, &material)
+            },
+        )
+        .expect("one share for another bundle does not block the quorum");
+        assert_eq!(certificate, expected);
+        assert_eq!(certificate.signers_bitmap, 0b1110);
     }
 
     #[test]
