@@ -59,13 +59,15 @@ fn phase_certificates_are_quorum_equivalent_v1(
 ) -> bool {
     left.body == right.body && left.authority_catalog_index == right.authority_catalog_index
 }
-use iroha_crypto::{Algorithm, Hash};
+use iroha_crypto::Hash;
 use iroha_data_model::{
     account::AccountId,
     nexus::{
-        AtomicPrivateSettlementV1, PrivateSettlementAbortReasonV1, PrivateSettlementAbortReceiptV1,
-        PrivateSettlementAuditApprovalV1, PrivateSettlementAuditCapsuleV1,
-        PrivateSettlementAuditPolicyV1, PrivateSettlementCommitteeAuthorityV1,
+        AtomicPrivateSettlementV1, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1,
+        PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1, PrivateSettlementAbortReasonV1,
+        PrivateSettlementAbortReceiptV1, PrivateSettlementAuditApprovalV1,
+        PrivateSettlementAuditCapsuleV1, PrivateSettlementAuditPolicyV1,
+        PrivateSettlementCommitteeAuthorityV1, PrivateSettlementCommitteeSuiteV1,
         PrivateSettlementDeltaV1, PrivateSettlementLegPayloadV1, PrivateSettlementPhaseBodyV1,
         PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1,
         PrivateSettlementPrepareBarrierV1, PrivateSettlementProofStatementV1,
@@ -501,15 +503,10 @@ impl PrivateSettlementRestrictedSidecarV1 {
                 != self.payload.availability.body.authority_context_height
             || self.stored_at_height < self.manifest.authority_context_height
             || self.stored_at_height > self.manifest.expiry_height
-            || self
-                .authority
-                .validators
-                .iter()
-                .zip(&self.authority.validator_pops)
-                .any(|(validator, pop)| {
-                    validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-                        || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-                })
+            || iroha_data_model::nexus::validate_private_settlement_authority_cryptography_v1(
+                &self.authority,
+            )
+            .is_err()
             || !self.policy.signing_keys_are_disjoint_from(&self.authority)
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
@@ -546,33 +543,16 @@ pub(super) fn verify_private_settlement_availability_certificate_v1(
     {
         return Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar);
     }
-    let mut signer_keys = Vec::with_capacity(3);
-    let mut signer_pops = Vec::with_capacity(3);
-    for index in 0..authority.validators.len() {
-        if certificate.signers_bitmap & (1_u8 << index) == 0 {
-            continue;
-        }
-        let validator = authority
-            .validators
-            .get(index)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
-        let pop = authority
-            .validator_pops
-            .get(index)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
-        signer_keys.push(validator.public_key());
-        signer_pops.push(pop.as_slice());
-    }
     let preimage = certificate
         .signature_preimage()
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
-    iroha_crypto::bls_normal_verify_preaggregated_same_message(
-        &preimage,
-        &certificate.aggregate_signature,
-        &signer_keys,
-        &signer_pops,
-    )
-    .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+    authority
+        .verify_quorum_signature(
+            &certificate.quorum_signature,
+            certificate.signers_bitmap,
+            &preimage,
+        )
+        .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
 }
 
 /// Least-privilege sidecar view returned to a committee validator.
@@ -4555,13 +4535,30 @@ pub fn private_settlement_empty_store_admission_bytes_for_tests_v1(
 /// length framing). The other 64 KiB covers three compressed BLS signatures,
 /// the phase bodies, evidence, outer framing and the verified leg including
 /// its frontier (at most one 32-byte sibling per bit of a u64 tree size).
+/// An ML-DSA-65 committee's certificates each carry three 3,309-byte
+/// signatures instead of one 96-byte aggregate; four certificate slots of that
+/// width are added for such a committee.
 fn lifecycle_growth_bound_v1(
     material: &PrivateSettlementProvisionalLegMaterialV1,
 ) -> Result<u64, PrivateSettlementSidecarStoreErrorV1> {
     use PrivateSettlementSidecarStoreErrorV1::{CapacityExceeded, InvalidSidecar};
 
     let delta = norito::canonical_frame_len(&material.delta).map_err(|_| InvalidSidecar)?;
-    let mut growth = delta.checked_add(64 * 1024).ok_or(CapacityExceeded)?;
+    let certificates = match material
+        .committee_authority
+        .suite()
+        .map_err(|_| InvalidSidecar)?
+    {
+        PrivateSettlementCommitteeSuiteV1::BlsNormal => 0,
+        PrivateSettlementCommitteeSuiteV1::MlDsa65 => {
+            4 * usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
+                * PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1
+        }
+    };
+    let mut growth = delta
+        .checked_add(64 * 1024)
+        .and_then(|size| size.checked_add(certificates))
+        .ok_or(CapacityExceeded)?;
     for auditor in &material.audit_policy.body.auditors {
         let identity =
             norito::canonical_frame_len(&auditor.auditor_id).map_err(|_| InvalidSidecar)?;
@@ -5505,7 +5502,7 @@ pub(crate) mod tests {
             validated_private_settlement_leg_for_sidecar_test_v1,
         },
     };
-    use iroha_crypto::{Algorithm, HybridKeyPair, KeyPair, Signature};
+    use iroha_crypto::{Algorithm, HybridKeyPair, KeyPair};
     use iroha_data_model::{
         nexus::{
             ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PrivateSettlementAuditPlaintextV1,
@@ -5742,19 +5739,12 @@ pub(crate) mod tests {
             .availability
             .signature_preimage()
             .expect("availability preimage");
-        let signatures = validator_keys[..3]
-            .iter()
-            .map(|key| {
-                Signature::try_new(key.private_key(), &preimage)
-                    .expect("availability signature")
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        payload.availability.aggregate_signature =
-            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-                .expect("availability aggregate");
+        payload.availability.quorum_signature =
+            crate::private_settlement::protocol::quorum_signature_for_tests_v1(
+                validator_keys[..3].iter().enumerate(),
+                &preimage,
+            )
+            .1;
         let ordinal = payload.statement.leg_ordinal;
         let leg = manifest
             .legs
@@ -5851,19 +5841,12 @@ pub(crate) mod tests {
             .availability
             .signature_preimage()
             .expect("retention availability preimage");
-        let signatures = fixture.validator_keys[..3]
-            .iter()
-            .map(|key| {
-                Signature::try_new(key.private_key(), &preimage)
-                    .expect("retention availability signature")
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        fixture.sidecar.payload.availability.aggregate_signature =
-            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-                .expect("retention availability aggregate");
+        fixture.sidecar.payload.availability.quorum_signature =
+            crate::private_settlement::protocol::quorum_signature_for_tests_v1(
+                fixture.validator_keys[..3].iter().enumerate(),
+                &preimage,
+            )
+            .1;
         fixture.sidecar.manifest.legs[0].availability_certificate_digest = fixture
             .sidecar
             .payload
@@ -7808,23 +7791,18 @@ pub(crate) mod tests {
             .availability
             .signature_preimage()
             .expect("availability preimage");
-        let signatures = fixture
-            .validator_keys
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| signers_bitmap & (1_u8 << *index) != 0)
-            .map(|(_, key)| {
-                Signature::try_new(key.private_key(), &preimage)
-                    .expect("availability signature")
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let (signed_bitmap, quorum_signature) =
+            crate::private_settlement::protocol::quorum_signature_for_tests_v1(
+                fixture
+                    .validator_keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| signers_bitmap & (1_u8 << *index) != 0),
+                &preimage,
+            );
+        assert_eq!(signed_bitmap, signers_bitmap);
         sidecar.payload.availability.signers_bitmap = signers_bitmap;
-        sidecar.payload.availability.aggregate_signature =
-            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-                .expect("availability aggregate");
+        sidecar.payload.availability.quorum_signature = quorum_signature;
         sidecar.manifest.legs[0].availability_certificate_digest = sidecar
             .payload
             .availability
@@ -8636,10 +8614,10 @@ pub(crate) mod tests {
             Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
         );
         let mut signature_substitution = fixture.sidecar.clone();
-        signature_substitution
-            .payload
-            .availability
-            .aggregate_signature[0] ^= 1;
+        crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+            &mut signature_substitution.payload.availability.quorum_signature,
+            0,
+        );
         assert_eq!(
             store.store(signature_substitution),
             Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
@@ -9531,8 +9509,10 @@ pub(crate) mod tests {
             // A forged certificate over the exact body, named by a forged
             // manifest, is not an oracle for the stored bytes.
             let mut forged = retained.availability.clone();
-            let last = forged.aggregate_signature.len() - 1;
-            forged.aggregate_signature[last] ^= 1;
+            crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+                &mut forged.quorum_signature,
+                usize::MAX,
+            );
             let ordinal = usize::from(retained.fixture.sidecar.payload.statement.leg_ordinal);
             retained.manifest.legs[ordinal].availability_certificate_digest =
                 forged.digest().expect("forged digest");

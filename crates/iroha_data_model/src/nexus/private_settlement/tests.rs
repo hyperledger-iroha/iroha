@@ -28,6 +28,136 @@ use crate::{
 use iroha_crypto::{Algorithm, HashOf, HybridKeyPair, KeyPair};
 use iroha_model_base::domain::DomainId;
 
+/// Whether both halves of a hybrid view key were wiped.
+fn view_key_is_scrubbed(key: &PrivateSettlementRecipientViewKeyV1) -> bool {
+    key.x25519 == [0; 32] && key.ml_kem_768.iter().all(|byte| *byte == 0)
+}
+
+/// A syntactically valid hybrid view key whose halves are filled with `fill`.
+fn test_view_key(fill: u8) -> PrivateSettlementRecipientViewKeyV1 {
+    PrivateSettlementRecipientViewKeyV1::new(
+        [fill; 32],
+        &[fill; PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1],
+    )
+}
+
+#[test]
+fn hybrid_view_keys_refuse_a_zero_half_and_redact_debug() {
+    let mut key = test_view_key(7);
+    assert!(!key.has_zero_half());
+    assert_eq!(
+        format!("{key:?}"),
+        "PrivateSettlementRecipientViewKeyV1(<redacted>)"
+    );
+    let encoded = norito::encode_canonical(&key).expect("encode view key");
+    assert_eq!(
+        norito::decode_canonical::<PrivateSettlementRecipientViewKeyV1>(&encoded)
+            .expect("decode view key"),
+        key
+    );
+    key.ml_kem_768.fill(0);
+    assert!(key.has_zero_half());
+    let mut key = test_view_key(7);
+    key.zeroize_for_confidential_discard();
+    assert!(key.x25519 == [0; 32] && key.ml_kem_768.iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn hybrid_view_keys_encode_raw_and_refuse_every_other_ml_kem_width() {
+    let key = test_view_key(9);
+    assert_eq!(
+        PrivateSettlementRecipientViewKeyV1::new(
+            [9; 32],
+            &[9; PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1]
+        ),
+        key
+    );
+    assert_eq!(
+        key.ml_kem_768(),
+        [9; PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1]
+    );
+    // 32 + 1,184 key bytes and a few framing bytes, not two bytes per key byte.
+    let encoded = norito::encode_canonical(&key)
+        .expect("encode view key")
+        .len();
+    assert!((1_216..1_216 + 96).contains(&encoded), "{encoded} bytes");
+    // The type that carries the key on the wire inherits its width rule.
+    let recipient = KeyPair::from_seed(vec![0xB2; 32], Algorithm::Ed25519);
+    let carrier = |recipient_view_key| PrivateSettlementAuditOutputV1 {
+        role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
+        recipient_view_key,
+        view_key_authorization: placeholder_view_key_authorization(&recipient),
+        encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
+            ephemeral_secret: [0xF1; 32],
+            ml_kem_seed: [0xF1; 32],
+        },
+        note: active_opening(0xD2, 100),
+    };
+    let carried = |output: &PrivateSettlementAuditOutputV1| {
+        let bytes = norito::encode_canonical(output).expect("encode carrier");
+        let json = norito::json::to_json(output).expect("carrier json");
+        (
+            norito::decode_canonical::<PrivateSettlementAuditOutputV1>(&bytes).ok(),
+            norito::json::from_json::<PrivateSettlementAuditOutputV1>(&json).ok(),
+        )
+    };
+    let output = carrier(key.clone());
+    assert_eq!(carried(&output), (Some(output.clone()), Some(output)));
+    for width in [
+        0,
+        PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1 - 1,
+        PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1 + 1,
+    ] {
+        let wrong = PrivateSettlementRecipientViewKeyV1 {
+            x25519: [9; 32],
+            ml_kem_768: vec![9; width],
+        };
+        assert_eq!(carried(&carrier(wrong.clone())), (None, None));
+        let bytes = norito::encode_canonical(&wrong).expect("encode");
+        assert!(norito::decode_canonical::<PrivateSettlementRecipientViewKeyV1>(&bytes).is_err());
+        let json = norito::json::to_json(&wrong).expect("json");
+        assert!(norito::json::from_json::<PrivateSettlementRecipientViewKeyV1>(&json).is_err());
+    }
+    let json = norito::json::to_json(&key).expect("json");
+    assert_eq!(
+        norito::json::from_json::<PrivateSettlementRecipientViewKeyV1>(&json).expect("from json"),
+        key
+    );
+}
+
+#[test]
+fn settlement_ciphertexts_must_have_the_exact_hybrid_codec_shape() {
+    let mut ciphertext = vec![1; PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+    ciphertext[..4].copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
+    let output = |ciphertext: Vec<u8>| PrivacyEncryptedOutputV1 {
+        recipient: PrivacyRecipientIdV1::new([2; 32]),
+        ephemeral_public_key: PrivacyEncryptionKeyV1::new([3; 32]),
+        commitment: PrivacyCommitmentV1::new([4; 32]),
+        ciphertext,
+    };
+    assert!(private_settlement_encrypted_output_has_codec_shape_v1(
+        &output(ciphertext.clone())
+    ));
+    let mut ordinary = ciphertext.clone();
+    ordinary[..4].copy_from_slice(b"IPNE");
+    assert!(!private_settlement_encrypted_output_has_codec_shape_v1(
+        &output(ordinary)
+    ));
+    let mut short = ciphertext.clone();
+    short.pop();
+    assert!(!private_settlement_encrypted_output_has_codec_shape_v1(
+        &output(short)
+    ));
+    for range in [4..1_092, 1_092..1_116, 1_116..1_312] {
+        let mut zeroed = ciphertext.clone();
+        zeroed[range.clone()].fill(0);
+        assert!(
+            !private_settlement_encrypted_output_has_codec_shape_v1(&output(zeroed)),
+            "zero part {range:?} accepted"
+        );
+    }
+}
+
 fn network(seed: u8) -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new([
         seed,
@@ -177,12 +307,23 @@ fn measured_bytes32(label: &[u8], index: usize, slot: u8) -> [u8; 32] {
 }
 
 fn measured_validator_material() -> (Vec<PeerId>, Vec<Vec<u8>>) {
+    measured_validator_material_in(Algorithm::BlsNormal)
+}
+
+/// Four validators of one suite, with the roster proofs that suite carries.
+fn measured_validator_material_in(algorithm: Algorithm) -> (Vec<PeerId>, Vec<Vec<u8>>) {
+    measured_committee(algorithm, 0)
+}
+
+/// The `committee`-th distinct four-validator roster of one suite.
+fn measured_committee(algorithm: Algorithm, committee: u8) -> (Vec<PeerId>, Vec<Vec<u8>>) {
     let keypairs = (0_u8..4)
         .map(|index| {
-            KeyPair::from_seed(
-                vec![0xB0_u8.saturating_add(index); 32],
-                Algorithm::BlsNormal,
-            )
+            let mut seed = vec![0xB0_u8.saturating_add(index); 32];
+            if committee != 0 {
+                seed[..2].copy_from_slice(&[0xC0, committee]);
+            }
+            KeyPair::from_seed(seed, algorithm)
         })
         .collect::<Vec<_>>();
     let validators = keypairs
@@ -191,12 +332,27 @@ fn measured_validator_material() -> (Vec<PeerId>, Vec<Vec<u8>>) {
         .collect::<Vec<_>>();
     let validator_pops = keypairs
         .iter()
+        .filter(|_| algorithm == Algorithm::BlsNormal)
         .map(|key| {
             iroha_crypto::bls_normal_pop_prove(key.private_key())
                 .expect("fixture BLS proof of possession")
         })
         .collect::<Vec<_>>();
     (validators, validator_pops)
+}
+
+/// A placeholder quorum signature of the suite's exact width.
+fn measured_quorum_signature(algorithm: Algorithm, fill: u8) -> PrivateSettlementQuorumSignatureV1 {
+    if algorithm == Algorithm::BlsNormal {
+        return PrivateSettlementQuorumSignatureV1::BlsNormal(
+            [fill; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+        );
+    }
+    PrivateSettlementQuorumSignatureV1::MlDsa65(PrivateSettlementMlDsa65QuorumV1 {
+        signatures: core::array::from_fn(|_| {
+            [fill; PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1].into()
+        }),
+    })
 }
 
 fn measured_authority(
@@ -225,8 +381,8 @@ fn measured_delta(manifest: &AtomicPrivateSettlementV1, index: usize) -> Private
         .map(|(slot, commitment)| {
             let slot = u8::try_from(slot).expect("fixture slot fits u8");
             let mut ciphertext =
-                vec![slot.saturating_add(1); PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1];
-            ciphertext[..4].copy_from_slice(b"IPNE");
+                vec![slot.saturating_add(1); PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+            ciphertext[..4].copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
             PrivacyEncryptedOutputV1 {
                 recipient: PrivacyRecipientIdV1::new(measured_bytes32(b"recipient", index, slot)),
                 ephemeral_public_key: PrivacyEncryptionKeyV1::new(measured_bytes32(
@@ -272,6 +428,25 @@ pub(super) fn measured_receipt_at(
     authority_context_height: u64,
     finalized_height: u64,
 ) -> PrivateSettlementReceiptV1 {
+    measured_receipt_over(
+        &[measured_validator_material()],
+        count,
+        network_id,
+        authority_context_height,
+        finalized_height,
+    )
+}
+
+/// A receipt of `count` legs whose committees repeat `committees` in order. The catalog stores
+/// each distinct roster once, so one shared roster is the smallest receipt and one roster per
+/// leg the largest. Each leg is certified in its own committee's suite.
+fn measured_receipt_over(
+    committees: &[(Vec<PeerId>, Vec<Vec<u8>>)],
+    count: usize,
+    network_id: NetworkId,
+    authority_context_height: u64,
+    finalized_height: u64,
+) -> PrivateSettlementReceiptV1 {
     let mut manifest = manifest(count);
     manifest.network_id = network_id;
     manifest.authority_context_height = authority_context_height;
@@ -284,11 +459,13 @@ pub(super) fn measured_receipt_at(
     }
     manifest.validate().expect("measured manifest validates");
     let manifest_digest = manifest.manifest_digest().expect("fixture manifest hashes");
-    let (validators, validator_pops) = measured_validator_material();
     let authorities = manifest
         .legs
         .iter()
-        .map(|leg| measured_authority(leg.route, &validators, &validator_pops))
+        .zip(committees.iter().cycle())
+        .map(|(leg, (validators, validator_pops))| {
+            measured_authority(leg.route, validators, validator_pops)
+        })
         .collect::<Vec<_>>();
     let authority_catalog =
         PrivateSettlementAuthorityCatalogV1::from_leg_authorities(&manifest, &authorities)
@@ -300,6 +477,10 @@ pub(super) fn measured_receipt_at(
         .enumerate()
         .map(|(index, (delta, authority))| {
             let ordinal = u8::try_from(index).expect("fixture ordinal fits u8");
+            let algorithm = authority.validators[0]
+                .public_key()
+                .try_algorithm()
+                .expect("fixture key algorithm");
             let common = PrivateSettlementPhaseBodyV1 {
                 network_id: manifest.network_id,
                 bundle_id: manifest.bundle_id,
@@ -317,7 +498,7 @@ pub(super) fn measured_receipt_at(
                 body: common,
                 authority_catalog_index: ordinal,
                 signers_bitmap: 0b0111,
-                aggregate_signature: vec![0xA1; PRIVATE_SETTLEMENT_BLS_BYTES_V1],
+                quorum_signature: measured_quorum_signature(algorithm, 0xA1),
             };
             let mut commit_body = common;
             commit_body.phase = PrivateSettlementPhaseV1::Commit;
@@ -326,7 +507,7 @@ pub(super) fn measured_receipt_at(
                 body: commit_body,
                 authority_catalog_index: ordinal,
                 signers_bitmap: 0b1011,
-                aggregate_signature: vec![0xA2; PRIVATE_SETTLEMENT_BLS_BYTES_V1],
+                quorum_signature: measured_quorum_signature(algorithm, 0xA2),
             };
             PrivateSettlementLegReceiptV1 {
                 delta,
@@ -455,7 +636,7 @@ fn placeholder_view_key_authorization(
         output_ordinal: 0,
         role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
         authorized_account: AccountId::new(signing.public_key().clone()),
-        recipient_view_key: [1; 32],
+        recipient_view_key: test_view_key(1),
         output_active: true,
         note_spending_authority: [2; 32],
         expiry_height: 1,
@@ -591,28 +772,31 @@ fn audit_plaintext_fixture() -> (AtomicPrivateSettlementV1, PrivateSettlementAud
         outputs: vec![
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
-                recipient_view_key: [0xE1; 32],
+                recipient_view_key: test_view_key(0xE1),
                 view_key_authorization: placeholder_view_key_authorization(&recipient),
                 encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                     ephemeral_secret: [0xF1; 32],
+                    ml_kem_seed: [0xF1; 32],
                 },
                 note: active_opening(0xD2, 100),
             },
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::PayerChange,
-                recipient_view_key: [0xE2; 32],
+                recipient_view_key: test_view_key(0xE2),
                 view_key_authorization: placeholder_view_key_authorization(&payer),
                 encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                     ephemeral_secret: [0xF2; 32],
+                    ml_kem_seed: [0xF2; 32],
                 },
                 note: dummy_opening(0xD3),
             },
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::SponsorReimbursement,
-                recipient_view_key: [0xE3; 32],
+                recipient_view_key: test_view_key(0xE3),
                 view_key_authorization: placeholder_view_key_authorization(&sponsor),
                 encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                     ephemeral_secret: [0xF3; 32],
+                    ml_kem_seed: [0xF3; 32],
                 },
                 note: active_opening(0xD4, 20),
             },
@@ -693,7 +877,9 @@ fn unbound_leg_payload(proof: Vec<u8>) -> PrivateSettlementLegPayloadV1 {
             retention_until_height: statement.expiry_height,
         },
         signers_bitmap: 0b0111,
-        aggregate_signature: vec![1; PRIVATE_SETTLEMENT_BLS_BYTES_V1],
+        quorum_signature: PrivateSettlementQuorumSignatureV1::BlsNormal(
+            [1; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+        ),
     };
     PrivateSettlementLegPayloadV1 {
         statement,
@@ -986,8 +1172,8 @@ fn audit_commitment_material_confidential_discard_scrubs_secret_projection() {
             && opening.dummy_domain.is_none()
     }));
     assert!(material.outputs.iter().all(|output| {
-        output.recipient_view_key == [0; 32]
-            && output.view_key_authorization.body.recipient_view_key == [0; 32]
+        view_key_is_scrubbed(&output.recipient_view_key)
+            && view_key_is_scrubbed(&output.view_key_authorization.body.recipient_view_key)
             && output.view_key_authorization.body.note_spending_authority == [0; 32]
             && !output.view_key_authorization.body.output_active
             && account_is_scrubbed(&output.view_key_authorization.body.authorized_account)
@@ -1166,8 +1352,8 @@ fn assert_secret_fields_are_scrubbed(plaintext: &PrivateSettlementAuditPlaintext
     );
     assert!(plaintext.inputs.iter().all(note_opening_is_scrubbed));
     assert!(plaintext.outputs.iter().all(|output| {
-        output.recipient_view_key == [0; 32]
-            && output.view_key_authorization.body.recipient_view_key == [0; 32]
+        view_key_is_scrubbed(&output.recipient_view_key)
+            && view_key_is_scrubbed(&output.view_key_authorization.body.recipient_view_key)
             && !output.view_key_authorization.body.output_active
             && output.view_key_authorization.body.note_spending_authority == [0; 32]
             && account_is_scrubbed(&output.view_key_authorization.body.authorized_account)
@@ -1322,7 +1508,7 @@ fn restricted_child_owners_scrub_standalone_copies_idempotently() {
     view_body.zeroize_for_confidential_discard();
     view_body.zeroize_for_confidential_discard();
     assert!(account_is_scrubbed(&view_body.authorized_account));
-    assert_eq!(view_body.recipient_view_key, [0; 32]);
+    assert!(view_key_is_scrubbed(&view_body.recipient_view_key));
     assert!(!view_body.output_active);
     assert_eq!(view_body.note_spending_authority, [0; 32]);
 
@@ -1338,7 +1524,9 @@ fn restricted_child_owners_scrub_standalone_copies_idempotently() {
     assert!(account_is_scrubbed(
         &view_authorization.body.authorized_account
     ));
-    assert_eq!(view_authorization.body.recipient_view_key, [0; 32]);
+    assert!(view_key_is_scrubbed(
+        &view_authorization.body.recipient_view_key
+    ));
     assert_eq!(view_authorization.body.note_spending_authority, [0; 32]);
     assert!(view_authorization.signatures.iter().all(|entry| {
         public_key_is_scrubbed(&entry.signer) && entry.signature.payload().is_empty()
@@ -1348,6 +1536,7 @@ fn restricted_child_owners_scrub_standalone_copies_idempotently() {
     encryption_opening.zeroize_for_confidential_discard();
     encryption_opening.zeroize_for_confidential_discard();
     assert_eq!(encryption_opening.ephemeral_secret, [0; 32]);
+    assert_eq!(encryption_opening.ml_kem_seed, [0; 32]);
 
     let mut note_opening = output.note.clone();
     note_opening.zeroize_for_confidential_discard();
@@ -1357,7 +1546,7 @@ fn restricted_child_owners_scrub_standalone_copies_idempotently() {
     let mut output = output.clone();
     output.zeroize_for_confidential_discard();
     output.zeroize_for_confidential_discard();
-    assert_eq!(output.recipient_view_key, [0; 32]);
+    assert!(view_key_is_scrubbed(&output.recipient_view_key));
     assert!(account_is_scrubbed(
         &output.view_key_authorization.body.authorized_account
     ));
@@ -1527,6 +1716,113 @@ fn carrier_and_receipt_wire_sizes_fit_protocol_limit_through_255_legs() {
         );
         assert!(receipt_bytes > previous_receipt_bytes);
         previous_receipt_bytes = receipt_bytes;
+    }
+}
+
+/// Every BLS receipt fits the receipt ceiling. An ML-DSA-65 receipt does not beyond 101 legs
+/// when each data space has its own committee, or 163 when all of them share one; at 255 legs
+/// with distinct committees it exceeds even the default transaction limit.
+#[test]
+fn ml_dsa_receipts_reach_the_receipt_ceiling_before_255_legs() {
+    const DEFAULT_MAX_TRANSACTION_BYTES: usize = 10 * 1024 * 1024;
+    for (algorithm, rosters, largest, bytes_at_255) in [
+        (Algorithm::BlsNormal, 1_usize, 255_usize, 1_495_027_usize),
+        (Algorithm::BlsNormal, 255, 255, 1_725_407),
+        (Algorithm::MlDsa, 1, 163, 6_539_722),
+        (Algorithm::MlDsa, 255, 101, 10_534_130),
+    ] {
+        let committees = (0..u8::try_from(rosters).expect("at most 255 rosters"))
+            .map(|committee| measured_committee(algorithm, committee))
+            .collect::<Vec<_>>();
+        let bytes = |count| {
+            norito::encode_canonical(&measured_receipt_over(
+                &committees,
+                count,
+                network(1),
+                10,
+                50,
+            ))
+            .expect("measured receipt encodes")
+            .len()
+        };
+        assert!(bytes(largest) <= PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1);
+        if largest < 255 {
+            assert!(bytes(largest + 1) > PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1);
+        }
+        assert_eq!(
+            bytes(255),
+            bytes_at_255,
+            "{algorithm:?} over {rosters} rosters"
+        );
+        assert_eq!(
+            bytes_at_255 > DEFAULT_MAX_TRANSACTION_BYTES,
+            algorithm == Algorithm::MlDsa && rosters == 255
+        );
+    }
+}
+
+/// Complete receipt and carrier sizes around every leg count that a limit turns on.
+///
+/// The proposed 64-leg cap is not a protocol limit: this test only shows that every committee
+/// layout leaves more than a third of the receipt ceiling free there, that validation refuses
+/// a receipt exactly when it exceeds the ceiling, and prints the sizes.
+#[test]
+fn receipt_sizes_at_the_leg_boundaries() {
+    const PROPOSED_LEG_CAP: usize = 64;
+    let bls = |committee| measured_committee(Algorithm::BlsNormal, committee);
+    let ml_dsa = |committee| measured_committee(Algorithm::MlDsa, committee);
+    let layouts = [
+        ("bls-shared", vec![bls(0)]),
+        ("bls-distinct", (0..=254).map(bls).collect::<Vec<_>>()),
+        (
+            "alternating-distinct",
+            (0..=254)
+                .map(|index| {
+                    if index % 2 == 0 {
+                        bls(index)
+                    } else {
+                        ml_dsa(index)
+                    }
+                })
+                .collect(),
+        ),
+        ("ml-dsa-shared", vec![ml_dsa(0)]),
+        ("ml-dsa-distinct", (0..=254).map(ml_dsa).collect()),
+    ];
+    for (layout, committees) in &layouts {
+        let mut previous = 0;
+        for count in [
+            2, 3, 32, 63, 64, 65, 96, 101, 102, 128, 163, 164, 191, 192, 254, 255,
+        ] {
+            let receipt = measured_receipt_over(committees, count, network(1), 10, 50);
+            let bytes = norito::encode_canonical(&receipt)
+                .expect("measured receipt encodes")
+                .len();
+            let carrier = receipt
+                .canonical_carrier_bytes_len()
+                .expect("receipt projects the measured carrier");
+            let fits = bytes <= PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1;
+            assert_eq!(
+                receipt.validate_shape(),
+                if fits {
+                    Ok(())
+                } else {
+                    Err(PrivateSettlementValidationError::ReceiptTooLarge { bytes })
+                },
+                "{layout}: {count} legs"
+            );
+            eprintln!(
+                "receipt-size layout={layout} legs={count} receipt_bytes={bytes} carrier_bytes={carrier} fits_4mib={fits}"
+            );
+            assert!(bytes > previous, "{layout}: {count} legs");
+            previous = bytes;
+            if count <= PROPOSED_LEG_CAP {
+                assert!(
+                    3 * bytes < 2 * PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1,
+                    "{layout}: {count} legs take {bytes} bytes"
+                );
+            }
+        }
     }
 }
 
@@ -2371,7 +2667,9 @@ fn phase_certificate_requires_three_of_four_signers() {
         },
         authority_catalog_index: 0,
         signers_bitmap: 0b0111,
-        aggregate_signature: vec![1; PRIVATE_SETTLEMENT_BLS_BYTES_V1],
+        quorum_signature: PrivateSettlementQuorumSignatureV1::BlsNormal(
+            [1; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+        ),
     };
     certificate.validate_shape().expect("three signers qualify");
     let mut prepare_with_bundle_digest = certificate.clone();
@@ -2546,7 +2844,9 @@ fn phase_vote_and_prepare_barrier_roundtrip_with_closed_shape() {
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         body,
         signer: authority.validators[0].clone(),
-        signature: vec![0xA5; PRIVATE_SETTLEMENT_BLS_BYTES_V1],
+        signature: PrivateSettlementMemberSignatureV1::BlsNormal(
+            [0xA5; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+        ),
     };
     vote.validate_shape().expect("phase vote shape");
     let vote_bytes = norito::encode_canonical(&vote).expect("vote encodes");
@@ -2568,8 +2868,10 @@ fn phase_vote_and_prepare_barrier_roundtrip_with_closed_shape() {
         .expect("barrier digest");
     let mut quorum_equivalent_encoding = barrier.clone();
     quorum_equivalent_encoding.prepare_certificates[0].signers_bitmap = 0b1011;
-    quorum_equivalent_encoding.prepare_certificates[0].aggregate_signature =
-        vec![0x5A; PRIVATE_SETTLEMENT_BLS_BYTES_V1];
+    quorum_equivalent_encoding.prepare_certificates[0].quorum_signature =
+        PrivateSettlementQuorumSignatureV1::BlsNormal(
+            [0x5A; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+        );
     assert_eq!(
         quorum_equivalent_encoding
             .computed_prepared_bundle_digest()
@@ -2638,7 +2940,9 @@ fn sidecar_availability_signature_is_purpose_and_bundle_bound() {
     let certificate = PrivateSettlementSidecarAvailabilityV1 {
         body,
         signers_bitmap: 0b0111,
-        aggregate_signature: vec![1; PRIVATE_SETTLEMENT_BLS_BYTES_V1],
+        quorum_signature: PrivateSettlementQuorumSignatureV1::BlsNormal(
+            [1; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+        ),
     };
     certificate
         .validate_shape()
@@ -2674,6 +2978,95 @@ fn sidecar_availability_signature_is_purpose_and_bundle_bound() {
         missing.validate_shape(),
         Err(PrivateSettlementValidationError::InvalidAvailabilityCertificate)
     );
+}
+
+#[test]
+fn ml_dsa_members_sign_every_real_committee_preimage_and_nothing_else() {
+    use iroha_crypto::mldsa_settlement::{PURPOSES, is_settlement_preimage};
+
+    // The crypto purpose list is exactly the data model's committee-signed domains.
+    assert_eq!(
+        PURPOSES[..4],
+        [
+            SIDECAR_AVAILABILITY_SIGNATURE_DOMAIN_V1,
+            PHASE_SIGNATURE_DOMAIN_V1,
+            AUDITOR_VIEW_ATTESTATION_SIGNATURE_DOMAIN_V1,
+            AUDIT_APPROVAL_ACKNOWLEDGEMENT_ATTESTATION_SIGNATURE_DOMAIN_V1,
+        ]
+    );
+    assert!(!PURPOSES.contains(&PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1));
+    let receipt = measured_receipt(2);
+    let manifest = &receipt.manifest;
+    let (validators, validator_pops) = measured_validator_material();
+    let authority = measured_authority(route(1), &validators, &validator_pops);
+    let availability = PrivateSettlementSidecarAvailabilityBodyV1 {
+        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        network_id: manifest.network_id,
+        bundle_id: manifest.bundle_id,
+        leg_ordinal: 0,
+        route: manifest.legs[0].route,
+        authority_digest: hash(0xD1),
+        authority_context_height: manifest.authority_context_height,
+        payload_digest: manifest.legs[0].payload_digest,
+        payload_bytes: 1,
+        retention_until_height: manifest.expiry_height,
+    };
+    let view = PrivateSettlementAuditorViewAttestationBodyV1 {
+        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        network_id: network(1),
+        payload_digest: hash(0xD3),
+        view_digest: hash(0xD4),
+        authority_digest: authority.digest().expect("authority digest"),
+        lifecycle_code: PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1,
+        authoritative_height: 19,
+        responder: validators[0].clone(),
+    };
+    let acknowledgement = PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1 {
+        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        network_id: network(1),
+        payload_digest: hash(0xE3),
+        approval_digest: hash(0xE4),
+        acknowledgement_digest: hash(0xE5),
+        authority_digest: authority.digest().expect("authority digest"),
+        lifecycle_code: PRIVATE_SETTLEMENT_LIFECYCLE_AUDITED_V1,
+        authoritative_height: 23,
+        responder: validators[0].clone(),
+    };
+    let key = KeyPair::from_seed(vec![0x61; 32], Algorithm::MlDsa);
+    for preimage in [
+        availability
+            .signature_preimage()
+            .expect("availability preimage"),
+        receipt.legs[0]
+            .prepare
+            .body
+            .signature_preimage()
+            .expect("Prepare preimage"),
+        receipt.legs[1]
+            .commit
+            .body
+            .signature_preimage()
+            .expect("Commit preimage"),
+        view.signature_preimage()
+            .expect("view attestation preimage"),
+        acknowledgement
+            .signature_preimage()
+            .expect("acknowledgement attestation preimage"),
+    ] {
+        assert!(is_settlement_preimage(&preimage));
+        let signature = PrivateSettlementMemberSignatureV1::sign(&key, &preimage).expect("sign");
+        signature
+            .verify(key.public_key(), &preimage)
+            .expect("verifies");
+        let mut longer = preimage.clone();
+        longer.push(0);
+        let mut shorter = preimage;
+        shorter.pop();
+        for malformed in [longer, shorter] {
+            assert!(PrivateSettlementMemberSignatureV1::sign(&key, &malformed).is_err());
+            assert!(signature.verify(key.public_key(), &malformed).is_err());
+        }
+    }
 }
 
 #[test]
@@ -2802,8 +3195,8 @@ fn fixed_output_statement() -> (
         PrivacyCommitmentV1::new([10; 32]),
         PrivacyCommitmentV1::new([11; 32]),
     ];
-    let mut ciphertext = vec![1; PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1];
-    ciphertext[..4].copy_from_slice(b"IPNE");
+    let mut ciphertext = vec![1; PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+    ciphertext[..4].copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
     let encrypted_outputs = (0..PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1)
         .map(|index| PrivacyEncryptedOutputV1 {
             recipient: PrivacyRecipientIdV1::new([20 + u8::try_from(index).unwrap(); 32]),
@@ -3136,7 +3529,7 @@ fn audit_output_authorizations_bind_every_role_and_nonzero_recipient_key() {
         for invalid_key in [false, true] {
             let mut changed = baseline.clone();
             if invalid_key {
-                changed.outputs[index].recipient_view_key = [0; 32];
+                changed.outputs[index].recipient_view_key.x25519 = [0; 32];
             } else {
                 changed.outputs[index].role = baseline.outputs[(index + 1) % 3].role;
             }
@@ -3395,7 +3788,7 @@ fn preproof_authorization_constructors_match_the_complete_plaintext_projection()
             &plaintext.payer,
             &plaintext.sponsor,
             index,
-            output.recipient_view_key,
+            output.recipient_view_key.clone(),
             &output.note,
         )
         .unwrap();
@@ -3417,7 +3810,7 @@ fn preproof_authorization_constructors_match_the_complete_plaintext_projection()
             &plaintext.payer,
             &plaintext.sponsor,
             3,
-            output.recipient_view_key,
+            output.recipient_view_key.clone(),
             &output.note
         )
         .is_err()
@@ -3484,7 +3877,7 @@ fn original_preparation_rejects_changed_authorized_fields_and_malformed_openings
     for mutation in 0..9 {
         let mut changed = plaintext.clone();
         match mutation {
-            0 => changed.outputs[0].recipient_view_key[0] ^= 1,
+            0 => changed.outputs[0].recipient_view_key.ml_kem_768[0] ^= 1,
             1 => changed.outputs[0].note.spending_authority[0] ^= 1,
             2 => changed.outputs[0].note.active = false,
             3 => changed.outputs[0].note.rho = [0; 32],

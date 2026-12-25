@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -48,6 +49,7 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
     restrictedResponsesRequireNativeVerificationAndExactBindings();
     unavailableVerifierFailsBeforeRestrictedHttpButNotPublicQueries();
     restrictedAttestationsBindNetworkPayloadResponderSignatureCountsAndEncoding();
+    restrictedAttestationsAdmitAnMlDsa65MemberSignatureFromAnMlDsa65Responder();
     publicBundleQueriesAreUnsignedAndBindReceiptIdentity();
     rejectCodesAreAllowlistedBeforeEnteringPublicStatusErrors();
     malformedOrSubstitutedMaterialFailsWithoutLeakingErrorBodies();
@@ -465,13 +467,11 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
     final Map<String, Object> capsule = objectField(responses, "auditor_capsule");
     final List<Map<String, Object>> invalidCapsules = new ArrayList<>();
     invalidCapsules.add(
-        changedAttestation(
-            capsule, "network_id", stringField(IDENTIFIERS, "payload_json"), null));
+        changedAttestation(capsule, "network_id", stringField(IDENTIFIERS, "payload_json")));
     invalidCapsules.add(
-        changedAttestation(
-            capsule, "payload_digest", stringField(IDENTIFIERS, "bundle_json"), null));
-    invalidCapsules.add(changedAttestation(capsule, "responder", "", null));
-    invalidCapsules.add(changedAttestation(capsule, null, null, "AQ=="));
+        changedAttestation(capsule, "payload_digest", stringField(IDENTIFIERS, "bundle_json")));
+    invalidCapsules.add(changedAttestation(capsule, "responder", ""));
+    invalidCapsules.addAll(malformedMemberSignatureCandidates(capsule));
     for (int index = 0; index < invalidCapsules.size(); index++) {
       final Map<String, Object> candidate = invalidCapsules.get(index);
       final CompletionException error =
@@ -488,11 +488,9 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
     final Map<String, Object> approval = objectField(responses, "audit_approval");
     final List<Map<String, Object>> invalidApprovals = new ArrayList<>();
     invalidApprovals.add(
-        changedAttestation(
-            approval, "network_id", stringField(IDENTIFIERS, "payload_json"), null));
+        changedAttestation(approval, "network_id", stringField(IDENTIFIERS, "payload_json")));
     invalidApprovals.add(
-        changedAttestation(
-            approval, "payload_digest", stringField(IDENTIFIERS, "bundle_json"), null));
+        changedAttestation(approval, "payload_digest", stringField(IDENTIFIERS, "bundle_json")));
     invalidApprovals.add(changedField(approval, "collected", 2L));
     invalidApprovals.add(changedField(approval, "required", 0L));
     invalidApprovals.add(changedField(approval, "leg_ordinal", 255L));
@@ -501,8 +499,8 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
     collectingLifecycle.put("status", "collecting");
     collectingLifecycle.put("value", null);
     invalidApprovals.add(changedField(approval, "lifecycle", collectingLifecycle));
-    invalidApprovals.add(changedAttestation(approval, "responder", "", null));
-    invalidApprovals.add(changedAttestation(approval, null, null, "AQ=="));
+    invalidApprovals.add(changedAttestation(approval, "responder", ""));
+    invalidApprovals.addAll(malformedMemberSignatureCandidates(approval));
     final Object[][] routeSubstitutions = {
       {"dataspace_id", 8L},
       {"lane_id", 4L},
@@ -520,13 +518,12 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
       invalidApprovals.add(wrongAuthority);
     }
     invalidApprovals.add(
-        changedAttestation(
-            approval, "authority_digest", stringField(IDENTIFIERS, "bundle_json"), null));
+        changedAttestation(approval, "authority_digest", stringField(IDENTIFIERS, "bundle_json")));
     final Map<String, Object> expired = new LinkedHashMap<>(approval);
     expired.put("authoritative_height", 201L);
     expired.put(
         "responder_attestation",
-        changedAttestation(approval, "authoritative_height", 201L, null)
+        changedAttestation(approval, "authoritative_height", 201L)
             .get("responder_attestation"));
     invalidApprovals.add(expired);
     for (int index = 0; index < invalidApprovals.size(); index++) {
@@ -589,24 +586,178 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
 
   @SuppressWarnings("unchecked")
   private static Map<String, Object> changedAttestation(
-      final Map<String, Object> source,
-      final String bodyField,
-      final Object bodyValue,
-      final String signature) {
+      final Map<String, Object> source, final String bodyField, final Object bodyValue) {
     final Map<String, Object> changed = new LinkedHashMap<>(source);
     final Map<String, Object> attestation =
         new LinkedHashMap<>(objectField(source, "responder_attestation"));
     final Map<String, Object> body =
         new LinkedHashMap<>(objectField(attestation, "body"));
-    if (bodyField != null) {
-      body.put(bodyField, bodyValue);
-    }
+    body.put(bodyField, bodyValue);
     attestation.put("body", body);
-    if (signature != null) {
-      attestation.put("signature", signature);
-    }
     changed.put("responder_attestation", attestation);
     return changed;
+  }
+
+  private static void restrictedAttestationsAdmitAnMlDsa65MemberSignatureFromAnMlDsa65Responder() {
+    final Map<String, Object> responses = objectField(FIXTURE, "responses");
+    final OperatorSigningContext auditor =
+        new OperatorSigningContext(
+            TestNetworkIds.canonical(),
+            "ed0120" + "32".repeat(32),
+            AtomicPrivateSettlementToriiClientV1Tests::nonZeroSignature);
+    final Map<String, Object> signature = memberSignature("ml_dsa65", 3_309);
+    assert stringField(objectField(signature, "signature"), "bytes").length() == 4_412
+        : "a 3309-byte ML-DSA-65 signature is 4412 base64 characters";
+    for (final String responder :
+        List.of(mlDsa65Responder("ml-dsa:", 0x5a), mlDsa65Responder("", 0x5a))) {
+      final RecordingResponseVerifier verifier = new RecordingResponseVerifier();
+      final TransportResponse capsuleResponse =
+          jsonResponse(
+              withResponder(objectField(responses, "auditor_capsule"), responder, signature));
+      client(new CapturingExecutor(capsuleResponse), verifier)
+          .getAuditorCapsule(PAYLOAD, auditorCapsuleRequest(), auditor)
+          .join();
+      assert Arrays.equals(capsuleResponse.body(), verifier.capsuleResponse)
+          : "an ML-DSA-65 capsule attestation must reach the native verifier";
+      final TransportResponse approvalResponse =
+          jsonResponse(
+              withResponder(objectField(responses, "audit_approval"), responder, signature));
+      client(new CapturingExecutor(approvalResponse), verifier)
+          .submitAuditApproval(PAYLOAD, auditApprovalRequest(), auditor)
+          .join();
+      assert Arrays.equals(approvalResponse.body(), verifier.approvalResponse)
+          : "an ML-DSA-65 approval attestation must reach the native verifier";
+    }
+  }
+
+  private static String leb128Hex(final int value) {
+    final StringBuilder out = new StringBuilder();
+    int remaining = value;
+    do {
+      final int low = remaining & 0x7f;
+      remaining >>>= 7;
+      out.append(String.format("%02x", remaining == 0 ? low : low | 0x80));
+    } while (remaining != 0);
+    return out.toString();
+  }
+
+  /**
+   * Canonical ML-DSA-65 PeerId: multicodec {@code 0xee} and the payload length as lowercase
+   * LEB128 hex, then the 1952-byte key in uppercase hex.
+   */
+  private static String mlDsa65Responder(final String prefix, final int fill) {
+    return prefix
+        + leb128Hex(0xee)
+        + leb128Hex(1_952)
+        + String.format("%02X", fill).repeat(1_952);
+  }
+
+  private static Map<String, Object> taggedSignature(final Object suite, final Object signature) {
+    final Map<String, Object> tagged = new LinkedHashMap<>();
+    tagged.put("suite", suite);
+    tagged.put("signature", signature);
+    return tagged;
+  }
+
+  private static Map<String, Object> signatureBytes(final String bytes) {
+    final Map<String, Object> inner = new LinkedHashMap<>();
+    inner.put("bytes", bytes);
+    return inner;
+  }
+
+  private static Map<String, Object> memberSignature(final String suite, final int length) {
+    final byte[] bytes = new byte[length];
+    Arrays.fill(bytes, (byte) 1);
+    return taggedSignature(suite, signatureBytes(Base64.getEncoder().encodeToString(bytes)));
+  }
+
+  private static Map<String, Object> withResponder(
+      final Map<String, Object> source, final String responder, final Object signature) {
+    final Map<String, Object> changed = changedAttestation(source, "responder", responder);
+    final Map<String, Object> attestation =
+        new LinkedHashMap<>(objectField(changed, "responder_attestation"));
+    attestation.put("signature", signature);
+    changed.put("responder_attestation", attestation);
+    return changed;
+  }
+
+  /** Suite-tagged signatures the syntax preflight refuses before native verification. */
+  private static List<Map<String, Object>> malformedMemberSignatureCandidates(
+      final Map<String, Object> valid) {
+    final Map<String, Object> attestation = objectField(valid, "responder_attestation");
+    final String blsResponder = stringField(objectField(attestation, "body"), "responder");
+    final String blsBytes =
+        stringField(objectField(objectField(attestation, "signature"), "signature"), "bytes");
+    final Map<String, Object> mlDsa = memberSignature("ml_dsa65", 3_309);
+    final String mlDsaBytes = stringField(objectField(mlDsa, "signature"), "bytes");
+    final Map<String, Object> extraOuter = taggedSignature("bls_normal", signatureBytes(blsBytes));
+    extraOuter.put("extra", 1L);
+    final Map<String, Object> suiteOnly = new LinkedHashMap<>();
+    suiteOnly.put("suite", "bls_normal");
+    final Map<String, Object> signatureOnly = new LinkedHashMap<>();
+    signatureOnly.put("signature", signatureBytes(blsBytes));
+    final Map<String, Object> extraInner = signatureBytes(blsBytes);
+    extraInner.put("extra", 1L);
+    final List<Object> blsSignatures = new ArrayList<>();
+    // The bare base64 string used before suite tags.
+    blsSignatures.add(blsBytes);
+    blsSignatures.add("AQ==");
+    blsSignatures.add(null);
+    blsSignatures.add(List.of());
+    blsSignatures.add(taggedSignature("ml_dsa87", signatureBytes(blsBytes)));
+    blsSignatures.add(taggedSignature("BLS_NORMAL", signatureBytes(blsBytes)));
+    blsSignatures.add(taggedSignature(1L, signatureBytes(blsBytes)));
+    blsSignatures.add(extraOuter);
+    blsSignatures.add(suiteOnly);
+    blsSignatures.add(signatureOnly);
+    blsSignatures.add(taggedSignature("bls_normal", extraInner));
+    blsSignatures.add(taggedSignature("bls_normal", new LinkedHashMap<String, Object>()));
+    blsSignatures.add(taggedSignature("bls_normal", blsBytes));
+    blsSignatures.add(memberSignature("bls_normal", 95));
+    blsSignatures.add(memberSignature("bls_normal", 97));
+    blsSignatures.add(memberSignature("bls_normal", 3_309));
+    // Non-canonical alphabets and spellings of 96 bytes.
+    final String blsHead = blsBytes.substring(0, blsBytes.length() - 1);
+    blsSignatures.add(taggedSignature("bls_normal", signatureBytes(blsHead + "-")));
+    blsSignatures.add(taggedSignature("bls_normal", signatureBytes(blsHead + "_")));
+    blsSignatures.add(taggedSignature("bls_normal", signatureBytes(" " + blsBytes.substring(1))));
+    blsSignatures.add(
+        taggedSignature(
+            "bls_normal",
+            signatureBytes(blsBytes.substring(0, blsBytes.length() - 4) + "AQE=")));
+    final List<Object> mlDsaSignatures =
+        List.of(
+            memberSignature("ml_dsa65", 3_308),
+            memberSignature("ml_dsa65", 3_310),
+            memberSignature("ml_dsa65", 96),
+            taggedSignature(
+                "ml_dsa65",
+                signatureBytes(mlDsaBytes.substring(0, mlDsaBytes.length() - 1) + "_")),
+            taggedSignature(
+                "ml_dsa65",
+                signatureBytes(mlDsaBytes.substring(0, mlDsaBytes.length() - 4) + "AQE=")));
+    final String mlDsaResponder = mlDsa65Responder("ml-dsa:", 0x5a);
+    final List<Map<String, Object>> candidates = new ArrayList<>();
+    for (final Object signature : blsSignatures) {
+      candidates.add(withResponder(valid, blsResponder, signature));
+    }
+    for (final Object signature : mlDsaSignatures) {
+      candidates.add(withResponder(valid, mlDsaResponder, signature));
+    }
+    // The responder key must be in the signature's suite.
+    candidates.add(withResponder(valid, blsResponder, mlDsa));
+    candidates.add(withResponder(valid, mlDsaResponder, memberSignature("bls_normal", 96)));
+    for (final String responder :
+        List.of(
+            mlDsa65Responder("ml-dsa-87:", 0x5a),
+            mlDsa65Responder("bls_normal:", 0x5a),
+            mlDsa65Responder("ml-dsa:", 0),
+            mlDsaResponder.toLowerCase(java.util.Locale.ROOT),
+            mlDsaResponder.substring(0, mlDsaResponder.length() - 2),
+            " " + mlDsaResponder)) {
+      candidates.add(withResponder(valid, responder, mlDsa));
+    }
+    return candidates;
   }
 
   private static Map<String, Object> changedField(

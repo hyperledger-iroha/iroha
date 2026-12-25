@@ -24,6 +24,13 @@ The table below describes the exposure of a BLS-only deployment.
 | RS16 manifest and row statements | §12.8 | Authorize any availability table in the original author's name. |
 | Consensus-key lifecycle certificates, threshold-BLS leader beacon, P2P handshake, Torii finality attestation | §1 item 6 registry | Rotate keys, bias leader selection, or impersonate peers on a channel. |
 
+Private settlement certificates (availability, Prepare and Commit) follow the signing
+committee's suite ([`private_settlement.md`](private_settlement.md#committee-signature-suites)):
+a BLS-normal committee produces a classical 96-byte aggregate, and a committee of ML-DSA-65
+validators produces three deterministic ML-DSA-65 signatures with no proofs of possession.
+Settlement outputs are encrypted with the hybrid X25519 + ML-KEM-768 `IPH1` codec. Neither
+changes the classical consensus surfaces above.
+
 Accounts that authorize with ML-DSA protect their transactions, not the finality of the blocks
 that contain them. Hashes (SHA-256 and the chain hash) are not affected beyond Grover's square-root
 speed-up; 256-bit outputs stay. Genesis is pinned by hash (`SignedGenesisPinsV1`), not by a

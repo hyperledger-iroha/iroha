@@ -110,6 +110,52 @@ pub mod base64_vec {
         }
     }
 }
+/// Base64 JSON for a raw byte string of one exact width.
+///
+/// The value is a `Vec<u8>` so the binary codec writes it as raw bytes; a field-local helper
+/// fixes the width with [`deserialize_exact`](base64_exact_vec::deserialize_exact), and the
+/// owning type's binary `validate` hook refuses any other width.
+pub mod base64_exact_vec {
+    use super::*;
+    pub fn serialize(bytes: &[u8], out: &mut String) {
+        super::base64_vec::serialize(bytes, out);
+    }
+    pub fn serialize_bounded(
+        bytes: &[u8],
+        out: &mut dyn JsonWriteSink,
+    ) -> Result<(), BoundedJsonError> {
+        write_base64_json_to(bytes, out)
+    }
+    /// Decode base64 and refuse every width other than `N`.
+    ///
+    /// Padded base64 of `N` bytes has one exact length, so a string of any other length is
+    /// refused before the decoded bytes are allocated.
+    ///
+    /// # Errors
+    /// Malformed base64 or a decoded width other than `N`.
+    pub fn deserialize_exact<const N: usize>(
+        parser: &mut Parser<'_>,
+    ) -> Result<Vec<u8>, json::Error> {
+        let encoded = parser.parse_string()?;
+        if encoded.len() != N.div_ceil(3) * 4 {
+            return Err(json::Error::Message(format!(
+                "expected base64 of {N} bytes, got {} characters",
+                encoded.len()
+            )));
+        }
+        let bytes = B64
+            .decode(encoded.as_bytes())
+            .map_err(|err| json::Error::Message(err.to_string()))?;
+        if bytes.len() == N {
+            Ok(bytes)
+        } else {
+            Err(json::Error::Message(format!(
+                "expected {N} bytes, got {}",
+                bytes.len()
+            )))
+        }
+    }
+}
 /// Serialize signed 128-bit integers as decimal strings to satisfy JSON codec expectations.
 pub mod i128_string {
     use super::*;
@@ -545,6 +591,28 @@ pub mod account_metadata_map {
 mod tests {
     use super::*;
     use norito::json;
+
+    #[test]
+    fn base64_exact_vec_writes_base64_and_refuses_every_other_width() {
+        let mut out = String::new();
+        base64_exact_vec::serialize(&[1, 2, 3, 4], &mut out);
+        assert_eq!(out, "\"AQIDBA==\"");
+        let mut parser = json::Parser::new(&out);
+        assert_eq!(
+            base64_exact_vec::deserialize_exact::<4>(&mut parser).expect("exact width"),
+            vec![1, 2, 3, 4]
+        );
+        for width in [3, 5] {
+            let mut parser = json::Parser::new(&out);
+            assert!(base64_exact_vec::deserialize_exact::<0>(&mut parser).is_err());
+            let mut parser = json::Parser::new(&out);
+            let refused = match width {
+                3 => base64_exact_vec::deserialize_exact::<3>(&mut parser),
+                _ => base64_exact_vec::deserialize_exact::<5>(&mut parser),
+            };
+            assert!(refused.is_err(), "width {width}");
+        }
+    }
 
     #[derive(Debug, PartialEq, Eq, JsonSerialize, crate::DeriveJsonDeserialize)]
     struct Base64Wrapper {

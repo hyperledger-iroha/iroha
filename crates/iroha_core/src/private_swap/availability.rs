@@ -2,17 +2,18 @@
 //! payment and the shared price evidence through the governed retention height.
 //! No availability certificate is an input to either content address.
 
-use iroha_crypto::{Hash, KeyPair, Signature};
+use iroha_crypto::{Hash, KeyPair};
 use iroha_data_model::nexus::{
     ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PRICED_PRIVATE_SETTLEMENT_LEGS_V1,
-    PRIVATE_SETTLEMENT_BLS_BYTES_V1, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1,
-    PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1, PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1,
+    PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1, PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1,
     PRIVATE_SWAP_MAX_PROOF_BYTES_V1, PricedSettlementIntentV1,
     PrivateSettlementAuditApprovalBodyV1, PrivateSettlementAuditApprovalV1,
     PrivateSettlementAuditCapsuleV1, PrivateSettlementAuditPolicyV1,
     PrivateSettlementAuthorityCatalogV1, PrivateSettlementCommitteeAuthorityV1,
-    PrivateSettlementPoolKeyV1, PrivateSettlementSidecarAvailabilityBodyV1, SwapPoolConfigV1,
-    priced_authority_for_leg_v1, private_settlement_sidecar_material_bytes_len_v1,
+    PrivateSettlementMemberSignatureV1, PrivateSettlementPoolKeyV1,
+    PrivateSettlementQuorumSignatureV1, PrivateSettlementSidecarAvailabilityBodyV1,
+    SwapPoolConfigV1, priced_authority_for_leg_v1,
+    private_settlement_sidecar_material_bytes_len_v1,
     private_settlement_sidecar_material_digest_v1, validate_priced_authority_catalog_v1,
     validate_private_settlement_authority_cryptography_v1,
 };
@@ -126,8 +127,25 @@ pub struct PricedAvailabilityShareV1 {
     pub body: PricedAvailabilityBodyV1,
     /// Committee member.
     pub signer: PeerId,
-    /// BLS-normal signature over the priced custody preimage.
-    pub signature: Vec<u8>,
+    /// Signature over the priced custody preimage in the committee's suite.
+    pub signature: PrivateSettlementMemberSignatureV1,
+}
+
+/// What one custody share of an upload must certify, derived from the
+/// sponsor's own request ([`PricedAvailabilityRequestV1::share_terms`]).
+///
+/// Every signed field is fixed except `retention_until_height`. A member adds
+/// the governed retention period in its committed state to the signed expiry,
+/// and the request does not carry that period. The terms require a height past
+/// the expiry, as Commit does. Verified shares of one upload can therefore still
+/// disagree on that one field. A collector must count only shares with equal
+/// bodies towards one quorum, as
+/// [`iroha_torii_shared::private_swap::PrivateSwapTallyV1`] does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PricedAvailabilityTermsV1 {
+    // `retention_until_height` holds the settlement expiry, an exclusive lower bound.
+    body: PricedAvailabilityBodyV1,
+    authority: PrivateSettlementCommitteeAuthorityV1,
 }
 
 /// Three different members' signatures on one pair of objects.
@@ -138,8 +156,8 @@ pub struct PricedAvailabilityCertificateV1 {
     pub body: PricedAvailabilityBodyV1,
     /// Exact quorum in the committed four-member roster.
     pub signers_bitmap: u8,
-    /// Aggregate BLS-normal signature.
-    pub aggregate_signature: Vec<u8>,
+    /// Quorum signature in the committee's suite.
+    pub quorum_signature: PrivateSettlementQuorumSignatureV1,
 }
 
 /// Approvals and availability paired with the signer's retained policy and capsule.
@@ -184,13 +202,67 @@ impl PricedAvailabilityBodyV1 {
         &self,
         key: &KeyPair,
     ) -> Result<PricedAvailabilityShareV1, Error> {
-        let signature = Signature::try_new(key.private_key(), &self.preimage()?)
+        let signature = PrivateSettlementMemberSignatureV1::sign(key, &self.preimage()?)
             .map_err(|_| Error::Rejected)?;
         Ok(PricedAvailabilityShareV1 {
             body: *self,
             signer: PeerId::from(key.public_key().clone()),
-            signature: signature.payload().to_vec(),
+            signature,
         })
+    }
+}
+
+impl PricedAvailabilityTermsV1 {
+    /// Committee of this leg, resolved from the request's own catalog.
+    #[must_use]
+    pub fn authority(&self) -> &PrivateSettlementCommitteeAuthorityV1 {
+        &self.authority
+    }
+
+    fn admit(&self, body: &PricedAvailabilityBodyV1) -> bool {
+        let retention = body.local.retention_until_height;
+        let mut expected = self.body;
+        expected.local.retention_until_height = retention;
+        *body == expected && retention > self.body.local.retention_until_height
+    }
+}
+
+impl PricedAvailabilityShareV1 {
+    /// Verify one member's custody share before a collector counts it.
+    ///
+    /// The body must be the one `terms` describe, so a member's genuine share for another
+    /// upload on the same committee is refused, and the signature must be that of the roster
+    /// member at `index` in the roster's suite. The body's retention height is the member's
+    /// own, bounded only below: see [`PricedAvailabilityTermsV1`]. Shares of three different
+    /// members that verify and have equal bodies form a certificate.
+    ///
+    /// # Errors
+    /// Returns a redacted refusal for any mismatch.
+    pub fn verify_member(
+        &self,
+        terms: &PricedAvailabilityTermsV1,
+        index: usize,
+    ) -> Result<(), Error> {
+        let authority = &terms.authority;
+        if !terms.admit(&self.body) {
+            return Err(Error::Rejected);
+        }
+        self.body.check_authority(authority)?;
+        if self.verify_signature(authority, &self.body.preimage()?)? != index {
+            return Err(Error::Rejected);
+        }
+        Ok(())
+    }
+
+    // The member signature over a body the caller has bound; the signer's roster index.
+    fn verify_signature(
+        &self,
+        authority: &PrivateSettlementCommitteeAuthorityV1,
+        preimage: &[u8],
+    ) -> Result<usize, Error> {
+        authority
+            .verify_member_signature(&self.signer, &self.signature, preimage)
+            .map_err(|_| Error::Rejected)
     }
 }
 
@@ -211,33 +283,21 @@ impl PricedAvailabilityCertificateV1 {
         let preimage = body.preimage()?;
         let mut signatures = std::collections::BTreeMap::new();
         for share in shares {
-            let index = authority
-                .validators
-                .iter()
-                .position(|p| p == &share.signer)
-                .ok_or(Error::Rejected)?;
-            if share.body != body
-                || share.signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
-                || signatures
-                    .insert(index, share.signature.as_slice())
-                    .is_some()
-            {
+            if share.body != body {
                 return Err(Error::Rejected);
             }
-            Signature::try_from_bytes(&share.signature)
-                .map_err(|_| Error::Rejected)?
-                .verify(share.signer.public_key(), &preimage)
-                .map_err(|_| Error::Rejected)?;
+            let index = share.verify_signature(authority, &preimage)?;
+            if signatures.insert(index, share.signature.clone()).is_some() {
+                return Err(Error::Rejected);
+            }
         }
-        let signers_bitmap = signatures.keys().fold(0_u8, |mask, &i| mask | (1_u8 << i));
-        let aggregate_signature = iroha_crypto::bls_normal_aggregate_signatures(
-            &signatures.into_values().collect::<Vec<_>>(),
-        )
-        .map_err(|_| Error::Rejected)?;
+        let (signers_bitmap, quorum_signature) =
+            PrivateSettlementQuorumSignatureV1::from_indexed_members(&signatures)
+                .map_err(|_| Error::Rejected)?;
         let certificate = Self {
             body,
             signers_bitmap,
-            aggregate_signature,
+            quorum_signature,
         };
         certificate.verify(authority)?;
         Ok(certificate)
@@ -258,27 +318,16 @@ impl PricedAvailabilityCertificateV1 {
     /// Returns a redacted refusal on malformed or unauthorized evidence.
     pub fn verify(&self, authority: &PrivateSettlementCommitteeAuthorityV1) -> Result<(), Error> {
         self.body.check_authority(authority)?;
-        if self.aggregate_signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
-            || self.signers_bitmap >> PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1 != 0
-            || self.signers_bitmap.count_ones() != u32::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
-        {
+        if self.signers_bitmap.count_ones() != u32::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
             return Err(Error::Rejected);
         }
-        let mut keys = Vec::new();
-        let mut pops = Vec::new();
-        for i in 0..PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1 {
-            if self.signers_bitmap & (1_u8 << i) != 0 {
-                keys.push(authority.validators[i].public_key());
-                pops.push(authority.validator_pops[i].as_slice());
-            }
-        }
-        iroha_crypto::bls_normal_verify_preaggregated_same_message(
-            &self.body.preimage()?,
-            &self.aggregate_signature,
-            &keys,
-            &pops,
-        )
-        .map_err(|_| Error::Rejected)
+        authority
+            .verify_quorum_signature(
+                &self.quorum_signature,
+                self.signers_bitmap,
+                &self.body.preimage()?,
+            )
+            .map_err(|_| Error::Rejected)
     }
 }
 
@@ -319,6 +368,73 @@ pub(crate) struct CheckedPricedUploadV1<'a> {
 }
 
 impl<'a> PricedAvailabilityRequestV1<'a> {
+    /// The terms every custody share of this upload must meet.
+    ///
+    /// The sponsor computes them once per committee, because both addresses hash the
+    /// complete evidence. They check the replies, not the upload: each member verifies the
+    /// upload itself before it signs.
+    ///
+    /// # Errors
+    /// Refuses an upload whose local leg or committee is not part of the request.
+    pub fn share_terms(&self) -> Result<PricedAvailabilityTermsV1, Error> {
+        let refused = Error::Rejected;
+        let slot = usize::from(self.local.statement.leg_ordinal);
+        if self.shared.leg_statements.get(slot) != Some(&self.local.statement) {
+            return Err(refused);
+        }
+        let routes = self.shared.leg_statements.each_ref().map(|s| s.route);
+        let authority =
+            priced_authority_for_leg_v1(self.authorities, &routes, slot).map_err(|_| refused)?;
+        let body = self.body(
+            authority.digest().map_err(|_| refused)?,
+            self.intent.material.expiry_height,
+        )?;
+        Ok(PricedAvailabilityTermsV1 { body, authority })
+    }
+
+    /// The custody body of this upload under one authority and retention height.
+    fn body(
+        &self,
+        authority_digest: Hash,
+        retention_until_height: u64,
+    ) -> Result<PricedAvailabilityBodyV1, Error> {
+        let refused = Error::Rejected;
+        let statement = &self.local.statement;
+        let payload_digest = private_settlement_sidecar_material_digest_v1(
+            statement,
+            &self.local.apz_proof,
+            &self.local.delta,
+            self.capsule,
+        )
+        .map_err(|_| refused)?;
+        let bytes = private_settlement_sidecar_material_bytes_len_v1(
+            statement,
+            &self.local.apz_proof,
+            &self.local.delta,
+            self.capsule,
+        )
+        .map_err(|_| refused)?;
+        Ok(PricedAvailabilityBodyV1 {
+            local: PrivateSettlementSidecarAvailabilityBodyV1 {
+                version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+                network_id: statement.network_id,
+                bundle_id: statement.bundle_id,
+                leg_ordinal: statement.leg_ordinal,
+                route: statement.route,
+                authority_digest,
+                authority_context_height: statement.authority_context_height,
+                payload_digest,
+                payload_bytes: u32::try_from(bytes).map_err(|_| refused)?,
+                retention_until_height,
+            },
+            shared_evidence_digest: self.shared.digest().map_err(|_| refused)?,
+            shared_bytes: u32::try_from(
+                norito::canonical_frame_len(self.shared).map_err(|_| refused)?,
+            )
+            .map_err(|_| refused)?,
+        })
+    }
+
     /// Repeat every state-dependent check on each committed view. No proof
     /// bytes need to be copied, serialized or hashed to recheck that view.
     fn check_view(
@@ -410,46 +526,13 @@ impl<'a> PricedAvailabilityRequestV1<'a> {
     ) -> Result<CheckedPricedUploadV1<'a>, Error> {
         let refused = Error::Rejected;
         let (retention_until_height, authority) = self.check_view(view, member)?;
-        let statement = &self.local.statement;
         // Reuse the auditor's binding check, including the plaintext commitment,
         // before offering any signature on the ciphertext.
         let auditor = self.policy.body.auditors.first().ok_or(refused)?;
         let binding =
             priced_approval_body_v1(self.local, self.capsule, &authority, &auditor.auditor_id)
                 .map_err(|_| refused)?;
-        let payload_digest = private_settlement_sidecar_material_digest_v1(
-            statement,
-            &self.local.apz_proof,
-            &self.local.delta,
-            self.capsule,
-        )
-        .map_err(|_| refused)?;
-        let bytes = private_settlement_sidecar_material_bytes_len_v1(
-            statement,
-            &self.local.apz_proof,
-            &self.local.delta,
-            self.capsule,
-        )
-        .map_err(|_| refused)?;
-        let body = PricedAvailabilityBodyV1 {
-            local: PrivateSettlementSidecarAvailabilityBodyV1 {
-                version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
-                network_id: statement.network_id,
-                bundle_id: statement.bundle_id,
-                leg_ordinal: statement.leg_ordinal,
-                route: statement.route,
-                authority_digest: binding.authority_digest,
-                authority_context_height: statement.authority_context_height,
-                payload_digest,
-                payload_bytes: u32::try_from(bytes).map_err(|_| refused)?,
-                retention_until_height,
-            },
-            shared_evidence_digest: self.shared.digest().map_err(|_| refused)?,
-            shared_bytes: u32::try_from(
-                norito::canonical_frame_len(self.shared).map_err(|_| refused)?,
-            )
-            .map_err(|_| refused)?,
-        };
+        let body = self.body(binding.authority_digest, retention_until_height)?;
         body.check_authority(&authority)?;
         Ok(CheckedPricedUploadV1 {
             upload: *self,
