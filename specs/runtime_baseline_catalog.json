@@ -1,6 +1,6 @@
 {
   "note": "Baseline definitions of the live-upgrade foundation (specs/live_runtime_upgrades.md §3.1). Frozen once a running network installs them; regenerate only before that with `cargo test -p iroha_core --lib regenerate_runtime_baseline_catalog -- --ignored`.",
-  "selection": "65da3500a8b7d850c0f6b302c592c29ae86e731cd244356bbacf5261539af291",
+  "selection": "03f1f14261ae3b6bd156e578ea2c4476cb5a28ca4bcef228affe71be5bb46eff",
   "definitions": [
     {"kind": "Interface", "name": "consensus::DisableConsensusKey", "id": "02b17a32ea043d02049ad37083f06c4fdd419fc32dceb82dcf964224259e99f1"},
     {"kind": "Interface", "name": "consensus::RegisterConsensusKey", "id": "11a24316a3e10f5ece346b988bb3e9b4ab5c159131d588739537a870cc48dc67"},
@@ -406,13 +406,12 @@
     {"kind": "Interface", "name": "soracloud::RunSoracloudAgentAutonomy", "id": "611c67f2cf039460c9abf4a0146cb671102ace1d23cc79243e7964312a74f39b"},
     {"kind": "Interface", "name": "soracloud::RunSoracloudFheJob", "id": "1ecc57c973f96132a1c460621ce331c08aea0b1100084a25fa011f5d944b4483"},
     {"kind": "Interface", "name": "soracloud::SetSoracloudInrouReplicaRuntimeState", "id": "f09b86ea5754f36285bbc32bae5f68d138249d2c4ab929b6f6fcd6f93efd5e0d"},
-    {"kind": "Interface", "name": "soracloud::SetSoracloudRuntimeState", "id": "95706788838ea3a51829dc615f906b5c4f57279a633934a2feddc292a2510d4b"},
     {"kind": "Interface", "name": "soracloud::StartSoracloudTrainingJob", "id": "406b75bbd9031b27af47568497ed4f7ea3ae733ff4453e19cd8ce7fc70fc3d4d"},
     {"kind": "Interface", "name": "soracloud::UpgradeSoracloudService", "id": "1b8c9597b6d891c7c82c021e7a84781ef2eccd3b6f36c7ff69effb665a00c233"},
     {"kind": "Interface", "name": "soracloud::WithdrawSoracloudInrouHost", "id": "d6bdfd232a41c66785d50cbb012992dd817811aa1e7443db1eb7bd861d4161df"},
     {"kind": "Interface", "name": "zk::CancelConfidentialPolicyTransition", "id": "a8b106f0edb0aae7d9d7d614215303d5ebf3ed1f0c5361ffc9dc85de9c3ae11b"},
     {"kind": "Interface", "name": "zk::ScheduleConfidentialPolicyTransition", "id": "ee69e1cb6a10c9077a21cbbf4b3469660ca321fefd35ebf9b6a35dd238f21b07"},
-    {"kind": "Implementation", "name": "iroha.baseline", "id": "0626be0b2c5b186b2a58d7ec114efb88c4882fa00659a0b7d472ca31fc633e37"},
+    {"kind": "Implementation", "name": "iroha.baseline", "id": "cddc648f8b656a9bbaf51a0450c07ca871e7122f71f091e527b2504c9e3619d3"},
     {"kind": "Storage", "name": "triggers.by_call", "id": "86b98387a804d036664a9699bfcfa65727592224adfd898b7a1082a9423ed91f"},
     {"kind": "Storage", "name": "triggers.contracts", "id": "c8fa1c8b680f852449c792891fc1646e582baae76eeaaf38d08e29a8394ec5d1"},
     {"kind": "Storage", "name": "triggers.data", "id": "d9fc4d88f2c36a9036905b14193323d3950f84dc7d75646f814a62d54f271c81"},
