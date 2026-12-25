@@ -4835,14 +4835,21 @@
       ],
       "status": "in_progress",
       "evidence": {
-        "source": "bf7defad2bac0079209de1802351ec4a0d343ff4 plus the adopted reviewed implementation union and the exact I.2 inline-binding lint correction. The current branch is optimizations. dist/zk-delivery-handoff/reports/current-i2-matrix-native-retry-root-2026-10-25/command-0.stdout records the actual selected outcomes; the enclosing command failed 101 (53 passed, 10 failed), because all ten X509 provider fixtures fail at startup with OriginalGenesisExecution(BlockInTheFuture). This is bounded component evidence, not a passed batch or whole-source/release qualification. The running queue is not assumed complete.",
+        "source": "537c5673430e77cdbccb7ef0d034a08c53e85a61 plus reviewed working-tree files recorded by path and hash; its Kaigi files are identical in bd26e1af75. Local diagnostics on macOS arm64 from debug builds, 2026-12-24 and 2026-12-25. This is component evidence, not whole-source or release qualification. Commands marked not_run have no result on this source.",
         "paths": [
+          "crates/iroha_core/src/privacy_release_evidence/kaigi/tests.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi.rs",
           "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs",
           "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi/relay_lifecycle_guard_v1.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi/relay_restore_key_tests.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi/session/tests.rs",
+          "crates/iroha_core/src/smartcontracts/isi/kaigi/settlement/tests.rs",
           "crates/iroha_core/tests/kaigi_privacy.rs",
+          "crates/iroha_core_zk/examples/kaigi_sdk_fixtures.rs",
           "crates/iroha_core_zk/src/kaigi_authorization_v1_tests.rs",
+          "crates/iroha_core_zk/src/kaigi_client_v1.rs",
           "crates/iroha_core_zk/src/kaigi_usage_v1_tests.rs",
-          "crates/iroha_core_zk/src/lib.rs",
           "crates/iroha_core_zk/src/native_pipa_r.rs",
           "crates/iroha_data_model/src/kaigi/authorization.rs",
           "crates/iroha_js_host/src/kaigi_authorization_v1.rs",
@@ -4855,42 +4862,67 @@
           "crates/kaigi_zk/src/tests.rs",
           "crates/kaigi_zk/src/usage_v1.rs",
           "crates/kaigi_zk/src/usage_v1/tests.rs",
-          "specs/kaigi_privacy_design.md"
+          "fixtures/kaigi/private_proofs_v1.json",
+          "integration_tests/tests/kaigi_privacy_network.rs",
+          "integration_tests/tests/taira_keyed_state_campaign/parliament/kaigi.rs",
+          "specs/kaigi_four_validator_lifecycle_v1.md",
+          "specs/kaigi_privacy_design.md",
+          "specs/kaigi_sessions.md"
         ],
         "commands": [
           {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_core --lib --features zk-tests,privacy-release-evidence -- world_state_snapshot::zk_x509::tests:: attachment_host_ actual_host_ executor::attachment_custody::tests:: smartcontracts::isi::kaigi::privacy:: --nocapture --test-threads=1",
-            "outcome": "failed"
-          },
-          {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p iroha_data_model --lib --release -- kaigi::authorization::tests --nocapture --test-threads=1",
+            "command": "cargo test --locked --lib -p iroha_data_model -p iroha -p iroha_core -p iroha_torii -p iroha_cli_lib --features iroha/kaigi-soranet -- kaigi",
             "outcome": "passed"
           },
           {
-            "command": "scripts/cargo_fast.sh --stable-local-metadata --incremental --jobs 8 -- test --locked -p kaigi_zk --lib --release -- --nocapture --test-threads=1",
+            "command": "cargo test --locked -p iroha_core --lib --features privacy-release-evidence -- privacy_release_evidence::kaigi",
             "outcome": "passed"
+          },
+          {
+            "command": "cargo test --locked -p iroha_core_zk --lib -- kaigi",
+            "outcome": "passed"
+          },
+          {
+            "command": "cargo run --locked -p iroha_core_zk --example kaigi_sdk_fixtures -- verify fixtures/kaigi/private_proofs_v1.json SDK_PROOF_FOLDER",
+            "outcome": "passed"
+          },
+          {
+            "command": "cargo test --locked -p kaigi_zk --lib",
+            "outcome": "not_run"
+          },
+          {
+            "command": "cargo test --locked -p iroha_core --features zk-tests --test kaigi_privacy",
+            "outcome": "not_run"
+          },
+          {
+            "command": "IROHA_TEST_REQUIRE_NETWORK=1 network_functional --ignored --exact kaigi_privacy_network::four_validator_kaigi_private_lifecycle_replay_and_restart",
+            "outcome": "not_run"
+          },
+          {
+            "command": "IROHA_TEST_REQUIRE_NETWORK=1 taira_keyed_state_campaign --ignored --exact parliament::kaigi::four_validators_enact_typed_calls_and_certify_membership_media_and_payment",
+            "outcome": "not_run"
           }
         ],
         "acceptance": [
           {
             "clause": "Complete authorization/usage relations, retained account participation, canonical key/schema/HPKE binding, bounded accounting and authenticated relay recovery.",
             "state": "partial",
-            "proof": "crates/kaigi_zk/src/authorization_v1.rs and crates/kaigi_zk/src/usage_v1.rs now have actual current native32 controls: all 28 kaigi_zk tests pass, including all four roles, full public identity words, private blinding, range constraints and genuine PIPA-R authorization/usage proofs. crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs passes real ledger projection/role/original-subject controls in the eight-test Core subset. Complete participation/key/HPKE binding, relay recovery and shipping accounting remain open."
+            "proof": "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs keeps the original subject through a leave and a successor rejoin; crates/iroha_core/src/smartcontracts/isi/kaigi.rs checks exact HPKE suite framing, counter overflow and relay registration; crates/iroha_core/src/smartcontracts/isi/kaigi/relay_restore_key_tests.rs and crates/iroha_core/src/smartcontracts/isi/kaigi/relay_lifecycle_guard_v1.rs check leases, key rotation and restored routes. crates/iroha_core_zk/src/kaigi_authorization_v1_tests.rs and crates/iroha_core_zk/src/kaigi_usage_v1_tests.rs bind all public rows, key and schema with real proofs. The tests of the relations themselves (cargo test --locked -p kaigi_zk --lib) have no result on this source."
           },
           {
             "clause": "Ship operation-v1 with genuine maximum proofs, direct witness/constraint mutations, all supported SDKs, four-peer effects and current-genesis restart/replay.",
             "state": "partial",
-            "proof": "crates/kaigi_zk/src/authorization_v1/tests.rs and crates/kaigi_zk/src/usage_v1/tests.rs exercise genuine proof roundtrips and context mutations, but these are component proofs, not the complete operation-v1 maximum workload delivered through all SDKs, direct/prepared/Kotodama and four-validator restart/current-genesis replay. Those are feasible local implementation and validation work."
+            "proof": "Kotlin, Swift, C#, Python and JavaScript each made proofs of five statements, and crates/iroha_core_zk/examples/kaigi_sdk_fixtures.rs verified all 25. The C# tests ran in a .NET 8 copy, not on the pinned .NET 10 runner. The four-validator lifecycle and the typed calls after a Parliament vote (IROHA_TEST_REQUIRE_NETWORK=1 taira_keyed_state_campaign --ignored --exact parliament::kaigi::four_validators_enact_typed_calls_and_certify_membership_media_and_payment) have no result on this source, so four-peer effects, restart and strict replay remain open."
           },
           {
             "clause": "Test backend/semantic-role/key substitution, authorization/usage lifecycle, revoked participants, replay and rollback.",
             "state": "partial",
-            "proof": "crates/kaigi_zk/src/native.rs and crates/kaigi_zk/src/authorization_v1/tests.rs exercise wrong proving kind, context and all public rows; crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs tests original subject across leave/rejoin. Complete revoked-participant, native effect rollback, relay and cross-SDK lifecycle flows still require execution."
+            "proof": "crates/iroha_core_zk/src/kaigi_authorization_v1_tests.rs rejects relabelled keys, retired labels and wrong shapes; crates/iroha_core/src/smartcontracts/isi/kaigi/session/tests.rs and crates/iroha_core/src/smartcontracts/isi/kaigi/settlement/tests.rs cover the lifecycle, eviction, vouchers and former keys, and refused calls leave State unchanged. The replay test against the ledger with real proofs (cargo test --locked -p iroha_core --features zk-tests --test kaigi_privacy) and the four-validator replay have no result on this source."
           },
           {
             "clause": "Canonical native digests and committed relation-selecting VK identities cannot depend on local config; private material is never logged.",
             "state": "partial",
-            "proof": "crates/iroha_data_model/src/kaigi/authorization.rs binds canonical framed native digest bytes; crates/iroha_core_zk/src/native_pipa_r.rs delegates k to the relation owner. Tests keep witness storage redacted and owned. Full committed key/HPKE/schema selection and global weakest-composition review remain unfinished; no local-config or source-hash identity claim is introduced."
+            "proof": "crates/iroha_data_model/src/kaigi/authorization.rs binds canonical framed native digest bytes; crates/iroha_core_zk/src/native_pipa_r.rs binds the curve, schema, relation, length and compiled key of each key record. crates/kaigi_zk/src/authorization_v1.rs redacts and owns its witness, and crates/iroha_core_zk/src/kaigi_client_v1.rs clears blindings on success and refusal. The configuration contract test and the global weakest-composition review remain open."
           }
         ]
       }

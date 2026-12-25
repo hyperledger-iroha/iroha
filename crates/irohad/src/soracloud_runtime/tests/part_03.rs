@@ -3567,6 +3567,8 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
         let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
         insert_service_revision_fixture(world, &bundle);
         insert_service_deployment_fixture(world, &bundle, deployment_state);
+        // An earlier report about the whole service, whose load no replica report may repeat.
+        insert_service_runtime_fixture(world, &bundle, sample_runtime_state(&bundle));
         let retired_version = "2026.01.0".to_owned();
         world
             .soracloud_inrou_replica_runtime_mut_for_testing()
@@ -3700,6 +3702,15 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
     assert_eq!(submitted_clears[0].expected_process_generation, 1);
     assert_eq!(submitted_clears[0].expected_updated_at_ms, 1);
     let submitted_state = &submitted_states[0].state;
+    let name = bundle.service.service_name.as_ref();
+    assert_eq!(
+        snapshot.services[name][&bundle.service.service_version].load_factor_bps, 425,
+        "the plan mirrors the last report about the service"
+    );
+    assert_eq!(
+        submitted_state.load_factor_bps, 0,
+        "a replica report never repeats a load that nobody measured for the replica"
+    );
     assert_eq!(submitted_state.updated_at_ms, 100);
     assert_eq!(submitted_states[1].state.updated_at_ms, 100);
     let mut prior = submitted_state.clone();

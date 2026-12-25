@@ -342,7 +342,9 @@ def test_failure_placement_refuses_an_unreviewed_worker(monkeypatch):
 def test_cli_strict_failure_preserves_partial_report(tmp_path, capsys):
     assert model.main([]) == 0
     standard = capsys.readouterr().out
-    assert json.loads(standard) == model.report()
+    certificate = model.context_owners.workspace_certificate(None)
+    assert certificate["complete_workspace_certificate"] is False
+    assert json.loads(standard) == {**model.report(), **certificate}
     receipt = tmp_path / "receipt.json"
     assert model.main(["--output", str(receipt), "--require-complete"]) == 1
     assert receipt.read_text() == standard

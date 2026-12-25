@@ -70,10 +70,10 @@ def frontend_spatial_proof() -> dict:
             "source_to_compiled_allocation_correspondence_proved": False}
 
 
-def full_trace(row: str, role: str, *, lengths=frontend.REG_CAPS, seats=3, accel=False) -> list[dict]:
+def full_trace(row: str, role: str, *, lengths=frontend.REG_CAPS, seats=3) -> list[dict]:
     """Compose complete frontend ownership with ordinary backend allocations."""
     front = frontend.frontend_trace(row, role, registration_lengths=lengths, seats=seats)
-    return front["prefix"] + backend.backend_trace(row, role, seats=seats, accel=accel) + front["suffix"]
+    return front["prefix"] + backend.backend_trace(row, role, seats=seats) + front["suffix"]
 
 
 def trace_result(events: list[dict]) -> dict:
@@ -115,29 +115,28 @@ def run_all() -> dict:
         high = frontend.canonical_record_bytes(row, "registration", registration_lengths=frontend.REG_CAPS)
         if block_bytes(low, 1) != block_bytes(high, 1):
             raise ValueError("registration input crosses a retained block class")
-        for accel in (False, True):
-            summary = {"row": row, "mode": "accel" if accel else "portable", "classes_checked": 0}
-            digest = hashlib.sha256()
-            # Backend trace is independent of registration byte lengths.
-            back = backend.backend_trace(row, "registration", accel=accel)
-            for item in frontend.registration_retained_classes():
-                lengths = tuple(hi for _, hi in item["ranges"])
-                front = frontend.frontend_trace(row, "registration", registration_lengths=lengths)
-                result = trace_result(front["prefix"] + back + front["suffix"])
-                _accumulate(summary, {"role": "registration", "lengths": lengths}, result, digest)
-            summary["registration_classes_checked"] = summary["classes_checked"]
-            for seats in range(3, 1001):
-                result = trace_result(full_trace(row, "vote", seats=seats, accel=accel))
-                _accumulate(summary, {"role": "vote", "seats": seats}, result, digest)
-            if summary["registration_classes_checked"] != 32768 or summary["classes_checked"] != 33766:
-                raise ValueError("exhaustive domain cardinality changed")
-            summary["vote_classes_checked"] = 998
-            summary["canonical_result_stream_sha256"] = digest.hexdigest()
-            summary["all_traces_ended_empty"] = True
-            summary["statistics_scope"] = "checked representative traces; transient frontend allocation counts are not maxima over all exact lengths"
-            summary["conditional_all_lengths_live_block_bound"] = max(proof["maximum_post_request_block_bytes"], summary["peak_block_bytes"])
-            summary["conditional_all_lengths_live_requested_bound"] = max(proof["maximum_post_request_block_bytes"], summary["peak_requested_bytes"])
-            groups.append(summary)
+        summary = {"row": row, "classes_checked": 0}
+        digest = hashlib.sha256()
+        # Backend trace is independent of registration byte lengths.
+        back = backend.backend_trace(row, "registration")
+        for item in frontend.registration_retained_classes():
+            lengths = tuple(hi for _, hi in item["ranges"])
+            front = frontend.frontend_trace(row, "registration", registration_lengths=lengths)
+            result = trace_result(front["prefix"] + back + front["suffix"])
+            _accumulate(summary, {"role": "registration", "lengths": lengths}, result, digest)
+        summary["registration_classes_checked"] = summary["classes_checked"]
+        for seats in range(3, 1001):
+            result = trace_result(full_trace(row, "vote", seats=seats))
+            _accumulate(summary, {"role": "vote", "seats": seats}, result, digest)
+        if summary["registration_classes_checked"] != 32768 or summary["classes_checked"] != 33766:
+            raise ValueError("exhaustive domain cardinality changed")
+        summary["vote_classes_checked"] = 998
+        summary["canonical_result_stream_sha256"] = digest.hexdigest()
+        summary["all_traces_ended_empty"] = True
+        summary["statistics_scope"] = "checked representative traces; transient frontend allocation counts are not maxima over all exact lengths"
+        summary["conditional_all_lengths_live_block_bound"] = max(proof["maximum_post_request_block_bytes"], summary["peak_block_bytes"])
+        summary["conditional_all_lengths_live_requested_bound"] = max(proof["maximum_post_request_block_bytes"], summary["peak_requested_bytes"])
+        groups.append(summary)
     if source_inventory() != sources:
         raise ValueError("source changed during exhaustive model replay")
     return {"schema": "parliament-ballot-conditional-arena-v1", "sources": sources,
@@ -146,7 +145,7 @@ def run_all() -> dict:
             "groups": groups, "classes_checked": sum(g["classes_checked"] for g in groups),
             "conditional_source_model_sufficiency": True,
             "registration_class_argument": run_all.__doc__.strip(),
-            "rejection_argument": "Ordinary early returns visit allocation prefixes, then drop owned buffers without new allocations. Frontend arbitrary admitted lengths use the spatial lemma. Backend proof-dependent provider repetition counts are covered only after exact state restoration; there is no byte-level reachability certificate.",
+            "rejection_argument": "Ordinary early returns visit allocation prefixes, then drop owned buffers without new allocations. Frontend arbitrary admitted lengths use the spatial lemma. No backend request depends on a proof byte or on the build mode; there is no byte-level reachability certificate.",
             "source_to_compiled_allocation_correspondence_proved": False,
             "complete_arena_certificate": False, "complete_workspace_certificate": False,
             "profile_qualified": False, "elapsed_seconds": time.monotonic() - start}

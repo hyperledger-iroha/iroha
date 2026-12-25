@@ -202,9 +202,14 @@ class EvidenceTests(unittest.TestCase):
             source.parent.mkdir()
             for payload, expected in ((b"value = 1\n", 1), (b"value = 2\n", 2)):
                 source.write_bytes(payload)
+                (root / M.PRODUCTS).write_bytes(payload.replace(b"value", b"product"))
                 module, digest = M.load_model(root)
                 self.assertEqual(module.value, expected)
+                self.assertEqual(module.field_products().product, expected)
                 self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+
+    def test_product_counts_are_part_of_the_reviewed_inventory(self):
+        self.assertIn(M.PRODUCTS.as_posix(), M.source_inventory(M.ROOT))
 
     def test_source_drift_refuses_before_executing_helper(self):
         with mock.patch.object(M, "source_inventory", return_value={"changed.rs": "bad"}), \

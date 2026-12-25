@@ -2,8 +2,14 @@
 //!
 //! [`try_mul`] serves every field and leaves the reduction to its caller. The sums
 //! of products of `GF(2^256)`, the field of the 256-bit rows, have a kernel of their
-//! own ([`dot`], [`mul_word`]) that keeps the products and the reduction in vector
-//! registers.
+//! own ([`dot`], [`mul_word`]) that forms and reduces them in vector registers.
+//!
+//! Operands may be the prover's secrets. The word products that a kernel adds up are
+//! held in arrays, which are erased before it returns, as [`super`] does with its
+//! product buffers. Single registers are named values: where the compiler keeps or
+//! spills them is not under the control of this code.
+
+use zeroize::Zeroize;
 
 use self::lanes::{Lane, cross, down, high_high, low_low, up, xor};
 use super::Gf256;
@@ -232,7 +238,7 @@ fn store([low, high]: [Lane; 2]) -> Gf256 {
 }
 
 /// `sum_i a[i] * b[i]` in `GF(2^256)`, reduced once, or `None` on a CPU without
-/// carry-less multiplication. The products stay in registers.
+/// carry-less multiplication.
 #[inline]
 pub(super) fn dot<const N: usize>(a: &[Gf256; N], b: &[Gf256; N]) -> Option<Gf256> {
     if !available() {
@@ -276,6 +282,8 @@ fn dot_available<const N: usize>(a: &[Gf256; N], b: &[Gf256; N]) -> Gf256 {
     let words_23 = xor(xor(even[1], down(odd[0])), up(odd[1]));
     let words_45 = xor(xor(even[2], down(odd[1])), up(odd[2]));
     let words_67 = xor(even[3], down(odd[2]));
+    even.zeroize();
+    odd.zeroize();
     // `x^256 = x^10 + x^5 + x^2 + 1`: word `4 + i` is folded into word `i`.
     let modulus = lanes::load(Gf256::LOW, Gf256::LOW);
     let word_5 = high_high(words_45, modulus);
@@ -296,11 +304,18 @@ fn dot_available<const N: usize>(a: &[Gf256; N], b: &[Gf256; N]) -> Gf256 {
 fn mul_word_available(a: &Gf256, value: u64) -> Gf256 {
     let [words_01, words_23] = load(a);
     let value = lanes::load(value, value);
-    let word_1 = high_high(words_01, value);
-    let word_3 = high_high(words_23, value);
-    let low = xor(low_low(words_01, value), up(word_1));
-    let high = xor(low_low(words_23, value), xor(down(word_1), up(word_3)));
+    // Word products at positions 0, 1, 2 and 3.
+    let mut products = [
+        low_low(words_01, value),
+        high_high(words_01, value),
+        low_low(words_23, value),
+        high_high(words_23, value),
+    ];
+    let low = xor(products[0], up(products[1]));
+    let high = xor(products[2], xor(down(products[1]), up(products[3])));
+    let word_4 = down(products[3]);
+    products.zeroize();
     // Word 4 of the product, below `x^64`, is folded into words 0 and 1.
     let modulus = lanes::load(Gf256::LOW, Gf256::LOW);
-    store([xor(low, low_low(down(word_3), modulus)), high])
+    store([xor(low, low_low(word_4, modulus)), high])
 }

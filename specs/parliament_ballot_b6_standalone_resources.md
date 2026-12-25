@@ -19,6 +19,11 @@ python3.11 -m pytest scripts/tests/check_parliament_ballot_resource_accounting_t
 phase's buffers, primitive counters, table weights, source hashes and
 assumptions. Routine Rust benchmarks are not repeated for this model.
 
+**The pinned source is older than the current verifier, so the checker rejects the
+current tree.** The tables and counts here describe the pinned source. The text
+below names where the current source differs; its model needs a new audit before
+any figure is restated.
+
 ## Boundary and allocation assumptions
 
 The cold path is a bounded `TEST_RECORD` slice, profile compilation, statement
@@ -59,9 +64,11 @@ The [provider layout receipt](../docs/validation/parliament_ballot_b6/provider-l
 compiles the pinned AES provider for four 64-bit targets in both feature modes.
 Each provider requests 960 bytes; alignment differs. The checker validates
 the source hashes and retained LLVM IR before specializing its symbolic
-provider term. Only one provider Box can be live: node expansion, leaf
-commitment and small-VOLE expansion construct/drop theirs sequentially. This
-receipt executes no target code and establishes no provider stack bound.
+provider term. In the pinned source only one provider Box can be live: node
+expansion, leaf commitment and small-VOLE expansion construct/drop theirs
+sequentially. The current generator keeps its key schedule on the stack and
+requests no heap memory. This receipt executes no target code and establishes no
+provider stack bound.
 
 | Row / role | Seats | Verifier-owned requested bytes, upper bound | With exact-capacity canonical record |
 |---|---:|---:|---:|
@@ -83,7 +90,10 @@ These are conditional source-model bounds, not measured RSS. Candidate peaks
 at transposition; comparator peaks during BAVC reconstruction. The JSON
 explicitly includes BAVC's return offset/hidden-index copies; seed storage and
 conversion scratch; retained gate/delta/mask buffers; QuickSilver scratch and
-vote selector products. Original columns drop before row allocation. Gate-head
+vote selector products. In the pinned source the original columns drop before row
+allocation. The current source has no lifted copy: the rows (1,712,128 bytes for a
+candidate vote) are made from the original columns (1,661,104 bytes), which stay
+live, with 24,576 bytes of tables and sums. Gate-head
 buffers and mask-product temporaries drop before the lift. Some small disjoint
 temporaries are summed conservatively. Large phases are never summed together.
 
@@ -96,7 +106,9 @@ performs one affine GF(2^256) multiplication. Full products use 16 carry-less
 word products, scalar products four and extended leaf products 48.
 `clmul64_calls_upper_bound` counts these logical products. The portable path
 uses `clmul64`. With `accel`, supported CPUs use PMULL or PCLMULQDQ.
-The shared limb schedule and reduction keep the counts and results identical.
+The current source reduces the sum of up to eight products once and computes seven
+powers of each evaluation point for that; the products of the sums are the same.
+Both paths give identical results.
 CPU detection, instruction costs and scheduling delays are outside this count.
 
 The relation's addition-degree alignment is included. Registration emits
@@ -120,6 +132,8 @@ attains both maxima. The fixed CRT matrices instead use actual table weights:
 | W_GATE | 88,020 | 89,170 |
 
 Column application XORs `width*weight` bytes while testing every matrix entry.
+For `W_CRT` the current source instead adds entries of byte tables, one per four
+neighbouring columns, to 64-byte strips of every row.
 The independent all-bits ceiling is also reported. Matrix/vector multiplication
 visits every packed word regardless of weight; it uses distinct word-and-XOR,
 parity and output-bit operations. Shape and padding checks reject malformed
@@ -129,9 +143,9 @@ PRG bounds include separate provider constructions/Box allocations, logical
 AES input blocks, calls to the provider's slice-encryption interface and output
 bytes. The bounds permit all `L-1` internal GGM nodes, although hidden paths
 are skipped. Every revealed leaf has a leaf expansion and a small-VOLE
-expansion. Provider batching may compute unused lanes, and accelerated provider
-construction can prepare decryption state too: neither is priced as one AES
-block. Verification hashes the supplied counter once and never grinds.
+expansion. The current source allocates no provider and prepares no decryption
+state; the pinned source did both. Batching may compute unused lanes, which are
+not priced as AES blocks. Verification hashes the supplied counter once and never grinds.
 
 Sponge counts include every domain byte, the 77-byte prefix, absorb padding,
 and additional squeezes. H5 takes **two** Keccak-f permutations per gate;

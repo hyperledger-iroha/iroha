@@ -169,13 +169,27 @@ def report(repo: Path = ROOT) -> dict:
     return {"sources": sources, **refine(phases)}
 
 
+def workspace_certificate(workers: Path | None, repo: Path = ROOT) -> dict:
+    """The compiled obligations of the workspace term and whether all of them are discharged."""
+    if __package__:
+        from . import parliament_ballot_worker_obligations as ledger
+    else:
+        import parliament_ballot_worker_obligations as ledger
+    decided = ledger.evaluate(workers, repo)
+    return {"compiled_obligations": [row for row in decided["obligations"] if row["term"] == ledger.WORKSPACE],
+            "trusted_base": decided["trusted_base"],
+            "complete_workspace_certificate": ledger.WORKSPACE not in decided["terms_remaining"]}
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Print a read-only partial inventory and fail any completeness request."""
+    """Print the inventory. Only the ledger over finished workers can complete the workspace."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workers", type=Path, help="evidence directory of parliament_ballot_worker_obligations.py")
     parser.add_argument("--require-complete", action="store_true")
     args = parser.parse_args(argv)
     try:
         result = report()
+        result.update(workspace_certificate(args.workers))
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2, sort_keys=True))

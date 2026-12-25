@@ -186,6 +186,30 @@ fn allocator_metrics_include_retained_input_and_new_output() {
     assert!(metric.allocation_calls >= 1);
 }
 
+#[test]
+fn the_process_counters_belong_to_the_measured_work() {
+    let ((), metric) = measured(|| {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(30) {
+            std::hint::spin_loop();
+        }
+        // On a loaded machine the 30 ms may pass without this process on a CPU, and a
+        // system may count its time in whole ticks.
+        let before = Usage::now();
+        let ran = || {
+            let growth = Usage::now().since(&before);
+            growth.user_ns + growth.system_ns
+        };
+        while cfg!(unix) && ran() == 0 {
+            std::hint::spin_loop();
+        }
+    });
+    assert!(metric.elapsed_ns >= 30_000_000);
+    let usage = metric.scheduling;
+    assert_eq!(usage.user_ns + usage.system_ns > 0, cfg!(unix), "{usage:?}");
+    assert_eq!(usage.runnable_ns.is_some(), cfg!(target_os = "macos"));
+}
+
 #[derive(Default)]
 struct Sink {
     bytes: Vec<u8>,
@@ -282,6 +306,7 @@ fn summaries_keep_the_phase_and_retry_sample_counts() {
         incremental_peak_bytes: 5,
         allocation_calls: 1,
         allocated_bytes: 5,
+        scheduling: Usage::default(),
     };
     let samples: Vec<_> = [0, 3, 9]
         .into_iter()

@@ -15,6 +15,7 @@ import types
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = Path("scripts/check_parliament_ballot_resource_accounting.py")
+PRODUCTS = Path("scripts/parliament_ballot_field_products.py")  # Imported by the model.
 REVIEWED_SOURCE_SHA256 = "571394f106bdf19d8a505756853f4abeceb0c548a5e5a4c51fef8cf26def62ab"
 ALLOWANCE = 65_536
 MAX_ATTEMPTS = 1 << 20
@@ -24,7 +25,7 @@ WITNESS_BITS = {"registration": 35_840, "vote": 53_504}
 
 def source_inventory(root: Path) -> dict[str, str]:
     """Identify reviewed source formulas, including every prover/credential module."""
-    paths = {MODEL.as_posix()}
+    paths = {MODEL.as_posix(), PRODUCTS.as_posix()}
     for directory in ("crates/iroha_parliament_ballot_proof/src", "crates/iroha_zkp_vole/src",
                       "vendor/aes/src"):
         paths.update(path.relative_to(root).as_posix() for path in (root / directory).rglob("*.rs"))
@@ -43,6 +44,9 @@ def load_model(root: Path):
     module = types.ModuleType("prover_reviewed_resource_model")
     module.__file__ = str(path)
     exec(compile(source, str(path), "exec"), module.__dict__)
+    products = types.ModuleType("prover_reviewed_field_products")
+    exec(compile((root / PRODUCTS).read_bytes(), str(PRODUCTS), "exec"), products.__dict__)
+    module.field_products = lambda: products
     return module, hashlib.sha256(source).hexdigest()
 
 
