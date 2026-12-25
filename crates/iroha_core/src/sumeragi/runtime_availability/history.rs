@@ -45,10 +45,6 @@ enum TipPayloadRead {
     Ready(LanePayload),
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Variants retain their original paid owners across suspension and retry without new unbudgeted allocations."
-)]
 enum AuthorityRead {
     Payload(LanePayloadRead),
     Config(LaneAuthorityRead),

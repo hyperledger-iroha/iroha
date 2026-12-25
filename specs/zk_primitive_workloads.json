@@ -4893,6 +4893,7 @@
    "crates/fastpq_prover/tests/transcript_replay.rs": ["iroha-hash", "poseidon"],
    "crates/iroha/src/client/taira_bfv.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha/src/client/url_join_tests.rs": ["poseidon2", "sha2-256", "sha2-512"],
+   "crates/iroha/src/kaigi/certified/tests.rs": ["iroha-hash"],
    "crates/iroha/src/kaigi/group.rs": ["blake3"],
    "crates/iroha/src/kaigi/tests.rs": ["iroha-hash"],
    "crates/iroha/src/kaigi/usage.rs": ["iroha-hash"],
