@@ -337,7 +337,10 @@ impl AvailabilitySchedule for PausedFrameSchedule {
     fn instance(&self) -> Hash32 {
         self.original.instance()
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
         let entered = self.entered.lock().take();
         if let Some(entered) = entered {
             entered.send(()).map_err(io::Error::other)?;
@@ -501,7 +504,10 @@ impl AvailabilitySchedule for SweepRetiringSchedule {
     fn instance(&self) -> Hash32 {
         self.original.instance()
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
         self.original.height_config(height)
     }
 }

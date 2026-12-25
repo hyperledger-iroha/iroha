@@ -157,7 +157,7 @@ impl VpnOverlay {
     pub fn try_from_config(mut config: VpnConfig) -> Result<Self, ConfigError> {
         config.validate()?;
         let helper_ticket_issuer_public_key = config.try_helper_ticket_issuer_public_key()?;
-        let _ = config.try_backend_endpoint()?;
+        config.try_backend_endpoint()?;
         let backend_bootstrap_secret = config.try_backend_bootstrap_secret_bytes()?;
         Ok(Self {
             config,

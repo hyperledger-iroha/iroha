@@ -1412,7 +1412,8 @@ impl RelayRuntime {
         {
             // Refuse a spent or foreign ticket before the relay works for its bearer.
             let trust = context.transport_trust.as_ref();
-            vpn_open = Some(vpn.verify_open(&first_frame, trust).await?);
+            let checked = attempt.relay_work(vpn.verify_open(&first_frame, trust));
+            vpn_open = Some(checked.await?);
         } else if has_token_policy && token::frame_looks_like_token(&first_frame) {
             admission_token =
                 Some(AdmissionToken::decode(&first_frame).map_err(HandshakeError::TokenDecode)?);

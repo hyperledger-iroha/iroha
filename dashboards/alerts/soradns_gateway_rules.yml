@@ -15,18 +15,6 @@ groups:
             transparency tailer, and network reachability before proceeding with
             new directory releases.
 
-      - alert: SoraDnsBundleProofStale
-        expr: max_over_time(soradns_resolver_bundle_proof_age_max_seconds[10m]) > 600
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "SoraDNS bundle proofs older than 10 minutes"
-          description: |
-            Resolver {{ $labels.resolver_id }} reports bundle proofs older than 10 minutes
-            (age={{ printf "%.0f" $value }}s). Investigate RAD freshness, resolver clock skew,
-            and bundle ingestion before proofs expire.
-
       - alert: SoraDnsBundleProofExpiryRisk
         expr: min_over_time(soradns_resolver_bundle_proof_ttl_min_seconds[10m]) < 300
         for: 5m

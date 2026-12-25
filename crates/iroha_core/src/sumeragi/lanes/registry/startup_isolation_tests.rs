@@ -263,7 +263,7 @@ fn original_signed_frame(
     let config = lane_height_config(record).unwrap();
     assert_eq!(
         authority.schedule.height_config(1).unwrap(),
-        Some(config.clone())
+        Some(config.clone().into())
     );
     let anchor = chain.state().view().latest_block_hash().unwrap();
     let anchors = GlobalAnchors::new(

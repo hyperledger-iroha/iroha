@@ -12075,6 +12075,29 @@ async fn prepare_tcp_listener(
     }
 }
 
+/// Wait for the next connection, however often `accept` fails before it.
+///
+/// Most errors come from a connection that is already gone or from exhausted file descriptors. A
+/// listener that gave up would take every inbound peer with it until the node is restarted. The
+/// pause after an error doubles up to one second, so a lasting fault neither spins nor floods the
+/// log.
+async fn accept_connection<C, F>(address: std::net::SocketAddr, mut accept: impl FnMut() -> F) -> C
+where
+    F: std::future::Future<Output = io::Result<C>>,
+{
+    let mut pause = std::time::Duration::from_millis(10);
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                iroha_logger::error!(%error, %address, "P2P listener could not accept a peer");
+                tokio::time::sleep(pause).await;
+                pause = (2 * pause).min(std::time::Duration::from_secs(1));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[expect(
     clippy::large_types_passed_by_value,
@@ -12158,10 +12181,7 @@ where
             let (tcp, remote) = tokio::select! {
                 () = shutdown_signal.receive() => break,
                 () = service_message_sender.closed() => break,
-                accepted = listener.accept() => {
-                    let Ok(accepted) = accepted else { break };
-                    accepted
-                }
+                accepted = accept_connection(addr, || listener.accept()) => accepted,
             };
             let Some(preauth_deadline) = PreauthDeadline::from_now(preauth_timeout) else {
                 iroha_logger::error!(

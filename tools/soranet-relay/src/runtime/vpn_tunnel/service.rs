@@ -341,7 +341,7 @@ impl VpnService {
         if identity_bytes != (iroha_crypto::Algorithm::Ed25519, relay_id.as_slice()) {
             return Err("the relay identity key does not match the relay id".to_owned());
         }
-        let backend = config
+        config
             .try_backend_endpoint()
             .map_err(|error| error.to_string())?;
         for (present, name) in [
@@ -353,7 +353,6 @@ impl VpnService {
                 overlay.backend_bootstrap_secret().is_some(),
                 "vpn.backend_bootstrap_secret_path",
             ),
-            (backend.is_some(), "vpn.backend_endpoint"),
             (
                 config.backend_expected_peer_ids().is_some(),
                 "vpn.backend_expected_uid and vpn.backend_expected_gid",
@@ -466,20 +465,12 @@ impl VpnService {
         if let Some(skew) = self.limits.reject_client_time(open.issued_at_ms, now_ms) {
             return Err(skew.into());
         }
-        let known = lock(&self.sessions).get(&ticket.session_id).cloned();
-        match known {
-            Some(session) => {
-                if *session.ticket != ticket || session.is_over(now_ms) {
-                    return Err(VpnHelperTicketError::Replayed.into());
-                }
-                if open.attempt <= *session.attempt.borrow() {
-                    return Err(VpnOpenError::StaleAttempt);
-                }
+        if let Some(session) = self.known_or_unspent(&ticket, now_ms).await? {
+            if *session.ticket != ticket || session.is_over(now_ms) {
+                return Err(VpnHelperTicketError::Replayed.into());
             }
-            None => {
-                // The ledger of spent tickets may be locked by a write to disk.
-                let (store, unspent) = (Arc::clone(&self.store), ticket.clone());
-                blocking(move || store.check_unspent(&unspent, now_ms)).await?;
+            if open.attempt <= *session.attempt.borrow() {
+                return Err(VpnOpenError::StaleAttempt);
             }
         }
         Ok(PendingVpnOpen {
@@ -491,6 +482,31 @@ impl VpnService {
             claimed: false,
             displaced: None,
         })
+    }
+
+    /// Find the session of a ticket. Without one, the ticket must be unspent.
+    async fn known_or_unspent(
+        &self,
+        ticket: &VpnHelperTicketV1,
+        now_ms: u64,
+    ) -> Result<Option<Arc<PaidSession>>, VpnOpenError> {
+        let find = || lock(&self.sessions).get(&ticket.session_id).cloned();
+        if let Some(session) = find() {
+            return Ok(Some(session));
+        }
+        // The ledger of spent tickets may be locked by a write to disk.
+        let (store, unspent) = (Arc::clone(&self.store), ticket.clone());
+        match blocking(move || store.check_unspent(&unspent, now_ms)).await {
+            Err(VpnOpenError::Ticket(VpnHelperTicketError::Replayed)) => {
+                // An admission spends the ticket before its session can be found. The client
+                // gives a refused ticket up for good, so wait for that admission and look again.
+                let _admission = self.admission.lock().await;
+                find()
+                    .map(Some)
+                    .ok_or_else(|| VpnHelperTicketError::Replayed.into())
+            }
+            unspent => unspent.map(|()| None),
+        }
     }
 
     /// Admit a new session or a newer attempt of a known one. The durable write completes even
@@ -650,6 +666,24 @@ impl VpnService {
     #[cfg(test)]
     pub(super) fn session(&self, session_id: &[u8; 16]) -> Option<Arc<PaidSession>> {
         lock(&self.sessions).get(session_id).cloned()
+    }
+
+    /// Go back into the admission of a session, to the moment when its ticket is spent and the
+    /// session cannot be found yet. The returned function completes the admission.
+    #[cfg(test)]
+    pub(super) async fn reopen_admission_for_test(
+        self: &Arc<Self>,
+        session_id: [u8; 16],
+    ) -> Box<dyn FnOnce()> {
+        let admission = Arc::clone(&self.admission).lock_owned().await;
+        let service = Arc::clone(self);
+        let session = lock(&service.sessions)
+            .remove(&session_id)
+            .expect("an admitted session");
+        Box::new(move || {
+            lock(&service.sessions).insert(session_id, session);
+            drop(admission);
+        })
     }
 
     /// Save every session after all circuits have finished.
@@ -985,7 +1019,7 @@ impl VpnService {
     ) -> Result<backend::BackendStream, backend::BackendError> {
         let config = self.overlay.config();
         let missing = || backend::BackendError::Refused("the backend is not configured".to_owned());
-        let endpoint = config.try_backend_endpoint()?.ok_or_else(missing)?;
+        let endpoint = config.try_backend_endpoint()?;
         let (uid, gid) = config.backend_expected_peer_ids().ok_or_else(missing)?;
         let secret = self
             .overlay

@@ -2429,6 +2429,64 @@ fn vpn_runtime_rejects_a_valid_quote_from_a_different_exact_network() {
         .expect_err("foreign-network VPN quote must fail before runtime caching");
     assert!(format!("{error:?}").contains("different exact network"));
 }
+/// The block that opens the lease can have an earlier time than this node.
+#[tokio::test]
+async fn a_quote_is_already_valid_for_a_slower_clock() {
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let key_pair = checked_vpn_ed25519_keypair(0xEB);
+    let account = account_id_for(&key_pair);
+    let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+    let before_ms = now_ms();
+    let (quote, _) = create_quote_for_account(app, &account, &key_pair, "standard").await;
+    let after_ms = now_ms();
+    let body = signed_quote_from_response(&quote).body;
+    let allowed =
+        before_ms - VPN_QUOTE_CLOCK_ALLOWANCE_MS..=after_ms - VPN_QUOTE_CLOCK_ALLOWANCE_MS;
+    assert!(allowed.contains(&body.valid_after_ms), "{body:?}");
+    assert_eq!(
+        body.expires_at_ms - body.valid_after_ms,
+        body.policy.lease_secs * 1_000,
+        "the ledger requires the exact lease duration"
+    );
+}
+/// The ledger would refuse the opening, and the client would still pay the network fee.
+#[tokio::test]
+async fn no_quote_is_sold_that_the_ledger_would_refuse() {
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let key_pair = checked_vpn_ed25519_keypair(0xEC);
+    let account = account_id_for(&key_pair);
+    let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+    let (quote, metering_keys) =
+        create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
+    let lease = install_active_lease_for_quote(&app, &quote);
+
+    let method = Method::POST;
+    let uri: Uri = "/v1/vpn/quotes".parse().expect("quote uri");
+    let request = norito::json::to_vec(&VpnQuoteCreateRequestDto {
+        exit_class: "standard".to_owned(),
+        metering_public_key_hex: metering_public_key_hex(&metering_keys),
+    })
+    .expect("quote body");
+    let headers = signed_app_headers(&account, &key_pair, &method, &uri, request.as_ref());
+    let error = handle_create_vpn_quote(app.clone(), &method, &uri, &headers, request.as_ref())
+        .await
+        .map(|_| ())
+        .expect_err("the account cannot open a second lease");
+    assert!(format!("{error:?}").contains("already has an active lease"));
+
+    // Another account whose first quote id leads to the occupied slot gets the next id.
+    let world = app.state.world_view();
+    let other = checked_vpn_account(0xED);
+    let grace_end_ms = lease.refund_available_at_ms();
+    let chosen = usable_quote_id(&world, &other, lease.quote_id, grace_end_ms - 1)
+        .expect("another address slot");
+    assert_ne!(derive_vpn_address_slot_v1(chosen), lease.address_slot);
+    // From then on the opening releases the old lease itself.
+    for client in [&other, &account] {
+        let chosen = usable_quote_id(&world, client, lease.quote_id, grace_end_ms);
+        assert_eq!(chosen.expect("a released claim"), lease.quote_id);
+    }
+}
 #[tokio::test]
 async fn unpaid_quotes_are_stateless_and_do_not_grow_runtime_indexes() {
     let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());

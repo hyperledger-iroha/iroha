@@ -98,7 +98,7 @@ fn assert_selected_authority(algorithm: Algorithm) {
     let budget = AllocationBudget::new(1 << 20);
     let source = source(network, &record, &budget);
     let held = budget.reserved_bytes();
-    let demand = raw.demand().unwrap().bytes;
+    let demand = raw.demand().unwrap().with_shell().unwrap().bytes;
     let owner = LaneAuthorityRead::new(source, record.incarnation)
         .complete(&budget)
         .unwrap_or_else(|(_, error)| panic!("selected original authority: {error}"));
@@ -126,7 +126,23 @@ fn assert_selected_authority(algorithm: Algorithm) {
         .unwrap();
     assert_eq!(index, record.committee.len());
     let crypto = crate::sumeragi::crypto::BlsCrypto::new();
-    crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &owner).unwrap();
+    // An exhausted original pool defers the lookup before any member key is admitted.
+    let full = budget
+        .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+        .unwrap();
+    let refused =
+        crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &owner, &budget);
+    assert!(
+        matches!(
+            refused,
+            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+        ),
+        "HC1048 lane member keys must be charged to the original pool"
+    );
+    assert_eq!(crypto.admitted_len(), 0);
+    drop(full);
+    crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &owner, &budget).unwrap();
+    assert_eq!(budget.reserved_bytes(), held + demand);
     for (selected, original) in owner
         .config()
         .committee
@@ -165,7 +181,8 @@ fn original_roster_rejects_mixed_suites_and_invalid_pop_without_partial_admissio
             .unwrap_or_else(|(_, error)| panic!("selected original authority: {error}"));
         let crypto = crate::sumeragi::crypto::BlsCrypto::new();
         assert!(
-            crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &owner).is_err()
+            crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &owner, &budget)
+                .is_err()
         );
         assert_eq!(crypto.admitted_len(), 0);
         drop(owner);
@@ -226,7 +243,7 @@ fn selected_authority_preserves_all_current_parameter_coordinates_and_original_c
     let source = source(network, &record, &budget);
     let original = source.bytes.as_slice().as_ptr();
     let held = budget.reserved_bytes();
-    let demand = raw.demand().unwrap().bytes;
+    let demand = raw.demand().unwrap().with_shell().unwrap().bytes;
     let owner = LaneAuthorityRead::new(source, record.incarnation)
         .complete(&budget)
         .unwrap_or_else(|(_, error)| panic!("selected current parameter authority: {error}"));
@@ -290,6 +307,8 @@ fn selected_authority_refuses_before_graph_allocation_then_retries_same_source_a
     let demand = RawAuthority::parse(&record.encode())
         .unwrap()
         .demand()
+        .unwrap()
+        .with_shell()
         .unwrap()
         .bytes;
     let read = LaneAuthorityRead::new(source, record.incarnation);
@@ -540,13 +559,14 @@ fn selected_authority_copy_prepays_second_graph_in_original_pool_and_refunds_exa
     let demand = RawAuthority::parse(&record.encode())
         .unwrap()
         .demand()
-        .unwrap()
-        .bytes;
+        .unwrap();
+    let shared = demand.with_shell().unwrap().bytes;
+    let demand = demand.bytes;
     let owner = LaneAuthorityRead::new(source, record.incarnation)
         .complete(&budget)
         .unwrap_or_else(|(_, error)| panic!("original authority: {error}"));
     let original_epoch = std::ptr::from_ref(owner.config().epoch.as_ref());
-    let held = source_bytes + demand;
+    let held = source_bytes + shared;
     assert_eq!(budget.reserved_bytes(), held);
     let foreign = AllocationBudget::new(1 << 20);
     assert!(matches!(

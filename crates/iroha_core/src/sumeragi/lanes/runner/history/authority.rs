@@ -247,7 +247,7 @@ pub(super) mod tests {
                 assert_eq!(bound.schedule.instance(), instance);
                 assert_eq!(
                     bound.schedule.height_config(1).unwrap(),
-                    Some(lane_height_config(&original).unwrap())
+                    Some(lane_height_config(&original).unwrap().into())
                 );
                 let mut frame = LaneFrameRead::open(
                     &LaneFrameRead::path(inputs.stores.root(), instance, 1),

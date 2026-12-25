@@ -2,6 +2,7 @@
 # Exercise the real candidate protocol without a running node or qualification record.
 # Requires Cargo and the repository's native build dependencies. No runtime secrets
 # or environment overrides are required; this script never enables a live network.
+# CARGO_BUILD_JOBS, when set, is the Cargo job count (a positive integer); the default is 4.
 set -euo pipefail
 
 case "${1:-}" in
@@ -14,6 +15,8 @@ the opening-to-closure lifecycle), wallet admission/execution/closure,
 independent replay, and canonical block input/output tests against public fixtures.
 --full runs the entire typed ballot crate suite.
 Uses the parliament-development Cargo target slot and the local-release profile.
+Cargo runs four jobs unless CARGO_BUILD_JOBS is set; that value must be a
+positive integer (CARGO_BUILD_JOBS=1 for a one-job build).
 This is an in-process protocol test; it does not start or enable a network.
 USAGE
     exit 0
@@ -24,6 +27,18 @@ esac
 if [[ $# -gt 1 ]]; then
   echo "Usage: scripts/test_parliament_ballot_local.sh [--full]" >&2
   exit 2
+fi
+
+# An explicit --jobs keeps the wrapper from replacing an inherited limit with its default.
+jobs=4
+if [[ -n "${CARGO_BUILD_JOBS+set}" ]]; then
+  jobs="$CARGO_BUILD_JOBS"
+  case "$jobs" in
+    ''|*[!0-9]*|0*)
+      echo "error: CARGO_BUILD_JOBS must be a positive integer, got '${jobs}'" >&2
+      exit 2
+      ;;
+  esac
 fi
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -45,6 +60,6 @@ if [[ "${1:-}" != --full ]]; then
 fi
 
 echo 'Testing the real candidate proofs and protocol rules with an in-memory board.'
-exec scripts/cargo_fast.sh --target-slot parliament-development --jobs 4 \
+exec scripts/cargo_fast.sh --target-slot parliament-development --jobs "$jobs" \
   --stable-local-metadata -- test --profile local-release \
   -p iroha_parliament_ballot --lib -- "${tests[@]}"

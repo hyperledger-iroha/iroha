@@ -137,8 +137,19 @@ refuses an earlier block. It gives no view after a failed or cancelled read. The
 supplies the block, normally from a `SumeragiFinalityVerifier` that starts at the signed
 genesis.
 
+For the host and for a live member it reads the header alone for as long as the header's
+epoch stays the same, and keeps the pages that it has verified. That is safe for two reasons:
+the epoch names one exact roster, and these readers lose the pages only with a change of the
+roster or together with the header. A read grant for the pages can end alone. So a reader
+without a seat of its own ID, such as an auditor or a member whose account got another ID,
+asks for the pages every time. A read that needs pages asks for them together with the header.
+If the header shows a roster that the reader did not expect, a second request at the same
+block follows.
+
 A read of the next block takes time, and Torii serves rows only at its own height, so a
-read can miss. The previous view therefore stays in force while a read is under way, for at
+read can miss. If the second request misses, the next read asks for everything at once. A
+reader still falls behind if a block and the request that answers it together take longer
+than the next block. The previous view stays in force while a read is under way, for at
 most ten seconds from the first block that it does not cover. An answer that does not verify
 and any refusal end it at once. `iroha::kaigi::live::KaigiLive` does these reads
 beside the media of a running call. So a member hears someone who was evicted for at most ten

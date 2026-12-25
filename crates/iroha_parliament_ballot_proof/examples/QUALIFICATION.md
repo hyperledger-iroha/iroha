@@ -66,8 +66,10 @@ contaminate these process-wide counters. These observations cannot establish a
 
 Each phase also has `scheduling`: the growth of the process counters over the phase,
 read before its clock starts and after it stops. Time on a CPU is `user_ns + system_ns`;
-on macOS `runnable_ns` minus that is time spent waiting for a CPU, and
-`instructions` and `cycles` compare builds independently of the load. Faults and
+on macOS `runnable_ns` minus that is time spent waiting for a CPU, to within about
+10 ms (a reading taken while a thread runs can trail its CPU time), and
+`instructions` and `cycles` compare builds independently of the load (both are
+absent where the kernel has no counter, as in a virtual machine). Faults and
 context switches complete the picture. These counters explain an elapsed time. A
 verdict uses `elapsed_ns` alone.
 

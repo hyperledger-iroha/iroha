@@ -1740,8 +1740,12 @@ fn native_driver_binds_original_publication_before_its_first_append() {
         fn instance(&self) -> Hash32 {
             self.0.instance()
         }
-        fn height_config(&self, _: u64) -> Result<Option<HeightConfig>, Attempt<std::io::Error>> {
-            Ok(Some(self.0.config().clone()))
+        fn height_config(
+            &self,
+            _: u64,
+        ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<std::io::Error>>
+        {
+            Ok(Some(self.0.config().clone().into()))
         }
     }
     let dir = tempfile::tempdir().unwrap();

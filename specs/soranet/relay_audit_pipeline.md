@@ -107,7 +107,15 @@ sudo systemctl enable --now soranet-audit-shipper.timer
 ```
 
 Other deployments must schedule the script themselves. Alert if it fails or does not run: the
-relay does not limit the spool, and it refuses circuits when the disk is full.
+relay does not limit the spool, and it refuses circuits when the disk is full. Each record is one
+file. Strangers can cause up to 512 refusal records at once and one per second after that, also
+while nobody uses the relay. The shipper keeps what it has sent in `audit-processed`, so delete old
+files there.
+
+The Kubernetes sample has no shipper. Its claim for the spool, `soranet-relay-audit-spool`, has the
+access mode `ReadWriteOncePod`, so another pod, for example of a CronJob, cannot mount it while the
+relay runs. Run the shipper as a second container in the pod of the relay, or remove
+`pipeline_spool_dir` from the configuration.
 
 ### What the shipper guarantees
 
@@ -158,11 +166,14 @@ The report uses these counters:
 
 - `soranet_handshake_success_total`
 - `soranet_handshake_failure_total`
-- `soranet_handshake_throttled_total`
+- `soranet_handshake_throttled_cooldown_total`
+- `soranet_handshake_throttled_remote_quota_total`
+- `soranet_handshake_throttled_emergency_total`
 - `soranet_handshake_capacity_reject_total`
 
 It can suggest a higher `max_circuits_per_client` or a shorter cooldown. Keep the first within
-`max_active_circuits`. The report fails if the mode is absent, a counter is missing or a setting is not positive.
+`max_active_circuits`. It suggests neither while handshakes meet a quota or the emergency list,
+because looser limits would then help an attacker. The report fails if the mode is absent, a counter is missing or a setting is not positive.
 
 These metrics show the cause of a throttled handshake:
 

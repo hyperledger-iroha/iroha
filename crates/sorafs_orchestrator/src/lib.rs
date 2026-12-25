@@ -6391,6 +6391,24 @@ mod tests {
             ));
         }
     }
+    // Any client of a relay can cause downgrade reports.
+    #[tokio::test]
+    async fn a_proxy_reacts_to_reported_downgrades_only_on_request() {
+        for config in [
+            OrchestratorConfig::default(),
+            config_from_json(&norito::json!({})).unwrap(),
+        ] {
+            let mut proxy = LocalQuicProxyConfig::default();
+            proxy.bind_addr = "invalid".into();
+            let config = config.with_local_proxy(Some(proxy));
+            let silent = Orchestrator::new(config.clone());
+            assert!(silent.proxy_runtime.is_some());
+            assert!(silent.downgrade_remediator.is_none());
+            let asked =
+                config.with_downgrade_remediation(Some(DowngradeRemediationConfig::default()));
+            assert!(Orchestrator::new(asked).downgrade_remediator.is_some());
+        }
+    }
     #[test]
     fn config_json_policy_override_accepts_only_exact_v1_labels() {
         let canonical = norito::json!({

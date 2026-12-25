@@ -310,10 +310,17 @@ If the clock is correct now and the lead is too long to wait for:
 2. Wait for the longest lifetime of the credentials in the named store:
    `pow.max_future_skew_secs` for the ticket store, `pow.token.max_ttl_secs` plus
    `pow.token.clock_skew_secs` for the token store, `vpn.lease_secs` for the VPN
-   helper-ticket ledger, two minutes for both Kaigi stores. After that, no
-   credential that the store has seen can be used again.
+   helper-ticket ledger, two minutes for both Kaigi stores, 15 minutes for the
+   private-read ticket ledger. After that, no credential that was made with the right
+   clock can be used a second time.
 3. Move the store and its `.lock` file away, and start the relay. It creates an
-   empty store.
+   empty store. For the private-read ticket ledger, move everything in
+   `private_read.state_path` away, because the relay enrolls only in an empty folder.
+
+A credential that was made while the clock was wrong becomes valid when that time comes.
+The new store does not know it, so whoever kept it can use it once more. If you cannot
+accept this, wait until the old time is reached, or replace what the credentials are bound
+to: the issuer key for tokens, the identity of the relay for tickets.
 
 Do not do this with `vpn.receipt_spool_dir`. It holds money: the relay continues
 or settles the open VPN sessions from these files, and the operator is paid with
@@ -326,7 +333,8 @@ The relay checks before each use that a store is still its own file. A hard
 link, `chown`, `chmod` or a security relabel of a store or its `.lock` file makes
 that check fail, and the relay then refuses all clients until a restart. Exclude
 the stores from hard-link backups. `soranet_admission_faults_total` counts the
-refused clients, and `dashboards/alerts/soranet_relay_rules.yml` has the alert.
+refused clients, `soranet_private_read_ledger_faults_total` those of the private-read
+service, and `dashboards/alerts/soranet_relay_rules.yml` has an alert for each.
 A restored old copy of a store would allow replays, so a backup has no use.
 
 ## Using the Kubernetes manifests
@@ -481,7 +489,7 @@ Both sides check each other before the first session byte:
 
 | Relay setting | Backend setting | Value |
 |---|---|---|
-| `vpn.backend_endpoint` | `SORANET_VPN_BACKEND_ENDPOINT` | `unix:` and the absolute socket path; the backend's default is `unix:/run/sora-vpn-backend.sock` |
+| `vpn.backend_endpoint` | `SORANET_VPN_BACKEND_ENDPOINT` | `unix:` and the absolute socket path; the default of both is `unix:/run/sora-vpn-backend.sock` |
 | `vpn.backend_bootstrap_secret_path` | `SORANET_VPN_BACKEND_BOOTSTRAP_SECRET_PATH` | File with the same 64 lowercase hexadecimal characters and nothing else |
 | `vpn.backend_expected_uid`, `vpn.backend_expected_gid` | `SORANET_VPN_BACKEND_ALLOWED_UID`, `SORANET_VPN_BACKEND_ALLOWED_GID` | Each side names the user and group of the other |
 
@@ -565,12 +573,20 @@ exits can share one ledger without conflicts.
 
 ### Watch and recover the backend
 
+The backend checks every minute that its firewall chains, the forwarding settings and the
+default interfaces are still those of its start. A reload of the firewall
+(`systemctl restart nftables`) or a new uplink changes them. The backend then ends with an
+error that names the change, and systemd starts it again, which sets everything up. Until
+then clients stay connected but reach nothing, so restart the backend yourself after such
+a change.
+
 A stopped backend restores the forwarding settings and removes its firewall
 chains. After a crash, the next start does the same before it accepts a session.
 Until then the leftover chains keep refusing tunnel traffic. When the backend
 restarts, clients reconnect and keep their sessions.
 
-The restored forwarding settings are those from before the backend started. If other
+The restored forwarding settings are those from before the backend started. This includes
+`net.ipv4.conf.all.accept_redirects`, which the kernel changes together with forwarding. If other
 software on the host needs forwarding, for example for containers, enable it in
 `/etc/sysctl.d` before the backend starts. Otherwise a stop of the backend also ends
 the forwarding of that software.
@@ -759,7 +775,9 @@ Persistence surfaces to wire into your ops pipelines:
   `compliance.pipeline_spool_dir` for shipper automation. The relay refuses a
   circuit, an exit route or a bandwidth proof whose record is not on disk in
   time, so a full or failed disk stops new work. Alert on
-  `soranet_compliance_records_lost_total`.
+  `soranet_compliance_records_lost_total`. Of refusals, which strangers can cause
+  without limit, the log takes 512 at once and then one per second. The others are in
+  that counter, and the log states how many are missing.
 - Incentive snapshots can be enabled via `incentives.enable` and are written
   as Norito `.to` payloads under `incentives.spool_dir`. **Set this path**, for
   example to `/var/lib/soranet-relay/incentives`. The default `artifacts/incentives`

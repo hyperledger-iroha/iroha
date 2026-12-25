@@ -31,6 +31,7 @@ pub(crate) struct FakeRoute {
     /// A route without a device refuses its traffic.
     device: Option<String>,
     onlink: bool,
+    source: Option<IpAddr>,
     protocol: String,
     metric: u32,
 }
@@ -42,6 +43,7 @@ impl FakeRoute {
             gateway: None,
             device: None,
             onlink: false,
+            source: None,
             protocol: protocol.to_owned(),
             metric,
         }
@@ -69,6 +71,14 @@ impl FakeRoute {
         Self {
             onlink: true,
             ..Self::via("0.0.0.0/0", gateway, device, metric)
+        }
+    }
+
+    /// The same route with a preferred source address.
+    pub(crate) fn with_source(self, source: &str) -> Self {
+        Self {
+            source: Some(source.parse().expect("source")),
+            ..self
         }
     }
 
@@ -155,6 +165,10 @@ impl FakeRoute {
                     route.device = Some((*device).to_owned());
                     rest
                 }
+                ["src", source, rest @ ..] => {
+                    route.source = Some(source.parse().ok()?);
+                    rest
+                }
                 ["proto", protocol, rest @ ..] => {
                     (*protocol).clone_into(&mut route.protocol);
                     rest
@@ -205,6 +219,9 @@ impl fmt::Display for FakeRoute {
             None => formatter.write_str("dev lo ")?,
         }
         write!(formatter, "proto {} ", self.protocol)?;
+        if let Some(source) = self.source {
+            write!(formatter, "src {source} ")?;
+        }
         if self.metric != 0 {
             write!(formatter, "metric {} ", self.metric)?;
         }

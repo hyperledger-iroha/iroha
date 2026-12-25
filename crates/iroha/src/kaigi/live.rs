@@ -21,8 +21,11 @@
 //!
 //! Every block starts a certified read of the roster, and media goes on under the previous roster
 //! meanwhile. That lasts ten seconds at most, counted from the first block that the present roster
-//! does not cover. A node serves rows only at its own height, so a read can miss the block. The
-//! next read then takes the newest block. It is an ordinary delay and costs no handshake.
+//! does not cover. While nobody comes or goes, a read is one request for the call's header.
+//!
+//! A node serves rows only at its own height, so a read can miss the block. The next read then
+//! takes the newest block, and again needs one request, even if the roster has changed. It is an
+//! ordinary delay and costs no handshake.
 //!
 //! A proof that does not verify, a refusal, or ten seconds without an answer ends the view at once:
 //! [`KaigiLiveEvent::Unverified`]. Nothing is heard or said until a later read succeeds, and all
@@ -39,7 +42,7 @@ use std::{
 
 use super::{
     certified::{
-        CallRows, CertifiedKaigiMediaRoster, CertifiedRosterError, READ_TIME, ReadGuard, Snapshot,
+        CertifiedKaigiMediaRoster, CertifiedRosterError, READ_TIME, ReadGuard, RosterRead, Snapshot,
     },
     room::{KaigiHeard, KaigiOutgoing, KaigiRoom, MAX_LABELS},
     *,
@@ -143,8 +146,8 @@ struct Tip {
 }
 
 impl Tip {
-    async fn read(self, rows: CallRows) -> std::result::Result<Snapshot, CertifiedRosterError> {
-        timeout(READ_TIME, rows.snapshot(&self.block, &self.schema))
+    async fn read(self, read: RosterRead) -> std::result::Result<Snapshot, CertifiedRosterError> {
+        timeout(READ_TIME, read.snapshot(&self.block, &self.schema))
             .await
             .unwrap_or_else(|_| {
                 Err(CertifiedRosterError::Read(Box::new(
@@ -321,7 +324,7 @@ impl<C: KaigiChannel> KaigiLive<C> {
         self.read = self.tip.clone().map(|tip| Read {
             guard,
             height: tip.block.height(),
-            step: Step::Rows(Box::pin(tip.read(self.reader.rows()))),
+            step: Step::Rows(Box::pin(tip.read(self.reader.next_read()))),
         });
     }
 

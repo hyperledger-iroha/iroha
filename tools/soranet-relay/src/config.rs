@@ -1287,7 +1287,8 @@ pub struct VpnConfig {
     /// Local backend endpoint used to bridge helper-authenticated VPN traffic.
     ///
     /// The endpoint must use `unix:/absolute/path` so filesystem custody and
-    /// peer credentials form the local authentication boundary.
+    /// peer credentials form the local authentication boundary. Without a value
+    /// it is the default of the backend, `unix:/run/sora-vpn-backend.sock`.
     #[norito(default)]
     pub backend_endpoint: Option<String>,
     /// Effective UID required for both the backend process and its Unix socket.
@@ -1505,7 +1506,7 @@ impl VpnConfig {
                     .to_string(),
             ));
         }
-        self.backend_endpoint = backend_endpoint;
+        self.backend_endpoint = Some(backend_endpoint);
         if self.receipt_spool_dir.is_none() {
             return Err(ConfigError::Vpn(
                 "vpn.receipt_spool_dir must be set to a secure durable directory when vpn.enabled is true"
@@ -1523,7 +1524,7 @@ impl VpnConfig {
         }
         Ok(())
     }
-    pub(crate) fn parse_backend_endpoint(&self) -> Result<Option<String>, ConfigError> {
+    pub(crate) fn parse_backend_endpoint(&self) -> Result<String, ConfigError> {
         let trimmed = self
             .backend_endpoint
             .as_deref()
@@ -1546,7 +1547,7 @@ impl VpnConfig {
                     ))
                 })?;
         }
-        Ok(Some(endpoint.to_string()))
+        Ok(endpoint.to_string())
     }
     pub(crate) fn parse_receipt_spool_dir(&self) -> Result<Option<PathBuf>, ConfigError> {
         let Some(path) = self
@@ -1583,11 +1584,8 @@ impl VpnConfig {
     /// # Errors
     ///
     /// The folder can disappear at any time, so this can fail on a running relay.
-    pub fn try_backend_endpoint(&self) -> Result<Option<VpnBackendEndpoint>, ConfigError> {
-        self.parse_backend_endpoint()?
-            .as_deref()
-            .map(parse_vpn_backend_endpoint)
-            .transpose()
+    pub fn try_backend_endpoint(&self) -> Result<VpnBackendEndpoint, ConfigError> {
+        parse_vpn_backend_endpoint(&self.parse_backend_endpoint()?)
     }
     /// Return the explicitly pinned backend process UID and GID.
     pub const fn backend_expected_peer_ids(&self) -> Option<(u32, u32)> {

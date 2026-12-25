@@ -33,7 +33,10 @@ fn portable_resume_restored_state_replays_original_successor_and_reexports_check
                 ScheduledSlot::Ready(config) => config.height_config().unwrap(),
                 _ => panic!("original H2 selected H3 authority"),
             };
-            assert_eq!(schedule.height_config(3).unwrap(), Some(expected.clone()));
+            assert_eq!(
+                schedule.height_config(3).unwrap(),
+                Some(expected.clone().into())
+            );
             {
                 let view = fixture.restored.view();
                 let original = fixture.source.committed(2);
@@ -93,7 +96,7 @@ fn portable_resume_restored_state_replays_original_successor_and_reexports_check
                 crate::snapshot::canonical_state_snapshot_hash(&fixture.restored).unwrap(),
                 crate::snapshot::canonical_state_snapshot_hash(fixture.source.state()).unwrap(),
             );
-            assert_eq!(schedule.height_config(3).unwrap(), Some(expected));
+            assert_eq!(schedule.height_config(3).unwrap(), Some(expected.into()));
             let genesis = fixture.source.committed(1);
             let history = crate::sumeragi::driver::assemble_startup_history(
                 &store,

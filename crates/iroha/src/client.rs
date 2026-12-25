@@ -34135,7 +34135,12 @@ mod tests {
     }
     #[test]
     fn an_accepted_transaction_without_a_result_keeps_its_identity() {
-        for (kind, may_commit) in [("Queued", true), ("Expired", false)] {
+        // The queue of one node cannot tell that nobody else applies the transaction.
+        for (kind, source, may_commit) in [
+            ("Queued", "queue", true),
+            ("Expired", "queue", true),
+            ("Expired", "state", false),
+        ] {
             let mut client = client_with_base_url(
                 Url::parse("http://127.0.0.1:1/").expect("unreachable loopback URL"),
             );
@@ -34148,7 +34153,7 @@ mod tests {
                     block_height: None,
                 },
                 "global".to_owned(),
-                "queue".to_owned(),
+                source.to_owned(),
             );
             let status_body = norito::json::to_string(&status).expect("encode status");
             let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -34179,7 +34184,7 @@ mod tests {
             assert_eq!(
                 unknown,
                 may_commit.then(|| transaction.hash()),
-                "{kind}: {error:#}"
+                "{kind} from the {source}: {error:#}"
             );
             assert_eq!(submissions.load(std::sync::atomic::Ordering::SeqCst), 1);
         }

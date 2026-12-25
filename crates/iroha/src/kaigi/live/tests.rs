@@ -131,6 +131,12 @@ impl Party {
         evidence.deliver(&self.gateway);
     }
 
+    /// As [`Self::read`], if the header shows a new roster and the pages take a second request.
+    fn read_change(&mut self, evidence: &Evidence, schema: &Arc<SelectedStateSchemaV1>) {
+        self.read(evidence, schema);
+        evidence.deliver(&self.gateway);
+    }
+
     fn follow(&mut self, evidence: &Evidence, schema: &Arc<SelectedStateSchemaV1>) {
         self.live
             .follow(Arc::new((*evidence.tip).clone()), Arc::clone(schema));
@@ -211,7 +217,8 @@ impl Call {
             tokio::select! {
                 Some(event) = host.live.next() => host.events.push(event),
                 Some(event) = member.live.next() => member.events.push(event),
-                () = sleep_until(Instant::now() + RETRY_PAUSE) => {}
+                // Shorter than a reader's pause, so that `done` is checked before it asks again.
+                () = sleep_until(Instant::now() + RETRY_PAUSE / 2) => {}
             }
         }
     }
@@ -313,14 +320,39 @@ async fn a_node_at_another_height_costs_no_handshake() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_changed_roster_arrives_from_a_node_that_is_always_one_block_ahead() {
+    let mut call = Call::start("kaigi-live-fast").await;
+    let schema = Arc::clone(&call.schema);
+    call.host.gateway.requests();
+    for seed in 3..6 {
+        call.room
+            .join(account(&key(seed)), Some(key(seed).public_key()));
+        // The node answers one request at each height. The one for the pages comes too late.
+        let (missed, next) = (call.next_block(), call.next_block());
+        call.host.read(&missed, &schema);
+        call.host.gateway.reply(Reply::Refusal(503));
+        call.host.read(&next, &schema);
+        call.until(|call| {
+            let view = call.host.live.view().unwrap();
+            view.members().len() == usize::from(seed)
+        })
+        .await;
+        assert_eq!(call.host.gateway.requests(), [1, 2, 2]);
+    }
+    for party in [&call.host, &call.member] {
+        assert!(!party.has(|event| matches!(event, KaigiLiveEvent::Unverified(_))));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn members_come_and_go_while_the_others_keep_talking() {
     let mut call = Call::start("kaigi-live-roster").await;
     let schema = Arc::clone(&call.schema);
     call.room.join(account(&key(3)), Some(key(3).public_key()));
     let second = call.next_block();
     call.host.events.clear();
-    call.host.read(&second, &schema);
-    call.member.read(&second, &schema);
+    call.host.read_change(&second, &schema);
+    call.member.read_change(&second, &schema);
     let changed = |party: &Party| party.has(|event| matches!(event, KaigiLiveEvent::Roster));
     call.until(|call| changed(&call.host) && changed(&call.member))
         .await;
@@ -353,8 +385,8 @@ async fn members_come_and_go_while_the_others_keep_talking() {
     // The member's seat is gone, so its call is over, and the host goes on.
     call.room.leave(&account(&key(MEMBER)));
     let third = call.next_block();
-    call.host.read(&third, &schema);
-    call.member.read(&third, &schema);
+    call.host.read_change(&third, &schema);
+    call.member.read_change(&third, &schema);
     let ended =
         |event: &Event| matches!(event, KaigiLiveEvent::Ended(KaigiLiveEnd::<Cut>::Removed));
     call.until(|call| {

@@ -17,9 +17,18 @@ pub(super) type TransactionHash = HashOf<SignedTransaction>;
 pub(super) enum DispatchOutcome {
     Unresolved,
     NotDispatched,
+    /// The node reported success. Only verified blocks prove it.
+    Confirmed,
     Applied,
     Rejected,
     Expired,
+}
+
+impl DispatchOutcome {
+    /// Verified blocks still have to give the final result.
+    fn is_open(self) -> bool {
+        matches!(self, Self::Unresolved | Self::Confirmed)
+    }
 }
 
 /// The range is half-open and points into the append-only payout vector.
@@ -149,7 +158,7 @@ impl Run for IncentivesServiceSubmissionStatusArgs {
     }
 }
 
-/// Record the final result of every unresolved submission from verified blocks.
+/// Record the final result of every submission that verified blocks have not proved yet.
 ///
 /// The command never signs or sends anything, and it also works while payouts are halted.
 #[derive(Debug, clap::Args)]
@@ -185,7 +194,7 @@ impl Run for IncentivesServiceResolveSubmissionsArgs {
             results
                 .iter()
                 .all(|result| result.missing_evidence.is_none()),
-            "a submission is still unresolved"
+            "a submission has no proved result yet"
         );
         Ok(())
     }
@@ -200,7 +209,7 @@ fn resolve_submissions(
     let open = state
         .submissions
         .iter()
-        .filter(|record| record.outcome == DispatchOutcome::Unresolved)
+        .filter(|record| record.outcome.is_open())
         .map(SubmissionRecord::hash)
         .collect::<Result<BTreeSet<_>>>()?;
     if open.is_empty() {
@@ -227,7 +236,7 @@ fn record_results(
         let missing_evidence = match history.outcome(record) {
             Ok(outcome) => {
                 ensure!(
-                    record.outcome == DispatchOutcome::Unresolved || record.outcome == outcome,
+                    record.outcome.is_open() || record.outcome == outcome,
                     "the ledger records {hash} as {:?}, but the verified blocks show {outcome:?}",
                     record.outcome
                 );
@@ -338,11 +347,11 @@ pub(super) fn prepare<C: RunContext>(
     }))
 }
 
-/// A node may say that the payment was refused or expired, but only verified blocks prove it. The
-/// ledger would otherwise release the same transfers for a second payment on the word of one node.
+/// No answer of a node is a final result. A false refusal would release the same transfers for a
+/// second payment, and a false success would block every later payment of the ledger.
 fn classify(expected: TransactionHash, result: &Result<TransactionHash>) -> DispatchOutcome {
     match result {
-        Ok(actual) if *actual == expected => DispatchOutcome::Applied,
+        Ok(actual) if *actual == expected => DispatchOutcome::Confirmed,
         _ => DispatchOutcome::Unresolved,
     }
 }
@@ -381,7 +390,7 @@ fn record_and_dispatch(
         })?;
     }
     ensure!(
-        outcome == DispatchOutcome::Applied,
+        outcome == DispatchOutcome::Confirmed,
         "reward transaction {hash} has outcome {outcome:?}; do not pay again. \
          `resolve-submissions` finds the final result in verified blocks"
     );
@@ -416,7 +425,7 @@ pub(super) fn publish<C: RunContext>(
         classify(hash, &result)
     })?;
     // Preserve the ordinary successful CLI receipt. A broken output stream cannot
-    // turn a durable Applied outcome back into an unknown submission.
+    // turn a durable Confirmed outcome back into an unknown submission.
     match context.output_format() {
         CliOutputFormat::Json => context.print_data(&crate::json_utils::json_object(
             crate::transaction_submission_receipt_fields(
@@ -481,6 +490,7 @@ mod tests {
     fn incentives_submission_persists_locator_before_post_and_never_reissues() {
         let fixture = incentives_submission_fixture();
         for outcome in [
+            DispatchOutcome::Confirmed,
             DispatchOutcome::Applied,
             DispatchOutcome::Unresolved,
             DispatchOutcome::NotDispatched,
@@ -504,7 +514,7 @@ mod tests {
                     assert_eq!(retained.submissions[0].outcome, DispatchOutcome::Unresolved);
                     outcome
                 });
-            assert_eq!(result.is_ok(), outcome == DispatchOutcome::Applied);
+            assert_eq!(result.is_ok(), outcome == DispatchOutcome::Confirmed);
             let mut restarted = load_incentives_state(&path).unwrap();
             assert_eq!(restarted.submissions[0].outcome, outcome);
             let before = fs::read(&path).unwrap();
@@ -747,6 +757,36 @@ mod tests {
         }
     }
 
+    /// The relays would stay unpaid, and every later owed transfer would be blocked.
+    #[test]
+    fn incentives_verified_blocks_correct_a_false_confirmation_of_a_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let mut chain = Chain::new();
+        let mut state = save_unresolved(&path, &chain, hash(b"in no block"));
+        state.submissions[0].outcome = DispatchOutcome::Confirmed;
+        state.submissions[0].expires_at_ms = chain.time_ms() + 1;
+        save_incentives_state(&path, &state).unwrap();
+        chain.idle();
+        let results = resolve(&path, &chain).unwrap();
+        assert_eq!(results[0].outcome, DispatchOutcome::Confirmed);
+        assert!(results[0].missing_evidence.is_some());
+
+        // A block after the signed expiry proves that no block can hold the transaction.
+        chain.idle();
+        let results = resolve(&path, &chain).unwrap();
+        assert_eq!(results[0].outcome, DispatchOutcome::Expired);
+        let saved = load_incentives_state(&path).unwrap();
+        assert_eq!(saved.submissions[0].outcome, DispatchOutcome::Expired);
+
+        // A true confirmation becomes final in the same way.
+        let hash = chain.pay(&treasury(), owed(&state), true);
+        state.submissions[0].transaction_hash = hash.to_string();
+        save_incentives_state(&path, &state).unwrap();
+        let results = resolve(&path, &chain).unwrap();
+        assert_eq!(results[0].outcome, DispatchOutcome::Applied);
+    }
+
     #[test]
     fn incentives_resolve_never_replaces_a_final_result() {
         let mut chain = Chain::new();
@@ -775,7 +815,10 @@ mod tests {
     #[test]
     fn incentives_no_answer_of_a_node_releases_a_second_payment() {
         let expected = hash(b"expected");
-        assert_eq!(classify(expected, &Ok(expected)), DispatchOutcome::Applied);
+        assert_eq!(
+            classify(expected, &Ok(expected)),
+            DispatchOutcome::Confirmed
+        );
         assert_eq!(
             classify(expected, &Ok(hash(b"other"))),
             DispatchOutcome::Unresolved

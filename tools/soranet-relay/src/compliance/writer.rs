@@ -14,15 +14,18 @@
 //!   is one for each of those, and the next action waits behind it. The number
 //!   that can wait is therefore bounded by the circuits and routes that are open.
 //! - [`RecordWriter::note`]: a refusal. Anyone can cause these without limit, so
-//!   they have a small part of the queue for themselves. Those that do not fit
-//!   are counted, and the log states the count.
+//!   they have a small part of the queue for themselves, and the log takes only
+//!   a few per second. Otherwise a stranger could fill the disk, which also holds
+//!   the replay ledgers and settlements. Those that do not fit are counted, and
+//!   the log states the count.
 use std::{
     io,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -32,6 +35,9 @@ use tracing::warn;
 const WAITING_ACTIONS: usize = 1_024;
 /// Refusals that may wait.
 const WAITING_REFUSALS: usize = 512;
+/// Refusals that the log takes at once. After that it takes one per [`REFUSAL_INTERVAL`].
+const REFUSAL_BURST: u32 = 512;
+const REFUSAL_INTERVAL: Duration = Duration::from_secs(1);
 /// Records that one sync covers at most.
 const BATCH_RECORDS: usize = 64;
 
@@ -56,6 +62,21 @@ pub enum RecordError {
     NotDurable,
 }
 
+/// How many refusals the log still takes, as the time at which it takes a whole burst again.
+#[derive(Debug)]
+struct RefusalBudget(Instant);
+
+impl RefusalBudget {
+    fn take(&mut self, now: Instant) -> bool {
+        let full = self.0.max(now) + REFUSAL_INTERVAL;
+        let fits = full <= now + REFUSAL_BURST * REFUSAL_INTERVAL;
+        if fits {
+            self.0 = full;
+        }
+        fits
+    }
+}
+
 struct Record {
     line: String,
     /// Tells the action that waits for this record.
@@ -77,6 +98,7 @@ pub(super) struct RecordWriter {
     queue: mpsc::UnboundedSender<Request>,
     actions: Arc<Semaphore>,
     refusals: Arc<Semaphore>,
+    budget: Arc<Mutex<RefusalBudget>>,
     lost: Arc<AtomicU64>,
     /// Records that the disk has neither taken nor refused yet.
     open: Arc<AtomicU64>,
@@ -110,6 +132,7 @@ impl RecordWriter {
             queue,
             actions: Arc::new(Semaphore::new(actions)),
             refusals: Arc::new(Semaphore::new(refusals)),
+            budget: Arc::new(Mutex::new(RefusalBudget(Instant::now()))),
             lost,
             open,
         })
@@ -134,11 +157,15 @@ impl RecordWriter {
         self.queue_or_lose(line, None);
     }
 
-    /// Record a refusal if there is room for one.
+    /// Record a refusal if there is room for one and there were not too many lately.
     pub(super) fn note(&self, line: String) {
+        let is_affordable = || {
+            let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+            budget.take(Instant::now())
+        };
         match Arc::clone(&self.refusals).try_acquire_owned() {
-            Ok(room) => self.queue_or_lose(line, Some(room)),
-            Err(_) => self.lose(1),
+            Ok(room) if is_affordable() => self.queue_or_lose(line, Some(room)),
+            _ => self.lose(1),
         }
     }
 
@@ -409,6 +436,41 @@ mod tests {
             Ok(()),
             "a written record gives its place back"
         );
+    }
+
+    #[test]
+    fn the_log_takes_a_burst_of_refusals_and_then_one_per_second() {
+        let start = Instant::now();
+        let mut budget = RefusalBudget(start);
+        let mut taken = |seconds: u64| {
+            let now = start + Duration::from_secs(seconds);
+            (0..10_000).filter(|_| budget.take(now)).count()
+        };
+        for (seconds, refusals) in [(0, 512), (0, 0), (1, 1), (11, 10), (86_400, 512)] {
+            assert_eq!(taken(seconds), refusals, "after {seconds} s");
+        }
+    }
+
+    /// The disk also holds the replay ledgers and the settlements.
+    #[tokio::test]
+    async fn a_stranger_cannot_fill_the_disk_with_refusals() {
+        let fixture = fixture();
+        let started = Instant::now();
+        for index in 0..2_000 {
+            // The disk is fast. One sync is for the refusal and one for the flush.
+            fixture.allow(2);
+            fixture.writer.note(format!("refused {index}"));
+            fixture.writer.flush().await;
+        }
+        let lines = fixture.lines();
+        let written = lines.iter().filter(|line| line.starts_with("refused"));
+        let written = u64::try_from(written.count()).expect("a short log");
+        let since = started.elapsed().as_secs() + 1;
+        assert!(
+            (512..=512 + since).contains(&written),
+            "{written} in {since} s"
+        );
+        assert_eq!(fixture.lost(), 2_000 - written, "the log states the others");
     }
 
     #[tokio::test]

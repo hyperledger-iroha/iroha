@@ -15,7 +15,7 @@ use crate::{
     error::RelayError,
     metrics::PrivateReadMetrics,
     runtime::RelayRuntime,
-    udp_socket,
+    store_clock, udp_socket,
 };
 use feed::Feed;
 use iroha_crypto::{Algorithm, KeyPair, PrivateKey, soranet::replay::ReplayLedgerLimits};
@@ -33,6 +33,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
+    path::Path,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -151,6 +152,32 @@ fn identity_keys(config: &RelayConfig) -> Result<(Arc<KeyPair>, Arc<KeyPair>), R
     Ok((pairs.0?, pairs.1?))
 }
 
+/// Open the ledger of spent tickets, which must survive every restart. Only a directory without
+/// any state enrolls. Otherwise a lost ledger is an error to repair.
+fn open_relay(
+    ed25519: Arc<KeyPair>,
+    mldsa: Arc<KeyPair>,
+    state_path: &Path,
+    limits: ReadRelayLimits,
+) -> Result<ReadRelay, RelayError> {
+    let state = PrivateDirectory::open_or_create(state_path)?;
+    let ledger = state_path.join(LEDGER);
+    let relay = if state.entries(16)?.is_empty() {
+        ReadRelay::create(ed25519, mldsa, &ledger, limits)
+    } else {
+        ReadRelay::resume(ed25519, mldsa, &ledger, limits)
+    }
+    .map_err(|error| {
+        invalid(format!(
+            "ticket ledger `{}` cannot be opened: {error}",
+            ledger.display()
+        ))
+    })?;
+    store_clock::check("private-read ticket ledger", relay.ticket_clock_lead()?)
+        .map_err(invalid)?;
+    Ok(relay)
+}
+
 impl Prepared {
     fn open(settings: &PrivateReadConfig, config: &RelayConfig) -> Result<Self, RelayError> {
         settings.validate()?;
@@ -173,22 +200,7 @@ impl Prepared {
             )
             .map_err(|error| invalid(error.to_string()))?,
         };
-        // Spent tickets must survive every restart. Only a directory without any
-        // state enrolls. Otherwise a lost ledger is an error to repair.
-        let state = PrivateDirectory::open_or_create(&settings.state_path)?;
-        let ledger = settings.state_path.join(LEDGER);
-        let relay = if state.entries(16)?.is_empty() {
-            ReadRelay::create(ed25519, mldsa, &ledger, limits)
-        } else {
-            ReadRelay::resume(ed25519, mldsa, &ledger, limits)
-        }
-        .map_err(|error| {
-            invalid(format!(
-                "ticket ledger `{}` cannot be opened: {error}",
-                ledger.display()
-            ))
-        })?;
-        let relay = Arc::new(relay);
+        let relay = Arc::new(open_relay(ed25519, mldsa, &settings.state_path, limits)?);
         let pins = Arc::new(Pins::new(
             settings.pins_path.clone(),
             settings
@@ -256,8 +268,8 @@ impl Prepared {
             stop,
             task: tokio::spawn(listener.run(
                 self.feed,
-                self.config.poll(),
-                self.config.drain(),
+                Duration::from_secs(self.config.poll_secs),
+                Duration::from_secs(self.config.drain_secs),
                 stopping,
             )),
             address,
@@ -391,6 +403,14 @@ impl Listener {
         self.circuits.spawn(async move {
             let _slot = slot;
             let ended = shared.circuit(incoming, pending).await;
+            if shared
+                .metrics
+                .observe_ledger_faults(shared.relay.ticket_faults())
+            {
+                warn!(
+                    "the private-read ticket ledger is full or cannot be used, clients are refused"
+                );
+            }
             shared.metrics.record_ended(ended.is_ok());
         });
     }
@@ -461,6 +481,48 @@ pub mod loopback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_crypto::soranet::replay::PersistentReplayLedger;
+    use std::time::SystemTime;
+
+    /// Otherwise the service would start and refuse every client until the old time is reached.
+    #[test]
+    fn a_ticket_ledger_from_a_clock_that_was_ahead_stops_the_start() {
+        const DAY: Duration = Duration::from_secs(86_400);
+        let pair = |algorithm| Arc::new(KeyPair::try_random_with_algorithm(algorithm).unwrap());
+        let (ed25519, mldsa) = (pair(Algorithm::Ed25519), pair(Algorithm::MlDsa));
+        let limits = ReadRelayLimits {
+            streams: NonZeroUsize::MIN,
+            verifications: NonZeroUsize::MIN,
+            ledger: ReplayLedgerLimits::new(4, MAX_TICKET_TTL.as_millis() as u64).unwrap(),
+        };
+        let (_, id) = ed25519.public_key().try_to_bytes().unwrap();
+        let namespace = blake3::derive_key("iroha.soranet.private.read.tickets.v1", id);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        for (lead, starts) in [(Duration::ZERO, true), (DAY, false)] {
+            let state = root.join(lead.as_secs().to_string());
+            PrivateDirectory::open_or_create(&state).unwrap();
+            let seen = SystemTime::UNIX_EPOCH.elapsed().unwrap() + lead;
+            let seen = seen.as_millis() as u64;
+            let path = state.join(LEDGER);
+            drop(PersistentReplayLedger::create_new(
+                &path,
+                &namespace,
+                limits.ledger,
+                seen,
+            ));
+            let opened = open_relay(Arc::clone(&ed25519), Arc::clone(&mldsa), &state, limits);
+            match opened {
+                Ok(_) => assert!(starts),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(!starts, "{error}");
+                    assert!(error.contains("private-read ticket ledger"), "{error}");
+                    assert!(error.contains("After a wrong clock"), "{error}");
+                }
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_stop_does_not_wait_for_a_dead_disk() {

@@ -730,6 +730,7 @@ mod tests {
         for (outcome, clean) in [
             // The verified blocks alone decide. A lost result does not block the report.
             (DispatchOutcome::Unresolved, true),
+            (DispatchOutcome::Confirmed, true),
             (DispatchOutcome::NotDispatched, true),
             (DispatchOutcome::Expired, true),
             // These results name a block, and no block holds this transaction.

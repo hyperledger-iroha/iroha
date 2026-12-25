@@ -401,6 +401,16 @@ artifacts/*.json
 # either the repository root or the relay crate, depending on the test cwd.
 /.tmp*
 tools/soranet-relay/.tmp*
+# Readers of private files refuse a parent directory that others can write to, so tests of the
+# SoraNet programs create their directories here. They hold test keys and must never be committed.
+/soranet-relay-test-*
+/tools/soranet-relay/soranet-relay-test-*
+/tools/soranet-relay/relay-unsafe-private-parent-*/
+/tools/soranet-relay/relay-linked-private-file-*/
+/tools/soranet-relay/relay-private-manifest-*/
+/tools/sora-vpn-backend/.sora-vpn-backend-*/
+/tools/soranet-puzzle-service/soranet_puzzle_*
+/tools/soradns-resolver/.tmp*
 
 # sorafs_cli writes deploy run outputs to .sorafs/deploy relative to its working
 # directory; they are operational outputs, never source or seal inputs.

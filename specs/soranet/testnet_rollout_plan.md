@@ -63,9 +63,13 @@ minimum of two weeks:
   category mix; spikes must be explained by approved policy updates.
 - PoW ticket success rate: ≥99% within 3s target window; measured by the operator's
   own client, because a relay does not see how long a client solves a puzzle. The
-  relay counts refused tickets in `soranet_privacy_pow_rejects_total`.
+  relay counts refused tickets in
+  `soranet_privacy_circuit_events_total{kind="pow_rejected"}`, and a collector in
+  `soranet_privacy_pow_rejects_total`.
 - Latency (95th percentile) per region: <200 ms once circuits are fully built,
-  captured via `soranet_privacy_rtt_millis{percentile="p95"}`.
+  captured via `soranet_privacy_rtt_millis{percentile="p99"}`. Relays publish the 50th,
+  90th and 99th percentile only. Report the 99th as `latency_ms.p95`: it is never lower
+  than the 95th.
 
 Dashboard and alert templates live in `dashboard_templates/` and
 `alert_templates/`; mirror them into your telemetry repository and add them to
@@ -91,7 +95,8 @@ Operators must sign off on the following before entering each phase:
 - ✅ PQ ratchet metrics (`sorafs_orchestrator_pq_ratio`) stay above target
   thresholds for the requested stage.
 - ✅ GAR compliance config matches latest tag (see SNNet-9 catalogue).
-- ✅ Downgrade alarm simulation (disable collectors, expect alert within 5 min).
+- ✅ Collector alarm simulation (block the collector's access to every relay, expect
+  `SoranetPrivacyCollectorIdle` after about 10 minutes).
 - ✅ PoW/DoS drill executed with documented mitigation steps.
 
 A pre-filled template is included in the onboarding kit. Operators submit the

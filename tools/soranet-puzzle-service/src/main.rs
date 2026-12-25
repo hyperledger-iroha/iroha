@@ -1612,6 +1612,9 @@ mod tests {
     };
     use soranet_pq::generate_mldsa_keypair_from_os as generate_mldsa_keypair;
     use std::{fs, num::NonZeroU32};
+
+    /// Longer than any test should take, so only a hang reaches it.
+    const HANG: Duration = Duration::from_secs(60);
     fn temporary_file_path(label: &str) -> PathBuf {
         std::env::current_dir()
             .expect("current directory")
@@ -2449,7 +2452,7 @@ mod tests {
                 .expect("report public summary result");
         });
         assert_eq!(
-            receiver.recv_timeout(Duration::from_millis(100)),
+            receiver.recv_timeout(HANG),
             Ok(true),
             "public metadata must never wait for the issuer mutex"
         );
@@ -2472,25 +2475,28 @@ mod tests {
                 .lock()
                 .expect("issuer lock");
             locked_sender.send(()).expect("report locked issuer");
-            let _ = release_receiver.recv_timeout(Duration::from_millis(500));
+            release_receiver.recv_timeout(HANG).is_ok()
         });
         locked_receiver
-            .recv_timeout(Duration::from_millis(100))
+            .recv_timeout(HANG)
             .expect("issuer lock acquired");
 
         let summary_task = tokio::spawn(get_token_config(State(Arc::clone(&service))));
-        let started = Instant::now();
+        // The handler starts now and waits for the lock, which only this task can release.
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(
-            started.elapsed() < Duration::from_millis(100),
+            !summary_task.is_finished(),
+            "the handler must wait for the lock on another thread"
+        );
+        let _ = release_sender.send(());
+        assert!(
+            lock_worker.join().expect("lock worker"),
             "protected summary parked the single Tokio reactor"
         );
-        release_sender.send(()).expect("release issuer lock");
         summary_task
             .await
             .expect("summary task")
             .expect("protected summary");
-        lock_worker.join().expect("lock worker");
     }
     #[tokio::test]
     async fn public_puzzle_config_redacts_token_revocation_ids() {

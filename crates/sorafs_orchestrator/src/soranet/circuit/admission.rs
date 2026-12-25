@@ -8,7 +8,10 @@ use iroha_crypto::soranet::{
 use std::{
     num::NonZeroU32,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::{Semaphore, oneshot};
 
@@ -108,6 +111,7 @@ pub(super) struct Tickets {
     ledger: Arc<Mutex<PersistentReplayLedger>>,
     pending: Arc<Mutex<HashSet<TicketId>>>,
     verify: Arc<Semaphore>,
+    faults: Arc<AtomicU64>,
     pub(super) ttl: Duration,
 }
 
@@ -147,8 +151,27 @@ impl Tickets {
             ledger: Arc::new(Mutex::new(ledger)),
             pending: Arc::default(),
             verify: Arc::new(Semaphore::new(verifications.get())),
+            faults: Arc::default(),
             ttl: Duration::from_millis(limits.max_ttl_ms),
         })
+    }
+
+    /// How far the latest time that the ledger has seen lies ahead of the clock. It refuses every
+    /// ticket that expires before that time.
+    pub(super) fn clock_lead(&self) -> io::Result<Duration> {
+        let ledger = self.ledger.lock().map_err(|_| refused())?;
+        Ok(Duration::from_millis(ledger.clock_lead_ms(now_ms()?)))
+    }
+
+    /// Tickets that were refused because the ledger is full or cannot be used.
+    pub(super) fn faults(&self) -> u64 {
+        self.faults.load(Ordering::Relaxed)
+    }
+
+    // The peer learns no difference to a bad ticket, but the operator has to know.
+    fn fault(&self) -> io::Error {
+        self.faults.fetch_add(1, Ordering::Relaxed);
+        refused()
     }
 
     #[cfg(test)]
@@ -179,10 +202,12 @@ impl Tickets {
     ) -> io::Result<()> {
         let accepted = |status| match status {
             ReplayInsertStatus::Accepted => Ok(()),
+            // Also the answer of a ledger that has lost its file.
+            ReplayInsertStatus::Capacity => Err(self.fault()),
             _ => Err(refused()),
         };
         let now = now_ms()?;
-        accepted(self.ledger.lock().map_err(|_| refused())?.preflight(
+        accepted(self.ledger.lock().map_err(|_| self.fault())?.preflight(
             &claim.id,
             expires_at_ms,
             now,
@@ -192,9 +217,9 @@ impl Tickets {
         accepted(
             self.ledger
                 .lock()
-                .map_err(|_| refused())?
+                .map_err(|_| self.fault())?
                 .insert(claim.id, expires_at_ms, now)
-                .map_err(|_| refused())?,
+                .map_err(|_| self.fault())?,
         )
     }
 
@@ -407,5 +432,39 @@ mod tests {
                 .is_err()
         );
         tickets.redeem(&refused_proof, expiry, || Ok(())).unwrap();
+        assert_eq!(tickets.faults(), 0, "every refusal was due to its ticket");
+    }
+
+    #[test]
+    fn a_full_or_unusable_ledger_is_a_fault_of_the_relay() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("tickets.nrt");
+        let limits = ReplayLedgerLimits::new(2, 300_000).unwrap();
+        let tickets = Tickets::open(&[1; 32], &path, limits, NonZeroUsize::MIN, true).unwrap();
+        let redeem = |id, lifetime| {
+            let claim = tickets.claim([id; 32]).unwrap();
+            tickets.redeem(&claim, now_ms().unwrap() + lifetime, || Ok(()))
+        };
+        redeem(1, 60_000).unwrap();
+        redeem(1, 60_000).expect_err("a spent ticket");
+        redeem(2, 600_000).expect_err("a ticket that lives too long");
+        assert_eq!(tickets.faults(), 0);
+        // A backup with hard links does this.
+        std::fs::hard_link(&path, root.path().join("backup")).unwrap();
+        redeem(2, 60_000).expect_err("the ledger is no longer the file of this relay alone");
+        assert_eq!(tickets.faults(), 1);
+        redeem(3, 60_000).expect_err("it stays unusable");
+        assert_eq!(tickets.faults(), 2);
+        drop(tickets);
+
+        let path = path.with_file_name("small.nrt");
+        let limits = ReplayLedgerLimits::new(1, 300_000).unwrap();
+        let tickets = Tickets::open(&[1; 32], &path, limits, NonZeroUsize::MIN, true).unwrap();
+        for (id, faults) in [(1, 0), (2, 1)] {
+            let claim = tickets.claim([id; 32]).unwrap();
+            let expiry = now_ms().unwrap() + 60_000;
+            assert_eq!(tickets.redeem(&claim, expiry, || Ok(())).is_ok(), id == 1);
+            assert_eq!(tickets.faults(), faults);
+        }
     }
 }

@@ -243,6 +243,7 @@ def test_actual_availability_boundaries_have_separate_strict_kill_tests():
         "MS20c": "signed_inconsistent_codeword_and_payload_commitments_are_rejected",
         "MS20d": "signed_inconsistent_codeword_and_payload_commitments_are_rejected",
         "MS20e": "stored_body_restoration_checks_actual_codeword_without_resigning_or_copying_payload",
+        "MS20f": "availability::artifact::tests::rebuilt_body_shares_the_funded_configuration_of_its_request",
         "MS35": "det_s35_relay_tamper_no_evidence",
     }
     for mutation, test in expected.items():
@@ -846,6 +847,8 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC1041": {"sumeragi/penalties/funded_actions.rs"},
         "HC1046": {"sumeragi/penalties.rs"},
         "HC1047": {"sumeragi/penalties/funded_actions.rs"},
+        "HC1048": {"sumeragi/runtime_availability.rs"},
+        "HC1049": {"sumeragi/runtime_availability.rs"},
         "HC1061": {"sumeragi/amx/native.rs"},
         "HC1062": {"smartcontracts/isi/asset.rs"},
         "HC1064": {"sumeragi/amx/native/retained.rs"},

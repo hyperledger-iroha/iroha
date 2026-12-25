@@ -1408,6 +1408,54 @@ mod tests {
                 })
         })
     }
+    /// Every transfer asks this, and the State keeps closed leases for ever.
+    #[test]
+    fn only_the_custody_of_a_protocol_account_searches_the_leases() {
+        let body = VpnUsageVoucherBodyV1 {
+            session_id: [0x11; 16],
+            quote_id: [0x27; 32],
+            relay_id: [0x33; 32],
+            sequence: 0,
+            ingress_bytes: 1_048_576,
+            egress_bytes: 1,
+            active_ms: 1_500,
+            issued_at_ms: 3_000,
+        };
+        let (record, _, _) = settlement_evidence_of_client(&checked_keypair(), body);
+        let state = crate::state::State::new_for_testing(
+            world_with_funded_lease(&record),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(iroha_data_model::block::BlockHeader::new(
+            std::num::NonZeroU64::new(1).expect("VPN test block height is non-zero"),
+            None,
+            None,
+            4_000,
+            0,
+        ));
+        let mut transaction =
+            block.transaction_for_fastpq_testing(Hash::new(b"vpn-custody-lookup"));
+        transaction
+            .world
+            .put_vpn_lease(&record)
+            .expect("funded lease");
+        let is_custody = |transaction: &StateTransaction<'_, '_>, asset: &AssetId| {
+            crate::smartcontracts::isi::escrow::is_native_escrow_custody_asset(transaction, asset)
+                .expect("custody lookup")
+        };
+        assert!(is_custody(&transaction, &custody_asset(&record)));
+        assert!(!is_custody(&transaction, &client_asset(&record)));
+
+        // The State refuses such a lease. Only a search through the leases would find it.
+        let mut impossible = record.clone();
+        impossible.custody_account_id = record.client_account_id.clone();
+        transaction
+            .world
+            .vpn_leases
+            .insert(impossible.lease_id, impossible);
+        assert!(!is_custody(&transaction, &client_asset(&record)));
+    }
     #[test]
     fn settlement_refuses_correctly_signed_evidence_of_another_session_quote_or_relay() {
         let client_key = checked_keypair();

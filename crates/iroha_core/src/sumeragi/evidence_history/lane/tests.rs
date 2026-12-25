@@ -1358,8 +1358,12 @@ fn reported_original_lane_equivocation(context: &LaneEvidenceContext) -> Evidenc
     // creation record. Only the scripted remote peer equivocates; production
     // node configuration and signing paths have no fault controls.
     let crypto = BlsCrypto::new();
-    crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &context.authority)
-        .expect("authenticated original lane committee");
+    crate::sumeragi::runtime_availability::admit_lane_authority(
+        &crypto,
+        &context.authority,
+        &context.budget,
+    )
+    .expect("authenticated original lane committee");
     let config = context.authority.config().clone();
     let genesis = context.authority.genesis();
     assert_eq!(genesis.height, 0);
