@@ -14525,6 +14525,12 @@
     ]
    },
    {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver.rs", "product": "voting", "symbols": ["ballot_board"]},
+   {
+    "family": "rust",
+    "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver/decision.rs",
+    "product": "voting",
+    "symbols": ["draw_ballot_order"]
+   },
    {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs", "product": "voting", "symbols": ["ballot_peer"]},
    {"family": "rust", "path": "crates/iroha_cli/src/gov/parliament/member.rs", "product": "voting", "symbols": ["parse_election_attempt_id"]},
    {"family": "rust", "path": "crates/iroha_cli/src/gov/vote.rs", "product": "generic_proof", "symbols": ["refuse_zk_referendum"]},

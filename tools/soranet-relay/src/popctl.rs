@@ -903,7 +903,7 @@ pub fn evaluate_health(
             let accepted = check_state == HealthState::Healthy
                 || expected_checks
                     .get(&(service.name.as_str(), check.name.as_str()))
-                    .is_some_and(|spec| spec.expect.iter().any(|label| *label == check.status));
+                    .is_some_and(|spec| spec.expect.contains(&check.status));
             if seen.insert(check.name.as_str()) && !accepted {
                 if check_state > overall {
                     overall = check_state;

@@ -53,6 +53,7 @@ pub(crate) enum SnapshotKind {
 }
 impl SnapshotKind {
     const ALL: [Self; 2] = [Self::Uptime, Self::Measurement];
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Uptime => "uptime",
@@ -303,6 +304,7 @@ impl RelayPerformanceAccumulator {
             snapshot_failures: accumulator.snapshot_failures,
         })
     }
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
     fn held_epoch(&mut self, epoch: u32) -> Option<&mut RelayEpochAccumulator> {
         let index = self
             .epochs
@@ -312,6 +314,7 @@ impl RelayPerformanceAccumulator {
     }
     /// Take the counters of an epoch for a snapshot file. The file is owed until
     /// [`Self::settle_snapshot`], and forgotten when the epoch closes.
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
     pub(crate) fn owe_snapshot(
         &mut self,
         epoch: u32,
@@ -324,6 +327,7 @@ impl RelayPerformanceAccumulator {
     }
     /// Note that a file holds the snapshot with this many measurements. A file that misses a
     /// later measurement settles nothing.
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
     pub(crate) fn settle_snapshot(&mut self, epoch: u32, kind: SnapshotKind, measurements: usize) {
         if let Some(accumulator) = self.held_epoch(epoch)
             && accumulator.measurement_ids.len() == measurements
@@ -332,12 +336,14 @@ impl RelayPerformanceAccumulator {
         }
     }
     /// Count a failed attempt to write a snapshot.
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
     pub(crate) fn fail_snapshot(&mut self, epoch: u32) {
         if let Some(accumulator) = self.held_epoch(epoch) {
             accumulator.snapshot_failures = accumulator.snapshot_failures.saturating_add(1);
         }
     }
     /// Snapshots of the open epochs that no file holds yet, oldest first.
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
     pub(crate) fn owed_snapshots(&self) -> Vec<(u32, SnapshotKind)> {
         self.epochs
             .iter()

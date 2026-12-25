@@ -171,6 +171,9 @@ jobs:
         run: >-
           env
           PATH="${IROHA_PRIVACY_REAL_CARGO%/cargo}:${PATH}"
+          IROHA_JS_CARGO_PATH="${IROHA_PRIVACY_REAL_CARGO}"
+          RUSTC="${IROHA_PRIVACY_AUTHENTICATED_RUSTC_PATH}"
+          RUSTDOC="${IROHA_PRIVACY_AUTHENTICATED_RUSTDOC_PATH}"
           npm run build:native
       - name: Verify native numeric builders and compiler bridge
         run: |

@@ -31,8 +31,13 @@ fn issuer_key() -> KeyPair {
     key(0xaa, Algorithm::Ed25519)
 }
 
+/// Content of the issuer key file.
+pub(crate) fn issuer_text() -> String {
+    hex::encode(key_bytes(issuer_key().public_key()))
+}
+
 pub(crate) fn issuer() -> IssuerKey {
-    IssuerKey::parse(&hex::encode(key_bytes(issuer_key().public_key()))).expect("issuer")
+    IssuerKey::parse(&issuer_text()).expect("issuer")
 }
 
 /// Session with a full IPv4 tunnel and one excluded prefix.

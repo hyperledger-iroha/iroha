@@ -16,11 +16,10 @@ pub(crate) const ISSUER_KEY_PATH: &str =
 const LABEL: &str = "helper-ticket issuer public key";
 const KEY_BYTES: usize = 32;
 
-/// Ed25519 public key with its only text form, 64 lowercase hexadecimal characters.
+/// Ed25519 public key. Its only text form is 64 lowercase hexadecimal characters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IssuerKey {
     key: PublicKey,
-    text: String,
 }
 
 impl IssuerKey {
@@ -50,16 +49,11 @@ impl IssuerKey {
         let bytes: [u8; KEY_BYTES] = parse_hex(text, LABEL).ok()?;
         Some(Self {
             key: PublicKey::from_bytes(Algorithm::Ed25519, &bytes).ok()?,
-            text: text.to_owned(),
         })
     }
 
     pub(crate) const fn key(&self) -> &PublicKey {
         &self.key
-    }
-
-    pub(crate) fn text(&self) -> &str {
-        &self.text
     }
 }
 
@@ -76,11 +70,11 @@ mod tests {
         let path = dir.path().join("issuer.hex");
         assert!(IssuerKey::load(&path).is_err(), "missing");
 
-        let text = test_policy::issuer().text().to_owned();
+        let text = test_policy::issuer_text();
         write_private_file(&path, text.as_bytes(), LABEL).expect("write");
         let key = IssuerKey::load(&path).expect("key");
         assert_eq!(key, test_policy::issuer());
-        assert_eq!(IssuerKey::parse(key.text()).as_ref(), Some(&key));
+        assert_eq!(IssuerKey::parse(&text).as_ref(), Some(&key));
 
         for wrong in [
             format!("{text}\n"),

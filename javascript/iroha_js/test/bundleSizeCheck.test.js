@@ -580,7 +580,7 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
   ]) {
     assert.ok(inputs.includes(owner), owner);
   }
-  assert.equal(inputs.length, 176);
+  assert.equal(inputs.length, 177);
   assertSplitByteInventory(result, metrics);
   assert.deepEqual(metrics.lazyChunks.map(({ specifier }) => specifier), [
     "./sumeragiTyped.js",
@@ -624,13 +624,15 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    ["toriiClient.js", { modules: 204 }],
+    // Kaigi session calls: kaigiSessionCallsV1.js, kaigiStatementV1.js, kaigiStaleStateV1.js.
+    ["toriiClient.js", { modules: 207 }],
     // Game payouts also validate the destination's native account and controller.
     ["transactionCodec.js (browser)", { modules: 112 }],
     ["nexusApp.js (browser)", { modules: 126 }],
     // The 50-byte account ID codec (accountIdCommitment.js and Noble's BLAKE2)
-    // replaces accountId.js and blake2b.js in the canonical-request graph.
-    ["canonicalRequest.js (browser)", { modules: 55 }],
+    // replaces accountId.js and blake2b.js in the canonical-request graph, which also
+    // recognises a stale Kaigi state (kaigiStaleStateV1.js).
+    ["canonicalRequest.js (browser)", { modules: 56 }],
   ]);
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {

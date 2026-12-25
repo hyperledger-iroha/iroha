@@ -153,10 +153,12 @@ impl PrivateReadConfig {
         self.max_pin_mib.checked_mul(1024 * 1024)
     }
 
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
     pub(crate) const fn poll(&self) -> Duration {
         Duration::from_secs(self.poll_secs)
     }
 
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
     pub(crate) const fn drain(&self) -> Duration {
         Duration::from_secs(self.drain_secs)
     }
