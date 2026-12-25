@@ -231,7 +231,7 @@ impl ExpectedInrouRevision {
     }
 
     pub(super) fn deployment_status(&self, response: &json::Value) -> Result<&'static str> {
-        // Torii writes `null` for a service that has no Inrou report.
+        // Torii reports `null` for a service without a current Inrou revision.
         let report = response
             .get("inrou_readiness")
             .map(|value| json::from_value::<Option<InrouReadiness>>(value.clone()))

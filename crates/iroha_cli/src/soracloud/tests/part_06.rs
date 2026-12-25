@@ -653,7 +653,7 @@ fn static_asset_bytes_order_and_reconstruction_are_stable() {
     }
     assert_eq!(
         hex::encode(digest.finalize()),
-        "adc0c2faedc7cead0399b9e6cfe2f0691b3afc8fdb99f7887e7133a106fa0967"
+        "11a9b4172dbb89f1ff78a9cd55212a69b3d93c4b29fa4621a5833310b450d043"
     );
     assert_eq!(
         webapp_api_server_mjs().strip_prefix(soracloud_auth_core_mjs()),

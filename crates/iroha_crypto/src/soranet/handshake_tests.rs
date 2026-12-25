@@ -2630,6 +2630,28 @@ mod tests {
         assert!(negotiation.warnings.is_empty());
     }
     #[test]
+    fn suite_lists_match_when_their_first_choice_is_the_same() {
+        let [nk3, nk2] = [
+            HandshakeSuite::Nk3PqForwardSecure,
+            HandshakeSuite::Nk2Hybrid,
+        ];
+        let client = parse_capabilities(&suite_list_tlv(true, &[nk3, nk2])).expect("client");
+        for (offered, matches) in [
+            (&[nk3, nk2][..], true),
+            (&[nk3][..], true),
+            (&[nk2, nk3][..], false),
+            (&[nk2][..], false),
+        ] {
+            let relay = parse_capabilities(&suite_list_tlv(true, offered)).expect("relay");
+            assert_eq!(
+                diff_capabilities(&client, &relay).is_empty(),
+                matches,
+                "{offered:?}"
+            );
+        }
+        assert_eq!(diff_capabilities(&client, &[]).len(), 1, "an omitted list");
+    }
+    #[test]
     fn suite_negotiation_warns_on_downgrade() {
         let client = suite_list_tlv(
             true,

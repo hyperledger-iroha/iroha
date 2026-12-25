@@ -17,7 +17,7 @@
   "roles": "Current native PIPA-R, relation-specific Poseidon, PGC root binding and retained transcript roles re-read from their named source sites on 2026-10-12. Other roles retain their prior source review; anchored text is not a security proof.",
   "uses": "A consumer use states what the matching lines of sampled files of that consumer do; it is not a statement about every file. Where a role or the producer ledger covers a use, that record is the authority.",
   "producers": "Derived by the checker: every function of the ledger scopes whose own body calls a digest, with the primitives it calls, the domain literals it names and its return type. The role of each producer was assigned by reading the function.",
-  "scan": "2026-10-12 reconciliation audited file existence and primitive-name witnesses for each changed file, plus tree-unit primitive-set deltas; digest roles and consumer classifications were reviewed separately. On 2026-12-22 the matching lines of every file added or changed in the scan since then were read, and the consumer notes they fall under were corrected."
+  "scan": "2026-10-12 reconciliation audited file existence and primitive-name witnesses for each changed file, plus tree-unit primitive-set deltas; digest roles and consumer classifications were reviewed separately. On 2026-12-22 the matching lines of every file added or changed in the scan since then were read, and the consumer notes they fall under were corrected. On 2026-12-24 the same was done for every file added since then, chiefly the typed Kaigi calls, their payments and media route, and the CLI reward history."
  },
  "digest_primitives": [
   {
@@ -987,7 +987,7 @@
     "note": "The native frame now produces 32-byte identities. Their four words are injected without reduction as public Pasta context values; authorization and usage have 25 and 21 public rows and owner-derived k=12. Current native qualification remains pending.",
     "transcript_seed_check": {
      "binds_proof_internals": true,
-     "finding": "Core delegates authorization to the shared context builder. Authorization proofs bind the call, host and subject identities as public words. Usage proofs bind the call and host identities. Core takes both from the stored call record: each caller of the usage check fills its statement from that record.",
+     "finding": "Core delegates authorization to the shared context builder. Authorization proofs bind the call, host and subject identities as public words. Usage proofs bind the call and host identities of the stored call, whichever store holds it.",
      "sites": [
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs",
@@ -3086,8 +3086,12 @@
    }
   },
   "kaigi": {
-   "description": "Kaigi authorization and usage: data model, native PIPA-R relations, Core adapter and SDK wire fixtures.",
+   "description": "Kaigi authorization and usage: data model, native PIPA-R relations, Core adapter and SDK wire fixtures, with the typed calls, payment vouchers and SoraNet media route that share its path.",
    "uses": {
+    "argon2": {
+     "class": "kdf-or-mac",
+     "note": "SoraNet admission puzzle. The media route client solves the relay's Argon2id proof-of-work through iroha_crypto::soranet::puzzle before it opens a circuit. The puzzle binds the relay, its descriptor and the first circuit message; it derives no key."
+    },
     "blake2b": {
      "class": "ledger-identity",
      "roles": ["ledger.identity-hash"],
@@ -3095,13 +3099,13 @@
     },
     "blake3": {
      "class": "role",
-     "note": "Canonical native32 authorization identities, injected as four full u64 public words per identity. The SoraNet route types also use its key-derivation mode for domain-separated digests of route credentials, hub messages and replay keys, outside the proof.",
+     "note": "Canonical native32 authorization identities, injected as four full u64 public words per identity. Outside the proofs, the SoraNet route credentials use BLAKE3 in derive-key mode, with one context string for each kind of value and length-framed parts, for Ed25519 signing digests of route credentials and hub messages, route IDs and replay keys, and the ID of a media group stream binds the BLAKE3 hash of its content key.",
      "roles": ["kaigi.authorization-identity"]
     },
     "iroha-hash": {
      "class": "ledger-identity",
      "roles": ["ledger.identity-hash"],
-     "note": "Typed ledger identity hashes of records, transactions and statements."
+     "note": "Typed ledger identity hashes of records, transactions and statements. Typed calls add the domain-tagged call instance and usage-voucher signing digest, the media key ID (the hash of the complete public key) and the fingerprint of a relay's registered HPKE key in an advertised route."
     },
     "poseidon": {
      "class": "role",
@@ -3109,12 +3113,8 @@
      "roles": ["kaigi.relation-poseidon"]
     },
     "sha2-256": {
-     "class": "evidence-metadata",
-     "note": "Norito type-name tags and fixture digests in SDK code. The route client also pins relay TLS certificates by SHA-256 of their public-key info and binds relay authentication to the SHA-256 of the directory certificate bundle."
-    },
-    "argon2": {
-     "class": "kdf-or-mac",
-     "note": "SoraNet admission puzzle: the route client solves the parameters a relay publishes through the iroha_crypto puzzle owner."
+     "class": "transport-or-storage",
+     "note": "The media route client compares the SHA-256 of a relay's TLS public key with the pin in the relay's certificate and binds the relay handshake to the SHA-256 of the certificate bundle. SDK code also uses SHA-256 for Norito type-name tags and fixture digests. No Kaigi relation uses it."
     }
    }
   },
@@ -4195,8 +4195,8 @@
      "note": "Pasta SHA-256 gadgets of attestation relations and sender-wire statement digests. Current source also uses SHA-256 for exact original/compressed carrier identities, immutable metadata, signed enrollment-expiry bindings and offline application/session/time packaging; native fixture tests pin their original bytes. These native custody and tooling uses are not being classified as additional in-circuit implementations."
     },
     "sha2-512": {
-     "class": "evidence-metadata",
-     "note": "SHA-384 enrollment and exchange digests that the experimental Spartan ML-DSA co-signatures sign, with the 48-byte credential, key and stage hashes inside them. The linked monetary proof does not use them."
+     "class": "transport-or-storage",
+     "note": "SHA-384 of the detached ML-DSA-65 co-signatures between two offline wallets (specs/kagemusha_spartan_pq.md): one domain-tagged signing digest for each device enrollment and one for each exchange message, over the SHA-384 digests of the exact credentials, keys and messages. Native code computes them; no circuit does."
     }
    }
   },
@@ -4396,7 +4396,7 @@
    }
   },
   "sdk-surface": {
-   "description": "SDK, client, native-bridge and integration-test files outside the proof paths that name a commitment or algebraic primitive.",
+   "description": "SDK, client, command-line, native-bridge and integration-test files outside the proof paths that name a commitment or algebraic primitive.",
    "uses": {
     "blake2b": {
      "class": "ledger-identity",
@@ -4405,7 +4405,7 @@
     },
     "blake3": {
      "class": "transport-or-storage",
-     "note": "Payload digests of storage and deployment plans."
+     "note": "Payload digests of storage and deployment plans. The CLI reward history also checks its trusted finality checkpoint file against the digest that the operator pins."
     },
     "hkdf": {
      "class": "label-only",
@@ -4422,7 +4422,7 @@
     },
     "poseidon": {
      "class": "role",
-     "note": "Poseidon accelerator bindings of the SDKs, Poseidon digest encoders and parameter-set identifiers.",
+     "note": "Poseidon accelerator bindings of the SDKs, Poseidon digest encoders and parameter-set identifiers. A test block of the CLI reward history only leaves the optional Poseidon digest of a transfer transcript empty.",
      "roles": ["bn254-poseidon.native-helpers"]
     },
     "poseidon2": {
@@ -7025,21 +7025,21 @@
      "domains": [],
      "returns": "Self",
      "role": "ledger.identity-hash",
-     "role_note": "Ledger hash of a relay HPKE public key. The stored route holds the hash in place of the key."
+     "role_note": "Fingerprint of a relay's suite-tagged HPKE key descriptor, without a domain tag. The ledger admits a route only when the key equals the relay's registration, and every later check hashes the registered key again."
     },
     "kaigi_instance_v1": {
      "primitives": ["iroha-hash"],
      "domains": ["iroha:kaigi:instance:v1\\0"],
      "returns": "Hash",
      "role": "ledger.identity-hash",
-     "role_note": "Tagged ledger hash of the network, call name, host and creation time. Vouchers, deposits and media sessions bind this one run of a call."
+     "role_note": "Domain-tagged identity of one run of a call name, over the network, the call, the host and the creation time. Vouchers, deposits and media sessions bind it. Every write of the call and every restored State recompute it. The host's end and usage proofs take it as four public words of the pre-state digest; no circuit computes it."
     },
     "KaigiUsageVoucherBodyV1::signing_digest": {
      "primitives": ["iroha-hash"],
      "domains": ["iroha:kaigi:usage-voucher:v1\\0"],
      "returns": "Result<Hash>",
      "role": "ledger.identity-hash",
-     "role_note": "Tagged ledger hash of the canonical voucher body, signed by the deposit voucher key."
+     "role_note": "Domain-tagged digest of the canonical voucher body. The deposit's Ed25519 voucher key signs it, and the ledger verifies that signature in every claim. No proof binds it."
     }
    },
    "crates/iroha_data_model/src/privacy.rs": {

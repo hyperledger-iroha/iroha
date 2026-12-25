@@ -471,7 +471,8 @@ impl RelayRuntime {
         let connected = tokio::select! {
             biased;
             () = signal.draining() => {
-                // Its handshake may just have ended. Dropping it would give the client no reason.
+                // The client may have finished its side of the handshake. Only dropping the
+                // attempt would end its connection without a reason.
                 if let Ok((connection, _)) = connecting.into_0rtt() {
                     connection.close(0u32.into(), STOPPING);
                 }
