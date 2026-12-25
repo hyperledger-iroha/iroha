@@ -1362,6 +1362,7 @@ HARNESS_TARGETS = {
     "mv-admitted-map": ("native admitted map custody", "admitted_map_custody", "test", ["-p", "mv", "--test", "admitted_map_custody"]),
     "concread": ("native admitted B+ tree ownership", "concread", "lib", ["-p", "concread", "--lib"]),
     "wallet": ("native wallet resource bounds", "iroha_wallet", "lib", ["-p", "iroha_wallet", "--lib"]),
+    "inrou-owner": ("native Inrou owner custody", "iroha_inrou_owner", "lib", ["-p", "iroha_inrou_owner", "--lib"]),
     "daemon": ("native offline genesis qualification", "irohad", "lib", ["-p", "irohad_lib", "--lib"]),
     "config-fixtures": ("native configuration loading fixtures", "iroha_config_integration", "test", ["-p", "iroha_config", "--test", "iroha_config_integration"]),
     "genesis": ("native signed genesis contracts", "iroha_genesis", "lib", ["-p", "iroha_genesis", "--lib"]),
@@ -1369,7 +1370,6 @@ HARNESS_TARGETS = {
     "config-unit": ("native configuration unit contracts", "iroha_config", "lib", ["-p", "iroha_config", "--lib"]),
     "data-model": ("native canonical catalog parameters", "iroha_data_model", "lib", ["-p", "iroha_data_model", "--lib"]),
     "config": ("native configuration contracts", "taira_config_contracts", "test", ["-p", "iroha_config", "--test", "taira_config_contracts"]),
-    "inrou-owner": ("native Inrou owner custody", "iroha_inrou_owner", "lib", ["-p", "iroha_inrou_owner", "--lib"]),
     "cli": ("native CLI", "iroha_cli", "lib", ["-p", "iroha_cli_lib", "--lib"]),
     "cli-bin": ("native shipping CLI", "iroha", "bin", ["-p", "iroha_cli", "--bin", "iroha"]),
     "kagami": ("native Kagami", "kagami", "bin", ["-p", "iroha_kagami", "--bin", "kagami"]),
@@ -1397,25 +1397,6 @@ HARNESS_TARGETS = {
     "network": ("native consensus contracts", "taira_consensus_contracts", "test", ["-p", "iroha_test_network", "--test", "taira_consensus_contracts"]),
 }
 
-
-# The stopped owner's lock, processes, worker cgroups and firewall belong to one crate,
-# which the reset host and the node supervisor share.
-INROU_OWNER_STAGES = (("stopped owner lock, workers and firewall", (
-    "slot::tests::lock_is_exclusive_until_its_holder_is_gone",
-    "slot::tests::lock_rejects_shared_linked_or_foreign_files",
-    "slot::tests::census_finds_the_identity_in_every_credential_field",
-    "workers::tests::kernel_tree_rejects_an_ordinary_root_owned_directory",
-    "workers::tests::release_removes_only_empty_workers_of_the_selected_slot",
-    "workers::tests::populated_worker_blocks_release_until_it_is_terminated",
-    "workers::tests::census_rejects_every_ambiguous_hierarchy",
-    "workers::tests::worker_replaced_after_its_census_is_never_removed",
-    "reclaim::tests::firewall_opens_only_after_the_owner_is_vacant_twice",
-    "firewall::tests::installation_is_attested_and_refuses_an_existing_chain",
-    "firewall::tests::listing_accepts_only_states_that_a_crash_can_leave",
-    "firewall::tests::listing_rejects_foreign_references_and_changed_rules",
-    "firewall::tests::interrupted_installation_is_reclaimed_from_every_step",
-    "firewall::tests::clearing_stops_when_a_command_fails_or_the_chain_drifts",
-)), )
 
 DEPLOY_STAGES = (("native generated genesis and Sora network profiles", (
     "genesis::staging::tests::default_genesis_staging_authenticates_catalog_and_reproduces_signed_context",
@@ -2704,6 +2685,31 @@ WALLET_STAGES = (("bounded faucet proof-of-work deadline", (
     "faucet_pow::resource_tests::faucet_preparation_deadline_stops_cpu_work_before_dispatch",
 )),)
 
+# The stopped owner's lock, processes, worker cgroups and firewall belong to one crate,
+# which the reset host and the node supervisor share.
+INROU_OWNER_STAGES = (("dead and stopped Inrou owner custody", (
+    "reclaim::tests::firewall_opens_only_after_the_owner_is_vacant_twice",
+    "reclaim::tests::a_dead_owner_loses_its_empty_workers_before_its_last_process_is_judged",
+    "reclaim::tests::orphaned_worker_is_terminated_released_and_never_confused_with_a_sibling",
+    "slot::tests::slots_are_the_four_canonical_identities",
+    "slot::tests::worker_names_have_one_spelling_per_owner",
+    "slot::tests::lock_is_exclusive_until_its_holder_is_gone",
+    "slot::tests::lock_rejects_shared_linked_or_foreign_files",
+    "slot::tests::census_finds_the_identity_in_every_credential_field",
+    "workers::tests::kernel_tree_rejects_an_ordinary_root_owned_directory",
+    "workers::tests::release_removes_only_empty_workers_of_the_selected_slot",
+    "workers::tests::populated_worker_blocks_release_until_it_is_terminated",
+    "workers::tests::census_rejects_every_ambiguous_hierarchy",
+    "workers::tests::census_leaves_the_workers_of_another_slot_to_their_supervisor",
+    "workers::tests::worker_replaced_after_its_census_is_never_removed",
+    "firewall::tests::listing_accepts_only_states_that_a_crash_can_leave",
+    "firewall::tests::listing_rejects_foreign_references_and_changed_rules",
+    "firewall::tests::installation_is_attested_and_refuses_an_existing_chain",
+    "firewall::tests::interrupted_installation_is_reclaimed_from_every_step",
+    "firewall::tests::an_installation_that_ran_out_of_time_is_still_removed",
+    "firewall::tests::clearing_stops_when_a_command_fails_or_the_chain_drifts",
+)),)
+
 CLIENT_STAGES += (("canonical public faucet advertisement decoder", (
     "account_bootstrap::tests::faucet_discovery_requires_exact_canonical_v1_fields",
 )),)
@@ -2925,10 +2931,10 @@ def qualification_stages(qualification_scope: str = "basic") -> dict[str, tuple]
         "crypto": CRYPTO_STAGES, "p2p": P2P_STAGES, "core": CORE_STAGES, "core-zk": CORE_ZK_STAGES,
         "sumeragi": CURRENT_CONSENSUS_STAGES, "schema": SCHEMA_STAGES,
         "test-network": TEST_NETWORK_STAGES, "client": CLIENT_STAGES, "wallet": WALLET_STAGES,
+        "inrou-owner": INROU_OWNER_STAGES,
         "torii-unit": TORII_UNIT_STAGES, "torii": TORII_STAGES,
         "torii-shared": TORII_SHARED_STAGES, "torii-lifecycle": TORII_LIFECYCLE_STAGES,
-        "daemon": DAEMON_STAGES, "inrou-owner": INROU_OWNER_STAGES,
-        "network": NETWORK_STAGES, "cli": STAGES,
+        "daemon": DAEMON_STAGES, "network": NETWORK_STAGES, "cli": STAGES,
     }
     if qualification_scope == "basic":
         # These affected startup regressions and the consolidated real-custody network

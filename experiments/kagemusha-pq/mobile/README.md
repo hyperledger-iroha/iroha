@@ -27,6 +27,13 @@ reduced claim against the original FRI commitments in both parents.
 Each has a distinct pin and requires a fresh setup, column cache,
 binary and benchmark. The studies are mutually exclusive.
 
+The [wire mask study](mask/README.md) adds a host verification command
+to the rotated profile using its original setup and cache. It checks a
+linear masking model on public transfers. The [formal models](proof/README.md)
+cover the full table identity, coefficient folds, finite mask distributions
+and a conditional ancestry bound. Run `bash proof/check.sh` from this
+directory to replay the complete set.
+
 The [Lean model](Terminal.lean) proves algebraic identities for the
 weighted projections, round coefficients, adjacent-bit folds, explicit
 multilinear sum, rotation, normalization, split FRI forms and shared

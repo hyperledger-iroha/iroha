@@ -53,7 +53,7 @@ FUNCTION_CONTRACTS = {'soracloud_status_uses_live_torii_control_plane': ('4e4817
                                                                          0,
                                                                          3,
                                                                          True),
- 'soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback': ('81fe8492caf8e56b58e564cf8342f636811ff3c7e923caac1cb4975ccd6e210e',
+ 'soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback': ('6f76150df44505462226d5d0cf6f0381e8ae3a9d1fab96095bed6bad10d77296',
                                                                           8,
                                                                           0,
                                                                           0,

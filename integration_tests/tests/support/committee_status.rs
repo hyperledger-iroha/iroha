@@ -4,6 +4,33 @@ use std::time::{Duration, Instant};
 
 const RETRY_DELAY: Duration = Duration::from_millis(150);
 
+/// Route rotation controls through a voter from the authenticated current roster.
+/// Listener credentials belong to the voter. The submitting account retains its
+/// signing key and transaction policy across the restart.
+pub fn rotation_client(
+    signer: &iroha::blocking::Client,
+    voter: &iroha::blocking::Client,
+) -> Result<iroha::blocking::Client> {
+    let signer = signer.client();
+    let voter = voter.client();
+    ensure!(
+        signer.network_id() == voter.network_id()
+            && signer.chain() == voter.chain()
+            && signer.account_chain_discriminant() == voter.account_chain_discriminant(),
+        "rotation control ingress belongs to a different network"
+    );
+    let source = signer.to_builder();
+    let mut routed = voter.to_builder();
+    routed.account = source.account;
+    routed.account_multisig_policy = source.account_multisig_policy;
+    routed.key_pair = source.key_pair;
+    routed.transaction_ttl = source.transaction_ttl;
+    routed.transaction_status_timeout = source.transaction_status_timeout;
+    routed.torii_request_timeout = source.torii_request_timeout;
+    routed.add_transaction_nonce = source.add_transaction_nonce;
+    iroha::blocking::Client::from_client(routed.build()?)
+}
+
 fn retry_delay(error: &iroha::Error, remaining: Duration) -> Option<Duration> {
     let iroha::Error::StatusUnavailable {
         reason:
@@ -464,6 +491,57 @@ mod status_observation_tests {
         let mut builder = client(transport.clone()).to_builder();
         builder.torii_url = "http://committee-observer.invalid/".parse().unwrap();
         (builder.build().unwrap(), transport)
+    }
+
+    #[test]
+    fn rotation_controls_use_current_voter_once_with_original_owner_and_deadline() {
+        use iroha_crypto::{Hash, HashOf};
+        use iroha_test_samples::{BOB_ID, BOB_KEYPAIR};
+
+        let hash = HashOf::from_untyped_unchecked(Hash::prehashed([0x74; Hash::LENGTH]));
+        let (voter, observations) = application_observer(hash, &[("Applied", "local", "state")]);
+        let mut owner = client(transport([])).to_builder();
+        owner.account = BOB_ID.clone();
+        owner.key_pair = BOB_KEYPAIR.clone();
+        owner
+            .headers
+            .insert("x-fixture-origin".into(), "genesis".into());
+        owner.transaction_status_timeout = Duration::from_secs(77);
+        owner.torii_request_timeout = Duration::from_secs(7);
+        owner.transaction_ttl = Some(Duration::from_secs(42));
+        owner.add_transaction_nonce = true;
+        let owner = iroha::blocking::Client::from_client(owner.build().unwrap()).unwrap();
+        assert_ne!(owner.client().endpoint(), voter.client().endpoint());
+        assert_ne!(owner.client().account(), voter.client().account());
+
+        let routed = rotation_client(&owner, &voter).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut submissions = 0;
+        let applied = submit_and_observe_until(&routed, &voter, deadline, |bounded| {
+            submissions += 1;
+            let actual = bounded.client();
+            assert_eq!(actual.endpoint(), voter.client().endpoint());
+            assert!(!actual.headers().contains_key("x-fixture-origin"));
+            assert_eq!(actual.account(), &*BOB_ID);
+            assert_eq!(actual.key_pair().public_key(), BOB_KEYPAIR.public_key());
+            assert_eq!(actual.transaction_status_timeout(), Duration::from_secs(77));
+            assert_eq!(actual.torii_request_timeout(), Duration::from_secs(7));
+            assert_eq!(actual.transaction_ttl(), Some(Duration::from_secs(42)));
+            assert!(actual.add_transaction_nonce());
+            Ok(hash)
+        })
+        .unwrap();
+        assert_eq!(applied, hash);
+        assert_eq!(submissions, 1);
+        assert_eq!(observations.requests.lock().unwrap().len(), 1);
+        assert_ne!(owner.client().endpoint(), voter.client().endpoint());
+
+        let mut foreign = voter.client().to_builder();
+        foreign.network_id = iroha_data_model::NetworkId::from_genesis_hash(
+            HashOf::from_untyped_unchecked(Hash::prehashed([0x75; Hash::LENGTH])),
+        );
+        let foreign = iroha::blocking::Client::from_client(foreign.build().unwrap()).unwrap();
+        assert!(rotation_client(&owner, &foreign).is_err());
     }
 
     #[test]

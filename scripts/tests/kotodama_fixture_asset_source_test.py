@@ -37,7 +37,7 @@ class SourceSpec:
 SOURCES = (
     SourceSpec(
         'crates/ivm/tests/kotodama.rs',
-        'ff5e9a4a1db0738e76fd202920e434e2c840a73192a1e678074198a002331d50',
+        'ecdb27e2d6ff8483a19c6f5bfb6d3f75fd7c0ddada3e529e7fff953ce5876acc',
         (
             AssetSpec('001.ko', '3b0dc428d838d7448dc26b228709fea882f41a1dbcb15fe05431df58c6d53544', 246, True),
             AssetSpec('002.ko', '24a24ebec2af2c9f2dd940362b242fe84b8d351ea1efedc618069b31df90abb1', 329, True),
@@ -45,12 +45,12 @@ SOURCES = (
             AssetSpec('004.ko', '51f30026992bb722e857f4c280f599b3095ba050e965602b68d6a0dd85e42f61', 188, True),
             AssetSpec('005.ko', '6acd0f9145754daf4ee414404ec42bb5f911bb15d76b1fc63a9440c6c5c82435', 165, True),
             AssetSpec('006.ko', '80f14302dcc42236cd45cbe6df02c6d8c47a6093ac439c0f5cd09c0ee9d0f145', 206, True),
-            AssetSpec('007.ko', '0dfec600c0a02ddeb07185f7f28d2ad7d3d7f89a5d09e2a18f60441e46f57ade', 766, True),
-            AssetSpec('008.ko', 'decf055d68bfa86aeac2e6c231424dc2b88ad5e9f0db955204a01eb4644b90b9', 462, True),
+            AssetSpec('007.ko', 'c9e895dc90a571e02ad7874e7d454141c448443e9a738034d10699a4aec6f056', 812, True),
+            AssetSpec('008.ko', '925736939523037056e1afe9e95f02b0bdce9b516aee66380ea9f23f075773e3', 508, True),
             AssetSpec('009.ko', '083ebf36c723c55e213deb4889167104c982c7798648dd1417a18a89bdd96b29', 188, True),
-            AssetSpec('010.ko', '239cd99bc552605c176661b236974a9945ee418de80888a4cc3cc75a1f117205', 251, True),
+            AssetSpec('010.ko', 'f87a49e51e79dc9ce9f5041fb77bf6f945ae5863d8f31681beb446cb331b090e', 280, True),
             AssetSpec('011.ko', 'e8ce71dad72bbb8a00729fed3510aee20c351541f20be4ebb148683a40ca9917', 271, True),
-            AssetSpec('012.ko', '9d86edb74a64d17700575b3a802c418ee8f88700c4c6f60bd0063f7a510a8f90', 497, True),
+            AssetSpec('012.ko', 'f0ec151615caaf5a5476acd7af1b345cc0cc28d681d614409192b42d9024d8fd', 543, True),
             AssetSpec('013.ko', 'b1f8ab5aff2053f39abec1674a90e81fffa561f6e2f5cfc5679f98bb0362215d', 130, True),
             AssetSpec('014.ko', 'b42e0cf7804c5e6348e12011ac399700cd1ea56daefac0b68731fab9b6ce704d', 180, True),
             AssetSpec('015.ko', '91ba073dbd11adc3296b949003de9404d8d96fb9016cc88bf876e375b94fcec2', 160, True),
@@ -70,7 +70,7 @@ SOURCES = (
             AssetSpec('029.ko', 'b5fed2a934b7531e36aee4926adfa6d138429bff91fede7c59222ca308d30b1f', 178, True),
             AssetSpec('030.ko', '33c80d098a383a33821c8c3c40b54d4e1372e07fe6d84fc32b9441ba20ce6a3c', 231, True),
             AssetSpec('031.ko', '9312075de32cb706fcbcd4c18eec082d3ef2cc819d9618786506dc95edd7ac9b', 214, True),
-            AssetSpec('032.ko', '25a1fff3c111c70d0f47f235705a450a1d84d9aa3047cf9959b09d783729861a', 627, True),
+            AssetSpec('032.ko', '2c29da8c6dd1816944a974fcec978c051c8a188e5ca61d12932552dec4c91a57', 656, True),
             AssetSpec('033.ko', '64bed1640eff9adf558f82a68d2896f54a6ee5e2295e3120ad7a6a23d92840f4', 360, True),
             AssetSpec('034.ko', '47f2f06dda9d13a75eb35f81fd890b121cd02f24b9820e0e9b9d1edddcc1b14c', 326, True),
             AssetSpec('035.ko', '3da0613849606b1cf5695ad53a441f6425a86868fe04f399df232749e49d0a52', 130, True),
@@ -88,12 +88,12 @@ SOURCES = (
             AssetSpec('047.ko', 'ca31f7280dbb78c5dc4d73866be7a0402eb31a080a0ba3e90f7755adf34ab91b', 284, True),
             AssetSpec('048.ko', '6b1859f00142164a8b3d18575021c2f053cc811dedd30ef5e442a0b9270ac5a5', 473, True),
             AssetSpec('049.ko', '109c959204df956f0a91912323b98646f8bab878aac8381920c7bbb41ba1e810', 264, True),
-            AssetSpec('050.ko', '52cbe9051148eb1639559a108d77857eadb341ac1eb7dc6cee98fe9d1075e2c8', 512, True),
-            AssetSpec('051.ko', 'a36374f25fd4a6a2cd82e086251a1afdb36213226cd75a571a81b1911d9c87e4', 447, True),
+            AssetSpec('050.ko', '0ba385adb6b0db1e1902c9b93b245ef3b26d329d044b882550a798f56f2e31ed', 541, True),
+            AssetSpec('051.ko', '214c9d33d368487bbc2c497c9292677e2b5824c57625c8d40f08bc9bc0e2a08c', 476, True),
             AssetSpec('052.ko', '0e247b3fcece2f8385b4a5c467c99055f242ffaa0755933bb76c07bb213a75e9', 339, True),
             AssetSpec('053.ko', '17cca58a1f8ae78bf36b731bebbd1aba49ee0b685c2006bd00a7d2b98f06be90', 180, True),
-            AssetSpec('054.ko', '63ac2faffb88e0e297290ae3446f60365641a485ab602d8a62c2bae7534e35ac', 481, True),
-            AssetSpec('055.ko', '28fa27420e410c99d841599ea2ac6d516d3d57bee1f6c2f74e1cd824669fe5a7', 512, True),
+            AssetSpec('054.ko', '0e356f36fbf319e76ade31bce70a0624b97e0a7fecece7babc020c44c524b835', 527, True),
+            AssetSpec('055.ko', '6306cf1e458cf2f716503541d8cfba7a619243fb4671d71cd3a8b87892cfcb90', 558, True),
             AssetSpec('056.ko', '6392c2dd72c66ab78d884ed26c11ce47cd837faf0049b2ba9c83cc0f7dbab016', 385, True),
             AssetSpec('057.ko', 'c67d51b9cd457287966ca3c9a350a998de9fddc7be88de09ea9afb1f049c9c47', 107, False),
             AssetSpec('058.ko', '1549b393aa5c26932e8b8b646fbf436de55287fec7c7ac32890967cd15da4b37', 168, False),
@@ -102,7 +102,7 @@ SOURCES = (
             AssetSpec('061.ko', 'd93e6586a06c255db27d3ce38843821568c614eca875ad14e0e6a6190904364e', 199, True),
             AssetSpec('062.ko', '5bd52667ccc114a5d708729c468a39c262197354d3d5b331f94326675924eeab', 202, True),
             AssetSpec('063.ko', '379dab8929ef5d5c544c5005f7936fc762d8ee1e35ad9d7b6f53dd82d5407ae0', 360, True),
-            AssetSpec('064.ko', 'e9ba8fd5c6d02406a328b73e0430bc9e75bfad65328d28e001860fe495385e8b', 617, True),
+            AssetSpec('064.ko', 'f7b546a9ca56b351673c268020ca1f53de6481c84733be37e9ff91f3e50f441e', 646, True),
             AssetSpec('065.ko', '9a865021e7761a9eb5982801d381583ba466433995042783b50f0f9005b8aacc', 300, True),
             AssetSpec('066.ko', '15b8bc486e19a7830a5ace30720d406ef39f9157db24269b09ba1af704f3c3aa', 186, True),
             AssetSpec('067.ko', 'e9e855caf1d7182ec7d9def6b1e90ee31ceeeacdc7f98153ba9242ae234e4d1a', 168, True),
@@ -115,7 +115,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/ivm/tests/kotodama_state_name_map_runtime.rs',
-        '53455ef5d2ca5f67dd5a33dfb1e0be9e2bdcad8a82321815afa950aef4c03c85',
+        '30bc6c0d285f44061bfdd4e9ce61b207f093302e42656b79c7d7bfcc665ef2c3',
         (
             AssetSpec('001.ko', '453a3d980cd5a2d3fa5d764bdfaa8861a41a81aaf34885215dcb71b34a30a907', 290, True),
             AssetSpec('002.ko', 'ad7f419edf3f569a8fef0e1c774838dd136edd213c2c2cd772c1c1e4671f497d', 417, True),
@@ -150,7 +150,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/ivm/tests/kotodama_v1_runtime_acceptance.rs',
-        'afa0114a394a2d449ef0831e8e21d8d18334972888d10335b224e4a45d92bd2d',
+        '6274bd0586f0c496c378e734f7009e07f2c12347159ff0c5515e5b89c5a7eec6',
         (
             AssetSpec('001.ko', 'eee436d9ed6b4b79486bb5e30248989f101c1dab2f96489830bac8022af46c3f', 334, False),
             AssetSpec('002.ko', 'c642ad27e57fbe485e00b1eb0e061c8dbfe3a32f572ec95dacfad4c35ce04936', 624, False),
@@ -171,7 +171,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/ivm/tests/kotodama_lists.rs',
-        '49215245bd99e2be7b9eeb029365aed57fb364134e043d81c5682d5bdf308670',
+        'd1d4b64874fd731e21a6a2e9859d4c2cc387755ad73ed525ef431a439d762380',
         (
             AssetSpec('001.ko', '8bbf76933b2161f3dbc4459140bc68aa0c9d761bc55a59c6ae371120dafb9997', 593, True),
             AssetSpec('002.ko', '5abfe3588acf4209052222acd44b7e82c767dab79827355e2533b1310dce3b58', 430, True),
@@ -188,7 +188,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_toolchain/src/koto_test_driver_tests.rs',
-        '54306d4a0457955efa0954ec05fa86d86ff605a51fd927a4f995fbd35cb9c9ac',
+        '574ec709a9c2bb8f14733da3358ecaeb8494b284177b375fcc58376a76991ee5',
         (
             AssetSpec('001.ko', 'e005c7a50dbd95fc718ff68174019a8313a923d497efe1eab9dbfb3f161e9d52', 892, True),
             AssetSpec('002.ko', '63961644f937f1cc2e56f76506f3578fc93067ce0da0da17203855519f13394d', 217, True),
@@ -207,7 +207,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_lang/tests/sugar_zero_cost.rs',
-        'c9b32262263e7a1677c76aefad8edd7468f525a6f6d8e62ba5d4cd1d4bd8f23a',
+        'f32e5cd71e6ebb813853b18501695c7af5a0371373037b100011e6b7a1a89206',
         (
             AssetSpec('001.ko', 'fd4f70f9b50b326c9a1756a69ad4593828f2f3e42d5414462a628dcf95a7cc2c', 248, True),
             AssetSpec('002.ko', 'd3127d2bffa912b09940d208c52760be5e98c47aec837a1796cbe9601a2a1c2e', 403, True),
@@ -231,7 +231,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/ivm/tests/kotodama_state_aggregate_literal_runtime.rs',
-        '32678e2e99e6cb6276cce14b3152472f996b698809ae30823aff5677c2c57158',
+        '334e7d864824c4e4c71c23eb1555b347f16fb668c2e65109353930c0e248db2c',
         (
             AssetSpec('001.ko', '82e551d02e72a8b125a55bef9d68b4fff436fa4c46f2504d07e3be52c89cd0a4', 3003, True),
             AssetSpec('002.ko', '7df136db4866d8ecd84dcba6e90dfae6d1c225c71fa3d0acb7b71ce38ea872e1', 1475, True),
@@ -246,7 +246,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/ivm/tests/kotodama_state_scalar.rs',
-        '0476b0f49fc75d4a34f5efb4120a6d47e485414c6a16a4139941ad76ebebfcb6',
+        '7de7385b40ab6397d2b24db3771c1103d8aa3c2db70ad8eec45325dcb32744a3',
         (
             AssetSpec('001.ko', 'a3bb0c865a5a828c574e5c8860f455fec2612db32e2bdc9c2cef51be78ac8abe', 216, True),
             AssetSpec('002.ko', '4e9c0d53aa2f5f6d04822c1438c8ffcd4592154efb7e2fb55c13741314f6c011', 776, True),

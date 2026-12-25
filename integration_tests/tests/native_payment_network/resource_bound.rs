@@ -51,20 +51,58 @@ fn bounded<F: std::future::Future>(
     Ok(result)
 }
 
+/// Name a validator's typed status refusal by its public reason code, and nothing else.
+fn status_refusal(error: &eyre::Report) -> Option<&'static str> {
+    match error.downcast_ref::<iroha::Error>() {
+        Some(iroha::Error::StatusUnavailable { reason, .. }) => {
+            Some(reason.map_or("unclassified", iroha::StatusFailureReason::code))
+        }
+        _ => None,
+    }
+}
+
 /// Read one applied height through the shared diagnostic poll. Only its typed local
-/// refusals are read again, and never past the original case deadline.
+/// refusals are read again, and never past the original case deadline. Every refusal
+/// is logged, so a passing run still shows how often validators were busy.
 #[track_caller]
 fn applied_height<F, Fut>(
     runtime: &tokio::runtime::Runtime,
     deadline: Instant,
-    read: F,
+    mut read: F,
 ) -> Result<u64>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<iroha_torii_shared::status::Status>>,
 {
     let until = tokio::time::Instant::from_std(deadline);
-    Ok(bounded(runtime, deadline, status_poll::read_until(until, read))??.blocks)
+    let line = std::panic::Location::caller().line();
+    let logged = || {
+        let status = read();
+        async move {
+            status.await.inspect_err(|error| {
+                if let Some(code) = status_refusal(error) {
+                    eprintln!("native_payment_status_refused code={code} line={line}");
+                }
+            })
+        }
+    };
+    Ok(bounded(runtime, deadline, status_poll::read_until(until, logged))??.blocks)
+}
+
+#[test]
+fn status_refusal_names_only_typed_reason_codes() {
+    let refused = |reason| {
+        eyre::Report::from(iroha::Error::StatusUnavailable {
+            reason,
+            retry_after: None,
+        })
+    };
+    assert_eq!(
+        status_refusal(&refused(Some(iroha::StatusFailureReason::StateBusy))),
+        Some("status_state_busy")
+    );
+    assert_eq!(status_refusal(&refused(None)), Some("unclassified"));
+    assert_eq!(status_refusal(&eyre!("status_state_busy")), None);
 }
 
 #[test]

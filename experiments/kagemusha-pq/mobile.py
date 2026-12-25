@@ -170,6 +170,16 @@ def install_fold_study(wallet, backend, env):
     write_new(wallet / "src/paired_gate_cases.rs", source(src / "gate_tests.rs"))
 
 
+def install_mask_study(wallet, backend, env):
+    """Add a host-only, post-verification calculation to the rotated fold."""
+    src = EXPERIMENT / "mobile/mask"
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError("Expected a regular mask overlay directory")
+    apply_study_patch(backend, src / "backend.patch", env)
+    apply_study_patch(wallet, src / "wallet.patch", env)
+    write_new(wallet / "src/recursive/coverage.rs", source(src / "coverage.rs"))
+
+
 def install_hiding_study(wallet, backend, env, *, joint=False):
     """Build one of the isolated WHIR studies on the private tensor stage."""
     src = EXPERIMENT / "mobile/hiding"
@@ -204,11 +214,12 @@ def install_hiding_study(wallet, backend, env, *, joint=False):
 
 def stage(output, archive=None, *, opening_study=False, path_study=False,
           direct_study=False, tensor_study=False, hiding_study=False, joint_study=False,
-          fold_study=False):
+          fold_study=False, mask_study=False):
     if sum((path_study, opening_study, direct_study, tensor_study,
-            hiding_study, joint_study, fold_study)) > 1:
+            hiding_study, joint_study, fold_study, mask_study)) > 1:
         raise ValueError("Select only one isolated study")
     manifest, lock = wallet_cargo()
+    fold_study = fold_study or mask_study
     tensor_study = tensor_study or hiding_study or joint_study or fold_study
     if hiding_study or joint_study:
         if manifest.count(b"[workspace]\n") != 1:
@@ -299,6 +310,8 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
             (backend / "src/plonk/tensor/circuit").mkdir(mode=0o700)
         if fold_study:
             install_fold_study(wallet, backend, env)
+        if mask_study:
+            install_mask_study(wallet, backend, env)
         if hiding_study or joint_study:
             install_hiding_study(wallet, backend, env, joint=joint_study)
         return wallet
@@ -327,12 +340,15 @@ def main(argv=None):
                        help="Bind the WHIR statement in both parents and verify one opening in each Payment")
     study.add_argument("--fold-study", action="store_true",
                        help="Check the joint evaluation in both parents using the existing FRI commitments")
+    study.add_argument("--mask-study", action="store_true",
+                       help="Audit the fixed-challenge wire mask model on verified rotated fold records")
     args = parser.parse_args(argv)
     try:
         wallet = stage(args.new_dir, args.archive, opening_study=args.opening_study,
                        path_study=args.path_study, direct_study=args.direct_study,
                        tensor_study=args.tensor_study, hiding_study=args.hiding_study,
-                       joint_study=args.joint_study, fold_study=args.fold_study)
+                       joint_study=args.joint_study, fold_study=args.fold_study,
+                       mask_study=args.mask_study)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")

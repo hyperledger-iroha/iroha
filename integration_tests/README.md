@@ -379,6 +379,11 @@ To diagnose the slash case alone with the daemon built first, run
 IROHA_TEST_SKIP_BUILD=1 IROHA_TEST_REQUIRE_NETWORK=1 TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" scripts/cargo_fast.sh --stable-local-metadata --incremental -- test -p integration_tests --test sumeragi_npos_committee_transition double_signing_voter_is_slashed -- --test-threads=1 --nocapture
 ```
 
+The fixture sends credential preparation and seat admission through a voter in
+the current certified committee. After the broker restart, the original genesis
+peer can be an observer with no live route. Each owner signs and submits once
+through the selected voter and waits for that voter's local application.
+
 The complete rotation keeps its original deadlines: 600 seconds per progress window
 and the ceremony transport and runtime bounds. On a heavily loaded host, debug-profile
 daemons can miss them (they did above load 300 on a 16-core machine). Daemons built from

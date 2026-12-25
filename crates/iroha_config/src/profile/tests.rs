@@ -617,9 +617,11 @@ fn digests_are_pinned() {
     );
     // The retired Torii KAGEMUSHA command policy is absent from this canonical input.
     // Native proof-backend selection above does not change this separate policy input.
+    // The Soracloud host egress policy is absent too: a service manifest and its prepaid
+    // lease decide what a guest may send.
     assert_eq!(
         profile.policy_digest().unwrap().to_string(),
-        "601147efec980ac4a4b48ddad0c068ad3c6007350e5dc99904e45a0c6ae296f3"
+        "323cdfc87e86f7c5deddbb24321f3bfd82d354139edcf176a9b54a2433feb4f7"
     );
 }
 

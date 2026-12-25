@@ -21330,18 +21330,11 @@
             "path": "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs",
             "symbols": [
               "KAIGI_STATEMENT_MAX_BYTES_V1",
-              "KAIGI_OUTPUTS_BYTES_V1",
               "KAIGI_ARTIFACTS_MAX_BYTES_V1"
             ],
             "exprs": {
               "KAIGI_STATEMENT_MAX_BYTES_V1": "4 * 1024",
-              "KAIGI_OUTPUTS_BYTES_V1": "96",
               "KAIGI_ARTIFACTS_MAX_BYTES_V1": "KAIGI_OUTPUTS_BYTES_V1 + super::KAIGI_MAX_PROOF_BYTES_V1 as usize"
-            },
-            "term_of": {
-              "KAIGI_OUTPUTS_BYTES_V1": [
-                "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs: KAIGI_ARTIFACTS_MAX_BYTES_V1"
-              ]
             }
           }
         ]
@@ -24753,19 +24746,12 @@
           {
             "path": "crates/iroha_data_model/src/soranet/vpn_packet.rs",
             "symbols": [
-              "IPV4_HEADER_BYTES",
               "IPV6_HEADER_BYTES",
               "MIN_PACKET_LEN"
             ],
             "exprs": {
-              "IPV4_HEADER_BYTES": "20",
               "IPV6_HEADER_BYTES": "40",
               "MIN_PACKET_LEN": "IPV4_HEADER_BYTES"
-            },
-            "term_of": {
-              "IPV4_HEADER_BYTES": [
-                "crates/iroha_data_model/src/soranet/vpn_packet.rs: MIN_PACKET_LEN"
-              ]
             }
           },
           {
@@ -25839,6 +25825,20 @@
             }
           },
           {
+            "path": "crates/iroha_data_model/src/soranet/vpn_packet.rs",
+            "symbols": [
+              "IPV4_HEADER_BYTES"
+            ],
+            "exprs": {
+              "IPV4_HEADER_BYTES": "20"
+            },
+            "term_of": {
+              "IPV4_HEADER_BYTES": [
+                "crates/iroha_data_model/src/soranet/vpn_packet.rs: MIN_PACKET_LEN"
+              ]
+            }
+          },
+          {
             "path": "crates/iroha_torii/src/collections/cursor.rs",
             "symbols": [
               "DIGEST_BYTES"
@@ -25992,6 +25992,20 @@
             "term_of": {
               "PAYLOAD_BYTES": [
                 "crates/iroha_core/src/state/storage_transactions/block/membership_record.rs: FRAME_BYTES"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs",
+            "symbols": [
+              "KAIGI_OUTPUTS_BYTES_V1"
+            ],
+            "exprs": {
+              "KAIGI_OUTPUTS_BYTES_V1": "96"
+            },
+            "term_of": {
+              "KAIGI_OUTPUTS_BYTES_V1": [
+                "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs: KAIGI_ARTIFACTS_MAX_BYTES_V1"
               ]
             }
           },

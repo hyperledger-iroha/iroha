@@ -2800,6 +2800,14 @@ fn deploy_returns_manifest_backed_service_projection() {
             .and_then(norito::json::Value::as_str),
         Some("1.0.0")
     );
+    assert_eq!(
+        output
+            .response
+            .get("deployment_status")
+            .and_then(Value::as_str),
+        Some("revision_unconfirmed"),
+        "a status without a health report leaves the submitted deployment unconfirmed"
+    );
     let deploy_request = server
         .requests()
         .into_iter()

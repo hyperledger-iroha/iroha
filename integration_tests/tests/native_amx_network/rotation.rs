@@ -680,9 +680,16 @@ fn perform_second_rotation_handoff(
         survivors,
         boundaries: [retained, expanded],
     } = handoff;
+    // The first handoff authenticated the expanded roster. Read its next
+    // selection through a current voter even if the genesis ingress retired.
+    let voter = survivors
+        .first()
+        .ok_or_else(|| eyre!("missing current voter for the return preparation"))?;
+    let ingress = exact_process_roster(&exchange.roots[0].network, std::slice::from_ref(voter))?[0];
+    let admin = committee_status::rotation_client(admin, &ingress.client())?;
     let return_preparation = exchange
         .runtime
-        .block_on(read_validator_committee(admin, 3))?
+        .block_on(read_validator_committee(&admin, 3))?
         .selected
         .ok_or_else(|| eyre!("real four-seat return preparation absent"))?
         .transition
@@ -700,7 +707,7 @@ fn perform_second_rotation_handoff(
         .runtime
         .block_on(execute_rotation_preparation_with_workload(
             &exchange.roots[0].network,
-            admin,
+            &admin,
             operators,
             &return_preparation,
             &RotationSignerCustody {

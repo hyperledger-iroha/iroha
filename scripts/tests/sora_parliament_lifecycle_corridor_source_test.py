@@ -1534,7 +1534,9 @@ def validate_native_beacon_admission_and_fixture_isolation(
     positions = [admission.index(marker) for marker in ordered]
     require(positions == sorted(positions), "native own-share custody must precede retention")
     require(
-        "algorithm==crate::sumeragi::crypto::validator_algorithm(key)&&bytes==key.as_bytes()"
+        "fnseat_matches(seat:&ValidatorCommitteeMemberV1,key:&PublicKey)->bool{"
+        "seat.validator.public_key().borrowed_parts().is_ok_and(|(algorithm,bytes)|{"
+        "algorithm==crate::sumeragi::crypto::validator_algorithm(key)&&bytes==key.as_bytes()})}"
         in admission,
         "native peer-share admission must compare the full sender key",
     )
@@ -1596,6 +1598,7 @@ class SoraParliamentLifecycleCorridorSourceTests(unittest.TestCase):
             "active.own = Some(encoded);",
             ".and_then(|index| current.committee.get(index))",
             'if !seat_matches(seat, sender) && !cfg!(all(test, sumeragi_core_mutation = "HC932")) {',
+            "algorithm == crate::sumeragi::crypto::validator_algorithm(key)",
             "&& bytes == key.as_bytes()",
             "let inserted = active.aggregator.accept_partial(partial)?;",
         ):

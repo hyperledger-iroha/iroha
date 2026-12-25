@@ -257,6 +257,7 @@ EXPECTED_TEST_INVENTORY = (
     (('#[test]',), 'prorated_window_fee_rejects_zero_lease_term'),
     (('#[test]',), 'prorated_window_fee_rejects_decimal_domain_overflow'),
     (('#[test]',), 'divide_quantity_by_member_count_rejects_zero_members'),
+    (('#[test]',), 'shared_lease_fee_scale_never_exceeds_the_settlement_asset'),
     (('#[test]',), 'next_soracloud_audit_sequence_includes_hf_shared_lease_events'),
     (('#[test]',), 'inrou_host_advertise_rejects_zero_fields_before_signature_verification'),
     (('#[test]',), 'inrou_heartbeat_skips_placement_only_across_continuous_eligibility'),

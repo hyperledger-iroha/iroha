@@ -2276,9 +2276,7 @@ async fn execute_rotation_preparation_with_workload(
     let control_peer = authorizing_seats
         .first()
         .ok_or_else(|| eyre!("authenticated current committee has no control ingress"))?;
-    let admin = rebind_blocking_client(admin, |builder| {
-        builder.torii_url = control_peer.client().client().endpoint().clone();
-    });
+    let admin = committee_status::rotation_client(admin, &control_peer.client())?;
     let selection_evidence = ValidatorCommitteeSelectionEvidenceV1 {
         status,
         finality_journal,
@@ -2394,9 +2392,8 @@ async fn execute_rotation_preparation_with_workload(
         });
     let owner = operators
         .get(&target[0])
-        .ok_or_else(|| eyre!("first target seat lacks an owning operator"))?
-        .client
-        .clone();
+        .ok_or_else(|| eyre!("first target seat lacks an owning operator"))?;
+    let owner = committee_status::rotation_client(&owner.client, &admin)?;
     read_on_dedicated_thread({
         let read_client = admin.clone();
         let deadline = Instant::now() + WAIT;
@@ -2535,11 +2532,12 @@ async fn execute_rotation_preparation_with_workload(
             .remove(&seat.validator)
             .ok_or_else(|| eyre!("prepared seat lost its exact public readiness proof"))?;
         submitted.push(admission.readiness.clone());
+        // A restarted genesis observer may still see every current voter as offline.
+        // Select the ingress before signing and dispatch this admission exactly once.
         let owner = operators
             .get(&seat.validator)
-            .ok_or_else(|| eyre!("prepared seat lacks a real owning operator"))?
-            .client
-            .clone();
+            .ok_or_else(|| eyre!("prepared seat lacks a real owning operator"))?;
+        let owner = committee_status::rotation_client(&owner.client, &admin)?;
         read_on_dedicated_thread({
             let read_client = admin.clone();
             let deadline = Instant::now() + WAIT;

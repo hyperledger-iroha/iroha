@@ -331,6 +331,22 @@ fn inrou_readiness_distinguishes_committed_pending_from_ready_and_superseded() {
             .unwrap()
             .contains("0/1")
     );
+    // The mutation is submitted by now, so a status without a report must not end in an error.
+    let absent = readiness::ExpectedInrouRevision::new(
+        &bundle,
+        &SoraServiceMutationPreconditionV1::ServiceAbsent,
+    )
+    .unwrap();
+    let mut unreported = status.clone();
+    *unreported.pointer_mut("/inrou_readiness").unwrap() = Value::Null;
+    assert_eq!(
+        absent.deployment_status(&unreported).unwrap(),
+        "revision_unconfirmed"
+    );
+    *unreported.pointer_mut("/inrou_readiness").unwrap() = Value::from("ready");
+    let _ = absent
+        .deployment_status(&unreported)
+        .expect_err("a malformed report is not an absent one");
     bundle.service.service_version.push_str("-new");
     assert_eq!(
         readiness::ExpectedInrouRevision::new(

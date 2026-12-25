@@ -240,7 +240,9 @@ in both parents. Each recipient checks an additional signed WHIR opening
 natively. The [rotated FRI profile](mobile/fold/README.md) checks the
 terminal in both parent circuits through the original commitments and two
 linear expressions. Even its most favorable query layout exceeds 5,120
-bytes. Neither profile is qualified for deployment.
+bytes. The [wire mask study](mobile/mask/README.md) checks an independent
+linear model at the challenges of verified rotated FRI proofs. Adaptive
+zero knowledge remains open. Neither profile is qualified for deployment.
 
 ## Authorization inside recursion
 
