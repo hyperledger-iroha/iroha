@@ -1088,10 +1088,19 @@ mod tests {
         let bytes = encoded_sample_document();
         let (dir, path) = write_secure_fixture(&bytes);
         let canonical_dir = fs::canonicalize(dir.path()).expect("canonical fixture directory");
-        let traversal = canonical_dir
-            .join("nested")
-            .join("..")
-            .join("bindings.json");
+        // Joining a verbatim Windows path normalizes away the parent component.
+        // Preserve the actual spelling submitted by a configuration file.
+        let mut raw = canonical_dir.as_os_str().to_owned();
+        for part in ["nested", "..", "bindings.json"] {
+            raw.push(std::path::MAIN_SEPARATOR_STR);
+            raw.push(part);
+        }
+        let traversal = PathBuf::from(raw);
+        assert!(
+            traversal
+                .components()
+                .any(|part| part == Component::ParentDir)
+        );
         assert!(load_site_bindings_file(&traversal, bytes.len(), 1).is_err());
         assert!(load_site_bindings_file(&canonical_dir, bytes.len(), 1).is_err());
         assert!(load_site_bindings_file(&path, 0, 1).is_err());

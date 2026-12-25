@@ -479,6 +479,19 @@ def test_directory_barriers_and_replacement_controls_are_selected():
     assert "soracloud::tests::windows_bundle_pack_snapshots_handles_and_atomically_replaces_existing_output" in cli.filters
 
 
+def test_core_selects_the_current_domain_and_asset_commitment_checks():
+    core, = runner.GROUPS["core"]
+    registry = runner.ROOT / "crates/iroha_core/src/state/authority_registry"
+    for path, name in (
+        ("domain_ownership/tests.rs", "named_descriptor_and_fixed_owner_commitments_are_exact_local_work"),
+        ("grouped_ownership/asset_definitions/work_tests.rs",
+         "asset_id_domain_commitment_policy_and_count_geometry_preserve_typed_refusal"),
+    ):
+        assert f"fn {name}(" in (registry / path).read_text(encoding="utf-8")
+        assert any(token in name for token in core.filters)
+        assert core.minimum[name] == 1
+
+
 def test_native_persistence_and_removal_groups_require_every_windows_case():
     core, = runner.GROUPS["core"]
     torii = next(s for s in runner.GROUPS["services"] if s.package == "iroha_torii")
@@ -508,8 +521,6 @@ def test_native_persistence_and_removal_groups_require_every_windows_case():
         ("query::reputation_finalized::tests::", 68),
         ("pipeline_gas_policy::tests::policy_and_receiver_preserve_original_scoped_resource_refusals", 1),
         ("full_reverse_opaque_tail_and_fixed_multisig_id_geometry_are_admitted", 1),
-        ("named_descriptor_and_fixed_owner_id_geometry_are_exact_local_work", 1),
-        ("asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal", 1),
         ("complete_asset_account_domain_scope_geometry_preserves_refusal", 1),
         ("complete_escrow_controller_id_status_and_optional_projection_geometry_is_paid", 1),
         ("borrowed_account_geometry_prepays_one_commitment_per_operand", 1),

@@ -28,8 +28,9 @@
 //!
 //! Every connect, probe and query has one wall-clock deadline: its timeout
 //! from its start, or the caller's [`PollBudget`] deadline when that comes
-//! first. The keeper's list starts at a seeded index
-//! ([`LiteClient::from_keeper_config`]).
+//! first. A socket timeout at a poll-limited deadline ends that poll's
+//! attempt sequence, even if the OS timer fires slightly early. The keeper's
+//! list starts at a seeded index ([`LiteClient::from_keeper_config`]).
 
 use iroha_data_model::bridge::SccpNetworkV1;
 use std::{
@@ -208,6 +209,20 @@ impl LiteClientError {
     /// cipher streams may be out of step).
     fn breaks_session(&self) -> bool {
         matches!(self, Self::Adnl { .. })
+    }
+
+    // Windows can signal a socket timeout before Instant reaches the supplied
+    // deadline. Never spend that rounding gap on a second server when the
+    // poll itself set the limit. A shorter per-operation timeout may fail over.
+    fn exhausts_poll(&self, deadline: Instant, budget: Option<Instant>) -> bool {
+        Some(deadline) == budget
+            && matches!(
+                self,
+                Self::Adnl {
+                    error: AdnlError::Timeout,
+                    ..
+                }
+            )
     }
 
     /// The last attempt's error for [`Self::Exhausted`] and
@@ -450,7 +465,9 @@ impl LiteClient {
     ) -> Result<Vec<u8>, LiteClientError> {
         let wrapped = wrapped(query, wait)?;
         let cap = query.max_answer_bytes();
-        self.run(|connection, server| self.exchange(connection, server, &wrapped, cap))
+        self.run(|connection, server, deadline| {
+            Self::exchange(connection, server, &wrapped, cap, deadline)
+        })
     }
 
     /// Sends `query` and decodes the answer as `T`, without checking that it
@@ -709,8 +726,8 @@ impl LiteClient {
     ) -> Result<T, LiteClientError> {
         let wrapped = wrapped(query, wait)?;
         let cap = query.max_answer_bytes();
-        self.run(|connection, server| {
-            let answer = self.exchange(connection, server, &wrapped, cap)?;
+        self.run(|connection, server, deadline| {
+            let answer = Self::exchange(connection, server, &wrapped, cap, deadline)?;
             let invalid = |detail: String| LiteClientError::InvalidResponse {
                 server: server.label().to_owned(),
                 detail,
@@ -736,13 +753,12 @@ impl LiteClient {
     /// One query on one session, with an answer of at most `cap` bytes: the
     /// raw answer, or its `liteServer.error`.
     fn exchange(
-        &self,
         connection: &mut AdnlConnection,
         server: &LiteServer,
         wrapped: &[u8],
         cap: usize,
+        deadline: Instant,
     ) -> Result<Vec<u8>, LiteClientError> {
-        let deadline = self.deadline(self.config.request_timeout);
         let answer = connection
             .query_bounded(wrapped, deadline, cap)
             .map_err(|error| LiteClientError::Adnl {
@@ -766,7 +782,7 @@ impl LiteClient {
     /// Runs `attempt` with failover (see the module documentation).
     fn run<T>(
         &self,
-        mut attempt: impl FnMut(&mut AdnlConnection, &LiteServer) -> Result<T, LiteClientError>,
+        mut attempt: impl FnMut(&mut AdnlConnection, &LiteServer, Instant) -> Result<T, LiteClientError>,
     ) -> Result<T, LiteClientError> {
         let mut slot = self.lock_session();
         let count = self.servers.len();
@@ -790,15 +806,16 @@ impl LiteClient {
                     return Err(LiteClientError::BudgetExhausted { failures });
                 }
                 let server = &self.servers.servers()[index];
-                let result = self
-                    .session(&mut slot, index)
-                    .and_then(|connection| attempt(connection, server));
+                let result = self.session(&mut slot, index).and_then(|connection| {
+                    let deadline = self.deadline(self.config.request_timeout);
+                    attempt(connection, server, deadline).map_err(|error| (error, deadline))
+                });
                 match result {
                     Ok(value) => {
                         self.servers.set_preferred(index);
                         return Ok(value);
                     }
-                    Err(error) => {
+                    Err((error, deadline)) => {
                         if error.breaks_session() {
                             *slot = None;
                         }
@@ -808,11 +825,16 @@ impl LiteClient {
                             }
                             return Err(error);
                         }
+                        let poll_timeout = error.exhausts_poll(deadline, budget);
                         failures.push(LiteAttemptFailure {
                             server: server.label().to_owned(),
                             round,
                             error,
                         });
+                        if poll_timeout {
+                            self.servers.set_preferred((index + 1) % count);
+                            return Err(LiteClientError::BudgetExhausted { failures });
+                        }
                     }
                 }
             }
@@ -826,13 +848,21 @@ impl LiteClient {
         &self,
         slot: &'s mut Option<Session>,
         index: usize,
-    ) -> Result<&'s mut AdnlConnection, LiteClientError> {
+    ) -> Result<&'s mut AdnlConnection, (LiteClientError, Instant)> {
         let mut current = slot.take().filter(|session| session.index == index);
         if let Some(session) = current.as_mut() {
             let deadline = self.deadline(self.config.connect_timeout);
             if session.connection.idle_for() >= self.config.keepalive_interval
-                && session.connection.ping(deadline).is_err()
+                && let Err(error) = session.connection.ping(deadline)
             {
+                let failure = LiteClientError::Adnl {
+                    server: self.servers.servers()[index].label().to_owned(),
+                    stage: Stage::KeepAlive,
+                    error,
+                };
+                if failure.exhausts_poll(deadline, self.budget.deadline()) {
+                    return Err((failure, deadline));
+                }
                 current = None;
             }
         }
@@ -847,7 +877,7 @@ impl LiteClient {
     }
 
     /// A new session with liteserver `index`.
-    fn connect(&self, index: usize) -> Result<AdnlConnection, LiteClientError> {
+    fn connect(&self, index: usize) -> Result<AdnlConnection, (LiteClientError, Instant)> {
         let server = &self.servers.servers()[index];
         let deadline = self.deadline(self.config.connect_timeout);
         AdnlConnection::connect(
@@ -856,10 +886,15 @@ impl LiteClient {
             deadline,
             self.config.max_packet_bytes,
         )
-        .map_err(|error| LiteClientError::Adnl {
-            server: server.label().to_owned(),
-            stage: Stage::Connect,
-            error,
+        .map_err(|error| {
+            (
+                LiteClientError::Adnl {
+                    server: server.label().to_owned(),
+                    stage: Stage::Connect,
+                    error,
+                },
+                deadline,
+            )
         })
     }
 }
@@ -951,6 +986,23 @@ mod tests {
         assert_eq!(client.config(), &config);
         assert!(!client.is_connected());
         assert!(format!("{client:?}").contains("LiteClient"));
+    }
+
+    #[test]
+    fn early_socket_timeout_exhausts_only_the_poll_that_set_its_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for stage in [Stage::Connect, Stage::KeepAlive, Stage::Query] {
+            let failure = |error| LiteClientError::Adnl {
+                server: "local".to_owned(),
+                stage,
+                error,
+            };
+            let timeout = failure(AdnlError::Timeout);
+            assert!(timeout.exhausts_poll(deadline, Some(deadline)));
+            assert!(!timeout.exhausts_poll(deadline, None));
+            assert!(!timeout.exhausts_poll(deadline, Some(deadline + Duration::from_secs(1))));
+            assert!(!failure(AdnlError::Closed).exhausts_poll(deadline, Some(deadline)));
+        }
     }
 
     #[test]

@@ -2456,10 +2456,7 @@ fn receipt_pin_retirement_reconciles_a_published_append_error_before_unlink() {
         let (_, reservation) = cache.reserve(key, Instant::now());
         let mut replay = FreshReplayReservation::new(Arc::clone(&cache), reservation.unwrap());
 
-        let journal = cursor_dir.join("replay_cursors.journal");
-        let displaced = cursor_dir.join("displaced");
-        fs::rename(&journal, &displaced).unwrap();
-        fs::write(&journal, b"replacement inode").unwrap();
+        cursor.displace_journal_for_test();
         let append_error = log
             .append(lane_epoch, 0, &receipt, fingerprint)
             .unwrap_err()
@@ -2470,8 +2467,7 @@ fn receipt_pin_retirement_reconciles_a_published_append_error_before_unlink() {
             .unwrap()
             .unwrap();
         assert!(cursor.highest_sequences().is_empty());
-        fs::remove_file(&journal).unwrap();
-        fs::rename(displaced, journal).unwrap();
+        cursor.restore_journal_for_test();
         if block_archive {
             let archive = spool.path().join("retired-da-receipts-v1");
             fs::create_dir_all(&archive).unwrap();
@@ -2531,17 +2527,21 @@ fn receipt_pin_retirement_reconciles_a_published_append_error_before_unlink() {
             cache.len_for_lane_epoch(lane_epoch),
             usize::from(keep_receipt)
         );
-        let recovered = ReplayCursorStore::open(cursor_dir).unwrap();
-        assert_eq!(recovered.highest_sequences(), cursor.highest_sequences());
-        assert_eq!(
-            recovered.highest_sequences().len(),
-            usize::from(keep_receipt)
-        );
         assert_eq!(
             log.receipt_for_duplicate(lane_epoch, 0, fingerprint)
                 .unwrap()
                 .is_some(),
             keep_receipt
+        );
+        let expected_sequences = cursor.highest_sequences();
+        // A restart must retire both owners of the exclusive journal writer.
+        drop(log);
+        drop(cursor);
+        let recovered = ReplayCursorStore::open(cursor_dir).unwrap();
+        assert_eq!(recovered.highest_sequences(), expected_sequences);
+        assert_eq!(
+            recovered.highest_sequences().len(),
+            usize::from(keep_receipt)
         );
     }
 }

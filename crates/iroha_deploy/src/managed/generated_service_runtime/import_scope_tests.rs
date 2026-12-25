@@ -381,7 +381,14 @@ fn check_catalog_launch_scope(
     compare(&mut round).unwrap();
     let path = revision
         .cwd()
-        .join("runtime/service-operations/providers/1/stream-token-custody/enroll/bodies/0001");
+        .join("runtime")
+        .join("service-operations")
+        .join("providers")
+        .join("1")
+        .join("stream-token-custody")
+        .join("enroll")
+        .join("bodies")
+        .join("0001");
     let bodies = PrivateDirectory::open_exact(&path).unwrap();
     let reservation = bodies
         .read(

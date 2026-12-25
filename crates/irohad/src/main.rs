@@ -7574,16 +7574,14 @@ metadata = {}
                     .as_bytes(),
             )
             .expect("write config");
+        let config_path = config_file.into_temp_path();
         let args = parse_args_from(
             test_build_metadata(),
             [
                 "iroha3d",
                 "--sora",
                 "--config",
-                config_file
-                    .path()
-                    .to_str()
-                    .expect("temp config path to string"),
+                config_path.to_str().expect("temp config path to string"),
             ],
         );
         let (config, _) = read_config_and_genesis(&args).expect("parse config with --sora");
@@ -7635,16 +7633,14 @@ metadata = {}
                     .as_bytes(),
             )
             .expect("write config");
+        let config_path = config_file.into_temp_path();
         let args = parse_args_from(
             test_build_metadata(),
             [
                 "iroha3d",
                 "--sora",
                 "--config",
-                config_file
-                    .path()
-                    .to_str()
-                    .expect("temp config path to string"),
+                config_path.to_str().expect("temp config path to string"),
             ],
         );
         let (config, _) =
@@ -7702,16 +7698,14 @@ metadata = {}
                     .as_bytes(),
             )
             .expect("write config");
+        let config_path = config_file.into_temp_path();
         let args = parse_args_from(
             test_build_metadata(),
             [
                 "iroha3d",
                 "--sora",
                 "--config",
-                config_file
-                    .path()
-                    .to_str()
-                    .expect("temp config path to string"),
+                config_path.to_str().expect("temp config path to string"),
             ],
         );
         let (config, _) =
@@ -7743,15 +7737,13 @@ metadata = {}
                     .as_bytes(),
             )
             .expect("write config");
+        let config_path = config_file.into_temp_path();
         let args = parse_args_from(
             test_build_metadata(),
             [
                 "iroha3d",
                 "--config",
-                config_file
-                    .path()
-                    .to_str()
-                    .expect("temp config path to string"),
+                config_path.to_str().expect("temp config path to string"),
             ],
         );
         let (config, _) = read_config_and_genesis(&args).expect("parse config without --sora");

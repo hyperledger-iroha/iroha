@@ -268,7 +268,7 @@ fn native_amx_handoff_refusal_keeps_original_pool_graph_and_final_namespace_unti
             .proof;
         assert_eq!(handoff_pointers(proof), pointers);
         assert_eq!(norito::encode_canonical(proof).unwrap(), original_bytes);
-        let mut namespace = IntentNamespaceReplacement::new(&global);
+        let namespace = NamespaceChange::new(&global);
         namespace.replace();
         let refused = read.complete_next();
         namespace.restore();

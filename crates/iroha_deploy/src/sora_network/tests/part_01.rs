@@ -164,6 +164,58 @@ fn parent_admission_is_enabled_for_taira_and_disposable_global_roots() {
 }
 
 #[test]
+fn private_root_cannot_admit_descendants() {
+    let seed = b"localnet-private-root-admission";
+    let (genesis_public_key, _) = generate_genesis_key_pair(Some(seed), GENESIS_SEED).unwrap();
+    let policy_id = PrivateDataspaceAdmissionPolicy::parameter_id();
+    let chain_id = "disposable-parent-localnet";
+    let original = generate_raw_genesis(
+        &genesis_public_key,
+        SumeragiConsensusMode::Permissioned,
+        chain_id,
+        localnet_staking_policy(&genesis_public_key, None, false).unwrap(),
+    )
+    .unwrap();
+    // A child root must author positive private fees instead of inheriting the
+    // disposable global network's fee schedule.
+    let alias = "privateapp";
+    let name_hash = NameSelectorV1::new(DATASPACE_ALIAS_SUFFIX_ID, alias)
+        .unwrap()
+        .name_hash();
+    let spec = PrivateRootSpec {
+        parent_network_id: iroha_data_model::NetworkId::from_genesis_hash(
+            HashOf::from_untyped_unchecked(Hash::new(b"parent admission fixture")),
+        ),
+        dataspace_id: DataSpaceId::from_hash(&name_hash),
+        dataspace_alias: alias.into(),
+    };
+    spec.validate().unwrap();
+    let fees =
+        private_root::private_fee_policy(&spec, &localnet_gas_account_id(&genesis_public_key))
+            .unwrap();
+    let mut context = original.sumeragi_context_parameters();
+    context.root_scope = spec.scope();
+    let private = original
+        .into_builder()
+        .with_sumeragi_context_parameters(context)
+        .append_parameter(Parameter::Custom(fees.into_custom_parameter().unwrap()))
+        .build_raw()
+        .unwrap();
+    let private = append_private_root_admission_policy(private).unwrap();
+    assert_eq!(
+        private.sumeragi_context_parameters().root_scope,
+        spec.scope()
+    );
+    assert!(
+        !private
+            .effective_parameters()
+            .unwrap()
+            .custom()
+            .contains_key(&policy_id)
+    );
+}
+
+#[test]
 fn localnet_signed_topology_establishes_exact_bls_generation_zero() {
     let seed = b"validator-generation-fixture";
     let peers =
@@ -687,10 +739,8 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             }
         )));
         assert!(readme.contains(&format!("dataspace `{alias}` id `{dataspace_id}`")));
-        assert_eq!(
-            readme.contains(&format!("lane-manifests/{alias}.manifest.json")),
-            restricted
-        );
+        let manifest = Path::new("lane-manifests").join(format!("{alias}.manifest.json"));
+        assert_eq!(readme.contains(manifest.to_str().unwrap()), restricted);
     }
     let peer_config_text = fs::read_to_string(temp.path().join("peer0.toml"))
         .expect("read generated Taira peer config");

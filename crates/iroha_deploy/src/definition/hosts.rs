@@ -466,7 +466,9 @@ pub(super) fn check_edge_common(
     issues.take("edge.host", check_host(host));
     issues.take("edge.domain", check_host(domain));
     for (key, path) in remote_paths {
-        if !path.is_absolute() {
+        // These literals belong to the remote Linux host. A controller's drive
+        // prefix or UNC share cannot make a relative Linux path absolute.
+        if !path.as_os_str().as_encoded_bytes().starts_with(b"/") {
             issues.push(*key, "must be an absolute path on the edge host");
         }
     }
@@ -692,6 +694,23 @@ mod tests {
         check_ssh_presence(Some(Placement::Local), Some(&ssh), &mut issues);
         check_ssh_presence(None, None, &mut issues);
         assert_eq!(keys_of(&issues), ["ssh", "ssh"]);
+    }
+
+    #[test]
+    fn edge_paths_use_the_remote_linux_root_on_every_controller() {
+        let mut issues = Issues::default();
+        check_edge_common(
+            "edge.example",
+            "network.example",
+            &[
+                ("certificate", Path::new("/etc/tls/cert.pem")),
+                ("drive", Path::new(r"C:\tls\cert.pem")),
+                ("share", Path::new(r"\\host\tls\cert.pem")),
+                ("relative", Path::new("tls/cert.pem")),
+            ],
+            &mut issues,
+        );
+        assert_eq!(keys_of(&issues), ["drive", "share", "relative"]);
     }
 
     #[test]

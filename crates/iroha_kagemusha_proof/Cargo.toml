@@ -53,3 +53,7 @@ rayon = { workspace = true }
 # High-resolution process CPU time (`CLOCK_PROCESS_CPUTIME_ID`) for the
 # measurement harness, without `unsafe`.
 rustix = { version = "1.1.4", features = ["time"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Durable, retained-directory publication for the Load source fixture.
+iroha_fs = { workspace = true }

@@ -21,7 +21,7 @@ use iroha_executor_data_model::permission::{
     parameter::CanSetParameters,
     role::CanManageRoles,
 };
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 
 const REQUEST_SCHEMA: &str = "iroha.sorafs.authority.inspect-request.v1";
 const MODULE: &str = "iroha.sorafs.authority_governance.v1";
@@ -547,22 +547,52 @@ fn checked_path(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("inspection paths must be absolute".into());
     }
-    let mut checked = PathBuf::new();
-    for component in path.components() {
-        if matches!(component, Component::ParentDir) {
-            return Err("inspection paths cannot contain parent traversal".into());
-        }
-        checked.push(component.as_os_str());
-        match std::fs::symlink_metadata(&checked) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err("inspection path has a symlink component".into());
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err("inspection paths cannot contain parent traversal".into());
+    }
+    // Walk complete ancestors. A verbatim Windows volume prefix alone is not
+    // a directory, and probing it can accidentally select a drive-relative path.
+    let mut existing = None;
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("inspection path has a symlink component".into());
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt as _;
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        return Err("inspection path has a reparse point".into());
+                    }
+                }
+                existing = Some(ancestor);
             }
-            Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.to_string()),
         }
     }
+    // Keep an ordinary drive path and its verbatim spelling in the same
+    // namespace for containment checks, including a not-yet-created store.
+    let existing = existing.ok_or("inspection path has no existing ancestor")?;
+    let mut checked = std::fs::canonicalize(existing).map_err(|error| error.to_string())?;
+    if path != existing {
+        checked.push(
+            path.strip_prefix(existing)
+                .map_err(|error| error.to_string())?,
+        );
+    }
     Ok(checked)
+}
+
+fn comparison_path(path: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let name = path.to_str().ok_or("non-Unicode inspection path")?;
+        Ok(PathBuf::from(name.to_uppercase()))
+    }
+    #[cfg(not(windows))]
+    Ok(path.to_owned())
 }
 
 pub(super) fn output_destination(
@@ -599,6 +629,7 @@ pub(super) fn output_destination(
         );
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let output_key = comparison_path(&output)?;
     for protected in excluded {
         let absolute = if protected.is_absolute() {
             protected
@@ -611,7 +642,8 @@ pub(super) fn output_destination(
         } else {
             checked_path(&absolute)?
         };
-        if output.starts_with(&protected) || protected.starts_with(&output) {
+        let protected = comparison_path(&protected)?;
+        if output_key.starts_with(&protected) || protected.starts_with(&output_key) {
             return Err(
                 "inspection output overlaps node data or the configuration directory".into(),
             );
@@ -619,7 +651,7 @@ pub(super) fn output_destination(
     }
     if output
         .components()
-        .any(|part| part.as_os_str() == "secrets")
+        .any(|part| part.as_os_str().eq_ignore_ascii_case("secrets"))
     {
         return Err("inspection output cannot be under a secrets directory".into());
     }
@@ -678,40 +710,37 @@ fn write_package(
     if size > MAX_PACKAGE_BYTES {
         return Err("inspection package exceeds 64 MiB".into());
     }
-    let mut directory = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        directory.mode(0o700);
-    }
-    #[cfg(not(unix))]
-    return Err("private inspection package publication requires Unix file custody".into());
-    directory
-        .create(output)
-        .map_err(|error| error.to_string())?;
+    let directory = publication_directory(output)?;
     // A failure leaves an incomplete private directory without manifest.json. Existing files
     // are never replaced. The manifest is the atomic completeness marker, published last.
     for (name, bytes) in files {
-        publish_file(output, name, bytes)?;
+        publish_file(&directory, name, bytes)?;
     }
-    publish_file(output, "manifest.json", &manifest)?;
+    publish_file(&directory, "manifest.json", &manifest)?;
     Ok(Publication {
         manifest_artifact_sha256: hex::encode(iroha_crypto::sha256(&manifest)),
     })
 }
 
-pub(super) fn publish_file(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let mut staged =
-        tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-    staged.write_all(bytes).map_err(|error| error.to_string())?;
-    staged
-        .as_file()
-        .sync_all()
-        .map_err(|error| error.to_string())?;
-    staged
-        .persist_noclobber(directory.join(name))
-        .map_err(|error| error.to_string())?;
-    Ok(())
+/// Create exclusively and retain the same private directory through the final manifest.
+pub(super) fn publication_directory(output: &Path) -> Result<iroha_fs::PrivateDirectory, String> {
+    let parent = output.parent().ok_or("missing publication parent")?;
+    let name = output
+        .file_name()
+        .ok_or("missing publication directory name")?;
+    iroha_fs::OwnerDirectory::open(parent)
+        .and_then(|owner| owner.create_private_child(name))
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn publish_file(
+    directory: &iroha_fs::PrivateDirectory,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    directory
+        .write_atomic(name, bytes, iroha_fs::PublishMode::CreateNew)
+        .map_err(|error| error.to_string())
 }
 
 #[derive(JsonSerialize)]

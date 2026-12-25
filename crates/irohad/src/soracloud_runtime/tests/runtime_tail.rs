@@ -444,7 +444,7 @@ fn execute_local_read_fails_closed_when_runtime_snapshot_is_behind() -> Result<(
         );
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;

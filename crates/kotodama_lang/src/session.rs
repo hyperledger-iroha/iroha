@@ -354,16 +354,17 @@ impl Drop for IterativeResolvedGuard {
         }
     }
 }
-struct IterativeSpannedGuard {
+/// Own a parsed unit that may outlive the compiler worker which produced it.
+pub(crate) struct IterativeSpannedGuard {
     program: Option<crate::spanned_ast::SpannedProgram>,
 }
 impl IterativeSpannedGuard {
-    fn new(program: crate::spanned_ast::SpannedProgram) -> Self {
+    pub(crate) fn new(program: crate::spanned_ast::SpannedProgram) -> Self {
         Self {
             program: Some(program),
         }
     }
-    fn take(mut self) -> crate::spanned_ast::SpannedProgram {
+    pub(crate) fn take(mut self) -> crate::spanned_ast::SpannedProgram {
         self.program
             .take()
             .expect("spanned guard is populated exactly once")

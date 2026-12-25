@@ -7,17 +7,19 @@ use iroha_data_model::NetworkId;
 use iroha_model_base::name::Name;
 use std::{
     collections::BTreeSet,
-    fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     str::FromStr as _,
 };
 #[cfg(unix)]
-use std::{fs::OpenOptions, io::Read as _};
+use std::{
+    fs::{self, OpenOptions},
+    io::Read as _,
+};
 use zeroize::{Zeroize as _, Zeroizing};
 const DEFAULT_TTL_MS: u64 = 120_000;
 const DEFAULT_STATUS_TIMEOUT_MS: u64 = 120_000;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_BASE_CONFIG_BYTES: u64 = 64 * 1024;
 const CLIENT_CONFIG_DERIVATION_DOMAIN: &[u8] = b"iroha:kagami:client-config:v1";
 struct BaseConfig {
@@ -73,7 +75,15 @@ impl<T: Write> RunArgs<T> for Args {
         let base = load_base_config(&base_config)?;
         let out_dir = resolve_out_dir(&base_config, out_dir)?;
         let names = normalize_names(names)?;
-        let out_dir = crate::secure_fs::prepare_empty_private_directory(&out_dir)
+        let requested = out_dir.as_path();
+        // Each atomic writer opens its parent independently. Pin the same Windows
+        // directory from the empty check through the last generated client.
+        #[cfg(windows)]
+        let root = iroha_fs::PrivateDirectory::open_or_create(requested)
+            .wrap_err("retain client-config private output directory")?;
+        #[cfg(windows)]
+        let requested = root.path();
+        let out_dir = crate::secure_fs::prepare_empty_private_directory(requested)
             .wrap_err("prepare client-config private output directory")?;
         tui::status(format!(
             "Generating {} client configs in {}",
@@ -93,6 +103,8 @@ impl<T: Write> RunArgs<T> for Args {
                 .wrap_err_with(|| format!("failed to write {}", path.display()))?;
             writeln!(writer, "wrote {}", path.display())?;
         }
+        #[cfg(windows)]
+        root.revalidate()?;
         tui::success("Client configs ready");
         Ok(())
     }
@@ -225,12 +237,15 @@ fn load_account_network(account: Option<&toml::Value>) -> Result<AccountNetwork>
     })
 }
 fn read_base_config(path: &Path) -> Result<Zeroizing<String>> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     return Err(eyre!(
         "base client config requires owner-only file custody, which Kagami cannot verify on this platform"
     ));
+    #[cfg(windows)]
+    let mut raw = iroha_fs::read_private(path, MAX_BASE_CONFIG_BYTES as usize)
+        .wrap_err("read owner-only base client config")?;
     #[cfg(unix)]
-    {
+    let mut raw = {
         let lexical = fs::symlink_metadata(path)
             .wrap_err_with(|| format!("failed to inspect {}", path.display()))?;
         if !lexical.is_file()
@@ -288,14 +303,16 @@ fn read_base_config(path: &Path) -> Result<Zeroizing<String>> {
                 "base config changed while it was read or exceeded its input limit"
             ));
         }
-        match String::from_utf8(std::mem::take(&mut *raw)) {
-            Ok(raw) => Ok(Zeroizing::new(raw)),
-            Err(error) => {
-                let utf8_error = error.utf8_error();
-                let mut bytes = error.into_bytes();
-                bytes.zeroize();
-                Err(eyre!("base config is not UTF-8: {utf8_error}"))
-            }
+        raw
+    };
+    #[cfg(any(unix, windows))]
+    match String::from_utf8(std::mem::take(&mut *raw)) {
+        Ok(raw) => Ok(Zeroizing::new(raw)),
+        Err(error) => {
+            let utf8_error = error.utf8_error();
+            let mut bytes = error.into_bytes();
+            bytes.zeroize();
+            Err(eyre!("base config is not UTF-8: {utf8_error}"))
         }
     }
 }
@@ -437,6 +454,16 @@ chain_discriminant = 753
 password = "secret"
 web_login = "demo"
 "#;
+        #[cfg(windows)]
+        iroha_fs::OwnerDirectory::open(path.parent().unwrap())
+            .unwrap()
+            .write_private_atomic(
+                path.file_name().unwrap(),
+                payload.as_bytes(),
+                iroha_fs::PublishMode::CreateNew,
+            )
+            .expect("write owner-only base config");
+        #[cfg(not(windows))]
         fs::write(path, payload).expect("write base config");
         #[cfg(unix)]
         {
@@ -445,7 +472,7 @@ web_login = "demo"
                 .expect("protect base config");
         }
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn load_base_config_reads_fields() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -902,6 +929,58 @@ chain_discriminant = 753
         args.run(&mut writer).expect("run client configs");
         let config_path = out_dir.join("admin1.toml");
         assert!(config_path.exists());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn client_output_directory_stays_pinned_between_publications() {
+        struct Progress {
+            directory: PathBuf,
+            checked: bool,
+        }
+        impl Write for Progress {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !self.checked {
+                    assert!(self.directory.join("sender.toml").is_file());
+                    assert!(!self.directory.join("sponsor.toml").exists());
+                    let moved = self.directory.with_file_name("moved");
+                    let error = fs::rename(&self.directory, &moved).unwrap_err();
+                    assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+                    assert!(!moved.exists());
+                    self.checked = true;
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let base_config = temp.path().join("client.toml");
+        write_base_config(&base_config);
+        let directory = temp.path().join("clients");
+        // Deliver the first progress message before the next writer opens its parent.
+        let mut writer = BufWriter::with_capacity(
+            0,
+            Progress {
+                directory: directory.clone(),
+                checked: false,
+            },
+        );
+        Args {
+            base_config,
+            out_dir: Some(directory.clone()),
+            seed_hex: Some("11".repeat(32)),
+            names: vec!["sender".into(), "sponsor".into()],
+        }
+        .run(&mut writer)
+        .unwrap();
+        assert!(writer.get_ref().checked);
+        let root = iroha_fs::PrivateDirectory::open(&directory).unwrap();
+        assert_eq!(root.entries(2).unwrap().len(), 2);
+        for name in ["sender.toml", "sponsor.toml"] {
+            load_base_config(&directory.join(name)).unwrap();
+        }
     }
     #[test]
     fn missing_account_network_context_does_not_create_output_directory() {

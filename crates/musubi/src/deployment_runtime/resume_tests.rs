@@ -574,7 +574,7 @@ fn completed_historical_resume_keeps_newer_active_pointer_and_never_dispatches()
             original.bytes
         );
         assert_eq!(recovered.receipt.commit, receipt.commit);
-        assert_eq!(recovered.journal, original.journal);
+        assert_eq!(recovered.journal, original.journal.canonicalize()?);
         assert_eq!(active(&runtime, &successor)?.read_state()?, publication);
         let requests = http.finish()?;
         assert!(

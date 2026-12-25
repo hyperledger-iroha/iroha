@@ -911,8 +911,7 @@ mod tests {
             .find(|entry| entry.file_name().to_string_lossy().ends_with(".apv1"))
             .expect("provisional record")
             .path();
-        let provisional_backup = temp.path().join("provisional-backup");
-        fs::copy(&provisional_path, &provisional_backup).expect("backup provisional record");
+        let provisional_backup = fs::read(&provisional_path).expect("backup provisional record");
 
         let mut substituted = material.clone();
         substituted.availability_body.retention_until_height += 1;
@@ -945,7 +944,15 @@ mod tests {
             PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored
         );
         drop(reopened);
-        fs::copy(&provisional_backup, &provisional_path)
+        // Recreate a genuine owner-private provisional record. A filesystem
+        // copy can inherit its parent's DACL and invalidate the crash fixture.
+        iroha_fs::OwnerDirectory::open(&root)
+            .unwrap()
+            .write_private_atomic(
+                provisional_path.file_name().unwrap(),
+                &provisional_backup,
+                iroha_fs::PublishMode::CreateNew,
+            )
             .expect("simulate crash after final rename before provisional removal");
         let reconciled = PrivateSettlementFileSidecarStoreV1::open(&root, config)
             .expect("matching provisional/final crash pair reconciles");

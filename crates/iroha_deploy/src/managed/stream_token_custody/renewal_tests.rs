@@ -1914,7 +1914,14 @@ fn renewal_selection_commitment_refuses_lost_body_and_uncertain_epoch_cannot_rei
     std::fs::rename(&held, directory.path().join("original.nrt")).unwrap();
     let name = renewal::directory_name(2).unwrap();
     let moved = fixture.temporary.path().join("held-renewal-directory");
-    std::fs::rename(history.root().path(), &moved).unwrap();
+    let root = history.root().path().to_owned();
+    let root_identity = history.root().identity().unwrap();
+    let body_identity = directory.identity().unwrap();
+    // Windows denies rename while the selected body retains its ancestry. Model loss
+    // between invocations, then prove the exact original directories were restored.
+    drop(directory);
+    drop(history);
+    std::fs::rename(&root, &moved).unwrap();
     assert!(matches!(
         fixture.owner.original_renewal_if_present(2),
         Err(crate::managed::Error::Bootstrap(
@@ -1931,6 +1938,12 @@ fn renewal_selection_commitment_refuses_lost_body_and_uncertain_epoch_cannot_rei
             .exists()
     );
     std::fs::rename(&moved, fixture.owner.authority.directory.path().join(&name)).unwrap();
+    let history = BodyHistory::open(&fixture.owner, CustodyPurpose::Renewal(2))
+        .unwrap()
+        .unwrap();
+    let directory = history.dispatch().unwrap().0;
+    assert_eq!(history.root().identity().unwrap(), root_identity);
+    assert_eq!(directory.identity().unwrap(), body_identity);
     let mut turn = fixture.renewal_turn();
     let epochs = history.root().ensure_child("epochs").unwrap();
     epochs

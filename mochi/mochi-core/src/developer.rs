@@ -1378,6 +1378,16 @@ mod tests {
         let base = temporary.path().join("state");
         let desktop = DeveloperWorkspace::with_runtime(&base, &workspace, runtime).unwrap();
         let expected = workspace_state_root(&base, &workspace).unwrap();
+        // Windows retains the caller's drive spelling. Canonicalizing only the
+        // expected path would add a verbatim prefix to one side.
+        #[cfg(windows)]
+        assert_eq!(desktop.state_root(), expected);
+        #[cfg(windows)]
+        assert_eq!(
+            desktop.state_root().canonicalize().unwrap(),
+            expected.canonicalize().unwrap()
+        );
+        #[cfg(not(windows))]
         assert_eq!(desktop.state_root(), expected.canonicalize().unwrap());
         assert_eq!(
             desktop.resolve_path(Path::new("contracts/app.ko")),

@@ -22,7 +22,20 @@ async fn reusable_tcp_listener_rejects_active_listener() {
     let addr = active.local_addr().expect("active listener has local addr");
     let err = bind_reusable_tcp_listener(&[addr])
         .expect_err("active listener must not be shadowed by reusable bind");
-    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    // Winsock also reports WSAEACCES for a reusable bind over an exclusive listener.
+    let expected = if cfg!(windows) && err.raw_os_error() == Some(10013) {
+        std::io::ErrorKind::PermissionDenied
+    } else {
+        std::io::ErrorKind::AddrInUse
+    };
+    assert_eq!(err.kind(), expected);
+    let listener = prepare_tcp_listener(addr, Some(active)).await.unwrap();
+    let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (_, remote) = tokio::time::timeout(std::time::Duration::from_secs(1), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote, client.local_addr().unwrap());
 }
 
 #[tokio::test(flavor = "current_thread")]

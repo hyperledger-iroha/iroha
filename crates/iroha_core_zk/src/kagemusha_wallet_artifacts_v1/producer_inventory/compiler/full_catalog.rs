@@ -4,8 +4,8 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fs::{self, File},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -128,32 +128,17 @@ fn fixture_scope() -> SourceScopeV1 {
     .unwrap()
 }
 fn publish(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let root = path.parent().ok_or(Error::Inventory)?;
-    let temporary = root.join(format!(
-        ".pending-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|_| Error::Unavailable)?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|_| Error::Unavailable)?;
-    fs::hard_link(&temporary, path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            Error::Inventory
-        } else {
-            Error::Unavailable
-        }
-    })?;
-    fs::remove_file(temporary).map_err(|_| Error::Unavailable)?;
-    File::open(root)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| Error::Unavailable)
+    let name = path.file_name().ok_or(Error::Inventory)?;
+    iroha_fs::OwnerDirectory::open(root)
+        .and_then(|owner| owner.write_private_atomic(name, bytes, iroha_fs::PublishMode::CreateNew))
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::Inventory
+            } else {
+                Error::Unavailable
+            }
+        })
 }
 
 struct Originals {

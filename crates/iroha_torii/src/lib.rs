@@ -29252,7 +29252,12 @@ fn iso_outbox_validation_error(message: impl Into<String>) -> Error {
     ))
 }
 fn xml_timestamp(time: SystemTime) -> String {
-    OffsetDateTime::from(time)
+    // The ISO 20022 reader admits at most six fractional digits. NTFS and
+    // system clocks can expose finer ticks. Truncate without rounding forward.
+    let timestamp = OffsetDateTime::from(time);
+    timestamp
+        .replace_microsecond(timestamp.microsecond())
+        .expect("a timestamp's own microsecond is in range")
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }

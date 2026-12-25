@@ -212,6 +212,7 @@ impl Chain {
             })
             .and_then(|boundary| boundary.preparation);
         let binding = if let Some(frozen) = frozen {
+            current.validate_preparation(&frozen).unwrap();
             next.authorization.decision = ValidatorEpochDecisionV1::Activate;
             next.authorization.transition_id = frozen.transition_id().unwrap();
             next.authorization.authority_generation = frozen.authority_generation;
@@ -871,6 +872,7 @@ fn advance_verifies_contiguous_four_seven_four_and_non_four_committees() {
     assert_eq!(*s.proof_calls.borrow(), [2, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert_eq!(v.committee_size().members(), 4);
     let c = Chain::new(&[(0..7, 3), (0..7, 6), (0..10, 9), (0..7, 12)], 11);
+    assert_eq!(c.verifier_at(8).committee_size().members(), 10);
     assert_eq!(c.verifier_at(11).committee_size().members(), 7);
 }
 #[test]
@@ -960,7 +962,7 @@ fn advance_rejects_mutated_proofs_and_keeps_original_checkpoint() {
 #[test]
 fn epoch_boundaries_use_exact_native_quorums_without_application_seals() {
     let chain = Chain::rotating(10);
-    for height in [3, 6, 9] {
+    for (height, members) in [(3, 4), (6, 4), (9, 7)] {
         let proof = chain.proof(height);
         let header = core(proof);
         assert!(
@@ -973,6 +975,7 @@ fn epoch_boundaries_use_exact_native_quorums_without_application_seals() {
             norito::decode_canonical(block(proof).commit_certificate().unwrap().commit_qc())
                 .unwrap();
         let current = chain.epoch(height);
+        assert_eq!(current.keys.len(), members);
         let crypto = iroha_core::sumeragi::crypto::BlsCrypto::new();
         let credentials = validators(&current.keys);
         let committee = iroha_data_model::sumeragi_finality::global_committee(
@@ -1005,61 +1008,71 @@ fn epoch_boundaries_use_exact_native_quorums_without_application_seals() {
 fn altered_boundary_cannot_select_a_foreign_committee_or_freshness_seed() {
     // Activate the prior election without opening another one. A simultaneous
     // preparation would also bind the anchor and the next authorization ID.
-    let chain = Chain::new(&[(0..4, 3), (0..4, 6), (0..7, 9)], 8);
-    for mutation in 0..4 {
-        let mut p = chain.proof(6).clone();
-        let h = core(&p);
-        let mut r = result(&p, chain.root_scope());
-        let mut qc: Qc =
-            norito::decode_canonical(block(&p).commit_certificate().unwrap().commit_qc()).unwrap();
-        let b = r.schedule.boundary.as_mut().unwrap();
-        match mutation {
-            0 => b.next.leader_seed[0] ^= 1,
-            1 => b.selection_anchor = HashOf::from_untyped_unchecked(Hash::new(b"wrong parent")),
-            2 => b.predecessor_context_id[0] ^= 1,
-            _ => b.next.authorization.transition_id[0] ^= 1,
-        }
-        // Only the broken predecessor link is locally invalid. The other
-        // substitutions require the certified history to detect them.
-        assert_eq!(
-            b.validate_against(&r.schedule.current).is_ok(),
-            mutation != 2
-        );
-        // Re-sign the entire changed result. A genuine incumbent quorum is still insufficient
-        // to bypass deterministic epoch/parent/pulse bindings.
-        if let Some(b) = &r.schedule.boundary {
-            for slot in [&mut r.schedule.next, &mut r.schedule.after_next] {
-                if let ScheduledSlot::Ready(config) = slot {
-                    config.epoch = b.next.clone();
+    let activating = Chain::new(&[(0..4, 3), (0..4, 6), (0..7, 9)], 8);
+    let rotating = Chain::rotating(8);
+    for (chain, height) in [(&activating, 6), (&rotating, 3), (&rotating, 6)] {
+        for mutation in 0..4 {
+            let mut p = chain.proof(height).clone();
+            let h = core(&p);
+            let mut r = result(&p, chain.root_scope());
+            let mut qc: Qc =
+                norito::decode_canonical(block(&p).commit_certificate().unwrap().commit_qc())
+                    .unwrap();
+            let b = r.schedule.boundary.as_mut().unwrap();
+            let preparing = b.preparation.is_some();
+            match mutation {
+                0 => b.next.leader_seed[0] ^= 1,
+                1 => {
+                    b.selection_anchor = HashOf::from_untyped_unchecked(Hash::new(b"wrong parent"))
+                }
+                2 => b.predecessor_context_id[0] ^= 1,
+                3 if preparing => b.preparation.as_mut().unwrap().election_seed[0] ^= 1,
+                _ => b.next.authorization.transition_id[0] ^= 1,
+            }
+            // The predecessor link and a simultaneous preparation's anchor are
+            // locally checkable. Other substitutions need the certified history.
+            assert_eq!(
+                b.validate_against(&r.schedule.current).is_ok(),
+                mutation != 2 && !(preparing && mutation == 1)
+            );
+            // Re-sign the entire changed result. A genuine incumbent quorum is still insufficient
+            // to bypass deterministic epoch/parent/pulse bindings.
+            if let Some(b) = &r.schedule.boundary {
+                for slot in [&mut r.schedule.next, &mut r.schedule.after_next] {
+                    if let ScheduledSlot::Ready(config) = slot {
+                        config.epoch = b.next.clone();
+                    }
                 }
             }
+            qc.result = preserved_result_hash(&p, &r);
+            sign_qc(&mut qc, &chain.epoch(height).keys, &[0, 1, 2]);
+            replace_certificate(&mut p, &h, &qc, &r);
+            let source = Source::new(chain);
+            let mut verifier = chain.verifier();
+            let cp = verifier.checkpoint().clone();
+            let error = verifier.advance(&source, &p).unwrap_err();
+            assert!(matches!(error, FinalityError::Native(_)), "{error:?}");
+            if !preparing && mutation == 3 {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("epoch outcome differs from the frozen transition"),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(*verifier.checkpoint(), cp);
+            source.proofs.borrow_mut().insert(height, p.clone());
+            assert!(verifier.advance(&source, chain.proof(height + 2)).is_err());
+            assert_eq!(*verifier.checkpoint(), cp);
+            // A checkpoint just below the boundary refuses it too, as the next decision and as
+            // history on the way to a later genuine one.
+            let mut verifier = chain.verifier_at(height - 1);
+            let cp = verifier.checkpoint().clone();
+            assert!(verifier.advance(&source, &p).is_err());
+            assert_eq!(*verifier.checkpoint(), cp);
+            assert!(verifier.advance(&source, chain.proof(height + 2)).is_err());
+            assert_eq!(*verifier.checkpoint(), cp);
         }
-        qc.result = preserved_result_hash(&p, &r);
-        sign_qc(&mut qc, &chain.epoch(6).keys, &[0, 1, 2]);
-        replace_certificate(&mut p, &h, &qc, &r);
-        let source = Source::new(&chain);
-        let mut verifier = chain.verifier();
-        let cp = verifier.checkpoint().clone();
-        let error = verifier.advance(&source, &p).unwrap_err();
-        assert!(matches!(error, FinalityError::Native(_)), "{error:?}");
-        if mutation == 3 {
-            assert!(
-                error
-                    .to_string()
-                    .contains("epoch outcome differs from the frozen transition"),
-                "{error:?}"
-            );
-        }
-        assert_eq!(*verifier.checkpoint(), cp);
-        // A checkpoint just below the boundary refuses it too, as the next decision and as
-        // history on the way to a later genuine one.
-        source.proofs.borrow_mut().insert(6, p.clone());
-        let mut verifier = chain.verifier_at(5);
-        let cp = verifier.checkpoint().clone();
-        assert!(verifier.advance(&source, &p).is_err());
-        assert_eq!(*verifier.checkpoint(), cp);
-        assert!(verifier.advance(&source, chain.proof(8)).is_err());
-        assert_eq!(*verifier.checkpoint(), cp);
     }
 }
 #[test]
@@ -1533,7 +1546,19 @@ fn epoch_handoff_admits_only_the_committee_its_boundary_certified() {
     let mut verifier = chain.verifier_at(6);
     let checkpoint = verifier.checkpoint().clone();
     assert_eq!(verifier.committee_size().members(), 4);
-    // The boundary at height 6 certified the seven-member successor, which signs height 7.
+    // The incumbent froze the seven-member committee at height 3 and activated it at 6.
+    let frozen = result(chain.proof(3), chain.root_scope())
+        .schedule
+        .boundary
+        .unwrap()
+        .preparation
+        .unwrap();
+    let activated = &chain.epoch(7).context;
+    assert_eq!(activated.committee, frozen.committee);
+    assert_eq!(
+        activated.authorization.transition_id,
+        frozen.transition_id().unwrap()
+    );
     verifier
         .advance(&Source::new(&chain), chain.proof(8))
         .unwrap();
@@ -1546,7 +1571,7 @@ fn epoch_handoff_admits_only_the_committee_its_boundary_certified() {
     for substitute in [
         recertify(
             chain.proof(7),
-            &with_committee(&chain.epoch(7).context, &foreign),
+            &with_committee(activated, &foreign),
             &foreign,
             chain.root_scope(),
         ),

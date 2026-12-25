@@ -23,3 +23,7 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 hex = { workspace = true }
 blake3 = { workspace = true, features = ["zeroize"] }
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+iroha_fs = { workspace = true }
+tempfile = { workspace = true }

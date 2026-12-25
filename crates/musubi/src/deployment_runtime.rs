@@ -1033,14 +1033,21 @@ private_key = "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9
             .current_deployment(&alias)
             .err()
             .expect("invalid original plan must refuse the read-only deployment view");
-        for error in [repeated, resumed, current] {
+        // Resume resolves the requested slot before reading it. On Windows
+        // the resulting absolute path carries the verbatim disk prefix.
+        let resumed_journal = original_journal.canonicalize()?;
+        for (error, expected_journal) in [
+            (repeated, &original_journal),
+            (resumed, &resumed_journal),
+            (current, &original_journal),
+        ] {
             assert!(matches!(
                 error.downcast_ref::<DeploymentError>(),
                 Some(DeploymentError::Journal(_))
             ));
             assert!(error.to_string().ends_with(&format!(
                 "Deployment journal: {}",
-                original_journal.display()
+                expected_journal.display()
             )));
         }
         assert_eq!(fs::read(original_journal.join("plan.json"))?, original_plan);

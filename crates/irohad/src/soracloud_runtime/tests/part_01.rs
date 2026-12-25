@@ -1592,15 +1592,14 @@ struct RuntimeFixture {
 }
 impl RuntimeFixture {
     fn new(state: &Arc<State>) -> Result<Self> {
-        Self::configured(state, |config| config)
+        Self::configured(state, test_reconciling_runtime_config)
     }
     fn configured(
         state: &Arc<State>,
-        configure: impl FnOnce(SoracloudRuntimeManagerConfig) -> SoracloudRuntimeManagerConfig,
+        configure: impl FnOnce(PathBuf) -> SoracloudRuntimeManagerConfig,
     ) -> Result<Self> {
         let temp_dir = canonical_runtime_fixture_tempdir()?;
-        let config = test_runtime_manager_config(temp_dir.path().to_path_buf());
-        let config = configure(config);
+        let config = configure(temp_dir.path().to_path_buf());
         let manager = SoracloudRuntimeManager::new(config, Arc::clone(state));
         Ok(Self { manager, temp_dir })
     }
@@ -2567,8 +2566,9 @@ fn reporter_target_epoch_reserves_the_full_roster_before_the_first_report() -> R
     let mut state = test_state();
     let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
     insert_service_deployment_fixture(world, &bundle, deployment);
-    let fixture = RuntimeFixture::configured(&state, |config| {
-        config.with_local_host_identity(ALICE_ID.clone(), canonical_inrou_test_peer_id())
+    let fixture = RuntimeFixture::configured(&state, |state_dir| {
+        test_runtime_manager_config(state_dir)
+            .with_local_host_identity(ALICE_ID.clone(), canonical_inrou_test_peer_id())
     })?;
     let view = state.view();
     let target = |version: &str, slot: u16| {
@@ -2632,8 +2632,9 @@ fn reporter_target_epoch_advances_only_for_a_missing_identity_at_the_exact_cap()
     let mut state = test_state();
     let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
     insert_service_deployment_fixture(world, &bundle, deployment);
-    let fixture = RuntimeFixture::configured(&state, |config| {
-        config.with_local_host_identity(ALICE_ID.clone(), canonical_inrou_test_peer_id())
+    let fixture = RuntimeFixture::configured(&state, |state_dir| {
+        test_runtime_manager_config(state_dir)
+            .with_local_host_identity(ALICE_ID.clone(), canonical_inrou_test_peer_id())
     })?;
     let view = state.view();
     assert_eq!(
@@ -3444,6 +3445,22 @@ fn insert_local_inrou_host_capability_fixture(
         .soracloud_inrou_host_capabilities_mut_for_testing()
         .insert(ALICE_ID.clone(), capability);
 }
+#[cfg(windows)]
+fn prepare_inrou_projection_directory(
+    state_dir: &Path,
+    bundle: &SoraDeploymentBundleV1,
+) -> Result<()> {
+    // Windows can project a synthetic placement, but the optional state file
+    // must have a real parent whose ownership can be verified.
+    let service_dir = state_dir
+        .join("services")
+        .join(storage_path_component(bundle.service.service_name.as_ref()))
+        .join(storage_path_component(&bundle.service.service_version));
+    let directory = iroha_fs::OwnerDirectory::open_or_create(&service_dir)?;
+    assert!(read_hosted_http_runtime_state(&service_dir)?.is_none());
+    directory.revalidate()?;
+    Ok(())
+}
 fn materialize_inrou_replica_plan_for_tests(
     bundle: &SoraDeploymentBundleV1,
 ) -> Result<(
@@ -3473,6 +3490,8 @@ fn materialize_inrou_replica_plan_for_tests(
     push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    #[cfg(windows)]
+    prepare_inrou_projection_directory(&state_dir, bundle)?;
     let config = test_runtime_manager_config(state_dir.clone())
         .with_local_host_identity(ALICE_ID.clone(), local_peer_id);
     validate_soracloud_runtime_manager_posture(&config)
@@ -3516,7 +3535,9 @@ fn materialize_inrou_replica_plan_for_tests(
         .join(storage_path_component(&bundle.service.service_version));
     let replica_plan: SoracloudRuntimeServicePlan = read_json_optional(
         service_dir
-            .join("replicas/replica-0001/runtime_plan.json")
+            .join("replicas")
+            .join("replica-0001")
+            .join("runtime_plan.json")
             .as_path(),
         SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
         "test runtime plan",

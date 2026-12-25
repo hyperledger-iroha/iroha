@@ -712,6 +712,10 @@ async fn contracts_call_prepares_exact_payload_and_requires_durable_admission() 
                 .expect("declared fixture permission")],
         );
     let subject = contract_address.subject_id();
+    assert_eq!(
+        subject.class(),
+        iroha_data_model::account::AccountClass::Protocol
+    );
     assert!(state.view().world.accounts().get(&subject).is_none());
     let applied_deploy =
         iroha_torii::test_utils::apply_queued_in_one_block(&mut native_chain, &queue);

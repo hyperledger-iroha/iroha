@@ -1,6 +1,10 @@
 //! Attachment content validation and isolated sanitizer execution.
 
 use super::*;
+#[cfg(any(not(windows), test))]
+use std::process::Command;
+#[cfg(not(windows))]
+use std::process::Stdio;
 
 pub(super) fn normalize_mime(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -430,25 +434,59 @@ pub(super) fn run_sanitizer_subprocess(
     let max_output_bytes = usize::try_from(request.max_expanded_bytes)
         .unwrap_or(usize::MAX)
         .saturating_add(SANITIZER_RESPONSE_OVERHEAD_BYTES);
-    let mut cmd = sandboxed_sanitizer_command(&exe, &max_input_bytes)?;
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|err| {
+    #[cfg(windows)]
+    let spawned = iroha_fs::ProcessCommand::new(&exe).and_then(|mut cmd| {
+        use iroha_fs::ProcessStdio;
+
+        cmd.env_clear()
+            .envs(sanitizer_environment(&max_input_bytes))
+            .stdin(ProcessStdio::Piped)
+            .stdout(ProcessStdio::Piped)
+            .stderr(ProcessStdio::Null)
+            .kill_on_drop(true);
+        // Only the AppContainer launch can authorize this sandboxed request.
+        cmd.spawn_in_app_container(
+            sanitizer_cpu_limit_secs(timeout),
+            sanitizer_memory_limit_bytes(request.max_expanded_bytes),
+        )
+    });
+    #[cfg(not(windows))]
+    let spawned = {
+        let mut cmd = sandboxed_sanitizer_command(&exe, &max_input_bytes)?;
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd.spawn()
+    };
+    let mut child = spawned.map_err(|err| {
         SanitizeError::new(
             SanitizeRejectReason::Sandbox,
             format!("attachment sanitizer spawn failed: {err}"),
         )
     })?;
+    #[cfg(windows)]
+    let deadline = Instant::now() + timeout;
     let result = (|| -> Result<SanitizerOutcome, SanitizeError> {
         {
-            let mut stdin = child.stdin.take().ok_or_else(|| {
+            let stdin = child.stdin.take().ok_or_else(|| {
                 SanitizeError::new(
                     SanitizeRejectReason::Sandbox,
                     "attachment sanitizer stdin unavailable",
                 )
             })?;
-            stdin.write_all(&request_bytes).map_err(|err| {
+            #[cfg(windows)]
+            let written = write_sanitizer_stdin_by_deadline(
+                stdin,
+                request_bytes,
+                deadline,
+                admission.clone(),
+            );
+            #[cfg(not(windows))]
+            let written = {
+                let mut stdin = stdin;
+                stdin.write_all(&request_bytes)
+            };
+            written.map_err(|err| {
                 SanitizeError::new(
                     SanitizeRejectReason::Sandbox,
                     format!("attachment sanitizer write failed: {err}"),
@@ -462,6 +500,7 @@ pub(super) fn run_sanitizer_subprocess(
             )
         })?;
         let rx = spawn_sanitizer_stdout_reader(stdout, max_output_bytes, admission);
+        #[cfg(not(windows))]
         let deadline = Instant::now() + timeout;
         loop {
             let Some(status) = child.try_wait().map_err(|err| {
@@ -502,12 +541,49 @@ pub(super) fn run_sanitizer_subprocess(
         decode_sanitizer_response_bytes(&stdout_bytes)
     })();
     if result.is_err() {
-        // Best-effort cleanup. If the sanitizer is still running (e.g. timeout),
-        // ensure we kill and reap it to avoid leaking a zombie process.
-        let _ = child.kill();
-        let _ = child.wait();
+        // The Windows owner retains the original Job for its reaper if termination
+        // fails. Never wait indefinitely on a live worker after a failed kill.
+        #[cfg(windows)]
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
     result
+}
+#[cfg(windows)]
+pub(super) fn write_sanitizer_stdin_by_deadline(
+    mut stdin: impl std::io::Write + Send + 'static,
+    request_bytes: Vec<u8>,
+    deadline: Instant,
+    admission: Option<crate::ProofBodyAdmissionLease>,
+) -> std::io::Result<()> {
+    // A full pipe must not prevent the original Job owner from timing out
+    // and terminating the sandbox. Keep admission through the physical write
+    // and release of the request, even if the owner has already timed out.
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        let result = iroha_panic_hook::catch_unwind_suppressed(|| stdin.write_all(&request_bytes))
+            .unwrap_or_else(|_| Err(std::io::Error::other("sanitizer stdin writer panicked")));
+        drop(stdin);
+        drop(request_bytes);
+        drop(admission);
+        let _ = tx.send(result);
+    })?;
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "attachment sanitizer input timeout exceeded",
+            ),
+            mpsc::RecvTimeoutError::Disconnected => {
+                std::io::Error::other("attachment sanitizer stdin writer unavailable")
+            }
+        })?
 }
 pub(super) fn spawn_sanitizer_stdout_reader(
     mut stdout: impl std::io::Read + Send + 'static,
@@ -661,6 +737,7 @@ pub(super) fn sanitizer_executable_with_override(
         env::consts::EXE_SUFFIX
     )))
 }
+#[cfg(not(windows))]
 pub(super) fn sandboxed_sanitizer_command(
     exe: &Path,
     max_input_bytes: &str,
@@ -671,6 +748,7 @@ pub(super) fn sandboxed_sanitizer_command(
     let search_path = None;
     sandboxed_sanitizer_command_for_search_path(exe, max_input_bytes, search_path)
 }
+#[cfg(any(not(windows), test))]
 pub(super) fn sandboxed_sanitizer_command_for_search_path(
     exe: &Path,
     max_input_bytes: &str,
@@ -751,7 +829,7 @@ pub(super) fn sandboxed_sanitizer_command_for_search_path(
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = search_path;
+    let _ = (exe, max_input_bytes, search_path);
     Err(SanitizeError::new(
         SanitizeRejectReason::Sandbox,
         "attachment sanitizer OS sandbox unavailable",
@@ -778,11 +856,16 @@ pub(super) fn add_bwrap_runtime_path(cmd: &mut Command, path: &Path) -> Result<(
     }
     Ok(())
 }
+fn sanitizer_environment(max_input_bytes: &str) -> [(&'static str, &str); 3] {
+    [
+        (ATTACHMENT_SANITIZER_ENV, "1"),
+        (ATTACHMENT_SANITIZER_MAX_INPUT_ENV, max_input_bytes),
+        (ATTACHMENT_SANITIZER_SANDBOXED_ENV, "1"),
+    ]
+}
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(super) fn set_clean_sanitizer_environment(cmd: &mut Command, max_input_bytes: &str) {
-    cmd.env_clear()
-        .env(ATTACHMENT_SANITIZER_ENV, "1")
-        .env(ATTACHMENT_SANITIZER_MAX_INPUT_ENV, max_input_bytes)
-        .env(ATTACHMENT_SANITIZER_SANDBOXED_ENV, "1");
+    cmd.env_clear().envs(sanitizer_environment(max_input_bytes));
 }
 #[cfg(target_os = "macos")]
 pub(super) fn macos_sandbox_literal(path: &Path) -> Result<String, SanitizeError> {
@@ -794,6 +877,7 @@ pub(super) fn macos_sandbox_literal(path: &Path) -> Result<String, SanitizeError
     })?;
     Ok(raw.replace('\\', "\\\\").replace('"', "\\\""))
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn find_executable_in_search_path(
     search_path: Option<&OsStr>,
     name: &str,
@@ -807,6 +891,7 @@ pub(super) fn find_executable_in_search_path(
     }
     None
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn executable_file(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;

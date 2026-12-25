@@ -39,7 +39,6 @@ use std::{
     fs,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         OnceLock,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
@@ -546,6 +545,25 @@ fn ensure_root_dir() -> std::io::Result<()> {
     let base = base_dir();
     ensure_direct_directory(&base)?;
     ensure_direct_directory(&base.join("zk_attachments"))
+}
+/// Write fixture bytes with the same explicit file ACL as a real attachment.
+/// Preserve in-place overwrites for tests that intentionally alter a file.
+#[cfg(test)]
+pub(super) fn write_storage_fixture(
+    path: impl AsRef<Path>,
+    bytes: impl AsRef<[u8]>,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if !path.as_ref().try_exists()? {
+        use std::io::Write as _;
+
+        return sorafs_node::create_private_local_storage_file(
+            path.as_ref(),
+            sorafs_node::PrivateLocalFileSharing::ReadDelete,
+        )?
+        .write_all(bytes.as_ref());
+    }
+    fs::write(path, bytes)
 }
 #[cfg(test)]
 fn ensure_dirs(tenant: &AttachmentTenant) -> std::io::Result<()> {
@@ -1840,7 +1858,7 @@ pub(super) fn remove_direct_regular_file_if_present(path: &Path) -> std::io::Res
     {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            crate::durable_fs::sync_direct_directory(parent_path)?;
+            sync_directory(parent_path)?;
             return Ok(false);
         }
         Err(error) => return Err(error),
@@ -1865,7 +1883,7 @@ pub(super) fn remove_direct_regular_file_if_present(path: &Path) -> std::io::Res
     drop(file);
     // A successful disposition is a namespace mutation even if a later postcondition fails.
     // Always attempt the durability barrier before reporting either outcome.
-    let synced = crate::durable_fs::sync_direct_directory(parent_path);
+    let synced = sync_directory(parent_path);
     disposition?;
     synced?;
 
@@ -1917,7 +1935,7 @@ fn remove_direct_empty_directory_if_present(path: &Path) -> std::io::Result<bool
     {
         Ok(directory) => directory,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            crate::durable_fs::sync_direct_directory(parent_path)?;
+            sync_directory(parent_path)?;
             return Ok(false);
         }
         Err(error) => return Err(error),
@@ -1938,7 +1956,7 @@ fn remove_direct_empty_directory_if_present(path: &Path) -> std::io::Result<bool
     drop(directory);
     // A successful disposition is a namespace mutation even if a later postcondition fails.
     // Always attempt the durability barrier before reporting either outcome.
-    let synced = crate::durable_fs::sync_direct_directory(parent_path);
+    let synced = sync_directory(parent_path);
     disposition?;
     synced?;
 

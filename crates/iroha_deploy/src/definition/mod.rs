@@ -9,8 +9,8 @@
 //!
 //! Relative paths are resolved against the directory of the definition file,
 //! and a leading `~` is expanded to the operator's home directory. Paths that
-//! name files on remote hosts (such as `edge.tls_certificate`) are not
-//! resolved; they must be absolute.
+//! name files on remote Linux hosts (such as `edge.tls_certificate`) must
+//! start with a slash and are kept in the remote host's spelling.
 
 mod dataspace;
 mod hosts;
@@ -338,11 +338,12 @@ mod tests {
             Path::new("/defs/networks/dev.toml"),
             Some(Path::new("/home/op")),
         );
-        assert_eq!(origin.base_dir(), Path::new("/defs/networks"));
+        let base = std::path::absolute("/defs/networks").unwrap();
+        assert_eq!(origin.base_dir(), base);
         let mut issues = Issues::default();
         let mut path = PathBuf::from("keys/admin.key");
         origin.resolve("network.admin_key", &mut path, &mut issues);
-        assert_eq!(path, PathBuf::from("/defs/networks/keys/admin.key"));
+        assert_eq!(path, base.join("keys/admin.key"));
         let mut bad = PathBuf::from("~root/x");
         origin.resolve("ssh.identity", &mut bad, &mut issues);
         assert_eq!(issues.0.len(), 1);

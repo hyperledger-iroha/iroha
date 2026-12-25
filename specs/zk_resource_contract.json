@@ -18650,15 +18650,6 @@
             }
           },
           {
-            "path": "crates/ivm/src/state_overlay_fs.rs",
-            "symbols": [
-              "MAXIMUM_ALLOWED"
-            ],
-            "exprs": {
-              "MAXIMUM_ALLOWED": "0x0200_0000"
-            }
-          },
-          {
             "path": "crates/ivm/src/zk.rs",
             "symbols": [
               "MAX_CYCLES"

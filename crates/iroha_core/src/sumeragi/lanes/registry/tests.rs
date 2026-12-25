@@ -1687,13 +1687,8 @@ fn original_native_reader_control(case: NativeReaderCase) {
         (record.lane, record.incarnation)
     };
     let archive = chain.kura().store_root().join("native-contexts");
-    let retained = chain
-        .kura()
-        .store_root()
-        .join("reader-held-native-contexts");
-    if matches!(case, NativeReaderCase::ArchiveError) {
-        fs::rename(&archive, &retained).unwrap();
-    }
+    let unavailable = matches!(case, NativeReaderCase::ArchiveError)
+        .then(|| crate::unit_test_support::archive::UnavailableArchive::new(&archive));
     let probe = Arc::new(NativeReaderProbe {
         provider: Arc::downgrade(&provider),
         stores: matches!(case, NativeReaderCase::RegistryReentry).then(|| Arc::downgrade(&stores)),
@@ -1747,7 +1742,7 @@ fn original_native_reader_control(case: NativeReaderCase) {
             NativeReaderCase::Absent => assert!(result.unwrap().is_none()),
             NativeReaderCase::ArchiveError => {
                 assert_ne!(result.err().unwrap().io_kind(), io::ErrorKind::WouldBlock);
-                fs::rename(&retained, &archive).unwrap();
+                unavailable.unwrap().restore();
             }
             NativeReaderCase::RegistryReentry => unreachable!(),
         }
