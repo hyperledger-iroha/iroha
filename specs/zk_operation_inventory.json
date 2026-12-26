@@ -905,7 +905,6 @@
   "authority_words": ["authority", "authorization"],
   "authority_passthrough": [
    {"symbol": "account", "what": "Existence lookup of the signing account; it grants nothing."},
-   {"symbol": "get", "what": "Lookup of the signer's own record (its lock or citizen entry)."},
    {"symbol": "store_relay_health", "what": "Writes the signer into the relay's feedback row after the host check."},
    {"symbol": "persisted_kaigi_rekey_graph", "what": "Loads the account-id rekey graph used by the lineage comparison that follows."},
    {"symbol": "private_settlement_abort_receipt_v1", "what": "Writes the sponsor into the abort receipt after the sponsor check."},
@@ -5623,8 +5622,8 @@
      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiParliamentAPIV1.swift", "via": ["wire_id"]}
     ],
     "javascript": [
-     {"path": "javascript/iroha_js/index.d.ts", "via": ["wire_id"]},
-     {"path": "javascript/iroha_js/src/parliamentApiV1.js", "via": ["wire_id"]}
+     {"path": "javascript/iroha_js/index.d.ts", "via": ["type_name", "wire_id"]},
+     {"path": "javascript/iroha_js/src/parliamentApiV1.js", "via": ["type_name", "wire_id"]}
     ],
     "python": [
      {"path": "python/iroha_torii_client/parliament_api.py", "via": ["type_name", "wire_id"]}
@@ -5655,7 +5654,9 @@
    },
    "owner_tasks": ["P.8"],
    "note": "Carries Parliament private ballots (timed OVN, threshold BLS release); Core replays every pulse, roster, corpus, release and certificate. specs/parliament_private_ballot_design.md section 12.1 retires timed OVN for the anonymous ballot: its client routes are already removed, while this handler, `iroha_core_timed_ovn` and the node TLE release runtime remain. The anonymous-ballot layer (crates/iroha_parliament_ballot; PARLIAMENT_BALLOT_QUALIFICATION_V1 = None) reaches Core only through the anonymous family's reducer and its credential registration (operation anonymous_ballot::RegisterParliamentCredentialV1), which no selection activates at this revision.",
-   "native_bridges": [],
+   "native_bridges": [
+    {"path": "crates/iroha_js_codec/src/governance_instructions.rs", "via": ["type_name"]}
+   ],
    "torii": ["crates/iroha_torii/src/gov.rs"]
   },
   {
@@ -9593,6 +9594,29 @@
     }
    },
    {
+    "id": "governance.parliament.attempt.list",
+    "method": "GET",
+    "path": "/v1/gov/parliament/attempts",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "voting",
+    "does": "List a page of Parliament attempts with the signed caller’s seats, invitations and actions.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/gov/account_reads.rs", "symbol": "fn handle_parliament_attempts("},
+    "sdk_literal": "/v1/gov/parliament/attempts",
+    "sdk_files": {
+     "rust": [],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/governanceReadsV1.js", "via": ["route_path"]}
+     ],
+     "python": [],
+     "csharp": []
+    }
+   },
+   {
     "id": "governance.parliament.attempt.plan",
     "method": "GET",
     "path": "/v1/gov/parliament/attempts/{governance_attempt_id}/plan",
@@ -10127,6 +10151,7 @@
      ],
      "javascript": [
       {"path": "javascript/iroha_js/src/nexusApp.js", "via": ["route_path"]},
+      {"path": "javascript/iroha_js/src/noritoRpcClient.js", "via": ["route_path"]},
       {"path": "javascript/iroha_js/src/toriiBrowserClient.js", "via": ["route_path"]},
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
@@ -14494,6 +14519,9 @@
     "symbols": ["get_private_settlement_context_async"]
    },
    {"family": "rust", "path": "crates/iroha/src/client/taira_affine.rs", "product": "ram_lfe", "symbols": ["post_taira_ram_lfe_affine"]},
+   {"family": "rust", "path": "crates/iroha/src/http.rs", "product": "voting", "symbols": ["isolated_ballot_transport"]},
+   {"family": "rust", "path": "crates/iroha/src/http_default.rs", "product": "voting", "symbols": ["isolated_ballot_transport"]},
+   {"family": "rust", "path": "crates/iroha/src/http_default/scoped_tls.rs", "product": "voting", "symbols": ["isolated_ballot_transport"]},
    {"family": "rust", "path": "crates/iroha/src/kaigi.rs", "product": "soracloud_fhe", "symbols": ["decrypt"]},
    {
     "family": "rust",
@@ -15477,6 +15505,7 @@
      "buildFinalizeElectionTransaction",
      "buildParliamentAttemptDraftRequestV1",
      "buildParliamentTransitionDraftRequestV1",
+     "buildParliamentTransitionInstruction",
      "buildSubmitBallotInstruction",
      "buildSubmitBallotTransaction",
      "draftAnonymousParliamentInstructionV1",
@@ -15487,6 +15516,7 @@
      "draftParliamentTransitionV1",
      "getElectionTally",
      "getParliamentAttemptV1",
+     "listParliamentAttemptsV1",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
      "normalizeParliamentTransitionDraftResponseV1",
@@ -15864,6 +15894,7 @@
     "symbols": [
      "buildParliamentAttemptDraftRequestV1",
      "buildParliamentTransitionDraftRequestV1",
+     "buildParliamentTransitionInstruction",
      "checkAnonymousParliamentDraft",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
@@ -16084,7 +16115,8 @@
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
-     "getParliamentAttemptV1"
+     "getParliamentAttemptV1",
+     "listParliamentAttemptsV1"
     ]
    },
    {
