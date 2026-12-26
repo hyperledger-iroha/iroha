@@ -33,8 +33,12 @@ def check_distributions(tmp_path, lock, names, *, include_sdk=False):
     start = source.index("assert_expected_venv_distributions() {")
     end = source.index("\nPY\n}", start) + len("\nPY\n}")
     command = source[start:end] + f"\nassert_expected_venv_distributions {int(include_sdk)}\n"
+    # Git for Windows must receive the Python heredoc and its backslashes
+    # as file contents, without an extra Windows command-line quoting pass.
+    script = tmp_path / "check-distributions.sh"
+    script.write_text(command, encoding="utf-8", newline="\n")
     return subprocess.run(
-        [BASH, "-eu", "-c", command], capture_output=True, text=True, timeout=15,
+        [BASH, "-eu", script.as_posix()], capture_output=True, text=True, timeout=15,
         env=dict(os.environ, PYTHON_BIN=Path(sys.executable).as_posix(),
                  VENV_DIR=site.parent.as_posix(), REQUIREMENTS_LOCKFILE=lock.as_posix(),
                  BOOTSTRAP_VENV_DISTRIBUTIONS='["pip"]'),
@@ -51,6 +55,32 @@ def test_privacy_distribution_inventory_matches_the_platform_lock(tmp_path, incl
     if include_sdk:
         names.update(("iroha_native", "iroha_python"))
     result = check_distributions(tmp_path, lock, names | {"pip"}, include_sdk=include_sdk)
+    assert result.returncode == 0, result.stderr
+
+
+def test_privacy_distribution_inventory_keeps_continued_hashes_out_of_argv(tmp_path, monkeypatch):
+    """Exercise pip-compile continuations without a multiline Windows command argument."""
+    lock = tmp_path / "hashed requirements.lock"
+    lock.write_text(
+        'wheel==1 \\\n'
+        f'    --hash=sha256:{"a" * 64} \\\n'
+        f'    --hash=sha256:{"b" * 64}\n'
+        'colorama==0.4.6 ; sys_platform == "win32" \\\n'
+        f'    --hash=sha256:{"c" * 64}\n',
+        encoding="utf-8",
+        newline="\r\n",
+    )
+    run = subprocess.run
+
+    def run_single_line_arguments(args, **kwargs):
+        assert all("\n" not in arg and "\r" not in arg for arg in args)
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_single_line_arguments)
+    names = ["pip", "wheel"]
+    if sys.platform == "win32":
+        names.append("colorama")
+    result = check_distributions(tmp_path, lock, names)
     assert result.returncode == 0, result.stderr
 
 
