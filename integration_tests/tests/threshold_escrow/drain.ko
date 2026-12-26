@@ -1,0 +1,10 @@
+seiyaku Drain {
+    state int pending;
+    error enum E { Empty = 1 }
+    progress finishes(pending, tick);
+    #[verified] hajimari() ensures(pending == 2) { pending = 2; }
+    #[verified] kotoage fn tick() authorize(anyone)
+        requires(pending > 0, E::Empty)
+        ensures(pending == old(pending) - 1)
+    { pending -= 1; }
+}

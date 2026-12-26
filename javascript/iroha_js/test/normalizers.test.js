@@ -18,6 +18,7 @@ import {
   normalizeToriiAccountReference,
   parseAssetBalanceScope,
   tryNormalizeAccountAliasFqn,
+  tryNormalizeAssetAliasFqn,
   tryExtractAssetDefinitionId,
   tryNormalizeAssetDefinitionId,
 } from "../src/normalizers.js";
@@ -88,40 +89,32 @@ test("normalizes reusable account and asset aliases", () => {
   assert.equal(tryNormalizeAccountAliasFqn("bad alias@boi.is2"), null);
 });
 
-test("rejects malformed account and asset aliases adversarially", () => {
-  for (const value of [
-    "banking@@is2",
-    "banking@boi.is2.extra",
-    " banking @boi.is2",
-    "-banking@is2",
-    "banking@boi..is2",
+test("scoped aliases keep their separator, error path and one or two scope segments", () => {
+  for (const [separator, normalize, tryNormalize] of [
+    ["@", normalizeAccountAliasFqn, tryNormalizeAccountAliasFqn],
+    ["#", normalizeAssetAliasFqn, tryNormalizeAssetAliasFqn],
   ]) {
-    assert.throws(
-      () => normalizeAccountAliasFqn(value),
-      (error) => {
+    for (const scope of ["Pay-Net", "Bank-1.Pay-Net"]) {
+      const alias = `Sales.Team_1${separator}${scope}`;
+      assert.equal(normalize(` ${alias} `), alias.toLowerCase());
+    }
+    const path = "request.alias";
+    const message = `${path} must use <name>${separator}<dataspace> or <name>${separator}<domain>.<dataspace> form`;
+    for (const input of [
+      "banking@@is2", "banking@boi.is2.extra", " banking @boi.is2", "-banking@is2",
+      "banking@boi..is2", "ds@@is2", "ds@boi.is2.extra", "ds@boi..is2", "ds @is2",
+      "ds@-is2", "@is2", "ds@", "ds@is2@", "ds@is2.", "ds@.is2", "ds@boi.is2.",
+    ]) {
+      const value = input.replaceAll("@", separator);
+      assert.throws(() => normalize(value, path), (error) => {
         assert(error instanceof ValidationError);
         assert.equal(error.code, ValidationErrorCode.INVALID_STRING);
+        assert.equal(error.path, path);
+        assert.equal(error.message, message);
         return true;
-      },
-      value,
-    );
-  }
-  for (const value of [
-    "ds##is2",
-    "ds#boi.is2.extra",
-    "ds#boi..is2",
-    "ds #is2",
-    "ds#-is2",
-  ]) {
-    assert.throws(
-      () => normalizeAssetAliasFqn(value),
-      (error) => {
-        assert(error instanceof ValidationError);
-        assert.equal(error.code, ValidationErrorCode.INVALID_STRING);
-        return true;
-      },
-      value,
-    );
+      }, value);
+      assert.equal(tryNormalize(value), null);
+    }
   }
 });
 

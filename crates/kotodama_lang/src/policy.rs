@@ -8,6 +8,19 @@ use super::semantic::{
     TypedStatement,
 };
 use std::collections::HashSet;
+
+/// Frontend-only proof syntax cannot be shadowed, including by an included
+/// declaration. Keep this independent of the protocol's admitted identifiers.
+pub(crate) fn is_reserved_source_declaration(name: &str, is_function: bool) -> bool {
+    name == "prove"
+        || kotodama_surface::source_policy::is_reserved_source_declaration(name, is_function)
+}
+
+/// Apply the same source restriction to type and unit declarations.
+pub(crate) fn is_reserved_source_type_declaration(name: &str) -> bool {
+    name == "prove" || kotodama_surface::source_policy::is_reserved_source_type_declaration(name)
+}
+
 /// Violation emitted when on-chain policy checks fail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyError {
@@ -92,7 +105,8 @@ impl Checker {
             TypedStatement::Return(None)
             | TypedStatement::Break
             | TypedStatement::Continue
-            | TypedStatement::Prove(_) => {}
+            | TypedStatement::Prove(_)
+            | TypedStatement::Ghost { .. } => {}
             TypedStatement::If {
                 cond,
                 then_branch,

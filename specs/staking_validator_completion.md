@@ -748,6 +748,10 @@ through the gate above while real time passes. `init` builds and pins every
 executable and records the source manifest. This includes building the Core
 evidence verifier with `dev-tools`. The first `advance` must enact both policies
 on this ledger even if a disposable network already passed the governance test.
+For each new proposal the harness waits for global confirmation and then
+for the reading validator to apply the same transaction. Both waits share
+one deadline. The next release key uses that validator’s next block height.
+A local timeout stops the session without submitting the proposal again.
 
 The [price proposal](../integration_tests/tests/support/committee_ledger.rs)
 selects the first Honiara month boundary at least 32 days after proposal

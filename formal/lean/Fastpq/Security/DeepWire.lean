@@ -84,43 +84,61 @@ theorem layer (height : s.width.log2 ≤ 23) (raw : Layer p t root s β r known)
   have pin := read height raw.pos (group s) v payload
   exact ⟨lt,v,pin.pos,by rw [raw.width]; exact pin.path,pin.value,eq⟩
 
-variable (v : Verifier.Profile Base Extension) (pub : Nat → PublicData Extension)
-  (s : Attempt Extension) (q : Receipt)
+section
+variable {B K : Type} [Field B] [Field K] [IsCharP B QuerySampler.modulus]
+  [DecidableEq K]
+  (row : Codec (Fin 301 → B)) (quotient : Codec (DeepTables.Pair K))
+  (ood : Codec (OodAnswers K)) (terminal : Codec (Fin 128 → K))
+  (v : Verifier.Profile B K) (pub : Nat → PublicData K)
+  (s : Attempt K) (q : Receipt)
   (a : DeepDraws.Decoded v.g s.context q.prior.links q.prior.responses)
 
 /-- Payload and host equations use only opened positions. The OOD loop
 is the actual ordered dot product of 923 compiled residues. -/
-structure Initial (p : Labels) : Prop where
+structure Data (p : Labels) : Prop where
   firstRoot : s.proof.row = s.trees.row.digest 23 0
   secondRoot : s.proof.quotient = s.trees.quotient.digest 23 0
   finalRoot : s.proof.fri 5 = s.trees.last.digest 1 0
   pos1 : s.trees.row.pos = p.row
   pos2 : s.trees.quotient.pos = p.pair
   pos9 : s.trees.last.pos = p.last
-  input : ∃ o : OodAnswers Extension, s.proof.oodPayload = ood.encode o ∧
+  input : ∃ o : OodAnswers K, s.proof.oodPayload = ood.encode o ∧
     s.base.ood = DeepOOD.ood v.m (pub s.context) v.g o ∧
-    ∀ i ∈ q.queries, ∃ (x : Fin 301 → Base) (r : DeepTables.Pair Extension),
+    ∀ i ∈ q.queries, ∃ (x : Fin 301 → B) (r : DeepTables.Pair K),
       s.trees.row.payload i = row.encode x ∧ s.trees.quotient.payload i = quotient.encode r ∧
-      s.chain.valueAt i = r.mask + CompositionView.batched a.z (v.m.apply (rotation : Base)*a.z)
+      s.chain.valueAt i = r.mask + CompositionView.batched a.z (v.m.apply (rotation : B)*a.z)
         a.lam ((DeepVerifier.start v.m).position i) (fun j => v.m.apply (x j)) (r.low,r.high) o
   final : ∃ x, s.trees.last.payload 0 = terminal.encode x ∧ s.chain.terminal = List.ofFn x
   degree : s.chain.degree = TerminalSource.run s.chain.terminal
 
-set_option maxRecDepth 4096 in
-theorem inputs (raw : Initial v pub s q a p) :
-    DeepLog.Inputs (keys p) decoders v.m pub s q a := by
+/-- Keep the word counts symbolic during the arithmetic proof. This
+also avoids normalizing a full 19,328-byte frame inside the kernel. -/
+private theorem from_bytes (raw : Data row quotient ood terminal v pub s q a p)
+    (groups : (s : Stage) → Nat → Option (Fin s.arity → K)) :
+    DeepLog.Inputs (keys p) ⟨row.decode,quotient.decode,ood.decode,groups,terminal.decode⟩
+      v.m pub s q a := by
   refine ⟨raw.firstRoot,raw.secondRoot,raw.finalRoot,rfl,rfl,?_,?_,
     raw.degree.trans (TerminalSource.check_eq _)⟩
   · obtain ⟨o,label,impl,entries⟩ := raw.input
-    have decode := (ood.exact (a := o) (n := s.proof.oodPayload)).mpr label.symm
-    refine ⟨o,decode,DeepOOD.callback v.m pub (q := q) s.base a o impl,?_⟩
+    refine ⟨o,ood.exact.mpr label.symm,DeepOOD.callback v.m pub (q := q) s.base a o impl,?_⟩
     intro i hi _
     obtain ⟨x,r,rowLabel,pairLabel,eq⟩ := entries i hi
     exact ⟨x,r,read (h := 23) (by decide) raw.pos1 row x rowLabel,
       read (h := 23) (by decide) raw.pos2 quotient r pairLabel,eq⟩
   · obtain ⟨x,label,eq⟩ := raw.final
-    have pin := read (h := 1) (i := 0) (by decide) raw.pos9 terminal x label
-    exact ⟨x,pin,eq⟩
+    exact ⟨x,read (h := 1) (by decide) raw.pos9 terminal x label,eq⟩
+
+end
+
+variable (v : Verifier.Profile Base Extension) (pub : Nat → PublicData Extension)
+  (s : Attempt Extension) (q : Receipt)
+  (a : DeepDraws.Decoded v.g s.context q.prior.links q.prior.responses)
+
+abbrev Initial (p : Labels) := Data row quotient ood terminal v pub s q a p
+
+theorem inputs (raw : Initial v pub s q a p) :
+    DeepLog.Inputs (keys p) decoders v.m pub s q a :=
+  from_bytes row quotient ood terminal v pub s q a raw (fun stage => (group stage).decode)
 
 end
 end Fastpq.Security.DeepWire

@@ -3094,6 +3094,11 @@ pub(crate) fn lower_with_cap_diagnostics(
     let mut failures = Vec::new();
     for item in &program.items {
         let TypedItem::Function(function) = item;
+        if function.modifiers.is_lemma {
+            // Lemmas have proof obligations and may be unfolded in specifications.
+            // There is no runtime function or callable symbol for them.
+            continue;
+        }
         match lower_function_named(
             function,
             &function.name,
@@ -3606,7 +3611,8 @@ fn collect_statement_reads(statement: &TypedStatement, reads: &mut BTreeSet<Stri
         TypedStatement::Return(None)
         | TypedStatement::Break
         | TypedStatement::Continue
-        | TypedStatement::Prove(_) => {}
+        | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. } => {}
         TypedStatement::If {
             cond,
             then_branch,
@@ -3744,7 +3750,8 @@ fn collect_statement_mutations(statement: &TypedStatement, mutations: &mut BTree
         TypedStatement::Return(None)
         | TypedStatement::Break
         | TypedStatement::Continue
-        | TypedStatement::Prove(_) => {}
+        | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. } => {}
     }
 }
 /// Collect the names assigned by the blocks inside an expression.
@@ -4355,7 +4362,7 @@ fn lower_statement(
             apply_loop_phi(ctx, vars, &loop_phi);
         }
         // Proved by the verifier before code generation; emits nothing.
-        TypedStatement::Prove(_) => {}
+        TypedStatement::Prove(_) | TypedStatement::Ghost { .. } => {}
         TypedStatement::MapSet { map, key, value } => {
             let key_tmp = lower_expr(ctx, key, vars);
             let value_tmp = lower_expr(ctx, value, vars);

@@ -233,3 +233,59 @@ open Fastpq.Security
 #print axioms AdaptiveReplies.sequential
 #check AdaptiveReplies.example_bound
 #print axioms AdaptiveReplies.example_bound
+
+-- Canonical field encodings and the last verifier checks.
+#print DeepWire.Data
+#print DeepWire.Layer
+#check TerminalSource.folded
+#print axioms TerminalSource.folded
+#check TerminalSource.loop_eq
+#print axioms TerminalSource.loop_eq
+#check TerminalSource.check_eq
+#print axioms TerminalSource.check_eq
+#check TerminalSource.degree
+#print axioms TerminalSource.degree
+#check TerminalSource.affine
+#print axioms TerminalSource.affine
+#check DeepPayload.Codec.roundtrip
+#print axioms DeepPayload.Codec.roundtrip
+#check DeepPayload.Codec.exact
+#print axioms DeepPayload.Codec.exact
+#check DeepPayload.widths
+#print axioms DeepPayload.widths
+#check DeepOOD.callback
+#print axioms DeepOOD.callback
+#check DeepOOD.points
+#print axioms DeepOOD.points
+#check DeepWire.layer
+#print axioms DeepWire.layer
+#check DeepWire.inputs
+#print axioms DeepWire.inputs
+#check DeepWire.unique
+#print axioms DeepWire.unique
+#check DeepWire.logged
+#print axioms DeepWire.logged
+
+-- Bounds for arbitrary continuations from Boolean decisions.
+#print AdaptiveReplies.Tested
+#check BooleanTests.maximize
+#print axioms BooleanTests.maximize
+#check BooleanTests.bound
+#print axioms BooleanTests.bound
+#check AdaptiveReplies.local_test
+#print axioms AdaptiveReplies.local_test
+#check AdaptiveReplies.tested_sequential
+#print axioms AdaptiveReplies.tested_sequential
+#check AdaptiveReplies.tested_example
+#print axioms AdaptiveReplies.tested_example
+
+-- Count only successful reports on the real side, allowing arbitrary aborts.
+#print AdaptiveReplies.SuccessTests
+#check AdaptiveReplies.success_le
+#print axioms AdaptiveReplies.success_le
+#check AdaptiveReplies.success_lower
+#print axioms AdaptiveReplies.success_lower
+#check AdaptiveReplies.success_bound
+#print axioms AdaptiveReplies.success_bound
+#check AdaptiveReplies.success_sequential
+#print axioms AdaptiveReplies.success_sequential

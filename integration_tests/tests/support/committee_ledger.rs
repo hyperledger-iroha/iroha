@@ -226,6 +226,29 @@ impl History {
     }
 }
 
+/// Global confirmation can come from another validator. The next release key must
+/// target the block after the proposal on the reading peer, even when that peer lags.
+fn submit_and_observe_proposal<H>(
+    deadline: Instant,
+    submit: impl FnOnce() -> Result<H>,
+    observe_local: impl FnOnce(H, iroha::client::TransactionWaitOptions) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        Instant::now() < deadline,
+        "proposal submission deadline elapsed"
+    );
+    let hash = submit()?;
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    ensure!(!timeout.is_zero(), "proposal confirmation deadline elapsed");
+    observe_local(
+        hash,
+        iroha::client::TransactionWaitOptions {
+            timeout,
+            poll_interval: POLL,
+        },
+    )
+}
+
 /// One running ledger and the authority already established over it.
 pub struct Ledger<'a> {
     network: &'a Network,
@@ -668,14 +691,24 @@ impl<'a> Ledger<'a> {
         *self.active_release_key() = history.release_key;
         if !history.proposals.contains(&content) {
             let client = self.member(&operator)?;
+            let deadline = Instant::now() + WAIT;
             read_on_dedicated_thread(move || {
-                client.submit_validation_fee_proposal(
-                    &ValidationFeeProposalDraftRequestV1 {
-                        version: 1,
-                        proposal_operator: operator,
-                        proposal,
+                let client = client.with_request_deadline(deadline)?;
+                let request = ValidationFeeProposalDraftRequestV1 {
+                    version: 1,
+                    proposal_operator: operator,
+                    proposal,
+                };
+                submit_and_observe_proposal(
+                    deadline,
+                    || {
+                        client
+                            .submit_validation_fee_proposal(&request, parliament_submission::fee())
                     },
-                    parliament_submission::fee(),
+                    |hash, options| {
+                        client.wait_for_transaction_applied_local(hash, options)?;
+                        Ok(())
+                    },
                 )
             })
             .await?;
@@ -959,4 +992,55 @@ fn pricing_waits_for_a_whole_month_after_full_notice() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn proposal_waits_for_the_read_peer_before_selecting_the_installation_height() -> Result<()> {
+    let mut local_height = 57_u64;
+    let applied_height = 58;
+    let mut submissions = 0;
+    submit_and_observe_proposal(
+        Instant::now() + WAIT,
+        || {
+            submissions += 1;
+            Ok("proposal")
+        },
+        |hash, options| {
+            assert_eq!(hash, "proposal");
+            assert!(options.timeout > Duration::ZERO && options.timeout <= WAIT);
+            assert_eq!(options.poll_interval, POLL);
+            assert!(local_height < applied_height);
+            local_height = applied_height;
+            Ok(())
+        },
+    )?;
+    assert_eq!(local_height + 1, 59);
+    assert_eq!(submissions, 1);
+    Ok(())
+}
+
+#[test]
+fn proposal_timeout_never_resubmits_or_authorizes_the_next_step() {
+    let mut submissions = 0;
+    let result = submit_and_observe_proposal(
+        Instant::now() + WAIT,
+        || {
+            submissions += 1;
+            Ok("proposal")
+        },
+        |_, _| Err(eyre!("local application timed out")),
+    );
+    assert_eq!(submissions, 1);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "local application timed out"
+    );
+    assert!(
+        submit_and_observe_proposal::<()>(
+            Instant::now(),
+            || unreachable!("expired submission"),
+            |_, _| unreachable!("expired observation"),
+        )
+        .is_err()
+    );
 }

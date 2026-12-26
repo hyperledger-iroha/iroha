@@ -1036,7 +1036,11 @@ fn lint_state_path_stmt(stmt: &Statement, warnings: &mut Vec<LintWarning>) {
         Statement::Expr(expr) | Statement::Emit(expr) => lint_state_path_expr(expr, warnings),
         Statement::Return(Some(expr)) => lint_state_path_expr(expr, warnings),
         // Specifications perform no access.
-        Statement::Return(None) | Statement::Break | Statement::Continue | Statement::Prove(_) => {}
+        Statement::Return(None)
+        | Statement::Break
+        | Statement::Continue
+        | Statement::Prove(_)
+        | Statement::Ghost { .. } => {}
         Statement::If {
             cond,
             then_branch,
@@ -1236,7 +1240,11 @@ fn lint_opaque_access_stmt(stmt: &Statement, warnings: &mut Vec<LintWarning>) {
         }
         Statement::Expr(expr) | Statement::Emit(expr) => lint_opaque_access_expr(expr, warnings),
         Statement::Return(Some(expr)) => lint_opaque_access_expr(expr, warnings),
-        Statement::Return(None) | Statement::Break | Statement::Continue | Statement::Prove(_) => {}
+        Statement::Return(None)
+        | Statement::Break
+        | Statement::Continue
+        | Statement::Prove(_)
+        | Statement::Ghost { .. } => {}
         Statement::If {
             cond,
             then_branch,
@@ -1554,7 +1562,10 @@ fn lint_unused_state(program: &Program, warnings: &mut Vec<LintWarning>) {
                 record_expr_idents(target, &state_lookup, &mut used);
                 record_expr_idents(value, &state_lookup, &mut used);
             }
-            Statement::Expr(expr) | Statement::Emit(expr) | Statement::Prove(expr) => {
+            Statement::Expr(expr)
+            | Statement::Emit(expr)
+            | Statement::Prove(expr)
+            | Statement::Ghost { value: expr, .. } => {
                 record_expr_idents(expr, &state_lookup, &mut used);
             }
             Statement::Return(Some(expr)) => {
@@ -1757,7 +1768,8 @@ fn lint_statement_state_shadowing(
         | Statement::Return(_)
         | Statement::Break
         | Statement::Continue
-        | Statement::Prove(_) => {}
+        | Statement::Prove(_)
+        | Statement::Ghost { .. } => {}
         Statement::If {
             then_branch,
             else_branch,
@@ -1880,7 +1892,10 @@ fn lint_unused_parameters(program: &Program, warnings: &mut Vec<LintWarning>) {
                         record_expr_idents(target, &lookup, &mut used);
                         record_expr_idents(value, &lookup, &mut used);
                     }
-                    Statement::Expr(expr) | Statement::Emit(expr) | Statement::Prove(expr) => {
+                    Statement::Expr(expr)
+                    | Statement::Emit(expr)
+                    | Statement::Prove(expr)
+                    | Statement::Ghost { value: expr, .. } => {
                         record_expr_idents(expr, &lookup, &mut used);
                     }
                     Statement::Return(Some(expr)) => {
@@ -2062,7 +2077,8 @@ fn lint_unreachable_after_return(program: &Program, warnings: &mut Vec<LintWarni
                         | Statement::Emit(_)
                         | Statement::Break
                         | Statement::Continue
-                        | Statement::Prove(_) => {}
+                        | Statement::Prove(_)
+                        | Statement::Ghost { .. } => {}
                     }
                 }
             }
@@ -2220,6 +2236,7 @@ fn record_statement_idents(
         | Statement::Expr(value)
         | Statement::Emit(value)
         | Statement::Prove(value)
+        | Statement::Ghost { value, .. }
         | Statement::Return(Some(value)) => record_expr_idents(value, lookup, hits),
         Statement::AssignExpr { target, value, .. } => {
             record_expr_idents(target, lookup, hits);
@@ -2467,7 +2484,11 @@ fn lint_trigger_specs_in_stmt(stmt: &Statement, func_name: &str, warnings: &mut 
             lint_trigger_specs_in_expr(map, func_name, warnings);
             lint_trigger_specs_in_block(body, func_name, warnings);
         }
-        Statement::Return(None) | Statement::Break | Statement::Continue | Statement::Prove(_) => {}
+        Statement::Return(None)
+        | Statement::Break
+        | Statement::Continue
+        | Statement::Prove(_)
+        | Statement::Ghost { .. } => {}
     }
 }
 fn lint_trigger_specs_in_expr(expr: &Expr, func_name: &str, warnings: &mut Vec<LintWarning>) {
@@ -2629,7 +2650,11 @@ fn collect_pointer_literals_from_stmt(
         Statement::Return(Some(expr)) => {
             collect_pointer_literals_from_expr(expr, constructors, counts);
         }
-        Statement::Return(None) | Statement::Break | Statement::Continue | Statement::Prove(_) => {}
+        Statement::Return(None)
+        | Statement::Break
+        | Statement::Continue
+        | Statement::Prove(_)
+        | Statement::Ghost { .. } => {}
         Statement::If {
             cond,
             then_branch,
@@ -2881,7 +2906,8 @@ fn lint_unused_pointer_constructor(
         | Statement::AssignExpr { .. }
         | Statement::Break
         | Statement::Continue
-        | Statement::Prove(_) => {}
+        | Statement::Prove(_)
+        | Statement::Ghost { .. } => {}
     }
 }
 fn lint_unused_pointer_constructor_block(
@@ -2944,6 +2970,7 @@ fn walk_statement<'a>(statement: &'a Statement, visit: &mut dyn FnMut(Visit<'a>)
         | Statement::Expr(value)
         | Statement::Emit(value)
         | Statement::Prove(value)
+        | Statement::Ghost { value, .. }
         | Statement::Return(Some(value)) => walk_expr(value, visit),
         Statement::AssignExpr { target, value, .. } => {
             walk_expr(target, visit);

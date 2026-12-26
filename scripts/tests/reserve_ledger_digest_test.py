@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -127,3 +128,51 @@ def test_prometheus_rendering_keeps_exact_decimal_text_and_writer_is_callable(
     output = tmp_path / "reserve.prom"
     digest._write_prometheus(output, [summary])
     assert output.read_text(encoding="utf-8") == "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_digest_cli_preserves_single_and_batch_formats(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    batch: bool,
+) -> None:
+    first = tmp_path / "first.json"
+    first.write_text(json.dumps(exact_ledger()), encoding="utf-8")
+    output = tmp_path / "reports" / "digest.json"
+    markdown = output.with_suffix(".md")
+    args = ["digest", "--ledger", str(first), "--label", "One", "--label", ""]
+    if batch:
+        second = tmp_path / "second.json"
+        empty = exact_ledger(quote_path=None, rent_due=None, reserve_shortfall=None)
+        second.write_text(json.dumps(empty), encoding="utf-8")
+        args.extend(["--ledger", str(second)])
+    args.extend(["--print", "--out-json", str(output), "--out-md", str(markdown)])
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(digest, "_current_timestamp", lambda: "2026-07-13T00:00:00Z")
+    digest.main()
+
+    rendered = output.read_text(encoding="utf-8")
+    assert capsys.readouterr().out == rendered
+    payload = json.loads(rendered)
+    lines = markdown.read_text(encoding="utf-8").splitlines()
+    assert lines.count("*Generated:* 2026-07-13T00:00:00Z") == (2 if batch else 1)
+    assert lines.count("*Quote:* `quote.json`") == 1
+    assert lines.count("| rent | 1.000000001 |") == 1
+    if batch:
+        assert [row["label"] for row in payload] == ["One", "second"]
+        assert [line for line in lines if line.startswith("##")] == [
+            "## One",
+            "### Transfer Feed",
+            "## second",
+        ]
+        assert "| Rent due (XOR) | 0 |" in lines
+    else:
+        assert payload["label"] == "One"
+        assert "*Label:* `One`" in lines
+        assert "## Transfer Feed" in lines
+
+
+def test_batch_checks_label_count_before_opening_ledgers() -> None:
+    with pytest.raises(SystemExit, match="same number of --label values"):
+        digest.summarize_ledgers([Path("a"), Path("b")], ["one"])

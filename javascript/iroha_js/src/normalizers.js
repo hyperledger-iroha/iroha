@@ -18,10 +18,7 @@ import {
 const TEXT_MUST_BE_A_NON_EMPTY_STRING = " must be a non-empty string";
 const TEXT_MUST_BE_A_CANONICAL_BASE58_ASSET_DEFINITION_ID = " must be a canonical Base58 asset definition id";
 const TEXT_MUST_BE_A_CANONICAL_I105_ACCOUNT_ID = " must be a canonical I105 account id";
-const TEXT_DOMAIN_DATASPACE_FORM = "<domain>.<dataspace> form";
-const TEXT_DATASPACE_OR_NAME = "<dataspace> or <name>";
 const TEXT_MUST_BE_AN_EVEN_LENGTH_HEXADECIMAL_STRING = " must be an even-length hexadecimal string";
-const TEXT_MUST_USE_NAME = " must use <name>";
 
 
 export { ValidationError, ValidationErrorCode };
@@ -640,63 +637,27 @@ export function normalizeToriiAccountReference(value, name = "account_id") {
   return tryNormalizeI105AccountId(literal, name) ?? "";
 }
 
-function normalizeAliasScope(scope, name, separator) {
-  const parts = scope.split(".");
-  if (parts.length === 0 || parts.length > 2) {
-    fail(
-      ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-      name,
-    );
-  }
-  for (const part of parts) {
-    if (!ALIAS_SCOPE_SEGMENT_PATTERN.test(part)) {
-      fail(
-        ValidationErrorCode.INVALID_STRING,
-        `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-        name,
-      );
-    }
-  }
-  return parts.join(".");
+function isAliasScope(scope) {
+  const parts = scope.split(".", 3);
+  return parts.length <= 2 && parts.every((part) => ALIAS_SCOPE_SEGMENT_PATTERN.test(part));
 }
 
 function normalizeScopedAlias(value, name, separator, options = {}) {
-  const raw = assertString(value, name).trim();
-  if (raw.length === 0 || /\s/.test(raw)) {
+  const alias = assertString(value, name).trim().toLowerCase();
+  const [local, scope, extra] = alias.split(separator, 3);
+  if (
+    !local || !scope || extra !== undefined || /\s/.test(alias) ||
+    !ALIAS_LOCAL_PATTERN.test(local) ||
+    (options.rejectI105Local && tryNormalizeI105AccountId(local, `${name}.local`)) ||
+    !isAliasScope(scope)
+  ) {
     fail(
       ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
+      `${name} must use <name>${separator}<dataspace> or <name>${separator}<domain>.<dataspace> form`,
       name,
     );
   }
-  const firstIndex = raw.indexOf(separator);
-  const lastIndex = raw.lastIndexOf(separator);
-  if (firstIndex <= 0 || firstIndex !== lastIndex || lastIndex >= raw.length - 1) {
-    fail(
-      ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-      name,
-    );
-  }
-  const local = raw.slice(0, firstIndex).trim().toLowerCase();
-  const scope = raw.slice(lastIndex + 1).trim().toLowerCase();
-  if (!ALIAS_LOCAL_PATTERN.test(local)) {
-    fail(
-      ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-      name,
-    );
-  }
-  if (options.rejectI105Local && tryNormalizeI105AccountId(local, `${name}.local`)) {
-    fail(
-      ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-      name,
-    );
-  }
-  const normalizedScope = normalizeAliasScope(scope, name, separator);
-  return `${local}${separator}${normalizedScope}`;
+  return alias;
 }
 
 export function normalizeAccountAliasFqn(value, name = "alias_fqn") {
