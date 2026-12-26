@@ -292,6 +292,7 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sample_commit_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_coset_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_owner_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_readonly_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_union.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_shared_fft_powers_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_linear_tests.rs",
@@ -996,6 +997,7 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_coset.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_coset_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_owner_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_readonly_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_reuse_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_fp4_air_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_shared_fft_powers_tests.rs",
@@ -2118,6 +2120,10 @@
             "role": "source"
           },
           {
+            "path": "crates/iroha_core_zk/src/kaigi_client_v1/statement.rs",
+            "role": "source"
+          },
+          {
             "path": "crates/iroha_core_zk/src/kaigi_usage_v1_tests.rs",
             "role": "test"
           },
@@ -2195,10 +2201,6 @@
           },
           {
             "path": "crates/iroha_js_host/src/kaigi_authorization_v1.rs",
-            "role": "source"
-          },
-          {
-            "path": "crates/iroha_js_host/src/kaigi_proof_v1.rs",
             "role": "source"
           },
           {
@@ -3809,6 +3811,7 @@
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_resources.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_retained_rfc.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_coset_tests.rs",
+            "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_selected_readonly_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_sha_union.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_shared_fft_powers_tests.rs",
             "crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_terminal_linear_tests.rs",

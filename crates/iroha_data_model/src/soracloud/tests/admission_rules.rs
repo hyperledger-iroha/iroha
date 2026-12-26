@@ -223,7 +223,6 @@ fn public_routes_stay_below_the_torii_gateway_mount() {
         "/api/../v1",
         "/api/%76",
         "api",
-        "",
     ] {
         assert_soracloud_invalid_field(
             check(prefix, SoraRouteVisibilityV1::Public)
@@ -231,6 +230,13 @@ fn public_routes_stay_below_the_torii_gateway_mount() {
             "route.path_prefix",
         );
     }
+    assert!(matches!(
+        check("", SoraRouteVisibilityV1::Public),
+        Err(SoracloudManifestError::EmptyField {
+            manifest: "sora service manifest",
+            field: "route.path_prefix",
+        })
+    ));
     check("/internal", SoraRouteVisibilityV1::Internal)
         .expect("an internal route does not use the public gateway");
 }

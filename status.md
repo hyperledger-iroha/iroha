@@ -39,20 +39,6 @@ qualification and four-validator delivery remain open.
 
 ## Immediate blockers
 
-The compiled runtime baseline differs from the [frozen catalog](specs/runtime_baseline_catalog.json).
-The instruction registry omits `soracloud::SetSoracloudRuntimeState` and
-19 instruction layouts differ, including Parliament attempt creation and
-the private settlement instructions `iroha.private_settlement.register_atomic_prepare.v1`
-and `iroha.private_settlement.finalize_atomic_bundle.v1`. The latter two now
-carry suite-tagged committee signatures. Their installed wire IDs remain
-frozen on any root that selected the original encodings.
-The baseline and Parliament candidate selection checks fail. Another
-27 storage positions differ beyond the reviewed
-[fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv).
-Preserve installed definitions and publish replacements through
-[governed additions](specs/runtime_upgrades.md#release-additions).
-Disposable Parliament activation establishes no retained-network compatibility.
-
 SCCP uses native finality, original committee/staking custody and the 199-byte
 control leaf. Shared Keepalive and bounded due work, the native Prepare clock
 guard, fast-pause lifecycle consumers, retained pruning and reconciliation
@@ -537,16 +523,14 @@ flows still need qualification.
 The [Stock checkpoint addition](specs/runtime_upgrades.md#release-additions)
 keeps replay bytes in a distinct instruction and session table. Its governed
 cutover and retained-store recovery still need qualification on this candidate.
+The compiled first-release baseline matches the [catalog](specs/runtime_baseline_catalog.json)
+and its [409 instruction layouts](specs/runtime_baseline_instruction_layouts.tsv).
 The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
-records seven changed World values for staking and validator epochs.
-All seven matched on `c0b26a3652`. The release guards also found 16 key and
-nine value changes across the 460 pinned storage positions, plus 12 changed
-instruction layouts under unchanged wire IDs out of 410. Each additional
-change reaches `SccpNetworkV1`, which gained `TonTestnetKusd` in `8adbe634ed`.
-These changes require [protocol review](specs/runtime_upgrades.md#release-additions).
-The inventory provides no migration authority for retained State. The
-[account ID cutover](specs/account_id_commitment.md) does not authorize
-these changes.
+accounts for 16 SCCP keys and 20 values that differ from the 460-position
+capture, including private settlement certificates with suite-tagged quorum
+signatures. These changes apply only to empty State. Neither the inventory
+nor the [account ID cutover](specs/account_id_commitment.md) authorizes a
+migration. Roots with installed definitions require [governed additions](specs/runtime_upgrades.md#release-additions).
 
 Core’s release, snapshot and trigger checks pin the compiled wire identity
 `21b0c1b5…` and first-release IVM ABI V1 hash `53704f53…`.

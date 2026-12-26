@@ -1558,12 +1558,33 @@ fn mock_request_signatures(request: &CapturedHttpRequest) -> Option<Vec<Manifest
         .map(|service| service.get("provenance"));
     let own = ["provenance", "bundle_provenance", "finalize_provenance"]
         .into_iter()
-        .map(|name| request.get(name))
-        .filter(Option::is_some);
+        .filter_map(|name| request.get(name));
+    // Top-level fields depend on the endpoint. Every listed service must be signed.
     services
-        .chain(own)
+        .chain(own.map(Some))
         .map(|signature| json::from_value(signature?.clone()).ok())
         .collect()
+}
+#[test]
+fn mock_request_signatures_requires_each_service_before_the_app() {
+    let key = soracloud_fixture_key_pair(0x36);
+    let service = signed_manifest_provenance(&key, b"service").unwrap();
+    let app = signed_manifest_provenance(&key, b"app").unwrap();
+    let signatures = |entry: Value| {
+        let body = norito::json!({
+            "upgrade_services": [entry],
+            "provenance": app
+        });
+        mock_request_signatures(&CapturedHttpRequest {
+            method: "POST".to_owned(),
+            path: "/v1/soracloud/apps/upgrade".to_owned(),
+            api_token: None,
+            body: json::to_vec(&body).unwrap(),
+        })
+    };
+    assert!(signatures(norito::json!({})).is_none());
+    let signed = norito::json!({"provenance": service});
+    assert_eq!(signatures(signed), Some(vec![service, app]));
 }
 /// Add the instructions that Torii drafts for `request` to a draft that has none.
 fn mock_complete_draft(
@@ -1856,22 +1877,20 @@ fn a_draft_holds_exactly_the_changes_that_the_request_signed() {
     assert_eq!(decode(&draft(&[web, api, app])).unwrap().len(), 3);
     let (older, foreign_key) = (sign("older app"), soracloud_fixture_key_pair(0x35));
     let foreign = signed_manifest_provenance(&foreign_key, b"app").expect("sign foreign change");
+    let mut repeated = draft(&[web, api, app]);
+    repeated.push(repeated[2].clone());
     for refused in [
-        vec![web, app],
-        vec![web, api, api, app],
-        vec![api, web, app],
-        vec![web, api, &older],
-        vec![web, api, &foreign],
+        draft(&[web, app]),
+        draft(&[web, api, api, app]),
+        draft(&[api, web, app]),
+        draft(&[web, api, &older]),
+        draft(&[web, api, &foreign]),
+        repeated,
     ] {
-        let error = decode(&draft(&refused))
-            .expect_err("another change")
-            .to_string();
+        let error = decode(&refused).expect_err("another change").to_string();
         assert!(error.contains("other changes"), "{error}");
         assert!(error.contains("No transaction was signed"), "{error}");
     }
-    let mut repeated = draft(&[web, api, app]);
-    repeated.push(repeated[2].clone());
-    decode(&repeated).expect_err("a second app mutation");
 }
 #[test]
 fn decode_soracloud_tx_instructions_accepts_framed_payloads() {

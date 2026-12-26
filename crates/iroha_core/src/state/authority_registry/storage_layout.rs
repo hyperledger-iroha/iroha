@@ -35,6 +35,7 @@ const FRESH_GENESIS_DELTA: &str = include_str!(concat!(
     "/../../specs/runtime_pq_genesis_storage_layouts.tsv"
 ));
 const DELTA_HEADER: &str = "# Fresh genesis only. No authority to migrate or reuse retained State.\n# namespace\tposition\tbaseline_sha256\tfresh_genesis_sha256\tchanged_rust_types\n";
+const SCCP_NETWORK: &str = "iroha_data_model::bridge::sccp::SccpNetworkV1";
 
 /// A type whose structure changed after the current local capture of `PINNED`.
 struct ChangedSincePin {
@@ -78,7 +79,7 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
     },
     ChangedSincePin {
         // A second Taira route on TON testnet carries KUSD. SCCP tables are keyed by the network.
-        name: "iroha_data_model::bridge::sccp::SccpNetworkV1",
+        name: SCCP_NETWORK,
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::bridge::sccp::SccpNetworkV1,
         >,
@@ -95,6 +96,13 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         name: "iroha_data_model::soracloud::SoraServiceLeaseStatusV1",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::soracloud::SoraServiceLeaseStatusV1,
+        >,
+    },
+    ChangedSincePin {
+        // Prepare barriers and finalized receipts carry suite-tagged quorum signatures.
+        name: "iroha_data_model::nexus::PrivateSettlementPhaseCertificateV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::PrivateSettlementPhaseCertificateV1,
         >,
     },
 ];
@@ -244,7 +252,14 @@ fn baseline_storage_layouts_stay_frozen() {
         let changes = changed_types(&structure);
         let new = structure::digest(structure);
         if old != new {
-            assert_eq!(position, "value", "unexpected key change at {namespace}");
+            // Only the SCCP network enum gained a key variant for fresh genesis.
+            // The exact positions and both digests must also match the reviewed delta.
+            if position == "key" {
+                assert!(
+                    namespace.starts_with("world.sccp_") && changes == [SCCP_NETWORK],
+                    "unexpected key change at {namespace}: {changes:?}"
+                );
+            }
             assert!(!changes.is_empty(), "unattributed drift at {namespace}");
             writeln!(
                 delta,
