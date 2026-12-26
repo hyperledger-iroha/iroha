@@ -22289,11 +22289,11 @@ exec python3 /tmp/inrou-health.py
         );
         assert_eq!(replica.health_status, SoraServiceHealthStatusV1::Healthy);
         assert_eq!(manager.hosted_http_workers.lock().len(), 1);
-        assert!(
-            service_dir
-                .join("replicas/replica-0001/firecracker-config.json")
-                .exists()
-        );
+        let replica_dir = hosted_http_replica_materialization_dir(&service_dir, 1);
+        let unused_socket = replica_dir.join("firecracker.sock");
+        assert!(unused_socket.as_os_str().len() >= 108);
+        assert!(!unused_socket.exists());
+        assert!(replica_dir.join("firecracker-config.json").is_file());
         assert!(
             temp_dir
                 .path()
@@ -22313,6 +22313,26 @@ exec python3 /tmp/inrou-health.py
                 .expect("replica listen base url"),
             bundle.container.lifecycle.healthcheck_path.as_deref(),
         )?;
+
+        // Reconcile an exited worker against the same long directory. Check
+        // the replacement itself so a stale healthy snapshot cannot pass.
+        let worker_key = (
+            bundle.service.service_name.to_string(),
+            bundle.service.service_version.clone(),
+            1_u16,
+        );
+        let original = manager.hosted_http_workers.lock()[&worker_key].clone();
+        original.lock().stop();
+        manager.reconcile_once()?;
+        let replacement = manager.hosted_http_workers.lock()[&worker_key].clone();
+        assert!(!Arc::ptr_eq(&original, &replacement));
+        let listen_url = replacement.lock().listen_base_url.clone();
+        probe_hosted_http_health(
+            &listen_url,
+            bundle.container.lifecycle.healthcheck_path.as_deref(),
+        )?;
+        assert!(!unused_socket.exists());
+        assert!(replica_dir.join("firecracker-config.json").is_file());
         Ok(())
     }
 
