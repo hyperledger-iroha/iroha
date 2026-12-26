@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - "formal/lean/**"
+      - "formal/fastpq_ark/**"
       - "ci/install_pinned_lean.sh"
       - "ci/provision_hosted_build_swap.py"
       - "scripts/tests/hosted_build_swap_test.py"
@@ -103,6 +104,7 @@ on:
       - "scripts/formal/amx_decision_replay.py"
       - "scripts/formal/amx_relay_replay.py"
       - "pytests/scripts/fastpq_amx_contract_test.py"
+      - "pytests/scripts/fastpq_export_test.py"
       - "pytests/scripts/fastpq_*_refinement_test.py"
       - "crates/fastpq_isi/src/**"
       - "crates/fastpq_prover/src/**"
@@ -299,7 +301,7 @@ jobs:
           python3 -B -m pytest -q pytests/scripts/sumeragi_kernel_refinement_test.py pytests/scripts/sumeragi_kernel_lookup_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_field_refinement_test.py pytests/scripts/sumeragi_field_arithmetic_test.py
           python3 -B -m pytest -q pytests/scripts/sumeragi_replay_test.py pytests/scripts/sumeragi_contract_test.py pytests/scripts/fastpq_amx_contract_test.py
-          python3 -B -m pytest -q pytests/scripts/fastpq_*_refinement_test.py
+          python3 -B -m pytest -q pytests/scripts/fastpq_*_refinement_test.py pytests/scripts/fastpq_export_test.py
   conformance:
     runs-on: ubuntu-24.04
     timeout-minutes: 120

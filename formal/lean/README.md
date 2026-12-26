@@ -1462,11 +1462,15 @@ python3 -B scripts/formal/fastpq_amx_contract.py --check
 python3 -B scripts/formal/fastpq_public_replay.py
 python3 -B scripts/formal/fastpq_degree_replay.py
 python3 -B scripts/formal/fastpq_challenge_replay.py
+python3 -B scripts/formal/fastpq_decoder_refinement.py --check
+python3 -B scripts/formal/fastpq_schedule_refinement.py --check
+python3 -B scripts/formal/fastpq_merkle_refinement.py --check
+python3 -B scripts/formal/fastpq_walk_refinement.py --check
 python3 -B scripts/formal/fastpq_transform_replay.py
 python3 -B scripts/formal/amx_reservation_replay.py
 python3 -B scripts/formal/amx_decision_replay.py
 python3 -B scripts/formal/amx_relay_replay.py
-pytest -q pytests/scripts/fastpq_amx_contract_test.py
+pytest -q pytests/scripts/fastpq_amx_contract_test.py pytests/scripts/fastpq_*_refinement_test.py
 ```
 
 Each target audits its theorems' transitive axiom dependencies. The source checker follows imports from the two targets, checks every proof module is included, and pins the Rust items listed in its `-- Rust:` comments. After a relevant change, review the model and its assumptions, then record the review with `python3 -B scripts/formal/fastpq_amx_contract.py --refresh`.
@@ -1568,10 +1572,11 @@ budget. A whole raw tape counts as one oracle call.
 | Experiment | Bound | Lean theorem |
 | --- | --- | --- |
 | False AIR acceptance with ten independent challenges | $<2^{-198}$ | [`Concrete.indexed`](Fastpq/Security/ConcreteExecution.lean) |
-| Classical Fiat–Shamir, $t=2^{40}$ calls | $<2^{-157}$ | [`DeepClassical.example_bound`](Fastpq/Security/DeepClassical.lean) |
-| Quantum Fiat–Shamir, $t=2^{40}$ calls | $\le 2^{-114}$ | [`VerifierLog.quantum_example`](Fastpq/Security/VerifierLog.lean) |
+| Classical Fiat–Shamir, $t=2^{40}$ calls | $<2^{-157}$ | [`ReceiptGame.example_bound`](Fastpq/Security/ReceiptGame.lean) |
+| Quantum Fiat–Shamir, $t=2^{40}$ calls | $\le 2^{-114}$ | [`DeepEndToEnd.quantum`](Fastpq/Security/DeepEndToEnd.lean) |
 | Sampling failure in one independent attempt | $<2^{-139}$ | [`SimulatorLaw.stream_bound`](Fastpq/Security/SimulatorLaw.lean) |
-| Absolute difference in output probabilities for one simulated reply at $t=2^{40}$ | $<2^{-72}$ | [`RawSequence.one_request`](Fastpq/Security/RawSequence.lean) |
+| Absolute difference in output probabilities for one simulated reply at $t=2^{40}$ | $<2^{-72}$ | [`AdaptiveReplies.one_request`](Fastpq/Security/AdaptiveReplies.lean) |
+| Adaptive schedule of $m$ replies at $t=2^{40}$ | $\le\min(1,m2^{-72})$ | [`AdaptiveReplies.example_bound`](Fastpq/Security/AdaptiveReplies.lean) |
 
 **Soundness.** [`Compiled.Satisfiable`](Fastpq/Security/Compiled.lean) asks for base-valued
 rows that make all 923 constraints vanish on the trace subgroup. When this
@@ -1623,6 +1628,26 @@ finite real-amplitude circuit through two reflections per XOR query,
 a copied verifier log and projection onto accepting outcomes. Both
 budgets include preprocessing and verification.
 
+[`DeepDraws`](Fastpq/Security/DeepDraws.lean) recovers the challenge
+vectors and nine roots from an accepted prefix. [`MerkleExecution`](Fastpq/Security/MerkleExecution.lean)
+derives the log permutation for serial and parallel frontiers.
+[`DeepEndToEnd.replay`](Fastpq/Security/DeepEndToEnd.lean) reconstructs the
+initial values, all five queried groups along each path and the terminal
+check from those calls and the decoded payload equations. The same proof
+applies when the verifier log is contained in a larger table. It needs
+distinct tagged outputs only for replay. The probability bounds already
+account for collisions.
+
+[`DeepPayload.Codec.exact`](Fastpq/Security/DeepPayload.lean) proves
+that a payload label decodes to a value exactly when it is the value's
+canonical encoding. The row, quotient and mask, out-of-domain answers
+and terminal vector occupy 2,408, 96, 19,328 and 4,096 bytes respectively.
+A group of arity $a$ occupies $32a$ bytes. [`DeepWire.logged`](Fastpq/Security/WireReceipt.lean)
+uses the unique reading of the transcript, public position labels, the
+923-term [residue loop](Fastpq/Security/DeepOOD.lean) and the
+[terminal scan](Fastpq/Security/TerminalSource.lean) to establish the
+receipt equations from the actual per-leaf inputs and computations.
+
 **Zero knowledge.** [`compiledSimulation`](Fastpq/Security/Privacy.lean)
 gives equal event counts for the honest openings and a witness-free simulator
 at fixed successful challenges. [`Retention.uniform`](Fastpq/Security/Retention.lean)
@@ -1643,12 +1668,41 @@ equality for a common abort response and charges at most the sampling
 failure probability for differing aborts.
 
 For $m$ sequential adaptive requests with no intervening observer queries
-during a reply, [`RawSequence.sequential`](Fastpq/Security/RawSequence.lean)
+during a reply, [`AdaptiveReplies.sequential`](Fastpq/Security/AdaptiveReplies.lean)
 bounds the absolute difference in output probabilities by
 $\min(1,m(272u+2tv+\epsilon_{\rm abort}))$. Here $k=p^4$, $L=2^{23}$,
 $u,v\ge0$, $u^2\ge t/k$ and $v^2\ge(1+40L)/k$. The terms cover 136
 programming batches, at most $t$ later reads and sampling failure.
 Count each child and each retry as a request.
+
+[`RawExecution`](Fastpq/Security/RawExecution.lean) evaluates the original
+and replacement operations on a common sample space. A cut specifies how
+the samples partition into histories and local coins, the gate action on
+each sample and the measurement. The two descriptions at an internal cut
+then give equal probabilities. [`RequestIteration`](Fastpq/Security/RequestIteration.lean)
+works backwards from the final decision. Averaging the same transition
+cannot increase the maximum difference between two future tests. Replacing
+one more reply therefore adds at most the one-request error, even if the
+histories reached in the two experiments differ.
+
+[`AdaptiveReplies.tested_example`](Fastpq/Security/BooleanReplies.lean)
+needs circuit realizations only for Boolean decisions on the next
+history. For finite output laws $P,Q$, a score $0\le f\le1$ obeys
+$\sum_h f(h)(P(h)-Q(h))\le\sum_{h:P(h)\ge Q(h)}(P(h)-Q(h))$.
+[`BooleanTests.maximize`](Fastpq/Security/BooleanTests.lean) groups
+repeated outputs before taking this sum. Exchanging the laws proves the
+other direction with the same budget. A single witness is fixed for each
+history before the decision is chosen.
+
+[`AdaptiveReplies.success_sequential`](Fastpq/Security/SuccessTests.lean)
+also gives $\min(1,m2^{-72})$ without matching the two abort flags.
+Here the circuit must realize the event “the real run succeeds and the
+test accepts.” Write $A$ for acceptance, $U$ for a successful real reply,
+and $P,Q$ for the real and simulated history laws. The simulator includes
+its abort response. For $b=2^{-72}$, the one-sided estimate gives
+$P(A)\ge P(A\cap U)>Q(A)-b$. Applying it to the complementary test
+gives $P(A)<Q(A)+b$. This argument uses the same error budget even when
+the real abort response depends on history.
 
 **Scope of the checks.** The main Lean project keeps the coding premise
 explicit. The [curve interface](Fastpq/Security/Curve.lean) and
@@ -1656,19 +1710,37 @@ explicit. The [curve interface](Fastpq/Security/Curve.lean) and
 the unweighted result from the q77 verifier. A kernel audit of this project
 alone does not discharge that premise.
 
-* The Rust correspondence still requires the right frame labels, route keys
-  and byte decoders. For a successful receipt, [`Recorded`](Fastpq/Security/VerifierLog.lean)
-  requires the actual call log up to permutation and successful replay when
-  tagged outputs are distinct. Ledger validity also requires correspondence
-  with the AIR relation.
+Run `bash formal/fastpq_ark/check.sh` from the repository root with Lean
+4.36.0 available to check the coding premise. The script stages the model
+in a separate directory and builds the pinned ArkLib curve theorem.
+[`Curve.proved`](../fastpq_ark/CurveProof.lean) connects that theorem to
+the four larger domains. [The Appendix C results](../fastpq_ark/Verified.lean)
+use the same interface as the standalone model. The script checks the
+export for every requested theorem and permits only `propext`,
+`Classical.choice` and `Quot.sound`. It then runs
+`leanchecker --from-export` to replay the proofs and their mathematical
+dependencies in an empty kernel.
+
+* For each accepted Rust execution, [`Verified.Encoded`](../fastpq_ark/Verified.lean)
+  requires the actual callback trace, decoded challenges, canonical
+  payloads and computations for the five folds. [`DeepWire.logged`](Fastpq/Security/WireReceipt.lean)
+  derives the typed receipt from these inputs. The source checks cover
+  individual translated functions. Applying the AIR result to ledger
+  validity also requires correspondence between the ledger rules and
+  the AIR relation.
 * The circuit model assumes the indicated basis, work operations and copied
   output representation. Compiling arbitrary adversary code to that circuit
   is outside this proof.
 * The simulation uses uniform independent raw draws, typed fresh targets,
   conditional populations after disclosure and isometric continuations.
-  [`RawSequence.Consistent`](Fastpq/Security/RawSequence.lean) requires
-  equality of measured probabilities at adjacent experiments. Showing that
-  an implementation supplies those distributions and joins remains open.
+  [`AdaptiveReplies.Certified`](Fastpq/Security/AdaptiveReplies.lean) requires
+  the sampler's abort behavior and a circuit realization for every history
+  and bounded continuation. The alternative [`Tested`](Fastpq/Security/BooleanReplies.lean)
+  condition restricts these obligations to supported draws and Boolean
+  tests. The [batch](Fastpq/Security/RawPartition.lean)
+  and [later read](Fastpq/Security/RawReadPartition.lean) constructors
+  derive the weights from finite sample layouts. An implementation still
+  needs to supply the layouts and prove its pointwise gate operations.
 
 The results concern ideal oracles. Concrete SHA3/SHAKE security, entropy,
 side channels and knowledge extraction are outside these claims. The

@@ -145,11 +145,16 @@ def main():
             " ".join([str(i), raw.hex(), *(frame.hex() for frame in frames)]) + "\n"
             for _, i, raw, _, frames in samples
         )
-        result = subprocess.run(
-            ["cargo", "run", "--quiet", "--offline", "--manifest-path", str(manifest),
-             "--target-dir", str(work / "target")],
-            input=requests, text=True, stdout=subprocess.PIPE, check=True, cwd=ROOT,
-        )
+        # A single reply can fill the output pipe while the parent is
+        # still writing later tapes. Let the harness read at its own pace.
+        request_path = work / "requests.txt"
+        request_path.write_text(requests, encoding="ascii")
+        with request_path.open("rb") as stream:
+            result = subprocess.run(
+                ["cargo", "run", "--quiet", "--offline", "--manifest-path", str(manifest),
+                 "--target-dir", str(work / "target")],
+                stdin=stream, text=True, stdout=subprocess.PIPE, check=True, cwd=ROOT,
+            )
         data, trace = work / "raw.bin", work / "rust.txt"
         with data.open("wb") as tapes, trace.open("w") as rows:
             for sample, reply in zip(samples, result.stdout.splitlines(), strict=True):

@@ -5,12 +5,14 @@ import Fastpq.HonestVerifier
 import Fastpq.Geometry
 import Fastpq.Quotient
 import Fastpq.QuerySampler
-import Fastpq.Security.AdaptiveReplies
+import Fastpq.Security.BooleanReplies
 import Fastpq.Security.ConcreteExecution
 import Fastpq.Security.DeepGame
 import Fastpq.Security.RawReadPartition
 import Fastpq.Security.ReceiptGame
+import Fastpq.Security.SuccessTests
 import Fastpq.Security.Verifier
+import Fastpq.Security.WireReceipt
 import Fastpq.Security.ZeroKnowledge
 import Fastpq.Examples
 import Lean

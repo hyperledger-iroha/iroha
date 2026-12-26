@@ -8,6 +8,9 @@ should apply. Amounts are canonical exact XOR decimal strings. This helper
 validates that public contract without a legacy micro-XOR conversion, computes
 a digest, and optionally writes Markdown/JSON summaries that can be attached
 to runbooks or piped into automation.
+
+Requires Python 3.11+ and local ledger JSON files. No environment variables
+are needed. By default the digest is printed and no files are written.
 """
 
 from __future__ import annotations
@@ -144,51 +147,11 @@ def _build_transfer_entries(
     return transfers
 
 
-def _write_json(path: Path, summaries: List[Dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload: Any
-    if len(summaries) == 1:
-        payload = summaries[0]
-    else:
-        payload = summaries
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-
-
 def _write_markdown(path: Path, summaries: List[Dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if len(summaries) == 1:
-        summary = summaries[0]
-        lines = [
-            "# Reserve Ledger Digest",
-            "",
-            f"*Generated:* {summary['generated_at_utc']}",
-        ]
-        if summary.get("label"):
-            lines.append(f"*Label:* `{summary['label']}`")
-        if summary.get("quote_path"):
-            lines.append(f"*Quote:* `{summary['quote_path']}`")
-        lines.extend(
-            [
-                "",
-                "| Field | Value |",
-                "|-------|-------|",
-                f"| Instruction count | {summary['instruction_count']} |",
-                f"| Rent due (XOR) | {summary.get('rent_due_xor') or '0'} |",
-                f"| Reserve shortfall (XOR) | {summary.get('reserve_shortfall_xor') or '0'} |",
-                f"| Top-up shortfall (XOR) | {summary.get('top_up_shortfall_xor') or '0'} |",
-                f"| Requires top-up | {summary['requires_top_up']} |",
-                f"| Meets underwriting | {summary['meets_underwriting']} |",
-            ]
-        )
-        transfers = summary.get("transfers") or []
-        if transfers:
-            lines.extend(
-                ["", "## Transfer Feed", "", "| Kind | Amount (XOR) |", "|------|--------------|"]
-            )
-            for transfer in transfers:
-                lines.append(f"| {transfer['kind']} | {transfer.get('amount_xor') or '0'} |")
+    batch = len(summaries) != 1
+    if not batch:
+        lines = ["# Reserve Ledger Digest"]
     else:
         lines = [
             "# Reserve Ledger Batch Digest",
@@ -208,39 +171,34 @@ def _write_markdown(path: Path, summaries: List[Dict[str, Any]]) -> None:
                 f"{summary.get('meets_underwriting')} | "
                 f"{summary.get('requires_top_up')} |"
             )
-        for summary in summaries:
-            lines.extend(
-                [
-                    "",
-                    f"## {summary.get('label') or 'Ledger'}",
-                    "",
-                    f"*Generated:* {summary['generated_at_utc']}",
-                ]
-            )
-            if summary.get("quote_path"):
-                lines.append(f"*Quote:* `{summary['quote_path']}`")
-            lines.extend(
-                [
-                    "",
-                    "| Field | Value |",
-                    "|-------|-------|",
-                    f"| Instruction count | {summary['instruction_count']} |",
-                    f"| Rent due (XOR) | {summary.get('rent_due_xor') or '0'} |",
-                    f"| Reserve shortfall (XOR) | {summary.get('reserve_shortfall_xor') or '0'} |",
-                    f"| Top-up shortfall (XOR) | {summary.get('top_up_shortfall_xor') or '0'} |",
-                    f"| Requires top-up | {summary['requires_top_up']} |",
-                    f"| Meets underwriting | {summary['meets_underwriting']} |",
-                ]
-            )
-            transfers = summary.get("transfers") or []
-            if transfers:
-                lines.extend(
-                    ["", "### Transfer Feed", "", "| Kind | Amount (XOR) |", "|------|--------------|"]
-                )
-                for transfer in transfers:
-                    lines.append(
-                        f"| {transfer['kind']} | {transfer.get('amount_xor') or '0'} |"
-                    )
+
+    for summary in summaries:
+        if batch:
+            lines.extend(["", f"## {summary.get('label') or 'Ledger'}"])
+        lines.extend(["", f"*Generated:* {summary['generated_at_utc']}"])
+        if not batch and summary.get("label"):
+            lines.append(f"*Label:* `{summary['label']}`")
+        if summary.get("quote_path"):
+            lines.append(f"*Quote:* `{summary['quote_path']}`")
+        lines.extend(
+            [
+                "",
+                "| Field | Value |",
+                "|-------|-------|",
+                f"| Instruction count | {summary['instruction_count']} |",
+                f"| Rent due (XOR) | {summary.get('rent_due_xor') or '0'} |",
+                f"| Reserve shortfall (XOR) | {summary.get('reserve_shortfall_xor') or '0'} |",
+                f"| Top-up shortfall (XOR) | {summary.get('top_up_shortfall_xor') or '0'} |",
+                f"| Requires top-up | {summary['requires_top_up']} |",
+                f"| Meets underwriting | {summary['meets_underwriting']} |",
+            ]
+        )
+        transfers = summary.get("transfers") or []
+        if transfers:
+            heading = "### Transfer Feed" if batch else "## Transfer Feed"
+            lines.extend(["", heading, "", "| Kind | Amount (XOR) |", "|------|--------------|"])
+            for transfer in transfers:
+                lines.append(f"| {transfer['kind']} | {transfer.get('amount_xor') or '0'} |")
 
     with path.open("w", encoding="utf-8") as handle:
         handle.write("\n".join(lines))
@@ -340,27 +298,16 @@ def summarize_ledgers(
     if not ledger_paths:
         raise SystemExit("at least one --ledger path must be provided")
 
-    normalized_labels: List[Optional[str]] = []
-    if labels:
-        if len(ledger_paths) > 1 and len(labels) not in (0, len(ledger_paths)):
-            raise SystemExit(
-                "when supplying multiple ledger files you must pass the same number of --label values"
-            )
-        if len(ledger_paths) == 1 and labels:
-            normalized_labels = [labels[0]]
-        else:
-            normalized_labels = list(labels)
+    if labels and len(ledger_paths) > 1 and len(labels) != len(ledger_paths):
+        raise SystemExit(
+            "when supplying multiple ledger files you must pass the same number of --label values"
+        )
 
     summaries: List[Dict[str, Any]] = []
     timestamp = _current_timestamp()
     for idx, ledger_path in enumerate(ledger_paths):
         ledger_data = _load_json(ledger_path)
-        label = None
-        if normalized_labels:
-            if len(normalized_labels) == len(ledger_paths):
-                label = normalized_labels[idx]
-            elif len(normalized_labels) == 1:
-                label = normalized_labels[0]
+        label = labels[idx] if labels else None
         summary = _summarise(
             ledger_data,
             label or _default_label(ledger_path),
@@ -408,11 +355,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    raw_labels = args.labels or []
-    summaries = summarize_ledgers(args.ledgers, raw_labels)
+    summaries = summarize_ledgers(args.ledgers, args.labels)
+    payload = summaries[0] if len(summaries) == 1 else summaries
 
     if args.out_json:
-        _write_json(args.out_json, summaries)
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        with args.out_json.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
     if args.out_md:
         _write_markdown(args.out_md, summaries)
     if args.ndjson_out:
@@ -422,11 +372,6 @@ def main() -> None:
     if args.print or (
         not args.out_json and not args.out_md and not args.ndjson_out and not args.out_prom
     ):
-        payload: Any
-        if len(summaries) == 1:
-            payload = summaries[0]
-        else:
-            payload = summaries
         print(json.dumps(payload, indent=2, sort_keys=True))
 
 
