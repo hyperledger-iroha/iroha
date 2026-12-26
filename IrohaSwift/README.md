@@ -640,8 +640,9 @@ The manifest checks the source commit, ABI, simulator slice, module map, headers
 and archive checksum under `target/norito-simulator`. The wrapper then compares
 every native source, the lockfile and the wallet selection with those recorded
 when the bridge was built, including uncommitted edits, and names what changed.
-Run `scripts/build_norito_simulator.sh` again when it refuses the bridge; Swift
-source edits need no rebuild. If a wallet variable is unset, the wrapper prints
+Run `scripts/build_norito_simulator.sh` again if the wrapper rejects the bridge.
+Rebuild after switching commits, even if only Swift files changed. Uncommitted
+Swift-only edits can reuse the archive. If a wallet variable is unset, the wrapper prints
 the value compiled into the bridge. Keep the selector unset for device, macOS,
 Release and external artifact builds. This path does not qualify release artifacts.
 
