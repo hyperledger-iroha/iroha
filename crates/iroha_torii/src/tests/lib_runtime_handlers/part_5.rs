@@ -30,12 +30,7 @@ fn pipeline_status_cache_prune_load_profile() {
     const SAMPLES: usize = 32;
     const CACHE_ITEMS: u64 = 2_048;
     let fixtures = (1..=CACHE_ITEMS)
-        .map(|height| {
-            let (block, _) = make_signed_block(height, None);
-            let header = block.header();
-            let tx_hash = block.external_transactions().next().expect("tx").hash();
-            (header.height(), header.hash(), tx_hash)
-        })
+        .map(pipeline_cache_keys)
         .collect::<Vec<_>>();
     let run_iteration = |sample_index: usize| {
         let cache = PipelineStatusCache::with_limits(512, Duration::from_secs(1));
@@ -68,10 +63,13 @@ fn pipeline_status_cache_prune_load_profile() {
                 },
             );
         }
+        assert_eq!(cache.entries.len(), fixtures.len());
+        assert_eq!(cache.pending_blocks.len(), fixtures.len());
         let start = Instant::now();
         cache.prune(now);
         let elapsed = start.elapsed();
-        std::hint::black_box((cache.entries.len(), cache.pending_blocks.len()));
+        assert_eq!(cache.entries.len(), cache.capacity);
+        assert_eq!(cache.pending_blocks.len(), cache.capacity);
         elapsed
     };
     for sample_index in 0..WARMUP_SAMPLES {
@@ -91,6 +89,49 @@ fn pipeline_status_cache_prune_load_profile() {
         wall_start.elapsed(),
     );
 }
+
+#[test]
+#[ignore = "load profile; run explicitly with --ignored --nocapture"]
+fn pipeline_status_cache_full_admission_load_profile() {
+    const CAPACITY: usize = 8_192;
+    const BATCH: usize = 1_024;
+    const WARMUP: usize = 4;
+    const SAMPLES: usize = 32;
+    let cache = PipelineStatusCache::with_limits(CAPACITY, PIPELINE_STATUS_CACHE_TTL);
+    // Generate distinct identities before timing. At capacity every admission
+    // must retire one row while the pending-block index stays empty.
+    let hashes = (1..=(CAPACITY + BATCH * (WARMUP + SAMPLES)) as u64)
+        .map(|i| pipeline_cache_keys(i).2)
+        .collect::<Vec<_>>();
+    let admit = |batch: &[HashOf<SignedTransaction>]| {
+        for &hash in batch {
+            cache.record_entry(
+                hash,
+                PipelineStatusEntry::fresh(PipelineStatusKind::Queued, None, None),
+            );
+        }
+    };
+    let (warmup, measured) = hashes.split_at(CAPACITY + BATCH * WARMUP);
+    admit(warmup);
+    let mut samples = Vec::with_capacity(SAMPLES);
+    let wall_start = Instant::now();
+    for batch in measured.chunks_exact(BATCH) {
+        let start = Instant::now();
+        admit(batch);
+        samples.push(start.elapsed());
+        assert_eq!(cache.entries.len(), CAPACITY);
+        assert_eq!(cache.entry_count.load(Ordering::Relaxed), CAPACITY);
+    }
+    crate::profile_stats::print_profile(
+        "hot_path",
+        "pipeline_status_cache_1024_full_admissions",
+        samples,
+        WARMUP,
+        1,
+        wall_start.elapsed(),
+    );
+}
+
 #[test]
 fn parse_signed_transaction_hash_rejects_invalid() {
     assert!(parse_signed_transaction_hash("not-a-hash").is_err());

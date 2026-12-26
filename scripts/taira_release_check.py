@@ -2801,11 +2801,11 @@ CORE_ADMISSION_STARTUP_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
 CORE_VALIDATOR_STAKING_STAGES = (
     ("validator consent, principal and historical slash liability", (
         'smartcontracts::isi::staking::tests::global_registration_requires_the_signed_self_bond_before_taking_capacity',
-        'smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_minimum_and_capacity_including_pending',
+        'smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_and_minimum_and_allows_top_ups_during_withdrawal',
         'smartcontracts::isi::staking::tests::bond_preparation_respects_self_only_registration_and_closed_status',
         'smartcontracts::isi::staking::tests::bond_preparation_checks_the_deposit_lane_for_registration_and_top_ups',
         'smartcontracts::isi::staking::tests::bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity',
-        'smartcontracts::isi::staking::tests::bond_preparation_counts_pending_nominations_only_toward_capacity',
+        'smartcontracts::isi::staking::tests::pending_only_nomination_keeps_its_slot_but_does_not_meet_the_floor',
         'smartcontracts::isi::staking::tests::bond_rejects_new_share_at_validator_cap_without_moving_funds',
         'smartcontracts::isi::staking::tests::schedule_unbond_rejects_request_at_share_cap_atomically',
         'smartcontracts::isi::staking::tests::staking_successor_share_cap_rejects_overbooked_positions',
@@ -2822,7 +2822,7 @@ CORE_VALIDATOR_STAKING_STAGES = (
         'state::tests::public_lane_staking_roundtrip_through_state_json',
         'state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window',
         'state::stake_reserves::tests::restored_global_exit_keeps_open_tenure_until_actual_release',
-        'state::stake_reserves::tests::restored_nominations_require_matching_terms_bounded_pending_principal_and_exact_lots',
+        'state::stake_reserves::tests::restored_nominations_require_matching_commission_and_exact_lots',
     )),
     ("validator readiness, retained seats and historical commission", (
         'smartcontracts::isi::staking::tests::missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent',
@@ -2853,7 +2853,7 @@ CORE_STAGES += CORE_VALIDATOR_STAKING_STAGES
 CORE_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
 CORE_ADMISSION_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
 STAGES += (("signed delegation terms and readiness renewal", (
-    'staking::tests::delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides',
+    'staking::tests::commission_flag_accepts_zero_and_refuses_metadata_overrides',
     'staking::tests::bond_rejects_matching_data_space_balances_before_submission',
     'staking::tests::register_candidate_signs_exact_registration_and_network',
     'staking::tests::rebind_renews_the_same_peer_for_the_certified_cutoff',
@@ -2864,7 +2864,8 @@ TORII_UNIT_STAGES += (("public staking terms and verifiable withdrawal readback"
     'openapi::tests::public_lane_staking_schema_closes_status_variants_and_unbond_cutoff',
 )),)
 DATA_MODEL_STAGES += (("signed nomination, withdrawal and historical commission", (
-    'nexus::staking::delegation::tests::delegation_contract_is_explicit_bounded_and_signed_in_metadata',
+    'nexus::staking::delegation::tests::commission_alone_opts_in_and_survives_wire_roundtrip',
+    'nexus::staking::delegation::tests::rejects_invalid_commission_and_obsolete_limits',
     'nexus::staking::monetary_codec_tests::monetary_plan_requires_global_balances_for_every_operation',
     'nexus::staking::monetary_codec_tests::staking_plans_require_whole_xor_minor_units',
     'nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution',

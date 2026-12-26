@@ -130,14 +130,13 @@ fn cut_height_observation(
 }
 
 fn authentication_error(error: Error) -> Error {
-    use iroha_data_model::ValidationFail;
-    match error {
-        Error::Query(ValidationFail::NotPermitted(_)) => Error::AppUnauthorized {
+    if crate::app_auth::refuses_canonical_credentials(&error) {
+        return Error::AppUnauthorized {
             code: "amx_debit_approval_authentication_required",
             message: "AMX debit approval proof requires canonical account authentication".into(),
-        },
-        error => error,
+        };
     }
+    error
 }
 
 // Keep one route-local boundary for original early request-pool refusal.
@@ -928,10 +927,26 @@ mod tests {
             error.into_response().status(),
             StatusCode::TOO_MANY_REQUESTS
         );
-        let denied = authentication_error(Error::Query(ValidationFail::NotPermitted(
-            "incorrect request signature".into(),
-        )));
-        assert_eq!(denied.into_response().status(), StatusCode::UNAUTHORIZED);
+        // A refused signature and an account that is not on the ledger get one answer.
+        for refused in [
+            Error::Query(ValidationFail::NotPermitted(
+                "incorrect request signature".into(),
+            )),
+            Error::AppForbidden {
+                code: crate::app_auth::CANONICAL_ACCOUNT_NOT_REGISTERED,
+                message: "not on the ledger".into(),
+            },
+        ] {
+            let denied = authentication_error(refused);
+            assert!(matches!(
+                &denied,
+                Error::AppUnauthorized {
+                    code: "amx_debit_approval_authentication_required",
+                    ..
+                }
+            ));
+            assert_eq!(denied.into_response().status(), StatusCode::UNAUTHORIZED);
+        }
         let invalid = authentication_error(invalid_source());
         assert_eq!(invalid.into_response().status(), StatusCode::BAD_REQUEST);
     }

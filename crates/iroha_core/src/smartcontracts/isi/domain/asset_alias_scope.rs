@@ -2163,6 +2163,18 @@ impl Execute for Unregister<Account> {
                     .into(),
                 ));
         }
+        if let Some(referendum_id) = state_transaction
+            .world
+            .citizen_referendum_proposers
+            .get(&account_id)
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                    format!(
+                        "cannot unregister account {account_id}: it created citizen referendum `{referendum_id}`; retain proposer account for governance audit references"
+                    )
+                    .into(),
+                ));
+        }
         if let Some((referendum_id, _)) =
             state_transaction
                 .world

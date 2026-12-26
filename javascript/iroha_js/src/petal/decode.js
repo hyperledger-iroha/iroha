@@ -28,8 +28,8 @@
 // cos, exp and atan2 agree (they are not guaranteed to across platforms);
 // conformance is that the golden captures decode to the recorded lanes.
 
-import { PetalPose, fitPose } from "./geometry.js";
-import { sampleLuma } from "./image.js";
+import { PetalPose, applyPoseInto, fitPose } from "./geometry.js";
+import { requireLumaShape, sampleLuma } from "./image.js";
 import {
   D_WORD,
   FIELD_BITS,
@@ -125,20 +125,13 @@ for (let k = 0; k < 8; k += 1) {
   REFERENCE_SIN[k] = Math.sin(angle);
 }
 
+const POINT = new Float64Array(2);
+
 /** Maps canvas `(x, y)` through `pose` and samples the image there. */
 function sampleCanvas(image, pose, x, y) {
-  const m = pose._m;
-  const w = m[6] * x + m[7] * y + m[8];
-  let px = (m[0] * x + m[1] * y + m[2]) / w;
-  let py = (m[3] * x + m[4] * y + m[5]) / w;
-  const k = pose.distortion;
-  if (k !== 0) {
-    const dx = px - pose._cx;
-    const dy = py - pose._cy;
-    const factor = 1 + (k * (dx * dx + dy * dy)) / pose.scale2;
-    px = pose._cx + dx * factor;
-    py = pose._cy + dy * factor;
-  }
+  applyPoseInto(pose, x, y, POINT);
+  const px = POINT[0];
+  const py = POINT[1];
   return sampleLuma(image.data, image.width, image.height, px, py);
 }
 
@@ -859,24 +852,6 @@ export class PetalFieldEvidence {
     /** The normalised level of every field cell. */
     this.levels = levels instanceof Float64Array ? levels : Float64Array.from(levels);
     Object.freeze(this);
-  }
-}
-
-function isByteArray(value) {
-  return value instanceof Uint8Array || value instanceof Uint8ClampedArray;
-}
-
-function requireLumaShape(image) {
-  if (
-    image === null ||
-    typeof image !== "object" ||
-    !Number.isInteger(image.width) ||
-    !Number.isInteger(image.height) ||
-    image.width < 0 ||
-    image.height < 0 ||
-    !isByteArray(image.data)
-  ) {
-    throw new TypeError("image must be a PetalLuma or {width, height, data: Uint8Array}");
   }
 }
 

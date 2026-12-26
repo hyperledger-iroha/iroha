@@ -33,6 +33,19 @@ aliases and must match all three authority/network/chain pins. The account must
 already hold the assets authorized by its exact signature-bound fee intent.
 There is no validator-key fallback, automatic minting or inferred sponsor.
 
+For complete delivery, provision these routes across the participating nodes.
+Each row describes the source ledger observed by the relay and the destination
+on which its account pays for a carrier.
+
+| Source | Destination | Work |
+| --- | --- | --- |
+| Global | Global | Expire |
+| Global | Each participating data space | Prepare, Settle and Global handoffs |
+| Each participating data space | Global | Prepared and participant handoffs |
+
+An empty route list starts no signing workers. Each data space also needs its
+authenticated parent registration and its own registration on Global.
+
 The current debit-approval proof carries the complete World hash inventory. Its Torii
 transport requires an independently granted `CanReadAllLedgerData` permission, checked
 before projection and again after projection/egress awaits. An exact `CanPrepareAmx`
@@ -43,6 +56,17 @@ Revocation withholds a buffered response, and local capacity refusal remains una
 rather than evidence of missing consent. TODO: replace this complete-snapshot transport
 with a genuinely scoped authenticated State proof under G3; this containment does not
 establish selective disclosure.
+
+The owner grants `CanPrepareAmx` over the transaction ID containing the full
+`AmxTransferLegV1`. Its required `retail_assessment` is the exact reviewed
+customer quote for the governed payment asset, including a zero charge. Other
+assets carry `null`. The carrier cannot supply or replace a quote through its
+own fee metadata. Prepare validates the original parties and their DAY limits,
+then funds principal plus the assessed fee in the same restricted balance
+partition. Commit pays principal to the beneficiary and any fee to the original
+policy treasury. Abort returns the full funded amount. The owner's monthly
+payment counter and receipt advance on Commit only. A late decision belongs
+to the original billing month and leaves the new month's allowance intact.
 
 Signed genesis bytes must match the independently configured digest and signer.
 The existing genesis authenticator checks the exact lineage, signed authority,
@@ -91,8 +115,9 @@ that lacks this identity permits a corrected locator. A matching input with an
 invalid payload or execution proof fails closed.
 
 A pruned status can also precede the first proof read or interrupt a partial walk.
-On canonical absence the relay reads the destination's applied height and inspects
-the unexamined suffix through that tip, within the same proof budget. This caps a
+On canonical absence the relay reads one header from `/v1/ledger/headers?limit=1`
+for the destination's applied height. This scan bound works without telemetry.
+The relay inspects the unexamined suffix through that tip within the same proof budget. This caps a
 previously inflated target on an idle root. When an unusable locator leaves no
 unfinished target, the relay can inspect through the applied tip for a positive
 result. A missing or stale locator cannot turn an unsuccessful search into
@@ -124,6 +149,16 @@ admission can refuse those bytes without a certified execution. The journal then
 remains unresolved. Elapsed time cannot authorize a replacement signature or
 release a bank's escrow. This carrier lifetime is distinct from the signed AMX
 deadline that authorizes Global expiry work.
+
+The SDK's validated queue backpressure releases the current dispatch ordinal
+only when no earlier dispatch may have been admitted. The signed bytes and
+native custody remain unchanged. A malformed response or a lost reply leaves
+the submission ambiguous. A later capacity refusal cannot erase that ambiguity.
+When a reopened Settle's first lookup leaves the same ambiguous identity and
+dispatch ordinal, the relay can use the remaining poll interval for one more
+lookup under the same proof budget and observation lease. Only fresh canonical
+absence permits resending those exact bytes. This lookup cannot replace a
+carrier or extend the dispatch limit.
 
 Restart rescans original authenticated heights and resumes the same workflows.
 The source scan repeats without requiring an additional payment or successor
@@ -223,11 +258,16 @@ Native Prepare rechecks the current grant before escrow; later revocation does n
 settlement or release of an existing Yes escrow.
 
 Before voting Yes the bank checks the original scoped payment to the recipient.
-Closed incoming transfers, insufficient holding capacity and unsupported retail
-legs produce No without posting a debit. A failed read or resource admission
+Closed incoming transfers, insufficient holding capacity and missing or stale
+customer quotes produce No without posting a debit. A failed read or resource admission
 cannot be converted to No. Funding must still pass the ordinary debit controls.
 For each capped balance, ordinary credits and further Prepares include the
 outstanding Yes amounts that could pay it on Commit or refund it on Abort.
+The beneficiary reserves principal, the payer reserves the total refund and
+the policy treasury reserves every outstanding assessed fee. An enrolled
+payer's monthly position stays reserved until decision or rollover. The DAY
+debit counts funding once even if a later Abort refunds the escrow. Open
+assessments keep the earning policy and its reward month available.
 The bank derives these reservations from the bounded participant entries and
 their original escrow records, including on restart. A decision held before
 Prepare creates no reservation. The monetary table has one row per retained
@@ -393,10 +433,14 @@ an existing exact carrier journal then receives only read-only outcome recovery.
 unknown or rejected carrier is never relabelled Applied because another carrier decided
 the obligation. Restart reconstructs authority from history without an extra journal.
 
-The independent-root test covers an idle deadline across a pre-expiry relay
-restart with one bank offline. TODO: qualify the combined whole-node path with a
-carrier delayed beyond the first-Prepare freshness limit, resource refusal and
-partitions. Fresh proposals retain the same signed input while choosing an authenticated
+The independent-root tests cover an idle deadline across a pre-expiry relay
+restart with one bank offline and a separate delayed deciding vote. The latter
+limits the Global ingress queue, requires more definite refusals than the
+ambiguous dispatch bound, then takes the route and a second voter offline.
+It checks cold recovery of the original signed No and a certified Abort after
+the signed genesis freshness interval. CT5 applies to the candidate block.
+The stale candidate and first-signature refusal controls run in the simulator
+and native executor. Fresh proposals retain the same signed input while choosing an authenticated
 timestamp above the deterministic floors; retained same-view output and certified replay
 keep the original timestamp. A local stale-time refusal is neither rejection nor absence
 and cannot authorize a replacement identity. A valid pre-expiry PrepareQC can finalize
@@ -442,7 +486,8 @@ compare the complete receipts across the final restart.
 
 ### AMX approval read observations
 
-The first-release approval SDK performs one signed read per invocation. Only the
+Every Torii build exposes the signed AMX approval route, including builds without
+`app_api`. The first-release approval SDK performs one signed read per invocation. Only the
 closed `amx_approval_read_failure` Norito envelope permits bounded read scheduling:
 `CutChanged` (409) follows validation of the original stable native publication,
 including a valid genesis peer behind the selected tip; `Capacity` (429) retains a

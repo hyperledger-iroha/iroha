@@ -1,3 +1,4 @@
+import Iroha.Isi.Amx.Balances
 import Iroha.Isi.Asset.ControlsTypes
 import Iroha.Isi.Asset.ControlsReceipt
 
@@ -87,6 +88,7 @@ structure State where
   indices : Indices
   credits : List (Policy × Nat × Nat)
   transcripts : List Transcript
+  amx : Amx.Balances
 
 def controlWorld (w : World State) : World Controls.State := ⟨w.ledger,w.authz,w.fam.controls⟩
 
@@ -110,15 +112,29 @@ def plan (w : World State) (k : AssetKey) : Except Err (Option Plan) := do
 
 def minorUnit : Nat := 10^26
 
+/-- Apply the user holding limit and, where an assessed payment is pending,
+the monetary maximum to the entire potential post-decision credit. -/
+def creditFits (s : State) (k : AssetKey) (next : Nat) (limit : Option Nat) : Bool :=
+  let (held, retail) := s.amx.reservedCredit k
+  let total := next + held
+  limit.all (total ≤ ·) && (!retail || decide (total ≤ (2^64 - 1) * minorUnit))
+
+/-- Ordinary treasury collections also respect previously reserved AMX credits. -/
+def treasuryFits (w : World State) (k : AssetKey) (next : Nat) : Bool :=
+  !(w.fam.amx.reservedCredit k).2 || (w.ledger.account k.account &&
+    (Controls.decodeStore (w.fam.controls.raw k.account)).toOption.any fun store =>
+      creditFits w.fam k next ((store.find? (·.definition == k.definition)).bind Controls.Record.holding))
+
 def collect (key : AssetKey) (p : Policy) (r : Receipt) (sourceBefore : Nat) : Prog State Unit := do
   let w ← view
-  let dst := AssetKey.mk p.treasury p.definition .global
+  let dst := w.fam.amx.paymentAsset p.treasury p.definition
   let before := w.ledger.amount dst
   require (before % minorUnit == 0 && before / minorUnit < 2^64) .arithmetic
   let id ← readResult (w.fam.hashes.receiptId key.account r.start r.effective)
   require (r.collected ≤ sourceBefore && before / minorUnit + r.collected < 2^64) .arithmetic
   -- Domain on which Core.move implements the two absolute write ports.
-  require (key != dst && key.definition == dst.definition &&
+  require (treasuryFits w dst (before + r.collected * minorUnit) &&
+    key != dst && key.definition == dst.definition &&
     w.ledger.amount key == sourceBefore * minorUnit) .policy
   move key dst (r.collected * minorUnit)
   modifyFam fun s => {s with

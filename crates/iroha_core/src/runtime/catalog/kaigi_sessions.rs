@@ -93,18 +93,17 @@ impl ReleaseCatalog {
                     .copied()
                     .collect(),
             ));
-            successor
-                .invokes
-                .extend(addition.interfaces.values().copied());
-            successor.invokes = sorted(core::mem::take(&mut successor.invokes));
+            declare(
+                &mut successor.invokes,
+                addition.interfaces.values().copied(),
+            );
             successor.code = code.clone();
             for touched in [
                 &mut successor.reads,
                 &mut successor.writes,
                 &mut successor.scans,
             ] {
-                touched.extend(addition.storage.values().copied());
-                *touched = sorted(core::mem::take(touched));
+                declare(touched, addition.storage.values().copied());
             }
             addition.implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(successor))?;

@@ -18,6 +18,12 @@ import sys
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .rust_delimiters import GuardError, matching_delimiter
+else:
+    from rust_delimiters import GuardError, matching_delimiter
+
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_PATH = REPO_ROOT / "crates/kotodama_lang/src/ir.rs"
 PUBLIC_LEAF = REPO_ROOT / "crates/kotodama_lang/src/ir/tests/public_argument_record_abi.rs"
@@ -55,12 +61,7 @@ RUST_LITERAL_RE = re.compile(
     r'|(?<![A-Za-z0-9_])r(?P<hashes>#{0,16})".*?"(?P=hashes)',
     re.DOTALL,
 )
-RAW_STRING_START = re.compile(r'(?:b?r)(#*)"')
 TEST_ANCHOR = "#[cfg(test)]\n"
-
-
-class GuardError(AssertionError):
-    """Raised when a protected source contract changes."""
 
 
 def _require(condition: bool, message: str) -> None:
@@ -90,82 +91,12 @@ def _regular_bytes(path: Path, root: Path | None = None) -> bytes:
     return path.read_bytes()
 
 
-def _skip_quoted(source: str, start: int) -> int:
-    raw = RAW_STRING_START.match(source, start)
-    if raw:
-        terminator = '"' + raw.group(1)
-        end = source.find(terminator, raw.end())
-        if end < 0:
-            raise GuardError("unterminated Rust raw string")
-        return end + len(terminator)
-    quote_start = start + (1 if source.startswith('b"', start) else 0)
-    quote = source[quote_start]
-    cursor = quote_start + 1
-    while cursor < len(source):
-        if source[cursor] == "\\":
-            cursor += 2
-        elif source[cursor] == quote:
-            return cursor + 1
-        else:
-            cursor += 1
-    raise GuardError("unterminated Rust string literal")
-
-
-def _matching_delimiter(source: str, opening: int) -> int:
-    pairs = {"(": ")", "[": "]", "{": "}"}
-    stack: list[str] = []
-    cursor = opening
-    while cursor < len(source):
-        if source.startswith("//", cursor):
-            newline = source.find("\n", cursor + 2)
-            cursor = len(source) if newline < 0 else newline + 1
-            continue
-        if source.startswith("/*", cursor):
-            depth = 1
-            cursor += 2
-            while cursor < len(source) and depth:
-                if source.startswith("/*", cursor):
-                    depth += 1
-                    cursor += 2
-                elif source.startswith("*/", cursor):
-                    depth -= 1
-                    cursor += 2
-                else:
-                    cursor += 1
-            _require(depth == 0, "unterminated Rust block comment")
-            continue
-        if source[cursor] == '"' or source.startswith('b"', cursor):
-            cursor = _skip_quoted(source, cursor)
-            continue
-        if RAW_STRING_START.match(source, cursor):
-            cursor = _skip_quoted(source, cursor)
-            continue
-        if source[cursor] == "'" and cursor + 2 < len(source):
-            close = cursor + 2 if source[cursor + 1] != "\\" else cursor + 3
-            if close < len(source) and source[close] == "'":
-                cursor = close + 1
-                continue
-        character = source[cursor]
-        if character in pairs:
-            stack.append(character)
-        elif character in pairs.values():
-            _require(
-                bool(stack) and pairs[stack[-1]] == character,
-                f"unbalanced Rust delimiter at byte {cursor}",
-            )
-            stack.pop()
-            if not stack:
-                return cursor
-        cursor += 1
-    raise GuardError("unterminated Rust delimiter")
-
-
 def _item_region_at(source: str, start: int, label: str) -> str:
     try:
         brace = source.index("{", start)
     except ValueError as error:
         raise GuardError(f"missing opening brace: {label}") from error
-    return source[start : _matching_delimiter(source, brace) + 1]
+    return source[start : matching_delimiter(source, brace) + 1]
 
 
 def _item_region(source: str, marker: str) -> str:
@@ -191,11 +122,11 @@ def _function_spans(source: str) -> list[tuple[int, int, str]]:
     spans: list[tuple[int, int, str]] = []
     for match in pattern.finditer(source):
         opening_paren = source.find("(", match.start(), match.end())
-        closing_paren = _matching_delimiter(source, opening_paren)
+        closing_paren = matching_delimiter(source, opening_paren)
         opening_brace = source.find("{", closing_paren)
         _require(opening_brace >= 0, f"missing function body: {match.group(1)}")
         spans.append(
-            (match.start(), _matching_delimiter(source, opening_brace), match.group(1))
+            (match.start(), matching_delimiter(source, opening_brace), match.group(1))
         )
     return spans
 
@@ -210,7 +141,7 @@ def _helper_call_ledger(production: str) -> list[list[str]]:
         if re.search(r"\bfn\s*$", before):
             continue
         opening = production.find("(", match.start(), match.end())
-        closing = _matching_delimiter(production, opening)
+        closing = matching_delimiter(production, opening)
         containers = [span for span in spans if span[0] <= match.start() <= span[1]]
         _require(bool(containers), f"helper call is outside a function: {match.group(1)}")
         caller = max(containers, key=lambda span: span[0])[2]
@@ -228,7 +159,7 @@ def _fallback_routes(production: str) -> tuple[tuple[str, str], ...]:
     routes: list[tuple[str, str]] = []
     for match in pattern.finditer(surface):
         opening = surface.find("(", match.start(), match.end())
-        closing = _matching_delimiter(surface, opening)
+        closing = matching_delimiter(surface, opening)
         arguments = re.sub(r"\s+", "", surface[opening + 1 : closing])
         routes.append((match.group(1), arguments))
     return tuple(routes)
@@ -489,6 +420,17 @@ def _inputs() -> tuple[str, str, str]:
 class KotodamaIrCompactionSourceTest(unittest.TestCase):
     def test_repository_contract(self) -> None:
         _validate_candidate(*_inputs())
+
+    def test_malformed_groups_retain_their_diagnostics(self) -> None:
+        for source, expected in (
+            ("fn([)]", "unbalanced Rust delimiter at byte 4"),
+            ("fn(// )", "unterminated Rust delimiter"),
+            ("fn(/* /* */ )", "unterminated Rust block comment"),
+            ('fn(br##"x"#)', "unterminated Rust raw string"),
+            ('fn("x)', "unterminated Rust string literal"),
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(GuardError, expected):
+                matching_delimiter(source, 2)
 
 
 class KotodamaIrCompactionMutationTest(unittest.TestCase):

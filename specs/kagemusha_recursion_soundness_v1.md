@@ -338,7 +338,7 @@ adds no fresh proof error; storage outcomes still need their own state-relation
 argument. Equal returned errors alone are insufficient when immutable objects
 can be written before manifest publication. This is a sufficient reduction to
 prove, not a new privacy assumption or an established sampler. The
-[same-frame opening result](kagemusha_local_zk_v1.md#same-direct-frame-and-the-actual-opening-value)
+[same-frame opening result in the earlier memo](https://github.com/hyperledger-iroha/iroha/blob/d08883ce0fdf7439a0787a5e0799e8e187fdc720/specs/kagemusha_local_zk_v1.md#same-direct-frame-and-the-actual-opening-value)
 removes polynomial/blind differences within a common good fiber and preserves
 complete private proof bytes through deterministic consumers. It does not
 compare the distributions induced by different private Direct frames.

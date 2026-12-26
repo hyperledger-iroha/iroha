@@ -1,4 +1,5 @@
 //! Native asset escrow instruction handlers.
+pub mod account_reads;
 pub(super) mod account_settlement;
 pub(crate) mod controlled;
 pub(crate) mod controlled_waterfall;
@@ -2924,6 +2925,7 @@ impl ValidQuery for FindAssetEscrowsByStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("escrow/account_reads_tests.rs");
     include!("escrow/native_capture_tests.rs");
     use crate::state::State;
     use iroha_data_model::{

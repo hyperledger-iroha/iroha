@@ -1,18 +1,18 @@
 # NoritoDemoXcode
 
-`NoritoDemoXcode` is a reference SwiftUI wallet application that demonstrates how to
-connect to an Iroha 3 Torii node, derive keys, and submit token transfers using the
-`NoritoBridge` Swift bindings. The repository now includes the full Xcode project and
-SwiftUI sources so contributors can open the demo without regenerating scaffolding.
+The SwiftUI demo opens Connect sessions, exposes Norito bridge helpers and
+reads account transfer history from Torii. The Xcode project and SwiftUI
+sources are checked in.
 
 ## Project layout
 
 ```
 NoritoDemoXcode/
 ├── Configs/
-│   ├── SampleAccounts.json        # mock ledger bootstrap data
+│   ├── SampleAccounts.json        # local test-network accounts
 │   └── demo.env.example          # scheme environment template
 ├── NoritoDemoXcode/              # SwiftUI sources
+│   ├── AccelerationConfig.swift
 │   ├── App.swift
 │   ├── ContentView.swift
 │   ├── Info.plist
@@ -20,16 +20,50 @@ NoritoDemoXcode/
 ├── NoritoDemoXcode.xcodeproj/    # pre-generated Xcode project
 ├── README.md
 └── Scripts/
-    └── generate-keys.sh          # convenience wrapper around the Rust key derivation flow
+    └── generate-keys.sh          # disposable Ed25519 approval keys
 ```
 
-- `Configs/SampleAccounts.json` — example user accounts seeded in the mock ledger.
+- `Configs/SampleAccounts.json` — public test accounts for the four-peer demo. Use these credentials only on disposable test networks.
 - `Configs/demo.env.example` — template for the scheme environment variables (Torii URL,
-  Connect SID/token pairs, acceleration toggles).
+  Connect tokens, network ID and role).
 - `NoritoDemoXcode/` — SwiftUI demo sources that showcase Connect WebSocket flows, Norito
   encryption helpers, and Metal/NEON acceleration hooks.
-- `Scripts/generate-keys.sh` — helper for deriving new account keypairs using the Rust
-  toolchain.
+
+## Disposable wallet approval keys
+
+From this directory, run `Scripts/generate-keys.sh alice`. The helper runs
+[`kagami keys`](../../../crates/iroha_kagami/src/crypto.rs) with Cargo and
+requests a random Ed25519 pair. Kagami publishes `public.key` and `private.key`
+together in a fresh, owner-only directory. The helper checks the two multihash
+formats. The name `alice` labels the directory only. Generating keys does not
+register an account or bind an alias.
+
+The default directory is
+`~/Library/Application Support/NoritoDemoXcode/Keys/alice`. Set `OUTPUT_DIR`
+to choose a different parent outside the checkout. An existing destination
+is refused. If generation fails, inspect the destination before retrying.
+
+The demo reads process variables at launch. To prepare them for a local
+launcher, set `IROHA_NETWORK_PREFIX` to the demo network's numeric I105
+discriminant and put the repository's `iroha` executable on `PATH`. The
+[approval signer](NoritoDemoXcode/ContentView.swift) expects the complete
+binary private-key multihash encoded as Base64, including its algorithm and
+length. This converts Kagami's hex record without displaying the secret.
+
+```bash
+set +x
+set -o pipefail
+key_dir="${OUTPUT_DIR:-$HOME/Library/Application Support/NoritoDemoXcode/Keys}/alice"
+CONNECT_APPROVE_ACCOUNT_ID="$(iroha tools address convert "$(cat "$key_dir/public.key")" \
+  --network-prefix "${IROHA_NETWORK_PREFIX:?Set the network prefix}")" &&
+CONNECT_APPROVE_PRIVATE_KEY_B64="$(xxd -r -p < "$key_dir/private.key" | base64)" &&
+export CONNECT_APPROVE_ACCOUNT_ID CONNECT_APPROVE_PRIVATE_KEY_B64
+```
+
+Use only disposable keys. The launcher must pass these values to the app
+process. An already running Xcode session does not inherit a terminal's
+environment. Keep keys out of shared schemes, logs and version control.
+Unset both variables after use.
 
 ## Local build instructions
 
@@ -38,16 +72,17 @@ NoritoDemoXcode/
    [`docs/norito_bridge_release.md`](../../../docs/norito_bridge_release.md).
    Set `MOBILE_SDK_APPLE_ARTIFACT_DIR` to its absolute canonical artifact directory
    before invoking Xcode.
-3. Copy `Configs/demo.env.example` to `.env` (or fill the same values directly inside the
-   Xcode scheme). The app reads these variables on launch:
-   - `TORII_NODE_URL` — base REST URL used for `/v1/connect` and `/v1/pipeline`.
+3. Use `Configs/demo.env.example` as a reference for the scheme's Run environment.
+   [`ConnectViewModel`](NoritoDemoXcode/ContentView.swift) reads process variables
+   with `getenv`. Copying an env file into the project does not load it.
+   - `TORII_NODE_URL` — Torii base URL for Connect and transfer history.
    - `CONNECT_TOKEN_APP` / `CONNECT_TOKEN_WALLET` / `CONNECT_TOKEN_RELAY` — role and relay tokens returned by `/v1/connect/session`.
    - `CONNECT_NETWORK_ID` — exact canonical checksummed `NetworkId` bound into the SID and `Open` constraints.
    - The app generates a fresh app key and non-zero 16-byte nonce, derives the SID from those inputs, and rejects substituted session responses; an arbitrary SID cannot be configured.
    - `CONNECT_ROLE` — default role selected in the UI (`app` or `wallet`).
    - Optional approval inputs include
      `CONNECT_APPROVE_ACCOUNT_ID`, `CONNECT_APPROVE_PRIVATE_KEY_B64`, `CONNECT_APPROVE_SIGNATURE_B64`.
-4. Open `NoritoDemoXcode/NoritoDemoXcode.xcodeproj` in Xcode 15 or newer. The
+4. From this directory open `NoritoDemoXcode.xcodeproj` in Xcode 15 or newer. The
    app and XCTest target already declare the repository-local `IrohaSwift` package.
 5. Package admission validates the selected NoritoBridge artifact before building.
 6. Select the `NoritoDemoXcode` scheme, assign an iOS simulator/device target, and load
@@ -65,15 +100,13 @@ with finite process resource ceilings. Unsupported or unqualified devices use CP
 execution. Explicit zero limits remain zero; omitted optional counts inherit the
 native defaults. Runtime environment variables do not select acceleration policy.
 
-### Pipeline submission walkthrough
+### Transfer history
 
-`TransfersViewModel` calls `IrohaSDK.shared.submitAndWait(envelope:)`, which posts the
-signed payload to `/v1/pipeline/transactions` and then polls
-`/v1/pipeline/transactions/status` until the transaction reaches a terminal state. The
-UI reflects intermediate states (`Queued`, `Approved`, etc.) so QA runs can confirm the
-pipeline path end-to-end.
-If the status endpoint returns `404` (Torii restart or cache miss), the SDK treats the
-response as "pending" and keeps polling until a terminal status arrives.
+Enter an account ID or use the verified account, then select **Load**.
+[`TransferHistoryViewModel.load`](NoritoDemoXcode/ContentView.swift) asks
+`IrohaSDK.getTransactionHistory` for up to 25 transfer summaries.
+[`ToriiClient`](../../../IrohaSwift/Sources/IrohaSwift/ToriiClient.swift)
+derives them from Explorer instructions. This view only reads history.
 
 ## CI verification
 
@@ -129,15 +162,15 @@ It is excluded from ordinary demo CI. The [monetary stage contract](KagemushaMon
 uses actual native operations and requires real externally supplied issuer/ledger
 originals; no carrier or release qualification is implied.
 
-## Torii + mock ledger integration
+## Local Torii network
 
-Use the automation in `scripts/ios_demo` (see the repository root README) to spawn a Torii
-endpoint and a mock ledger that hosts the sample accounts. The SwiftUI demo connects to
-this environment via the node URL defined in `demo.env.example`.
+The [demo launcher](../../../scripts/ios_demo/start.sh) runs the
+[`ios_demo` example](../../../crates/iroha_test_network/examples/ios_demo.rs)
+with four peers and the accounts in `Configs/SampleAccounts.json`. Use the
+`torii_url` from the generated `ios_demo_state.json` as `TORII_NODE_URL`.
 
-## Sample telemetry and logs
-
-- Torii node logs are exported to `artifacts/torii.log`.
-- Ledger state snapshots are emitted to `artifacts/ledger/` after each test run.
-- Swift client logs can be tailed via the Xcode console or from the generated
-  `DerivedData` path.
+The default output directory is `artifacts/` at the repository root. It
+contains the state file and `ios_demo_runner.log`. The launcher copies
+`torii.log` when peer stdout is available and attempts to capture
+`metrics.prom` when curl and a metrics URL are available. View Swift
+client messages in the Xcode console.

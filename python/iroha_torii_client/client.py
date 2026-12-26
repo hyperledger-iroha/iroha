@@ -529,9 +529,6 @@ _SORAFS_ORDERBOOK_STATUS_FIELDS = frozenset(
     }
 )
 _SORAFS_ORDERBOOK_FINALIZED_CURSOR_FIELDS = frozenset({"height", "block_hash"})
-_SORAFS_ORDERBOOK_ORDER_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "orders", "has_more", "next_after_order_id"}
-)
 _SORAFS_ORDERBOOK_ORDER_RECORD_FIELDS = frozenset(
     {
         "order_id",
@@ -548,9 +545,6 @@ _SORAFS_ORDERBOOK_ORDER_RECORD_FIELDS = frozenset(
         "cancelled_policy_digest",
     }
 )
-_SORAFS_ORDERBOOK_TRADE_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "trades", "has_more", "next_after_trade_id"}
-)
 _SORAFS_ORDERBOOK_TRADE_RECORD_FIELDS = frozenset(
     {
         "trade_id",
@@ -562,9 +556,6 @@ _SORAFS_ORDERBOOK_TRADE_RECORD_FIELDS = frozenset(
         "book_revision",
         "recorded_at_unix",
     }
-)
-_SORAFS_ORDERBOOK_CHANNEL_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "channels", "has_more", "next_after_channel_id"}
 )
 _SORAFS_ORDERBOOK_CHANNEL_RECORD_FIELDS = frozenset(
     {
@@ -584,9 +575,6 @@ _SORAFS_ORDERBOOK_CHANNEL_RECORD_FIELDS = frozenset(
         "updated_at_unix",
     }
 )
-_SORAFS_ORDERBOOK_RECEIPT_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "receipts", "has_more", "next_after_receipt_id"}
-)
 _SORAFS_ORDERBOOK_RECEIPT_RECORD_FIELDS = frozenset(
     {
         "receipt_id",
@@ -600,9 +588,6 @@ _SORAFS_ORDERBOOK_RECEIPT_RECORD_FIELDS = frozenset(
 )
 _SORAFS_ORDERBOOK_EVENT_CURSOR_FIELDS = frozenset(
     {"sequence", "block_height", "block_hash", "event_index"}
-)
-_SORAFS_ORDERBOOK_EVENT_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "events", "has_more", "next_after"}
 )
 _SORAFS_ORDERBOOK_FINALIZED_EVENT_FIELDS = frozenset(
     {"sequence", "block_height", "block_hash", "event_index", "event"}
@@ -633,7 +618,7 @@ def _decode_canonical_i105_string(encoded: str) -> bytes:
 
 
 def _fee_quote_account_ids_have_same_identity(left: str, right: str) -> bool:
-    """Compare exact I105 displays by their universal account-controller bytes."""
+    """Compare exact I105 displays by their 50-byte account IDs."""
 
     try:
         return secrets.compare_digest(
@@ -3923,6 +3908,29 @@ class ToriiClient(
     # ------------------------------------------------------------------
     # SoraFS orderbook
     # ------------------------------------------------------------------
+    def _read_sorafs_orderbook_page(
+        self,
+        resource: str,
+        parse: Callable[..., Dict[str, Any]],
+        *,
+        context: str,
+        headers: Optional[Mapping[str, str]],
+        **query: Any,
+    ) -> Dict[str, Any]:
+        """Fetch a finalized orderbook page with an optional ID cursor."""
+
+        response = self._request(
+            "GET",
+            f"/v1/sorafs/orderbook/{resource}",
+            params=self._sorafs_orderbook_read_params(context=context, **query),
+            headers=self._sorafs_orderbook_headers(headers=headers, context=context),
+        )
+        self._expect_status(response, {200})
+        payload = self._maybe_json(response)
+        if payload is None:
+            raise RuntimeError(f"sorafs orderbook {resource} endpoint returned no payload")
+        return parse(payload, context=f"sorafs orderbook {resource} response")
+
     def get_sorafs_orderbook(
         self,
         *,
@@ -3934,26 +3942,16 @@ class ToriiClient(
     ) -> Dict[str, Any]:
         """Fetch one finalized native order page and authoritative ledger status."""
 
-        response = self._request(
-            "GET",
-            "/v1/sorafs/orderbook/book",
-            params=self._sorafs_orderbook_read_params(
-                expected_finalized_height=expected_finalized_height,
-                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
-                after_id_hex=after_id_hex,
-                limit=limit,
-                context="get_sorafs_orderbook",
-            ),
-            headers=self._sorafs_orderbook_headers(
-                headers=headers,
-                context="get_sorafs_orderbook",
-            ),
+        return self._read_sorafs_orderbook_page(
+            "book",
+            self._parse_sorafs_orderbook_book,
+            context="get_sorafs_orderbook",
+            expected_finalized_height=expected_finalized_height,
+            expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+            after_id_hex=after_id_hex,
+            limit=limit,
+            headers=headers,
         )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("sorafs orderbook book endpoint returned no payload")
-        return self._parse_sorafs_orderbook_book(payload, context="sorafs orderbook book response")
 
     def list_sorafs_orderbook_trades(
         self,
@@ -3966,28 +3964,15 @@ class ToriiClient(
     ) -> Dict[str, Any]:
         """List finalized native SoraFS orderbook trades."""
 
-        response = self._request(
-            "GET",
-            "/v1/sorafs/orderbook/trades",
-            params=self._sorafs_orderbook_read_params(
-                expected_finalized_height=expected_finalized_height,
-                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
-                after_id_hex=after_id_hex,
-                limit=limit,
-                context="list_sorafs_orderbook_trades",
-            ),
-            headers=self._sorafs_orderbook_headers(
-                headers=headers,
-                context="list_sorafs_orderbook_trades",
-            ),
-        )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("sorafs orderbook trades endpoint returned no payload")
-        return self._parse_sorafs_orderbook_trade_page_response(
-            payload,
-            context="sorafs orderbook trades response",
+        return self._read_sorafs_orderbook_page(
+            "trades",
+            self._parse_sorafs_orderbook_trade_page_response,
+            context="list_sorafs_orderbook_trades",
+            expected_finalized_height=expected_finalized_height,
+            expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+            after_id_hex=after_id_hex,
+            limit=limit,
+            headers=headers,
         )
 
     def list_sorafs_orderbook_channels(
@@ -4001,28 +3986,15 @@ class ToriiClient(
     ) -> Dict[str, Any]:
         """List finalized native SoraFS settlement channels."""
 
-        response = self._request(
-            "GET",
-            "/v1/sorafs/orderbook/channels",
-            params=self._sorafs_orderbook_read_params(
-                expected_finalized_height=expected_finalized_height,
-                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
-                after_id_hex=after_id_hex,
-                limit=limit,
-                context="list_sorafs_orderbook_channels",
-            ),
-            headers=self._sorafs_orderbook_headers(
-                headers=headers,
-                context="list_sorafs_orderbook_channels",
-            ),
-        )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("sorafs orderbook channels endpoint returned no payload")
-        return self._parse_sorafs_orderbook_channel_page_response(
-            payload,
-            context="sorafs orderbook channels response",
+        return self._read_sorafs_orderbook_page(
+            "channels",
+            self._parse_sorafs_orderbook_channel_page_response,
+            context="list_sorafs_orderbook_channels",
+            expected_finalized_height=expected_finalized_height,
+            expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+            after_id_hex=after_id_hex,
+            limit=limit,
+            headers=headers,
         )
 
     def list_sorafs_orderbook_receipts(
@@ -4036,28 +4008,15 @@ class ToriiClient(
     ) -> Dict[str, Any]:
         """List finalized native SoraFS settlement receipts."""
 
-        response = self._request(
-            "GET",
-            "/v1/sorafs/orderbook/receipts",
-            params=self._sorafs_orderbook_read_params(
-                expected_finalized_height=expected_finalized_height,
-                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
-                after_id_hex=after_id_hex,
-                limit=limit,
-                context="list_sorafs_orderbook_receipts",
-            ),
-            headers=self._sorafs_orderbook_headers(
-                headers=headers,
-                context="list_sorafs_orderbook_receipts",
-            ),
-        )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("sorafs orderbook receipts endpoint returned no payload")
-        return self._parse_sorafs_orderbook_receipt_page_response(
-            payload,
-            context="sorafs orderbook receipts response",
+        return self._read_sorafs_orderbook_page(
+            "receipts",
+            self._parse_sorafs_orderbook_receipt_page_response,
+            context="list_sorafs_orderbook_receipts",
+            expected_finalized_height=expected_finalized_height,
+            expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+            after_id_hex=after_id_hex,
+            limit=limit,
+            headers=headers,
         )
 
     def list_sorafs_orderbook_events(
@@ -7336,123 +7295,125 @@ class ToriiClient(
         return value
 
     @classmethod
-    def _parse_sorafs_orderbook_book(cls, payload: Any, *, context: str) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "status", "orders"}),
-            context,
+    def _parse_sorafs_orderbook_book(
+        cls, payload: Any, *, context: str
+    ) -> Dict[str, Any]:
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="orders",
+            cursor="next_after_order_id",
+            normalizer=cls._parse_sorafs_orderbook_order_record,
         )
-        return {
-            "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "status": cls._parse_sorafs_orderbook_ledger_status(
-                record.get("status"),
-                context=f"{context}.status",
-            ),
-            "orders": cls._parse_sorafs_orderbook_order_page(
-                record.get("orders"),
-                context=f"{context}.orders",
-            ),
-        }
 
     @classmethod
     def _parse_sorafs_orderbook_trade_page_response(
-        cls,
-        payload: Any,
-        *,
-        context: str,
+        cls, payload: Any, *, context: str
     ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "trades"}),
-            context,
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="trades",
+            cursor="next_after_trade_id",
+            normalizer=cls._parse_sorafs_orderbook_trade_record,
         )
-        return {
-            "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "trades": cls._parse_sorafs_orderbook_trade_page(
-                record.get("trades"),
-                context=f"{context}.trades",
-            ),
-        }
 
     @classmethod
     def _parse_sorafs_orderbook_channel_page_response(
-        cls,
-        payload: Any,
-        *,
-        context: str,
+        cls, payload: Any, *, context: str
     ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "channels"}),
-            context,
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="channels",
+            cursor="next_after_channel_id",
+            normalizer=cls._parse_sorafs_orderbook_channel_record,
         )
-        return {
-            "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "channels": cls._parse_sorafs_orderbook_channel_page(
-                record.get("channels"),
-                context=f"{context}.channels",
-            ),
-        }
 
     @classmethod
     def _parse_sorafs_orderbook_receipt_page_response(
-        cls,
-        payload: Any,
-        *,
-        context: str,
+        cls, payload: Any, *, context: str
     ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "receipts"}),
-            context,
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="receipts",
+            cursor="next_after_receipt_id",
+            normalizer=cls._parse_sorafs_orderbook_receipt_record,
         )
-        return {
-            "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "receipts": cls._parse_sorafs_orderbook_receipt_page(
-                record.get("receipts"),
-                context=f"{context}.receipts",
-            ),
-        }
 
     @classmethod
     def _parse_sorafs_orderbook_event_page_response(
+        cls, payload: Any, *, context: str
+    ) -> Dict[str, Any]:
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="events",
+            cursor="next_after",
+            normalizer=cls._parse_sorafs_orderbook_finalized_event,
+        )
+
+    @classmethod
+    def _parse_sorafs_orderbook_page_response(
         cls,
         payload: Any,
         *,
         context: str,
+        items: str,
+        cursor: str,
+        normalizer: Callable[..., Dict[str, Any]],
     ) -> Dict[str, Any]:
+        """Validate the finalized page and require ledger status on the book alone."""
+
         record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "events"}),
-            context,
-        )
-        return {
+        fields = {"source", items}
+        if items == "orders":
+            fields.add("status")
+        cls._require_exact_sorafs_orderbook_fields(record, frozenset(fields), context)
+        result: Dict[str, Any] = {
             "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "events": cls._parse_sorafs_orderbook_event_page(
-                record.get("events"),
-                context=f"{context}.events",
+                record.get("source"), f"{context}.source"
             ),
         }
+        if items == "orders":
+            result["status"] = cls._parse_sorafs_orderbook_ledger_status(
+                record.get("status"), context=f"{context}.status"
+            )
+        page_context = f"{context}.{items}"
+        page = cls._ensure_mapping(record.get(items), page_context)
+        cls._require_exact_sorafs_orderbook_fields(
+            page, frozenset({"finalized_cursor", items, "has_more", cursor}), page_context
+        )
+        has_more = cls._require_sorafs_orderbook_bool(
+            page.get("has_more"), f"{page_context}.has_more"
+        )
+        cursor_context = f"{page_context}.{cursor}"
+        next_after = page.get(cursor)
+        if next_after is not None:
+            # Events resume from a ledger position. Other collections resume by ID.
+            if items == "events":
+                next_after = cls._parse_sorafs_orderbook_event_cursor(
+                    next_after, context=cursor_context
+                )
+            else:
+                next_after = cls._parse_sorafs_orderbook_fixed_bytes32(
+                    next_after, context=cursor_context
+                )
+        if has_more != (next_after is not None):
+            raise ValueError(f"{cursor_context} presence must match has_more")
+
+        result[items] = {
+            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
+                page.get("finalized_cursor"), context=f"{page_context}.finalized_cursor"
+            ),
+            items: cls._parse_sorafs_orderbook_array(
+                page.get(items), context=f"{page_context}.{items}", normalizer=normalizer
+            ),
+            "has_more": has_more,
+            cursor: next_after,
+        }
+        return result
 
     @classmethod
     def _parse_sorafs_orderbook_ledger_status(
@@ -7511,211 +7472,6 @@ class ToriiClient(
                 record.get("block_hash"),
                 context=f"{context}.block_hash",
             ),
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_order_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_ORDER_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
-            record.get("next_after_order_id"),
-            context=f"{context}.next_after_order_id",
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after_order_id",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "orders": cls._parse_sorafs_orderbook_array(
-                record.get("orders"),
-                context=f"{context}.orders",
-                normalizer=cls._parse_sorafs_orderbook_order_record,
-            ),
-            "has_more": has_more,
-            "next_after_order_id": next_after,
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_trade_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_TRADE_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
-            record.get("next_after_trade_id"),
-            context=f"{context}.next_after_trade_id",
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after_trade_id",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "trades": cls._parse_sorafs_orderbook_array(
-                record.get("trades"),
-                context=f"{context}.trades",
-                normalizer=cls._parse_sorafs_orderbook_trade_record,
-            ),
-            "has_more": has_more,
-            "next_after_trade_id": next_after,
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_channel_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_CHANNEL_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
-            record.get("next_after_channel_id"),
-            context=f"{context}.next_after_channel_id",
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after_channel_id",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "channels": cls._parse_sorafs_orderbook_array(
-                record.get("channels"),
-                context=f"{context}.channels",
-                normalizer=cls._parse_sorafs_orderbook_channel_record,
-            ),
-            "has_more": has_more,
-            "next_after_channel_id": next_after,
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_receipt_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_RECEIPT_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
-            record.get("next_after_receipt_id"),
-            context=f"{context}.next_after_receipt_id",
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after_receipt_id",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "receipts": cls._parse_sorafs_orderbook_array(
-                record.get("receipts"),
-                context=f"{context}.receipts",
-                normalizer=cls._parse_sorafs_orderbook_receipt_record,
-            ),
-            "has_more": has_more,
-            "next_after_receipt_id": next_after,
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_event_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_EVENT_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after_payload = record.get("next_after")
-        next_after = (
-            None
-            if next_after_payload is None
-            else cls._parse_sorafs_orderbook_event_cursor(
-                next_after_payload,
-                context=f"{context}.next_after",
-            )
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "events": cls._parse_sorafs_orderbook_array(
-                record.get("events"),
-                context=f"{context}.events",
-                normalizer=cls._parse_sorafs_orderbook_finalized_event,
-            ),
-            "has_more": has_more,
-            "next_after": next_after,
         }
 
     @classmethod
@@ -8127,8 +7883,8 @@ class ToriiClient(
         value: Any,
         *,
         context: str,
-        normalizer: Any,
-    ) -> List[Any]:
+        normalizer: Callable[..., Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
         if type(value) is not list:
             raise TypeError(f"{context} must be a list")
         if len(value) > _SORAFS_ORDERBOOK_QUERY_MAX_ITEMS:
@@ -8244,16 +8000,6 @@ class ToriiClient(
         if source != "finalized_chain":
             raise ValueError(f"{context} must be finalized_chain")
         return source
-
-    @staticmethod
-    def _validate_sorafs_orderbook_page_cursor(
-        has_more: bool,
-        next_after: Any,
-        *,
-        context: str,
-    ) -> None:
-        if has_more != (next_after is not None):
-            raise ValueError(f"{context} presence must match has_more")
 
     @classmethod
     def _normalize_sorafs_orderbook_xor_quantity(cls, value: Any, context: str) -> str:

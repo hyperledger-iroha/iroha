@@ -29,13 +29,13 @@ All 191 tests passed in 93.64 seconds with
 the complete guard in `test_panic_recovery_boundary_guard`. The final receipt
 binds all 1,397 recorded inputs before and after the run; the maps are identical.
 
-External artifact root:
+The artifact paths below are relative to the original external run directory
 `/Users/takemiyamakoto/Library/Caches/iroha-script-tests/runs/panic-final-20261105/`.
 
 | Evidence | External artifact | SHA-256 |
 | --- | --- | --- |
-| Independent source review | [source-review.json](/Users/takemiyamakoto/Library/Caches/iroha-script-tests/runs/panic-final-20261105/independent-source-review-20261105T130315Z/source-review.json) | `4fd85b8dc337803755e6f859bd9e584a58dd6001fcddf741c75e0551c16cc68f` |
-| Final test receipt | [receipt.json](/Users/takemiyamakoto/Library/Caches/iroha-script-tests/runs/panic-final-20261105/final-validation/receipt.json) | `e34cd6f864537df344b3b94962e2ee1e14f4e48bbfa1307d925614270a8e4a16` |
+| Independent source review | `independent-source-review-20261105T130315Z/source-review.json` | `4fd85b8dc337803755e6f859bd9e584a58dd6001fcddf741c75e0551c16cc68f` |
+| Final test receipt | `final-validation/receipt.json` | `e34cd6f864537df344b3b94962e2ee1e14f4e48bbfa1307d925614270a8e4a16` |
 
 The retained [November 4 evidence](panic_recovery_takeover_20261104/README.md)
 and [push/JWT recheck](panic_recovery_takeover_20261104/rechecks/20261104T051527Z-push-jwt/README.md)

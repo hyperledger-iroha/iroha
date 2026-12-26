@@ -18,13 +18,15 @@ An incomplete or noisy calibration uses the CPU path and retries after a bounded
 cooldown. A parity mismatch quarantines Metal. A changed CPU/SIMD policy
 invalidates the old profile before another path decision.
 
-CUDA loads its driver at runtime, so missing driver libraries do not prevent a
-binary from starting. CUDA is not yet a default Cargo feature because the ten
-required checked-in PTX files and their signed provenance are missing. A CUDA
-build fails closed when bundled PTX is absent. Explicit `generate` and `check`
-build modes are reserved for qualification with a pinned CUDA toolkit; shipping
-binaries do not generate PTX on startup. See [the CUDA artifact record](../cuda/README.md)
-and [hardware behavior](gpu_offloading.md).
+Linux and Windows daemon builds select the IVM `cuda` feature. The current
+source approval is `None`, so a completely absent PTX and provenance bundle
+allows a CPU-capable build. Supplying an unreviewed, partial or mismatched
+bundle fails the build. Once source approval pins a bundle, all its files
+are required. Driver discovery follows bundle admission. A missing driver
+leaves CPU execution available.
+
+Only the offline producer invokes the CUDA compiler. See the
+[CUDA artifact record](../cuda/README.md) and [hardware behavior](gpu_offloading.md).
 
 ## Operator policy
 

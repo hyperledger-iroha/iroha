@@ -98,7 +98,8 @@ def observe (k : AssetKey) : Prog State Unit := mutate fun w => do
   return {w.fam with maintenance := s}
 
 def updateControl (k : AssetKey) (r : Controls.Record) : Prog State Unit := do
-  settle ⟨k.account,r.definition,.global⟩
+  let w ← view
+  settle (w.fam.maintenance.amx.paymentAsset k.account r.definition)
   mutate fun w => do
     let m ← Controls.persisted (mw w) k.account r
     return {w.fam with maintenance := m}

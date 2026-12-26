@@ -15,6 +15,7 @@ libc = "0.2.177"
 norito = { path = "@IROHA_REPO@/crates/norito", default-features = false, features = ["json"] }
 [dev-dependencies]
 sha3 = { version = "0.12.0", default-features = false, features = ["alloc"] }
+shake = { version = "0.1.0", default-features = false }
 [patch.crates-io]
 aes = { path = "@IROHA_REPO@/vendor/aes" }
 [profile.release]

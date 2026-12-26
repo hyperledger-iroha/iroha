@@ -15,6 +15,7 @@ use crate::{
     account::AccountId,
     asset::{AssetBalanceScope, AssetDefinitionId, AssetId},
     sumeragi_finality::MAX_RESULT_PREIMAGE_BYTES,
+    validation_fee::RetailFeeAssessmentV1,
 };
 use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBufferError};
 use iroha_crypto::Hash;
@@ -280,10 +281,14 @@ impl PendingAmxTransferLegDecodeV1 {
     }
 }
 
+/// A decoded absence must be rechecked on retry, just like a present quote.
+struct DecodedAssessment(Option<RetailFeeAssessmentV1>);
+
 struct LegDestination {
     complete: Option<AllocatedAmxTransferLegV1>,
     source: AssetDestination,
     receiver: Option<AccountId>,
+    assessment: Option<DecodedAssessment>,
     amount: Option<PreparedQuantityDecode>,
     budget: AllocationBudget,
     valid: bool,
@@ -293,6 +298,7 @@ impl LegDestination {
         Self {
             source: AssetDestination::default(),
             receiver: None,
+            assessment: None,
             amount: None,
             complete: None,
             budget: budget.clone(),
@@ -371,7 +377,39 @@ impl DecodeField<1, AccountId> for LegDestination {
         })
     }
 }
-impl DecodeField<2, Quantity> for LegDestination {
+impl DecodeField<2, Option<RetailFeeAssessmentV1>> for LegDestination {
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Option<RetailFeeAssessmentV1>>,
+    ) -> Result<(), DecodeIntoError<Error>> {
+        if self.complete.is_none() && self.receiver.is_none() {
+            return Err(destination(Error::Invariant(
+                "native AMX leg assessment order changed",
+            )));
+        }
+        // The quote has no heap fields. Keep the first decoded value across a
+        // digit allocation refusal and recheck the original payload on retry.
+        let assessment = field.with_payload(|bytes| {
+            scalar::<Option<RetailFeeAssessmentV1>>(bytes).map_err(destination)
+        })?;
+        let cached = self
+            .complete
+            .as_ref()
+            .map(|leg| &leg.canonical().retail_assessment);
+        if let Some(original) = cached.or_else(|| self.assessment.as_ref().map(|value| &value.0)) {
+            if *original != assessment {
+                return Err(destination(Error::Invariant(
+                    "original native AMX assessment changed",
+                )));
+            }
+        } else {
+            self.assessment = Some(DecodedAssessment(assessment));
+        }
+        Ok(())
+    }
+}
+impl DecodeField<3, Quantity> for LegDestination {
     type Value = ();
     fn decode_field(
         &mut self,
@@ -382,7 +420,10 @@ impl DecodeField<2, Quantity> for LegDestination {
                 PreparedQuantityDecode::recheck_payload(bytes).map_err(DecodeIntoError::Codec)
             })?;
         } else {
-            if self.source.complete.is_none() || self.receiver.is_none() {
+            if self.source.complete.is_none()
+                || self.receiver.is_none()
+                || self.assessment.is_none()
+            {
                 return Err(destination(Error::Invariant(
                     "native AMX leg amount order changed",
                 )));
@@ -413,7 +454,10 @@ impl DecodeField<2, Quantity> for LegDestination {
             let receiver = self.receiver.take().ok_or_else(|| {
                 destination(Error::Invariant("missing native AMX leg destination"))
             })?;
-            self.complete = Some(bind_leg(source, receiver, amount));
+            let DecodedAssessment(assessment) = self.assessment.take().ok_or_else(|| {
+                destination(Error::Invariant("missing native AMX leg assessment"))
+            })?;
+            self.complete = Some(bind_leg(source, receiver, assessment, amount));
         }
         self.valid = true;
         Ok(())
@@ -424,6 +468,7 @@ impl DecodeField<2, Quantity> for LegDestination {
 fn bind_leg(
     source: AssetId,
     destination: AccountId,
+    retail_assessment: Option<RetailFeeAssessmentV1>,
     amount: ChargedQuantity,
 ) -> AllocatedAmxTransferLegV1 {
     // SAFETY: all following operations are infallible moves into one private
@@ -433,6 +478,7 @@ fn bind_leg(
         value: AmxTransferLegV1 {
             source,
             destination,
+            retail_assessment,
             amount,
         },
         amount: amount_charge,

@@ -2059,6 +2059,8 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
     if is_any!(
         iroha_data_model::isi::governance::RegisterCitizen,
         iroha_data_model::isi::governance::UnregisterCitizen,
+        // Creating a referendum takes a citizenship record at the configured bond.
+        iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1,
     ) {
         return true;
     }

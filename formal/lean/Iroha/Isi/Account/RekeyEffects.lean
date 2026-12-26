@@ -84,10 +84,12 @@ theorem scan_ok {c : Preflight.Codec} {w : World Preflight.State} {old new home}
     (h : Preflight.scan c w old new home = .ok plan) :
     plan.assets = Preflight.held w.fam w.ledger old ∧ w.ledger.account new = false ∧
       w.ledger.account old = true ∧ Retention.receiptsClear w.fam.receipts old = true ∧
-      Retention.custody w.fam.custody old = .ok () ∧ w.fam.monetary.rekeyClear old = true := by
+      Retention.custody w.fam.custody old = .ok () ∧ w.fam.monetary.rekeyClear old = true ∧
+      w.fam.referenda.openOf new = none := by
   simp only [Preflight.scan] at h
   obtain ⟨⟨⟩,hb,h⟩ := bind_ok h
   obtain ⟨_,_,h⟩ := bind_ok h
+  obtain ⟨_,ho,h⟩ := bind_ok h
   obtain ⟨_,_,h⟩ := bind_ok h
   obtain ⟨_,hm,h⟩ := bind_ok h
   obtain ⟨_,hr,h⟩ := bind_ok h
@@ -100,6 +102,6 @@ theorem scan_ok {c : Preflight.Codec} {w : World Preflight.State} {old new home}
           | (cases h; rfl)
           | (obtain ⟨_,_,h'⟩ := bind_ok h; replace h := h'; clear h')
   obtain ⟨x,y,z⟩ := before_ok hb
-  exact ⟨done,x,y,check_ok hr,z,check_ok hm⟩
+  exact ⟨done,x,y,check_ok hr,z,check_ok hm,Option.isNone_iff_eq_none.1 (check_ok ho)⟩
 
 end Iroha.Isi.Account.Rekey.Whole

@@ -51,7 +51,7 @@ BUILDS = (
     ("bin", "iroha3d_taira", "irohad", ()),
     ("bin", "iroha_test_runtime_provider_broker", "irohad",
      ("--features", "test-network-disposable-broker")),
-    ("bin", VERIFIER, "iroha_core", ()),
+    ("bin", VERIFIER, "iroha_core", ("--features", "dev-tools")),
     ("test", network.HARNESS, "integration_tests", ()),
 )
 RELEASE = "release.json"

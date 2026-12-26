@@ -6898,7 +6898,19 @@ pub(crate) mod valid {
             let mut all_small_have_pop = true;
             let mut items_normal: Vec<BlsItem> = Vec::new();
             let mut items_small: Vec<BlsItem> = Vec::new();
+            let unmetered = norito::core::unmetered_encode_root();
             for (idx, (tx, prepared)) in signed_txs.iter().zip(prepared_txs.iter()).enumerate() {
+                // A single-key witness cannot bind a different curve byte. Use
+                // the authority only to exclude impossible batch members. The
+                // checked witness below remains the sole source of key bytes.
+                if unmetered
+                    && !matches!(
+                        tx.authority().single_key_algorithm(),
+                        Ok(iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::BlsSmall)
+                    )
+                {
+                    continue;
+                }
                 // Every check before step S first (`specs/account_id_commitment.md` section
                 // 5.3, "Batch prechecks"): a refused input is left to its own admission, and
                 // costs no key decoding, proof-of-possession check or signature work. An input
@@ -7211,7 +7223,9 @@ pub(crate) mod valid {
                     &batch_gate,
                 );
             }
-            let mut seen_hashes: BTreeSet<HashOf<SignedTransaction>> = BTreeSet::new();
+            // Membership only. Borrow the exact covered hashes and test them in
+            // input order so the first refusal is independent of table layout.
+            let mut seen_hashes = indexmap::IndexSet::with_capacity(signed_txs.len());
             let mut seen_sealed_commitments = BTreeSet::new();
             for ((tx, prepared), committed_height) in signed_txs
                 .iter()
@@ -7226,7 +7240,7 @@ pub(crate) mod valid {
                     .signed
                     .as_ref()
                     .and_then(|signed| signed.block_input_identities(&static_data.inputs_checked))
-                    .map(|identities| identities.signed_hash);
+                    .map(|identities| &identities.signed_hash);
                 // In case of soft-fork transaction is check if it was added at the same height as candidate block.
                 if committed_height
                     .as_ref()
@@ -7248,6 +7262,7 @@ pub(crate) mod valid {
                     return Err(BlockValidationError::TransactionInTheFuture);
                 }
             }
+            drop(seen_hashes);
             let mut entrypoint_hashes = Vec::with_capacity(block.external_entrypoint_count());
             // A leaf of an input the gate refused is not computed; that input's held refusal
             // is returned before the root is compared.
@@ -7512,6 +7527,81 @@ pub(crate) mod valid {
             });
         }
 
+        /// Prepare eligible Ed25519 keys on the pipeline pool, then visit each
+        /// accepted input on the caller in order. A staging window never closes
+        /// a group, even when many consecutive inputs cannot join the batch.
+        fn for_each_ed25519_candidate<'a>(
+            signed_txs: &[&SignedTransaction],
+            prepared_txs: &'a [PreparedBlockTransaction<'_>],
+            pool: Option<&rayon::ThreadPool>,
+            gate: &crate::tx::BatchGate<'_>,
+            mut visit: impl FnMut(
+                usize,
+                iroha_crypto::Ed25519ParsedPublicKey,
+                &'a crate::tx::PreparedIdentities,
+            ),
+        ) {
+            use rayon::prelude::*;
+
+            const WINDOW: usize = 1_024;
+            const GRAIN: usize = 32;
+            let count = signed_txs.len().min(prepared_txs.len());
+            let unmetered = norito::core::unmetered_encode_root();
+            let prepare = |idx: usize| {
+                let tx = signed_txs[idx];
+                if unmetered
+                    && tx.authority().single_key_algorithm() != Ok(iroha_crypto::Algorithm::Ed25519)
+                {
+                    return None;
+                }
+                // Every candidate still passes the complete gate before key use.
+                // A refused input stays out of the group and has no batch verdict.
+                let signed = prepared_txs[idx].signed.as_ref()?;
+                let checked = gate.check(signed.candidate())?;
+                if !core::ptr::eq(tx, checked.tx()) || !checked.is_single_ed25519() {
+                    return None;
+                }
+                Some((checked.single_ed25519_key()?, checked.identities()?))
+            };
+            let mut staged = Vec::new();
+            if let Some(pool) = pool
+                && unmetered
+                && norito::core::effective_decode_flags().is_none()
+                && count >= 4 * GRAIN
+                && pool.current_num_threads() > 1
+                && staged.try_reserve_exact(count.min(WINDOW)).is_ok()
+            {
+                let profile = chain_discriminant();
+                for start in (0..count).step_by(WINDOW) {
+                    let end = start.saturating_add(WINDOW).min(count);
+                    pool.install(|| {
+                        (start..end)
+                            .into_par_iter()
+                            .with_min_len(GRAIN)
+                            .map(|idx| {
+                                let _profile = ChainDiscriminantGuard::enter(profile);
+                                // A busy codec scope leaves this slot for the caller.
+                                (norito::core::unmetered_encode_root()
+                                    && norito::core::effective_decode_flags().is_none())
+                                .then(|| prepare(idx))
+                            })
+                            .collect_into_vec(&mut staged);
+                    });
+                    for (idx, &row) in (start..end).zip(&staged) {
+                        if let Some((key, identities)) = row.unwrap_or_else(|| prepare(idx)) {
+                            visit(idx, key, identities);
+                        }
+                    }
+                }
+            } else {
+                for idx in 0..count {
+                    if let Some((key, identities)) = prepare(idx) {
+                        visit(idx, key, identities);
+                    }
+                }
+            }
+        }
+
         /// Verify every eligible single-Ed25519 input in its original ordered groups of
         /// `batch_cap` and record verified envelopes or the original first refusal.
         /// With a worker pool, missing strict equations of a multi-group block are first
@@ -7536,44 +7626,25 @@ pub(crate) mod valid {
             let mut signatures = Vec::with_capacity(prepared_txs.len());
             let mut public_keys = Vec::with_capacity(prepared_txs.len());
             let mut scratch = iroha_crypto::Ed25519BatchScratch::default();
-            for (idx, (tx, prepared)) in signed_txs
-                .iter()
-                .copied()
-                .zip(prepared_txs.iter())
-                .enumerate()
-            {
-                // Every check before step S first (`specs/account_id_commitment.md` section
-                // 5.3, "Batch prechecks"): a refused input is left to its own admission. The key
-                // is decoded only after them, and only for an input that joins the batch. An
-                // input the block's gate refused has no owner and is skipped without a check.
-                let Some(checked) = prepared
-                    .signed
-                    .as_ref()
-                    .and_then(|signed| gate.check(signed.candidate()))
-                else {
-                    continue;
-                };
-                if !core::ptr::eq(tx, checked.tx()) || !checked.is_single_ed25519() {
-                    continue;
-                }
-                let Some(public_key) = checked.single_ed25519_key() else {
-                    continue;
-                };
-                let Some(identities) = checked.identities() else {
-                    continue;
-                };
-                let signature = tx.signature().payload().payload();
-                #[cfg(any(test, feature = "iroha-core-tests"))]
-                crate::tx::admission_work::note(tx, |work| work.signature_checks += 1);
-                items.push(Ed25519BatchItem {
-                    idx,
-                    envelope: identities.stateless_cache_key,
-                });
-                equations.push(prepared.equation);
-                messages.push(identities.payload_hash.as_ref().as_slice());
-                signatures.push(signature);
-                public_keys.push(public_key);
-            }
+            Self::for_each_ed25519_candidate(
+                signed_txs,
+                prepared_txs,
+                pool,
+                gate,
+                |idx, public_key, identities| {
+                    let tx = signed_txs[idx];
+                    #[cfg(any(test, feature = "iroha-core-tests"))]
+                    crate::tx::admission_work::note(tx, |work| work.signature_checks += 1);
+                    items.push(Ed25519BatchItem {
+                        idx,
+                        envelope: identities.stateless_cache_key,
+                    });
+                    equations.push(prepared_txs[idx].equation);
+                    messages.push(identities.payload_hash.as_ref().as_slice());
+                    signatures.push(tx.signature().payload().payload());
+                    public_keys.push(public_key);
+                },
+            );
             // Establish missing equations independently on the configured workers.
             // A failed speculative equation is never a rejection. The original
             // complete batch, TLS cache and bisection decide failures on the caller.
@@ -9050,7 +9121,7 @@ pub(crate) mod valid {
                     .is_ok()
             );
         }
-        /// Check requirement of having at least $2f + 1$ signatures in $3f + 1$ network
+        /// Two block signatures fall short of the five votes required by this seven-member topology.
         #[test]
         fn signature_verification_not_enough_signatures() {
             let key_pairs = core::iter::repeat_with(|| {

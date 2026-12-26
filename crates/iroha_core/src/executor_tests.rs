@@ -4827,6 +4827,23 @@ fn initial_executor_keeps_low_level_submit_ballot_behind_the_ivm_latch() {
     );
 }
 #[test]
+fn initial_executor_admits_citizen_referendum_creation() {
+    let create = InstructionBox::from(
+        iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1 {
+            referendum_id: "park-hours".to_owned(),
+            title: "Park hours".to_owned(),
+            question: "Open the park at six?".to_owned(),
+            details_digest: None,
+            start_height: 10,
+            end_height: 20,
+        },
+    );
+    assert!(
+        initial_native_instruction_is_explicitly_admitted(&create),
+        "Core decides who can create a referendum"
+    );
+}
+#[test]
 fn initial_executor_keeps_explicitly_standalone_referendum_ballots() {
     use iroha_data_model::isi::governance::{CastPlainBallot, CastZkBallot, UpdatePlainConviction};
 

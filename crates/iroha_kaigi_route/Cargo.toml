@@ -11,6 +11,8 @@ description = "Kaigi media hub, and the client that reaches it through a SoraNet
 workspace = true
 
 [features]
+# Package the operator command separately from the hub library and route client.
+hub-cli = ["dep:clap", "dep:tracing-subscriber"]
 # The member side dials QUIC. Like the private-read connector of `sorafs_orchestrator`, it is opt-in
 # while the locked Quinn transport awaits requalification. The hub needs no QUIC.
 client = ["dep:quinn"]
@@ -18,10 +20,11 @@ client = ["dep:quinn"]
 [[bin]]
 name = "kaigi-hub"
 path = "src/bin/kaigi-hub.rs"
+required-features = ["hub-cli"]
 
 [dependencies]
 bytes = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
+clap = { workspace = true, features = ["derive"], optional = true }
 futures = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["alloc"] }
 iroha_crypto = { workspace = true, default-features = false, features = ["application"] }
@@ -37,7 +40,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 tokio-rustls = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
@@ -54,3 +57,5 @@ iroha_allocation = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
 iroha_model_base = { workspace = true }
 soranet-relay = { path = "../../tools/soranet-relay", features = ["loopback-testing"] }
+# Capture relay and hub logs for disclosure checks even without the operator CLI.
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }

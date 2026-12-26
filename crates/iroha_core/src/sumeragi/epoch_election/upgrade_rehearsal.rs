@@ -125,7 +125,7 @@ pub fn rehearse_upgrade_election(
                 }),
             &missing,
         )
-        .map_err(invalid)?;
+        .map_err(|error| error.map_rejection(ScheduleError::from))?;
     if target.seats().len() != inputs.future.members().len()
         || target.seats().len() < committee.len()
     {

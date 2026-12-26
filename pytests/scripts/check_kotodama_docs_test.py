@@ -191,6 +191,18 @@ seiyaku Hidden {}
             "module Demo {\n  fn helper() {}\n}\n",
         )
 
+    def test_shell_fence_checks_nested_heredocs_and_unmarked_source(self) -> None:
+        document = Path("shell.md")
+        block = (
+            "```sh\r\ncat > outer.ko <<OUTER\r\nmodule Outer {}\r\n"
+            "cat > inner.ko <<-'IN'\r\n\tmodule Inner {}\r\n\tIN\r\nOUTER\r\n"
+        )
+        outer, inner = DOCS.extract_source_fences(document, block + "```\r\n")
+        self.assertEqual((outer.opening_line, inner.opening_line), (2, 4))
+        self.assertEqual(inner.source, "module Inner {}\r\n")
+        with self.assertRaisesRegex(DOCS.DocumentationCheckError, "shell.md:1:.*apparent"):
+            DOCS.extract_source_fences(document, block + "module Hidden {}\r\n```\r\n")
+
     def test_manifest_is_strict_and_binds_grammar_to_checked_documents(self) -> None:
         source = "```kotodama\nseiyaku A {}\n```\n"
         self.write_document("specs/grammar.md", source)
@@ -447,6 +459,24 @@ seiyaku Hidden {}
             DOCS.compile_source_fences(fences, Path("/bin/koto"), self.root, 5)
 
         self.assertEqual(run.call_count, 2)
+
+    def test_execution_error_skips_bundle_probes_and_keeps_later_diagnostics(self) -> None:
+        source = "// file: app.ko\nseiyaku A {}\n// file: lib.ko\nmodule Lib {}\n"
+        fences = (
+            DOCS.SourceFence(Path("one.md"), 1, 2, source, False, True),
+            DOCS.SourceFence(Path("two.md"), 3, 4, source, False, True),
+            DOCS.SourceFence(Path("last.md"), 5, 6, "module Last {}\n", False),
+        )
+        results = [OSError("unavailable"), subprocess.CompletedProcess([], 1, "", "")]
+        with mock.patch.object(DOCS.subprocess, "run", side_effect=results), self.assertRaises(
+            DOCS.DocumentationCheckError
+        ) as caught:
+            DOCS.compile_source_fences(fences, Path("/bin/koto"), self.root, 5)
+        self.assertEqual(
+            str(caught.exception),
+            "one.md:1, two.md:3: failed to execute koto: unavailable\n\n"
+            "last.md:5 (source starts at line 6) failed `koto check`:\nkoto produced no diagnostics",
+        )
 
     def test_codegen_failures_are_aggregated_with_document_locations(self) -> None:
         fences = (

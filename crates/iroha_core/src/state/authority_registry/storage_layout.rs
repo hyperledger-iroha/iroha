@@ -22,6 +22,7 @@ const PINNED: &str = concat!(
     "/../../specs/runtime_baseline_storage_layouts.tsv"
 );
 
+mod installed;
 mod structure;
 
 const HEADER: &str = "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n";
@@ -273,6 +274,52 @@ fn baseline_storage_layouts_stay_frozen() {
     assert_eq!(
         delta, FRESH_GENESIS_DELTA,
         "unreviewed storage layout drift. A retained network must preserve its codec or use a governed storage successor and migration"
+    );
+}
+
+#[test]
+fn governed_table_programs_cover_the_exact_source_and_target_positions() {
+    let pinned = std::fs::read_to_string(PINNED).unwrap();
+    let installed: BTreeMap<_, _> = pinned
+        .strip_prefix(HEADER)
+        .unwrap()
+        .lines()
+        .map(|row| {
+            let mut columns = row.split('\t');
+            (
+                (columns.next().unwrap(), columns.next().unwrap()),
+                columns.nth(1).unwrap(),
+            )
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut evidence = String::new();
+    for (source, destination, position, changed, before, after) in
+        crate::runtime::layout_upgrade::schema_pairs()
+    {
+        assert!(seen.insert((source, position)));
+        assert_ne!(source, destination);
+        assert!(!installed.contains_key(&(destination, position)));
+        let original = structure::digest(before);
+        let successor = structure::digest(after);
+        assert_eq!(
+            original,
+            installed[&(source, position)],
+            "{source} {position}"
+        );
+        assert_eq!(changed, original != successor, "{source} {position}");
+        if changed {
+            writeln!(evidence, "{destination}\t{position}\t{successor}").unwrap();
+        }
+    }
+    assert_eq!(seen.len(), 54);
+    assert_eq!(evidence.lines().count(), 29);
+    assert_eq!(
+        evidence,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../specs/runtime_successor_storage_layouts.tsv"
+        ))
     );
 }
 

@@ -22,6 +22,7 @@ use iroha_model_base::metadata::Metadata;
 use iroha_primitives::numeric::NumericSpec;
 use std::{collections::BTreeMap, num::NonZeroU64};
 
+mod nominations;
 mod pq_opening;
 
 fn keys(count: usize) -> Vec<KeyPair> {

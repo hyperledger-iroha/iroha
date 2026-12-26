@@ -88,11 +88,9 @@ clear.
 **Protocol**: header `0x14`, `curve_id` `0x00`. A protocol account is a
 deterministic identity owned by protocol logic (custody, vaults, escrow, keyless
 roles). It has no controller, and no witness can match it, so it can never
-authorize a signed object. It replaces today's
-`AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`
-(`crates/iroha_crypto/src/protocol_key.rs`; every non-test use wraps the
-derived point in `AccountId::new`). Reasons for a class
-rather than keeping derived-key commitments:
+authorize a signed object. The former representation wrapped a derived Ed25519
+public key in `AccountId::new`. The protocol class removes that key from
+the identity for the following reasons.
 
 - The derived Ed25519 point's safety rests on the discrete-log assumption. A
   quantum adversary can compute a private key for it and sign as a custody
@@ -1491,6 +1489,22 @@ closed with the binding error instead of accepting a wrong key.
   strictly increasing and below the member count; each signature under its
   member's key; the weight at least the threshold. Refusals use the existing
   canonical-auth `NotPermitted` errors.
+- **An account that is not on the ledger** is refused with the stable code
+  `canonical_account_not_registered`, on the signature and on the witness path
+  (`app_auth.rs` `account_not_registered`). Every other refused credential keeps
+  the code it shares with the rest, so a client can tell a new account from a bad
+  signature by the code alone:
+
+  | Routes | Account not on the ledger | Any other refused credential |
+  |---|---|---|
+  | Signed `/v1/gov/*` routes and every other route that returns the shared refusal as it is, for example VPN sessions and ledger carriers | 403 `canonical_account_not_registered` | 403 `query_validation_failed` |
+  | Routes that classify it as failed authentication (`canonical_authentication_error`), for example `/v1/explorer/metrics` and `/v1/roles` | 401 `canonical_account_not_registered` | 401 `canonical_authentication_invalid` |
+
+  The account is looked up before its key and signature are checked, so this code
+  does not say that the signature was good. The fee-quote exception for an
+  authority that registers itself is unchanged. A route that answers every refused
+  credential alike, such as push registration, the AMX approval proof and the
+  SoraFS control routes, keeps its one answer.
 - `app_auth` hands handlers the keys it verified (`VerifiedCanonicalRequest`:
   `account`, `signer`, `verified_signers`, `offchain_signing_key`), not a
   controller. DA ingest (`da/ingest.rs` `authenticate_da_ingest_request`)

@@ -900,6 +900,24 @@ command takes no private key and changes no services. Its
 signed source and release admission remain required. The implementation is
 `crates/iroha_cli/src/taira_public_reset_native_custody.rs`.
 
+## Local FASTPQ storage on Taira
+
+When `--sora` selects the canonical Taira chain ID and discriminant, an
+unconfigured `[kura.fastpq_artifacts]` policy allows 32 MiB per stored record,
+16,384 stable records and 4 GiB in total per validator. The aggregate includes
+the temporary file used during publication. Both the replay copy and the live
+store need capacity for retained source and producer records. On 2026-12-26
+each validator already held over 3,600 records and 900 MB, with individual
+records above 15 MB.
+
+Setting any of `max_artifact_bytes`, `max_artifacts` or `max_total_bytes` in
+the node file or an inherited file keeps the entire parsed policy, including
+the generic defaults for any omitted fields. Set all three together when
+sizing storage. Check capacity before a rollout and monitor growth. Reaching
+a limit can prevent new records from being written or block a restart.
+Never remove records to fit a quota. Storage limits do not change proof
+verification, network admission or the separate Kura disk budget.
+
 ## Updating an initialized testnet
 
 Use this procedure only for a candidate that can restart the retained ledger.

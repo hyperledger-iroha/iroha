@@ -22,9 +22,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(unix)]
-const CAPACITY_REFUSAL: &str = "delegation exceeds validator's signed capacity";
-
 const COMMITTEE_HOLD: &str =
     "unbond withdrawal requires authenticated release of current and frozen committee obligations";
 
@@ -32,7 +29,6 @@ const COMMITTEE_HOLD: &str =
 pub(super) fn nomination_terms() -> Result<Metadata> {
     use iroha::data_model::nexus::DelegationTerms;
     let mut terms = Metadata::default();
-    terms.insert(DelegationTerms::LIMIT.parse()?, 1_000_000_000_u64);
     terms.insert(DelegationTerms::COMMISSION.parse()?, 100_u32);
     Ok(terms)
 }
@@ -270,8 +266,7 @@ pub struct WithdrawalLifecycle {
     escrow: AssetId,
     destination: AssetId,
     reward_treasury: AssetId,
-    // This returning operator opted into delegation and retains independent
-    // capacity while the actual nominee's one-XOR limit is full.
+    // The same returning operator accepts both the nomination and treasury previews.
     reserve_validator: AccountId,
     pending: PublicLaneUnbonding,
     // Whole principal the owner bonded; the signed slash fraction applies to this exposure.
@@ -572,8 +567,8 @@ impl WithdrawalLifecycle {
         let validator = nominee.account.clone();
         let staker = self.owner.account.clone();
         ensure!(
-            validator != staker && validator != self.reserve_validator,
-            "nomination requires a distinct staker and independent treasury capacity"
+            validator != staker && validator == self.reserve_validator,
+            "nomination and treasury previews must target the same returning operator"
         );
         let bond = PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
             validator: validator.clone(),
@@ -607,12 +602,13 @@ impl WithdrawalLifecycle {
             true,
         )
         .await?;
-        // The deposit filled the nominee's entire signed limit. The owner's
-        // pending self withdrawal still exposes both exact custody balances.
+        // The pending self withdrawal still exposes both exact custody balances.
         let bonded = self.observe(self.unbond_intent()).await?;
         self.withdrawal(&bonded)?;
-        self.assert_bond_refused_until(&bond, CAPACITY_REFUSAL, Instant::now() + WAIT)
+        let top_up = self
+            .prepare_until(&before.prepared.request, Instant::now() + WAIT)
             .await?;
+        NominationExit::refreshed_plan(&top_up, &before.prepared.request, plan)?;
         let fee = actual_fee(
             &before,
             &bonded,
@@ -697,8 +693,10 @@ impl WithdrawalLifecycle {
                 && observed.asset(&self.escrow)?.stake_reserved == self.retained_stake,
             "delegated exit missed the original tenure or released principal early"
         );
-        self.assert_bond_refused_until(&bond, CAPACITY_REFUSAL, Instant::now() + WAIT)
+        let top_up = self
+            .prepare_until(&before.prepared.request, Instant::now() + WAIT)
             .await?;
+        NominationExit::refreshed_plan(&top_up, &before.prepared.request, plan)?;
         Ok(NominationExit {
             bond: before.prepared.request.clone(),
             bond_plan: plan.clone(),
@@ -707,9 +705,9 @@ impl WithdrawalLifecycle {
         })
     }
 
-    /// Reopened capacity must belong to the exact operator originally nominated.
+    /// A fresh deposit must still bind the exact operator originally nominated.
     #[cfg(unix)]
-    async fn observe_reopened(&self, nomination: &NominationExit) -> Result<Observation> {
+    async fn observe_nomination(&self, nomination: &NominationExit) -> Result<Observation> {
         let observation = self.observe(nomination.bond.operation.clone()).await?;
         NominationExit::refreshed_plan(
             &observation.prepared,
@@ -757,8 +755,7 @@ impl WithdrawalLifecycle {
         )?;
         let fresh = nomination.refresh(&held.prepared)?;
         let paid = submit_signed(&self.owner.client, fresh.clone().into(), true).await?;
-        // The full one-XOR capacity must be available at the payment tip.
-        let after = self.observe_reopened(nomination).await?;
+        let after = self.observe_nomination(nomination).await?;
         let fee = actual_fee(&held, &after, &paid, true, None, self.escrow.definition())?;
         assert_effects(
             &held,
@@ -952,9 +949,10 @@ impl WithdrawalLifecycle {
                     .any(|seat| seat.validator == self.owner.peer)),
             "restart lost the pending principal or released a still-voting validator"
         );
-        // Bracket the capacity refusal with both withdrawal views at one certified tip.
-        self.assert_bond_refused_until(&nomination.bond.operation, CAPACITY_REFUSAL, deadline)
-            .await?;
+        // Both withdrawals and another deposit must refer to one certified tip.
+        let top_up = self.prepare_until(&nomination.bond, deadline).await?;
+        validate_joined_custody(&observation.prepared, &top_up)?;
+        NominationExit::refreshed_plan(&top_up, &nomination.bond, &nomination.bond_plan)?;
         let restored = self.prepare_until(&nomination.request(), deadline).await?;
         validate_joined_custody(&observation.prepared, &restored)?;
         nomination.refresh(&restored)?;
@@ -1071,7 +1069,7 @@ impl WithdrawalLifecycle {
         reason: &str,
     ) -> Result<Observation> {
         let retry = submit_signed(&self.owner.client, consumed.body.clone().into(), false).await?;
-        let after = self.observe_reopened(nomination).await?;
+        let after = self.observe_nomination(nomination).await?;
         consumed.check_retry(retry.hash().into(), after.prepared.observed_height)?;
         let fee = actual_fee(
             before,
@@ -1180,12 +1178,7 @@ impl WithdrawalLifecycle {
                     && voters.contains(&peer.id())),
             "nominee is not a returning voter with a running process"
         );
-        self.assert_bond_refused_until(
-            &nomination.bond.operation,
-            CAPACITY_REFUSAL,
-            Instant::now() + WAIT,
-        )
-        .await?;
+        self.observe_nomination(&nomination).await?;
         let (before, paid_nomination) = self.withdraw_nomination(&nomination, before).await?;
         // Every hold is now over. Keep the new amount, expiry and accounts
         // correct so that only the superseded lot commitment can reject.
@@ -1208,7 +1201,7 @@ impl WithdrawalLifecycle {
         .await?;
         let body = self.withdrawal(&before)?;
         let transaction = submit_signed(&self.owner.client, body.clone().into(), true).await?;
-        let after = self.observe_reopened(&nomination).await?;
+        let after = self.observe_nomination(&nomination).await?;
         let fee = actual_fee(
             &before,
             &after,
@@ -1233,7 +1226,7 @@ impl WithdrawalLifecycle {
             replay.hash() != transaction.hash(),
             "withdrawal replay must be a new signed transaction carrying the exact consumed plan"
         );
-        let after_replay = self.observe_reopened(&nomination).await?;
+        let after_replay = self.observe_nomination(&nomination).await?;
         let replay_fee = actual_fee(
             &after,
             &after_replay,
@@ -1261,7 +1254,7 @@ impl WithdrawalLifecycle {
         network
             .ensure_blocks(after_replay.prepared.observed_height)
             .await?;
-        let restored = self.observe_reopened(&nomination).await?;
+        let restored = self.observe_nomination(&nomination).await?;
         ensure!(
             same_observed_tip(&after_replay.prepared, &restored.prepared),
             "all-seat restart changed the original withdrawal tip without paid traffic"
@@ -1308,7 +1301,7 @@ impl WithdrawalLifecycle {
             true,
         )
         .await?;
-        let after_successor = self.observe_reopened(&nomination).await?;
+        let after_successor = self.observe_nomination(&nomination).await?;
         let fee = actual_fee(
             &after_restarted_replay,
             &after_successor,
@@ -2049,24 +2042,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reopened_nomination_preserves_original_peer_activation_and_custody() -> Result<()> {
-        let mut reopened = observation(1_000, 100, 800, 25, 1_100).prepared;
-        let PublicLanePreparedPlanV1::Monetary(original) = &reopened.plan else {
+    fn repeat_nomination_preserves_original_peer_activation_and_custody() -> Result<()> {
+        let mut repeated = observation(1_000, 100, 800, 25, 1_100).prepared;
+        let PublicLanePreparedPlanV1::Monetary(original) = &repeated.plan else {
             unreachable!()
         };
         let exit = nomination_exit(original);
-        reopened.request = exit.bond.clone();
-        reopened.observed_height = TARGET_LAST + EPOCH;
-        reopened.assumed_execution_height = reopened.observed_height + 1;
+        repeated.request = exit.bond.clone();
+        repeated.observed_height = TARGET_LAST + EPOCH;
+        repeated.assumed_execution_height = repeated.observed_height + 1;
         let check = |prepared: &PublicLanePreparationV1| {
             NominationExit::refreshed_plan(prepared, &exit.bond, &exit.bond_plan)
         };
         let mut fresh = exit.bond_plan.clone();
-        reopened.plan = PublicLanePreparedPlanV1::Monetary(fresh.clone());
-        assert!(check(&reopened).is_err(), "stale bond expiry");
-        fresh.valid_until_height = reopened.observed_height + EPOCH;
-        reopened.plan = PublicLanePreparedPlanV1::Monetary(fresh.clone());
-        assert_eq!(check(&reopened)?, fresh);
+        repeated.plan = PublicLanePreparedPlanV1::Monetary(fresh.clone());
+        assert!(check(&repeated).is_err(), "stale bond expiry");
+        fresh.valid_until_height = repeated.observed_height + EPOCH;
+        repeated.plan = PublicLanePreparedPlanV1::Monetary(fresh.clone());
+        assert_eq!(check(&repeated)?, fresh);
         for change in 0..4 {
             let mut changed = fresh.clone();
             let PublicLaneMonetaryPreconditionV1::Bond(binding) = &mut changed.precondition else {
@@ -2078,8 +2071,8 @@ mod tests {
                 2 => changed.amount = 2_u64.into(),
                 _ => changed.destination_asset = changed.source_asset.clone(),
             }
-            reopened.plan = PublicLanePreparedPlanV1::Monetary(changed);
-            assert!(check(&reopened).is_err(), "changed bond field {change}");
+            repeated.plan = PublicLanePreparedPlanV1::Monetary(changed);
+            assert!(check(&repeated).is_err(), "changed bond field {change}");
         }
         Ok(())
     }
@@ -2158,14 +2151,12 @@ mod tests {
     }
 
     #[test]
-    fn nomination_requires_signed_capacity_and_exact_separate_burn() -> Result<()> {
+    fn nomination_requires_signed_commission_and_exact_separate_burn() -> Result<()> {
         use iroha::data_model::nexus::DelegationTerms;
         let terms = DelegationTerms::read(&nomination_terms()?)
             .map_err(|error| eyre!(error))?
             .unwrap();
         assert_eq!(terms.commission_bps, 100);
-        assert!(terms.covers(&1_u64.into()));
-        assert!(!terms.covers(&"1.000000001".parse()?));
         let before = observation(1_000, 100, 800, 25, 1_100);
         let check = |after: Observation| {
             assert_nomination_deposit(

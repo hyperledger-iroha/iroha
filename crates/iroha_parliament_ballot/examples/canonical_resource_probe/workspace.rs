@@ -4,6 +4,12 @@
 //! driver performs no concurrent work during the synchronous raw-pthread invocation.
 //! Direct System/TLS/native behavior remains outside this routing guarantee.
 
+#[path = "workspace/journal.rs"]
+mod journal;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "workspace/native_requests.rs"]
+mod native_requests;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     ptr,
@@ -59,6 +65,7 @@ unsafe impl GlobalAlloc for Routed {
             let Some(end) = block_end(arena.addr(), pointer.addr(), layout) else {
                 unsafe { libc::_exit(74) };
             };
+            journal::record(arena.addr(), pointer.addr(), layout, false);
             MAX_BLOCK_END.fetch_max(end, Ordering::Relaxed);
             pointer
         } else {
@@ -69,6 +76,7 @@ unsafe impl GlobalAlloc for Routed {
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         let arena = ARENA.load(Ordering::Acquire);
         if !arena.is_null() && unsafe { &*arena }.contains(pointer) {
+            journal::record(arena.addr(), pointer.addr(), layout, true);
             unsafe { (&*arena).release(pointer, layout) };
         } else {
             unsafe { System.dealloc(pointer, layout) };
@@ -81,6 +89,7 @@ static ALLOCATOR: Routed = Routed;
 
 #[derive(Clone, Copy)]
 pub struct Options<'a> {
+    pub journal: Option<&'a std::path::Path>,
     pub envelope: &'a [u8],
     pub context: &'a [u8],
     pub network: NetworkId,
@@ -139,10 +148,20 @@ pub struct Report {
     pub heap_limit_bytes: usize,
     pub arena_peak_block_bytes: usize,
     pub arena_max_block_end: usize,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub stack_observed_bytes: Option<usize>,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub arena_total_block_bytes: Option<usize>,
     pub arena_peak_requested_bytes: usize,
     pub arena_live_exit_block_bytes: usize,
     pub arena_live_exit_requested_bytes: usize,
     pub arena_allocations: usize,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub native_malloc_bytes: Option<usize>,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub native_mapping_bytes: Option<usize>,
+    pub native_allowance_bytes: usize,
+    pub native_storage_enforced: bool,
     pub arena_enforced: bool,
     pub validity_only: bool,
     pub protocol_effect: bool,
@@ -164,7 +183,7 @@ pub fn run(options: Options<'_>) -> Result<(Report, i32), native::NativeError> {
     }
     let fatal_bytes = fatal::reserved_bytes().map_err(|e| native::NativeError(e.0, e.1))?;
     if std::mem::size_of::<Arena>() > 4096
-        || std::mem::size_of::<Request>() > native::CONTROL_BYTES - 4096
+        || std::mem::size_of::<Request>() > 4096
         || std::mem::align_of::<Request>() > 4096
     {
         return Err(native::NativeError("control_layout", 0));
@@ -201,20 +220,43 @@ pub fn run(options: Options<'_>) -> Result<(Report, i32), native::NativeError> {
     {
         return Err(native::NativeError("concurrent_invocation", 0));
     }
+    // The arena pointer is process-global once published. Never unwind a
+    // setup failure through a live pointer to an unmapped arena.
+    let mapping = std::mem::ManuallyDrop::new(mapping);
+    if options.journal.is_some() {
+        // SAFETY: checked the two 4096-byte control objects above. The
+        // remainder is disjoint and stays mapped until process exit.
+        unsafe { journal::begin(&mapping) };
+    }
+    let allowance = native::WORKSPACE_LIMIT - total;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    // SAFETY: the CLI runs once, before any worker thread. The journal
+    // campaign runs without the separate breakpoint observer.
+    let observer = options
+        .journal
+        .map(|_| unsafe { native_requests::Observer::start() })
+        .transpose()?;
     // SAFETY: callback cannot unwind across C; request, borrowed owners and supplied
     // stack remain live until join. Join failure exits the child instead of returning.
     let joined = unsafe { mapping.run(worker, request.cast()) };
     ACTIVE.store(false, Ordering::Release);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let requests = observer.map(|observer| observer.finish(allowance));
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let requests: Option<Result<(usize, usize), native::NativeError>> = None;
     let stats = unsafe { &*mapping.arena() }.stats();
     if stats.live_blocks != 0 || stats.live_requested != 0 {
         // A surviving arena owner is not an invalid ballot. End this diagnostic child.
         unsafe { libc::_exit(74) };
     }
     let guard_bytes = mapping.guard_bytes();
-    // The published pointer may already have been read by a deallocator. Retain the
-    // one-shot mapping until process exit rather than unmap without a hazard protocol.
-    std::mem::forget(mapping);
     joined?;
+    let requests = requests.transpose()?;
+    let observation = options
+        .journal
+        .map(journal::finish)
+        .transpose()
+        .map_err(|error| native::NativeError("journal", error.raw_os_error().unwrap_or(0)))?;
     let result = unsafe { (*request).result };
     Ok((
         Report {
@@ -234,11 +276,19 @@ pub fn run(options: Options<'_>) -> Result<(Report, i32), native::NativeError> {
             workspace_reserved_bytes: total,
             heap_limit_bytes: options.heap_limit,
             arena_peak_block_bytes: stats.peak_blocks,
+            stack_observed_bytes: observation.map(|(depth, _)| depth),
+            arena_total_block_bytes: observation.map(|(_, total)| total),
             arena_max_block_end: MAX_BLOCK_END.load(Ordering::Relaxed),
             arena_peak_requested_bytes: stats.peak_requested,
             arena_live_exit_block_bytes: stats.live_blocks,
             arena_live_exit_requested_bytes: stats.live_requested,
             arena_allocations: stats.allocations,
+            native_malloc_bytes: requests.map(|(malloc, _)| malloc),
+            native_mapping_bytes: requests.map(|(_, mappings)| mappings),
+            native_allowance_bytes: allowance,
+            // TODO: notifications are post-acquisition. The verifier needs
+            // pre-admission for every native owner before certifying coverage.
+            native_storage_enforced: false,
             arena_enforced: true,
             validity_only: true,
             protocol_effect: false,
@@ -338,7 +388,7 @@ mod tests {
 
     #[test]
     fn request_fits_counted_control_and_initial_state_has_no_debit() {
-        assert!(std::mem::size_of::<Request>() <= native::CONTROL_BYTES - 4096);
+        assert!(std::mem::size_of::<Request>() <= 4096);
         assert!(std::mem::align_of::<Request>() <= 4096);
         let state = ResultState::uncharged(Outcome::unavailable("not_started"));
         assert_eq!(state.charge, Charge { units: 0, bytes: 0 });

@@ -943,6 +943,7 @@ pub(super) fn select_with_input_limit(
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let inputs = routing.inputs(view.world());
+    let mut literals = super::lanes::routing::QueueLiterals::default();
     let mut selected = Vec::<QueuedTransaction>::new();
     let mut bytes = 0usize;
     let mut wire_reserved = 0usize;
@@ -981,7 +982,9 @@ pub(super) fn select_with_input_limit(
             }
         };
         selection.inspected += 1;
-        let Some(lane) = inputs.route(transaction.as_accepted(), height)? else {
+        let Some(lane) =
+            inputs.route_with_literals(transaction.as_accepted(), height, &mut literals)?
+        else {
             continue;
         };
         // Rescue after 2A global block times supplies the committed load

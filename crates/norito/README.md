@@ -1,7 +1,7 @@
 # Norito
 
-This crate bundles the Norito serialization core along with optional
-procedural macros. Norito includes a CRC64-XZ integrity checksum with
+This crate bundles the Norito serialization core and re-exports the
+procedural macros from `norito_derive`. Norito includes a CRC64-XZ integrity checksum with
 portable and hardware-accelerated implementations (x86_64 CLMUL, aarch64 PMULL).
 
 Fixed-width numeric I/O uses stack buffers, `read_exact`, and the standard
@@ -18,17 +18,14 @@ pure macro packages; they cannot also expose normal library items. For that
 reason `norito_derive` must remain separate and the macros cannot live directly
 inside `norito`.
 
-`norito` always re-exports its derive macros. By default, it enables
-`compression`, `columnar`, `json`, and `json-std-io`. Panic containment is
-always enabled for fallible decoders. If you disable default features, add back
-only the runtime facilities you need, e.g.:
+The default `node-codec` feature includes `base-codec`, compression, columnar
+encoding, JSON I/O and CPU acceleration. When disabling default features,
+select at least `base-codec`, which includes the required JSON helpers.
+For a sibling crate in this workspace, use the local package.
 
 ```toml
 [dependencies]
-# Derive macros remain available without default runtime facilities.
-norito = { version = "*", default-features = false }
-# Or enable compression explicitly.
-# norito = { version = "*", default-features = false, features = ["compression"] }
+norito = { path = "../norito", default-features = false, features = ["base-codec"] }
 ```
 
 The payload traits are independent of typed frames. `SerializePayload` owns
@@ -165,13 +162,11 @@ platform helpers or can produce a different compressed representation.
 
 ## V1 layout selection
 
-Norito uses explicit header flags for layout selection. Header-framed helpers
-validate the header (major/minor) and apply the header flag byte as the
-authoritative layout selection; unknown bits are rejected. Bare decoders
-(`codec::Decode`) are internal-only for hashing/bench scenarios and always use
-the v1 default layout (`COMPACT_LEN`, `0x02`) with no heuristics. Use
-`norito::core::DecodeFlagsGuard::enter(0)` only when encoding or decoding
-the explicit fixed-width V1 length-prefix layout.
+Framed decoders select the layout from the header's minor version **and**
+flag byte. [`WireLayout::from_header`](src/core.rs) rejects unknown combinations.
+Bare payloads have no header. `codec::Encode` and `codec::Decode` use the
+compact layout. Where an enclosing protocol explicitly selects a layout,
+use `codec::encode_bare_with_layout` and `codec::decode_bare_with_layout`.
 
 Decoding details:
 - `from_compressed_bytes` returns an owning `ArchivedBox<T>` so archived payload
@@ -187,16 +182,15 @@ Decoding details:
 Norito auto-detects available hardware and applies heuristics to pick the best
 path while keeping outputs deterministic:
 
-- `to_bytes_auto(&T) -> Vec<u8>`: adaptively selects compression (None/CPU zstd/GPU zstd)
+- `to_bytes_auto(&T) -> Result<Vec<u8>, Error>`: adaptively selects compression (None/CPU zstd/GPU zstd)
   based on payload size and hardware availability. After a compression attempt,
-  it emits zstd only if the complete frame is smaller, counting plain-frame padding. Layout flags remain the
-  compact v1 default (`COMPACT_LEN`, `0x02`) unless explicitly set and framed
-  by the caller.
+  it emits zstd only if the complete frame is smaller, counting plain-frame
+  padding. Compression preserves the selected payload layout.
 - `norito::to_storage_bytes(&value)?` writes one dense, self-contained archive
   for point reads. Read it with `norito::decode_from_bytes::<T>(&record)?`.
   Each frame includes its layout, schema and checksum. Compression-enabled
-  builds try level-6 CPU zstd and keep the plain payload when it costs less
-  or the same.
+  builds try level-6 CPU zstd for payloads of at least 32 bytes and keep the
+  plain payload when it costs less or the same.
 - For indexed block exports, pass the original signed wires to
   `norito::wire_archive::write`. Open the file with
   `norito::wire_archive::WireArchive::open` and use
@@ -234,9 +228,9 @@ path while keeping outputs deterministic:
   `cargo run --release -p iroha_data_model --features norito/node-codec --example block_archive -- fixtures/core/first_release_history`.
 - Headerless (bare) codec: `norito::codec::encode_adaptive(&T) -> Vec<u8>` and
   `norito::codec::decode_adaptive::<T>(&[u8])` use the compact sequential v1
-  layout (`flags = 0x02`). Use `encode_with_header_flags` and
-  `norito::core::frame_bare_with_header_flags` when you must preserve explicit
-  layout flags alongside bare payloads.
+  layout. Pass the layout code returned by `codec::encode_with_header_flags`
+  to `norito::core::frame_bare_with_header_flags` when framing the payload.
+  The dense layout code is internal and must never be written as a flag byte.
 - CPU SIMD: CRC64 uses CLMUL (x86_64) or PMULL (aarch64) when available; JSON string escaping uses AVX2/NEON fast paths when supported, with safe scalar fallbacks.
 - For payloads of at least 192 KiB, `hardware_crc64` tries the enabled GPU
   helpers, preferring Metal. Discovery runs once. A helper must pass startup
@@ -269,54 +263,49 @@ path while keeping outputs deterministic:
     back to CPU compression.
 - Metal and CUDA Stage-1 helpers identify quotes, backslashes and punctuation
   on the GPU. The host uses those masks to determine string boundaries.
-- Heuristics (defaults): skip compression for payloads < 256 bytes; prefer GPU for >= 16 MiB; use zstd level 1 for 256 bytes-32 KiB and level 3 for larger CPU payloads. The GPU cutoff is intentionally above the current CUDA benchmark window because the 2026-04-25 RTX 3080 Laptop/WSL run showed CUDA zstd slower than CPU through 8 MiB.
+- Heuristics (defaults): skip compression for payloads < 256 bytes; prefer GPU for >= 16 MiB; use CPU zstd level 1 from 256 bytes up to 32 KiB (exclusive) and level 3 from 32 KiB onward. The GPU cutoff is intentionally above the current CUDA benchmark window because the 2026-04-25 RTX 3080 Laptop/WSL run showed CUDA zstd slower than CPU through 8 MiB.
 
 Determinism: CRC64 and JSON Stage-1 accelerated paths produce bit-for-bit identical results to their portable counterparts. GPU zstd helpers emit single standard zstd frames that decode to identical payload bytes; compressed frame bytes may differ from the CPU zstd encoder because match finding is backend-specific. Do not use public Norito compressed bytes as consensus-canonical hash/signature input unless the callsite explicitly fixes its own compression implementation, as the query projection DA path does with `zstd::bulk::compress`. Hardware differences only affect performance and compressed representation, never decoded content.
 
 ## Header Format
 
-Every Norito payload begins with a compact header followed by the archived payload bytes. The header layout is:
+A Norito frame begins with the following 40-byte header. Bare payloads omit it.
 
 - magic: 4 bytes, ASCII `NRT0`
-- version: 1 byte major, 1 byte minor (current: 0.0; v1 minor is fixed to 0x00)
+- version: 1 byte major (`0`), 1 byte minor (`0` or `1`)
 - schema_hash: 16 bytes (fixed digest of the declared `NoritoSchema` root identity)
 - compression: 1 byte (`0 = None`, `1 = Zstd`)
 - length: 8 bytes little-endian (uncompressed payload length in bytes)
 - checksum: 8 bytes little-endian (CRC64-XZ of the uncompressed payload)
 - flags: 1 byte (feature/layout flags)
 
-Header size is 40 bytes. After header validation, decoders verify the checksum and reconstruct the value.
+Uncompressed minor-0 frames include the zero padding required for the
+payload type's alignment. Dense and compressed frames have no padding.
 
 ## Decode Flags and Feature Bits
 
-The trailing header byte encodes feature/layout flags for the payload and is applied to the decoder context for the duration of decoding.
+| Layout | Minor | Flags | Per-value lengths | Sequence and map counts |
+| --- | --- | --- | --- | --- |
+| Fixed | 0 | `0x00` | Little-endian `u64` | Little-endian `u64` |
+| Compact | 0 | `0x02` (`COMPACT_LEN`) | Varint | Little-endian `u64` |
+| Dense | 1 | `0x00` | Varint | Varint |
 
-- `COMPACT_LEN (0x02)`: Per-value length prefixes (fields, string-like values, element payloads, blobs) are varint-encoded instead of fixed `u64` prefixes.
-- Every other bit (`0x01`, `0x04`, `0x08`, `0x10`, `0x20`, `0x40`, `0x80`) is reserved and rejected.
-
-Sequences are `[len:u64]` followed by one `[len][payload]` entry per element
-(`Vec<u8>` is `[len:u64][raw bytes]`). Derived records encode each field as
-`[len][payload]` in declaration order.
-
-Flags are set explicitly by the encoder and recorded in the header. The
-default v1 helpers (`to_bytes`, `to_compressed_bytes`, `to_bytes_auto`) emit
-`flags = 0x02` (`COMPACT_LEN`) unless you opt into the fixed-width layout
-(`flags = 0x00`) and frame those bytes with the corresponding header flags. The
-minor version remains `0x00`; the header flag byte advertises compact length
-prefixes.
+Minor-0 encoders default to compact lengths. A frame records `COMPACT_LEN`
+only if the writer emitted a compact prefix. For example, a standalone
+fixed-width scalar has no length prefix and its frame carries zero flags.
+Dense frames use the minor byte to select their layout. See the
+[wire specification](../../norito.md#dense-layout-header-minor-1) for
+byte arrays, enum tags and other dense rules.
 
 Every length-framed field is bounded by its active payload context. A nested
 decoder cannot widen that context to an outer/root frame, and enum fields cannot
 consume sibling bytes beyond their declared length.
 
-Flag scoping: `COMPACT_LEN` affects per-value length prefixes only; sequence and
-map entry counts stay fixed `u64`.
-
 ## Error Mapping
 
 Decode helpers return structured errors instead of panicking in common malformed cases:
 
-- `InvalidMagic`, `UnsupportedVersion`, `UnsupportedCompression` — header validation
+- `InvalidMagic`, `UnsupportedVersion`, `UnsupportedMinorVersion`, `UnsupportedFeature`, `UnsupportedCompression` — header validation
 - `LengthMismatch` — premature EOF or inconsistent length accounting
 - `ChecksumMismatch` — CRC64 does not match payload
 - `SchemaMismatch` — schema hash differs from the expected type
@@ -334,7 +323,7 @@ which to derive the byte-slice default.
 
 ## CRC64-XZ (ECMA-182)
 
-Norito computes a CRC64-XZ checksum of each payload using the ECMA-182
+Norito computes a CRC64-XZ checksum of each framed payload using the ECMA-182
 polynomial `0x42F0_E1EB_A9EA_3693` in reflected form with init/xor all ones.
 The implementation lives in `norito::core::simd_crc64`; every entry point
 returns identical values on all platforms.
@@ -359,17 +348,6 @@ returns identical values on all platforms.
 Parity tests in `crates/norito/tests` ensure the accelerated paths exactly
 match the fallback across random windows and known vectors.
 
-Tip: to force-enable the intrinsics locally when benchmarking, pass
-`RUSTFLAGS`, for example:
-
-```bash
-# x86_64
-RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo bench -p norito -- benches::bench_crc64
-# aarch64
-RUSTFLAGS='-C target-feature=+neon,+aes' cargo bench -p norito -- benches::bench_crc64
-```
-
-
 ## Parity Tests and Benches
 
 From the workspace root, run `python3 scripts/check_norito_codec_contracts.py`
@@ -381,15 +359,9 @@ fixtures, round trips and allocation checks.
 - Parity tests: see `crates/norito/tests/crc64.rs` and `crates/norito/tests/crc64_prop.rs`.
   Run with `cargo test -p norito`.
 
-- Benchmarks: `crates/norito/benches/crc64.rs` via `cargo bench -p norito -- benches::bench_crc64`.
-
-  - Run portable: `cargo test -p norito`
-  - x86_64 CLMUL: `RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo test -p norito`
-  - aarch64 PMULL: `RUSTFLAGS='-C target-feature=+neon,+aes' cargo test -p norito`
-
-- Benchmarks: `crates/norito/benches/crc64.rs`
-  - x86_64: `RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo bench -p norito -- benches::bench_crc64`
-  - aarch64: `RUSTFLAGS='-C target-feature=+neon,+aes' cargo bench -p norito -- benches::bench_crc64`
+- Run `cargo bench -p norito --bench crc64` to compare the portable reference,
+  automatic selection and target-specific variants. The default features
+  include `simd-accel`. CPU support is checked at runtime.
 
 Benches produce an optional size/throughput summary when `NORITO_BENCH_SUMMARY=1` is set. For example:
 
@@ -499,11 +471,11 @@ With per-pass timings in snapshots and decision logs:
 cargo run -p norito --example telemetry_dump --features adaptive-telemetry,adaptive-telemetry-log
 ```
 
-Benchmarks comparing Norito JSON encode/decode strategies live in
-`benches/json.rs`. Run:
+Benchmarks in `benches/json.rs` cover typed encoding and decoding, bounded
+strings and native `Value` parsing at different nesting depths and row counts.
 
 ```
-cargo bench -p norito --features json --bench json
+cargo bench -p norito --features bench-internal --bench json
 ```
 
 

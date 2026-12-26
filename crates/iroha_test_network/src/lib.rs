@@ -3278,7 +3278,7 @@ impl Network {
                 });
             // Observers are started only after both validator cohorts have
             // committed the one canonical genesis. They receive the same signed
-            // block but a node-local role override, so their BLS identities
+            // block but a node-local role override, so their peer identities
             // authenticate P2P and block sync without enabling proposal or
             // voting paths.
             let observer_start_futures =
@@ -3650,7 +3650,7 @@ impl Network {
             let mut trusted_peers_pop: Vec<Value> = Vec::new();
             let mut seen = HashSet::new();
             // Only validators carry a PoP into the consensus roster. Observers
-            // remain BLS-authenticated trusted peers but deliberately have no
+            // remain authenticated trusted peers but deliberately have no
             // `trusted_peers_pop` entry.
             for peer in self.peers.iter().chain(extra) {
                 let (Some(bls_pk), Some(pop_bytes)) = (peer.bls_public_key(), peer.bls_pop())
@@ -3897,7 +3897,7 @@ impl Network {
     pub fn genesis_isi(&self) -> &Vec<Vec<InstructionBox>> {
         &self.genesis_isi
     }
-    /// BLS Proof-of-Possession entries for the current peer topology.
+    /// Validator identities and proofs of possession for the global committee.
     pub fn topology_entries(&self) -> &[GenesisTopologyEntry] {
         &self.topology_entries
     }
@@ -6768,11 +6768,9 @@ impl NetworkBuilder {
         self.genesis_committee_keys_for_global_peers = true;
         self
     }
-    /// Automatically generate BLS key material and PoP records for trusted peers.
+    /// Populate `trusted_peers_pop` with the configured validators' proofs of possession.
     ///
-    /// Enabled by default; calling this method is only necessary when chaining builder combinators.
-    /// The base config layer will include `trusted_peers_pop` entries aligning with the peers
-    /// created by the builder.
+    /// Enabled by default. Observers appear in `trusted_peers` only.
     pub fn with_auto_populated_trusted_peers(mut self) -> Self {
         self.auto_populate_trusted_peer_pops = true;
         self
@@ -9429,7 +9427,7 @@ impl NetworkPeer {
     pub fn id(&self) -> PeerId {
         self.network_peer_id()
     }
-    /// [`PeerId`] representing the BLS peer identity used in topology and PoP validation.
+    /// [`PeerId`] derived from this peer's network key (BLS by default, or ML-DSA-65).
     pub fn network_peer_id(&self) -> PeerId {
         PeerId::new(self.key_pair.public_key().clone())
     }
@@ -15005,8 +15003,7 @@ mod tests {
         .await
         .expect("first network shutdown should complete within timeout");
         drop(first);
-        // Single-peer DA startup is still stall-prone in integration paths; keep this
-        // smoke test on quorum-representative topologies to avoid lock convoy hangs.
+        // Start the second four-validator network after the first has shut down.
         let second = build_with_isolated_permit_async(second_builder).await;
         let second_timeout = second
             .peer_startup_timeout()
@@ -15046,11 +15043,9 @@ mod tests {
         if skip_network_tests("starts_single_peer_with_minimal_genesis_fallback") {
             return;
         }
-        // Single-peer DA startup is still stall-prone in test environments.
-        // Use a quorum-representative topology while preserving fallback-genesis coverage.
+        // Four validators form the smallest supported committee.
         let builder = NetworkBuilder::new()
             .with_peers(4)
-            // Fallback-genesis coverage is not a low-latency consensus gate.
             // Give follower body validation a contention-tolerant signed
             // round budget, matching the focused four-peer query surface.
             .with_block_cadence(Duration::from_secs(4));
@@ -15064,11 +15059,7 @@ mod tests {
             .expect("iroha3d binary resolution should not hang")
             .expect("iroha3d binary should resolve for fallback startup test");
         }
-        // Intentionally avoid providing a default executor sample; in CI the
-        // prebuilt samples are usually absent so JSON genesis will fail to
-        // locate `defaults/executor.to` and the harness will fall back to a
-        // minimal in-memory genesis. This test ensures that even with fallback
-        // the peer starts and commits the genesis block.
+        // The default builder generates minimal genesis directly, without an executor sample.
         // The binary was resolved above. Keep a release runner's lookup-only,
         // source-manifest-bound program contract intact for the actual startup.
         let network = build_with_isolated_permit_async(builder).await;
@@ -15360,7 +15351,6 @@ mod tests {
         use iroha_data_model::nexus::DelegationTerms;
         init_instruction_registry();
         let mut metadata = Metadata::default();
-        metadata.insert(DelegationTerms::LIMIT.parse().unwrap(), 5_000_000_000_u64);
         metadata.insert(DelegationTerms::COMMISSION.parse().unwrap(), 1_000_u32);
         let network = build_with_isolated_permit(
             NetworkBuilder::new()
@@ -15391,7 +15381,6 @@ mod tests {
             terms,
             vec![
                 Some(DelegationTerms {
-                    limit_xor_minor: 5_000_000_000,
                     commission_bps: 1_000,
                 });
                 4

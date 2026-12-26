@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import argparse
 import json
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from . import header, relay_registry, telemetry_analysis
 
@@ -26,108 +27,88 @@ def _inspect_payload(path: Path) -> None:
     print(f"  flags: 0x{norito_header.flags:02x}")
 
 
-def _registry_register(args: argparse.Namespace) -> None:
-    state_path = args.state.resolve()
-    registry = relay_registry.StreamingRelayRegistry.load(state_path)
-    record = registry.register_relay(
-        args.relay_id,
-        args.operator,
-        advertised_mbps=args.advertised_mbps,
-        bonded_amount=args.bond,
-    )
-    registry.dump(state_path)
-    print(
-        json.dumps(
-            {
-                "relay_id": record.relay_id,
-                "operator": record.operator,
-                "bond": record.bond,
-                "reputation": record.reputation,
-                "registered_at": record.registered_at,
-            },
-            indent=2,
+@contextmanager
+def _update_registry(path: Path) -> Iterator[relay_registry.StreamingRelayRegistry]:
+    """Save a successful registry operation before preparing its CLI output."""
+    path = path.resolve()
+    registry = relay_registry.StreamingRelayRegistry.load(path)
+    yield registry
+    registry.dump(path)
+
+
+def _registry_register(args: argparse.Namespace) -> dict[str, object]:
+    with _update_registry(args.state) as registry:
+        record = registry.register_relay(
+            args.relay_id,
+            args.operator,
+            advertised_mbps=args.advertised_mbps,
+            bonded_amount=args.bond,
         )
-    )
+    return {
+        "relay_id": record.relay_id,
+        "operator": record.operator,
+        "bond": record.bond,
+        "reputation": record.reputation,
+        "registered_at": record.registered_at,
+    }
 
 
-def _registry_fund(args: argparse.Namespace) -> None:
-    state_path = args.state.resolve()
-    registry = relay_registry.StreamingRelayRegistry.load(state_path)
-    session = registry.fund_session(
-        args.session_id,
-        args.relay_id,
-        asset_id=args.asset_id,
-        budget=args.budget,
-        expected_chunks=args.expected_chunks,
-    )
-    registry.dump(state_path)
-    print(
-        json.dumps(
-            {
-                "session_id": args.session_id,
-                "relay_id": session.relay_id,
-                "asset_id": session.asset_id,
-                "budget": session.budget,
-                "per_chunk_reward": session.per_chunk_reward(),
-            },
-            indent=2,
+def _registry_fund(args: argparse.Namespace) -> dict[str, object]:
+    with _update_registry(args.state) as registry:
+        session = registry.fund_session(
+            args.session_id,
+            args.relay_id,
+            asset_id=args.asset_id,
+            budget=args.budget,
+            expected_chunks=args.expected_chunks,
         )
-    )
+    return {
+        "session_id": args.session_id,
+        "relay_id": session.relay_id,
+        "asset_id": session.asset_id,
+        "budget": session.budget,
+        "per_chunk_reward": session.per_chunk_reward(),
+    }
 
 
-def _registry_report(args: argparse.Namespace) -> None:
-    state_path = args.state.resolve()
-    registry = relay_registry.StreamingRelayRegistry.load(state_path)
-    record = registry.record_performance(
-        args.session_id,
-        delivered_chunks=args.delivered,
-        missed_chunks=args.missed,
-        acknowledged_chunks=args.acknowledged,
-        corrupted_chunks=args.corrupted,
-        stale_proofs=args.stale_proofs,
-        viewer_sessions=args.viewer_sessions,
-        viewer_rebuffer_events=args.viewer_rebuffer_events,
-        avg_latency_ms=args.avg_latency_ms,
-        baseline_latency_ms=args.baseline_latency_ms,
-        governance_flag=args.governance_flag,
-    )
-    registry.dump(state_path)
-    print(
-        json.dumps(
-            {
-                "relay_id": record.relay_id,
-                "reputation": record.reputation,
-                "strikes": record.strikes,
-                "bond": record.bond,
-                "locked_until": record.locked_until,
-                "pending_rewards": record.pending_rewards,
-            },
-            indent=2,
+def _registry_report(args: argparse.Namespace) -> dict[str, object]:
+    with _update_registry(args.state) as registry:
+        record = registry.record_performance(
+            args.session_id,
+            delivered_chunks=args.delivered,
+            missed_chunks=args.missed,
+            acknowledged_chunks=args.acknowledged,
+            corrupted_chunks=args.corrupted,
+            stale_proofs=args.stale_proofs,
+            viewer_sessions=args.viewer_sessions,
+            viewer_rebuffer_events=args.viewer_rebuffer_events,
+            avg_latency_ms=args.avg_latency_ms,
+            baseline_latency_ms=args.baseline_latency_ms,
+            governance_flag=args.governance_flag,
         )
-    )
+    return {
+        "relay_id": record.relay_id,
+        "reputation": record.reputation,
+        "strikes": record.strikes,
+        "bond": record.bond,
+        "locked_until": record.locked_until,
+        "pending_rewards": record.pending_rewards,
+    }
 
 
-def _registry_claim(args: argparse.Namespace) -> None:
-    state_path = args.state.resolve()
-    registry = relay_registry.StreamingRelayRegistry.load(state_path)
-    amount = registry.claim_rewards(args.relay_id, args.asset_id)
-    registry.dump(state_path)
-    print(
-        json.dumps(
-            {
-                "relay_id": args.relay_id,
-                "asset_id": args.asset_id,
-                "claimed_amount": amount,
-            },
-            indent=2,
-        )
-    )
+def _registry_claim(args: argparse.Namespace) -> dict[str, object]:
+    with _update_registry(args.state) as registry:
+        amount = registry.claim_rewards(args.relay_id, args.asset_id)
+    return {
+        "relay_id": args.relay_id,
+        "asset_id": args.asset_id,
+        "claimed_amount": amount,
+    }
 
 
-def _registry_show(args: argparse.Namespace) -> None:
-    state_path = args.state.resolve()
-    registry = relay_registry.StreamingRelayRegistry.load(state_path)
-    payload = {
+def _registry_show(args: argparse.Namespace) -> dict[str, object]:
+    registry = relay_registry.StreamingRelayRegistry.load(args.state.resolve())
+    return {
         "records": {
             relay_id: {
                 "operator": record.operator,
@@ -143,22 +124,20 @@ def _registry_show(args: argparse.Namespace) -> None:
         },
         "sessions": {sid: asdict(session) for sid, session in registry.sessions.items()},
     }
-    print(json.dumps(payload, indent=2))
 
 
-def _registry_rank(args: argparse.Namespace) -> None:
-    state_path = args.state.resolve()
-    registry = relay_registry.StreamingRelayRegistry.load(state_path)
+def _registry_rank(args: argparse.Namespace) -> dict[str, object]:
+    registry = relay_registry.StreamingRelayRegistry.load(args.state.resolve())
     rankings = registry.rank_relays(
         min_reputation=args.min_reputation,
         include_ineligible=args.include_ineligible,
     )
     if args.limit is not None:
         rankings = rankings[: args.limit]
-    print(json.dumps({"rankings": rankings}, indent=2))
+    return {"rankings": rankings}
 
 
-def _telemetry_analyze(args: argparse.Namespace) -> None:
+def _telemetry_analyze(args: argparse.Namespace) -> dict[str, object]:
     baseline_config: Optional[telemetry_analysis.BaselineConfig] = None
     if args.baseline is not None:
         baseline_payload = json.loads(
@@ -183,7 +162,7 @@ def _telemetry_analyze(args: argparse.Namespace) -> None:
         payload = json.loads(line)
         analyzer.ingest_dict(payload)
 
-    print(json.dumps(analyzer.build_report(), indent=2))
+    return analyzer.build_report()
 
 
 def main() -> None:
@@ -294,7 +273,9 @@ def main() -> None:
     telemetry_analyze.set_defaults(func=_telemetry_analyze)
 
     args = parser.parse_args()
-    args.func(args)
+    result = args.func(args)
+    if result is not None:
+        print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":  # pragma: no cover - CLI entrypoint

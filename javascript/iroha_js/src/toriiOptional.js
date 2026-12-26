@@ -40,6 +40,8 @@ export {
   parliamentAttemptReadPathV1,
 } from "./parliamentApiV1.js";
 
+export { GOVERNANCE_READS_V1, GOVERNANCE_READ_MAX_BYTES_V1 } from "./governanceReadsV1.js";
+
 export {
   VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH,
   VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES,

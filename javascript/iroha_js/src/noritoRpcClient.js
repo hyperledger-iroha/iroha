@@ -185,7 +185,7 @@ export class NoritoRpcClient {
 
   /**
    * Invoke a Torii Norito RPC endpoint.
-   * @param {string} path Request path (e.g. /v1/pipeline/submit).
+   * @param {string} path Request path (e.g. /v1/pipeline/transactions).
    * @param {ArrayBuffer | ArrayBufferView | Buffer} payload Norito-encoded bytes.
    * @param {object} [options]
    * @param {number} [options.timeoutMs]

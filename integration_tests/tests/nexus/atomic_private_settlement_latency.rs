@@ -799,6 +799,7 @@ fn run(participants: usize, bundles: usize, profile: Profile) -> Result<()> {
         ensure!(network.all_peers().count() == shape.process_count());
         prepare_participant_assets(&network, shape)?;
         if let Some(control) = &global {
+            workloads[0].register_accounts(paid_setup(&network))?;
             control.fund(paid_setup(&network))?;
         } else if matches!(&basis, WorkloadBasis::Matched(_)) {
             matched_benchmark_workload::prepare_matched_assets(&network, &workloads)?;

@@ -226,6 +226,36 @@ pub async fn height_until(client: &iroha::client::Client, deadline: Instant) -> 
     .wrap_err("committee status exceeded its original deadline")?
 }
 
+/// Kura may contain genesis before the local Torii listener has bound its socket.
+/// Wait for this exact applied tip before starting a timed ceremony. Only the
+/// pre-ceremony GET may tolerate a listener that is still starting.
+pub async fn startup_height_until(
+    client: &iroha::client::Client,
+    expected: u64,
+    deadline: Instant,
+) -> Result<()> {
+    loop {
+        match height_until(client, deadline).await {
+            Ok(height) if height == expected => return Ok(()),
+            Ok(height) => ensure!(
+                height < expected,
+                "unexpected block before startup h{expected}: observed h{height}"
+            ),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<iroha::Error>(),
+                    Some(iroha::Error::Transport { .. })
+                ) => {}
+            Err(err) => return Err(err),
+        }
+        ensure!(
+            deadline.saturating_duration_since(Instant::now()) > RETRY_DELAY,
+            "Torii did not serve startup h{expected} within the original deadline"
+        );
+        tokio::time::sleep(RETRY_DELAY).await;
+    }
+}
+
 /// Observe every voter concurrently within the same original phase deadline.
 /// The exact bounded committee roster determines both concurrency and result order;
 /// one failed or missing seat cannot be replaced by a smaller successful subset.
@@ -336,6 +366,9 @@ mod status_observation_tests {
                     .unwrap()
                     .pop_front()
                     .expect("unexpected status retry");
+                if status == 0 {
+                    eyre::bail!("test listener is not bound yet");
+                }
                 let mut response = Response::builder()
                     .status(status)
                     .header("content-type", "application/json");
@@ -1035,6 +1068,38 @@ mod status_observation_tests {
             );
             assert_eq!(*transport.request_budgets.lock().unwrap(), [budget]);
         }
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_torii_and_requires_the_exact_applied_height() {
+        let response = |blocks| {
+            (
+                200,
+                json::to_vec(&iroha_torii_shared::status::Status {
+                    blocks,
+                    ..Default::default()
+                })
+                .unwrap(),
+                None,
+                None,
+            )
+        };
+        let delayed = transport([(0, vec![], None, None), response(0), response(1)]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        startup_height_until(&client(delayed.clone()), 1, deadline)
+            .await
+            .unwrap();
+        let budgets = delayed.request_budgets.lock().unwrap().clone();
+        assert_eq!(budgets.len(), 3);
+        assert!(budgets.windows(2).all(|items| items[1] < items[0]));
+        let ahead = transport([response(2)]);
+        assert!(
+            startup_height_until(&client(ahead), 1, deadline)
+                .await
+                .is_err()
+        );
+        let regular = transport([(0, vec![], None, None)]);
+        assert!(height_until(&client(regular), deadline).await.is_err());
     }
 
     #[tokio::test]

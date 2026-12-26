@@ -419,12 +419,10 @@ mod tests {
         assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
         channel.power_down(soon()).expect("powerdown");
 
-        assert!(
-            channel
-                .describe_network(Instant::now() + 10 * IO_POLL, None)
-                .is_err(),
-            "QEMU does not answer in time"
-        );
+        let error = channel
+            .describe_network(Instant::now() + 10 * IO_POLL, None)
+            .expect_err("QEMU does not answer in time");
+        assert!(format!("{error:#}").contains("deadline"), "{error:#}");
         channel
             .power_down(soon())
             .expect("powerdown after an abandoned command");

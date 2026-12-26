@@ -887,7 +887,10 @@ fn original_quantity_layout(frame: &[u8]) -> usize {
 }
 
 fn late_invalid_amx_leg_frame(frame: &[u8]) -> Vec<u8> {
-    use iroha_data_model::{account::AccountId, asset::AssetId, sumeragi_amx::AmxTransferLegV1};
+    use iroha_data_model::{
+        account::AccountId, asset::AssetId, sumeragi_amx::AmxTransferLegV1,
+        validation_fee::RetailFeeAssessmentV1,
+    };
     use iroha_primitives::{bigint::BigInt, numeric::Quantity};
     use norito::core as codec;
     let view = codec::from_bytes_view(frame).unwrap();
@@ -896,6 +899,9 @@ fn late_invalid_amx_leg_frame(frame: &[u8]) -> Vec<u8> {
         let mut offset = 0;
         let _source = codec::framed_field::<AssetId>(view.as_bytes(), &mut offset).unwrap();
         let _receiver = codec::framed_field::<AccountId>(view.as_bytes(), &mut offset).unwrap();
+        let _assessment =
+            codec::framed_field::<Option<RetailFeeAssessmentV1>>(view.as_bytes(), &mut offset)
+                .unwrap();
         let amount_start = offset;
         let amount = codec::framed_field::<Quantity>(view.as_bytes(), &mut offset).unwrap();
         let mut numeric_offset = 0;

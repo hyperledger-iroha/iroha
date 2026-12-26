@@ -11,9 +11,9 @@ import Iroha.Isi.Finance.StakingUnbond
 Public lane 1 (data space 1, elected, no autoscaling) has the NPoS parameters epoch 10, horizon 10,
 lag 1, delay 1, committee 4. At height 20 and time 20000 ms validator `(1, 5)` runs peer 77 and
 holds 100 stake units (`Q = 10^19` counts, the precision of the 9-digit staking asset 1): 60 own
-and 40 bonded by staker 7 under a 100 nano-XOR cap and a 500 basis point commission. The stake reserve (escrow account 90) holds all 100, the slash sink is
-account 91. A second peer 88 is registered with a live key, so that registration, candidate admission
-and rebinding can use it. The remaining fields are empty. -/
+and 40 bonded by staker 7 at a commission of 500 basis points. The stake reserve (escrow account 90)
+holds all 100. The slash sink is account 91. A second peer 88 has a live key for registration,
+candidate admission and rebinding. The remaining fields are empty. -/
 
 namespace Iroha.Isi.Witness.Staking
 open Iroha.Isi.Finance.Staking
@@ -48,7 +48,7 @@ def state0 : State :=
     catalogs := cats
     parentNpos := .ok (some ⟨⟨1⟩, 1, 4, Q, Q, 1, 10, 1, 1, 10⟩)
     cadenceMs := 1000
-    terms := fun m => .ok (if m == 1 then some (100,500) else none)
+    commissionBps := fun m => .ok (if m == 1 then some 500 else none)
     npos := .ok (some ⟨⟨1⟩, 1, 4, Q, Q, 1, 10, 1, 1, 10⟩)
     height := 20
     nowMs := 20000

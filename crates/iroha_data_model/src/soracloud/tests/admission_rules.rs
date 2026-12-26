@@ -230,15 +230,30 @@ fn public_routes_stay_below_the_torii_gateway_mount() {
             "route.path_prefix",
         );
     }
-    assert!(matches!(
-        check("", SoraRouteVisibilityV1::Public),
-        Err(SoracloudManifestError::EmptyField {
-            manifest: "sora service manifest",
-            field: "route.path_prefix",
-        })
-    ));
     check("/internal", SoraRouteVisibilityV1::Internal)
         .expect("an internal route does not use the public gateway");
+}
+
+#[test]
+fn route_prefix_is_required_for_public_and_internal_routes() {
+    let mut service = sample_service(Vec::new());
+    for visibility in [
+        SoraRouteVisibilityV1::Public,
+        SoraRouteVisibilityV1::Internal,
+    ] {
+        for prefix in ["", " \t"] {
+            let route = service.route.as_mut().expect("sample route");
+            route.visibility = visibility;
+            route.path_prefix = prefix.to_owned();
+            assert_eq!(
+                service.validate(),
+                Err(SoracloudManifestError::EmptyField {
+                    manifest: "sora service manifest",
+                    field: "route.path_prefix",
+                })
+            );
+        }
+    }
 }
 
 #[test]

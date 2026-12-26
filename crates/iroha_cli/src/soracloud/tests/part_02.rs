@@ -1566,25 +1566,49 @@ fn mock_request_signatures(request: &CapturedHttpRequest) -> Option<Vec<Manifest
         .collect()
 }
 #[test]
-fn mock_request_signatures_requires_each_service_before_the_app() {
-    let key = soracloud_fixture_key_pair(0x36);
-    let service = signed_manifest_provenance(&key, b"service").unwrap();
-    let app = signed_manifest_provenance(&key, b"app").unwrap();
-    let signatures = |entry: Value| {
-        let body = norito::json!({
-            "upgrade_services": [entry],
-            "provenance": app
-        });
+fn mock_request_signatures_preserves_service_order_and_requires_each_service_signature() {
+    let key = soracloud_fixture_key_pair(0x32);
+    let sign =
+        |payload: &[u8]| signed_manifest_provenance(&key, payload).expect("sign mock change");
+    let web = sign(b"web");
+    let api = sign(b"api");
+    let app = sign(b"app");
+    let signatures = |path: &str, body: Value| {
         mock_request_signatures(&CapturedHttpRequest {
             method: "POST".to_owned(),
-            path: "/v1/soracloud/apps/upgrade".to_owned(),
+            path: path.to_owned(),
             api_token: None,
-            body: json::to_vec(&body).unwrap(),
+            body: json::to_vec(&body).expect("encode mock request"),
         })
     };
-    assert!(signatures(norito::json!({})).is_none());
-    let signed = norito::json!({"provenance": service});
-    assert_eq!(signatures(signed), Some(vec![service, app]));
+    let upgrade = "/v1/soracloud/apps/upgrade";
+    let request = norito::json!({
+        "upgrade_services": [{"provenance": web}, {"provenance": api}],
+        "provenance": app,
+    });
+    let incomplete = norito::json!({
+        "deploy_services": [{"provenance": web}, {"name": "api"}],
+        "provenance": app,
+    });
+    let unsigned = norito::json!({"upgrade_services": [{}], "provenance": app});
+    assert_eq!(signatures(upgrade, request), Some(vec![web, api, app]));
+    assert_eq!(signatures(upgrade, incomplete), None);
+    assert_eq!(signatures(upgrade, unsigned), None);
+    assert_eq!(
+        signatures(upgrade, norito::json!({"provenance": null})),
+        None
+    );
+
+    let bundle = sign(b"bundle");
+    let finalize = sign(b"finalize");
+    let upload = norito::json!({
+        "bundle_provenance": bundle,
+        "finalize_provenance": finalize,
+    });
+    assert_eq!(
+        signatures("/v1/soracloud/model/upload/register", upload),
+        Some(vec![bundle, finalize])
+    );
 }
 /// Add the instructions that Torii drafts for `request` to a draft that has none.
 fn mock_complete_draft(

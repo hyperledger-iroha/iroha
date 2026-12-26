@@ -65,7 +65,7 @@ fn composition(
     implementation.code = base_implementation.code.clone();
     let mut interfaces = addition.rebinds.values().copied().collect::<Vec<_>>();
     interfaces.sort_unstable();
-    implementation.entrypoint = EntrypointV1::Instructions(interfaces);
+    implementation.entrypoint = EntrypointV1::Instructions(interfaces.into());
     let descriptor = DefinitionDescriptorV1::Implementation(implementation);
     addition.implementation = descriptor.id()?;
     Ok((addition, descriptor))

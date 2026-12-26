@@ -1253,7 +1253,40 @@ fn parse_account_header_value(
     })
 }
 
+/// Stable code of a canonical request whose account is not on the ledger, on every route that
+/// names the reason of a refusal.
+///
+/// The account is looked up before the signature is checked, so this code does not say that the
+/// signature was good.
+pub const CANONICAL_ACCOUNT_NOT_REGISTERED: &str = "canonical_account_not_registered";
+const ACCOUNT_NOT_REGISTERED_MESSAGE: &str = "canonical request account is not registered";
+
+/// The refusal of a canonical request whose account is not on the ledger. It differs from the
+/// other credential refusals only in its code, so a client can tell a new account from a bad
+/// signature.
+fn account_not_registered() -> crate::Error {
+    let refusal = ValidationFail::NotPermitted(ACCOUNT_NOT_REGISTERED_MESSAGE.to_owned());
+    crate::Error::AppForbidden {
+        code: CANONICAL_ACCOUNT_NOT_REGISTERED,
+        message: refusal.to_string(),
+    }
+}
+
+/// Whether `error` refuses the credentials of a canonical request, and not a local limit or
+/// fault. A route with one answer for every refused credential classifies with this.
+pub fn refuses_canonical_credentials(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Query(ValidationFail::NotPermitted(_))
+            | crate::Error::AppForbidden {
+                code: CANONICAL_ACCOUNT_NOT_REGISTERED,
+                ..
+            }
+    )
+}
+
 /// Classify only credential or replay refusal as failed authentication.
+/// An account that is not on the ledger keeps its own code.
 /// Local capacity and State integrity failures retain their existing typed status and
 /// redaction path. This classifier does not grant visibility or alter replay state.
 /// The pre-authentication State-view capacity refusal leaves nonce admission untouched;
@@ -1266,6 +1299,13 @@ pub fn canonical_authentication_error(error: crate::Error) -> crate::Error {
                 message,
             }
         }
+        crate::Error::AppForbidden {
+            code: CANONICAL_ACCOUNT_NOT_REGISTERED,
+            ..
+        } => crate::Error::AppUnauthorized {
+            code: CANONICAL_ACCOUNT_NOT_REGISTERED,
+            message: ACCOUNT_NOT_REGISTERED_MESSAGE.to_owned(),
+        },
         error => error,
     }
 }
@@ -1799,9 +1839,7 @@ fn verify_account_signature(
     signature_context: &'static str,
 ) -> Result<(PublicKey, bool), crate::Error> {
     if world.account(account).is_err() {
-        return Err(crate::Error::Query(ValidationFail::NotPermitted(
-            "canonical request account is not registered".to_owned(),
-        )));
+        return Err(account_not_registered());
     }
     if let Some(signing_key) = account_signing_key(world, account) {
         bind_presented_signing_key(&signing_key.public_key, presented_key)?;
@@ -1901,9 +1939,7 @@ fn verify_multisig_witness_authorization(
         .try_with_authorization_view(context, |view| {
             let world = view.world();
             if world.account(account).is_err() {
-                return Err(crate::Error::Query(ValidationFail::NotPermitted(
-                    "canonical request account is not registered".to_owned(),
-                )));
+                return Err(account_not_registered());
             }
             if account_signing_key(world, account).is_some() {
                 return Err(crate::Error::Query(ValidationFail::NotPermitted(
@@ -2794,6 +2830,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_the_missing_account_refusal_has_its_own_code() {
+        let unauthorized = |error| match canonical_authentication_error(error) {
+            crate::Error::AppUnauthorized { code, message } => (code, message),
+            other => panic!("expected an authentication refusal, got {other:?}"),
+        };
+        assert_eq!(
+            unauthorized(account_not_registered()),
+            (
+                "canonical_account_not_registered",
+                "canonical request account is not registered".to_owned()
+            )
+        );
+        let refused = "query signature failed verification".to_owned();
+        assert_eq!(
+            unauthorized(crate::Error::Query(ValidationFail::NotPermitted(
+                refused.clone()
+            ))),
+            ("canonical_authentication_invalid", refused)
+        );
+        // Another forbidden operation is not a refused credential.
+        let other = crate::Error::AppForbidden {
+            code: "court_permission_required",
+            message: "court only".to_owned(),
+        };
+        assert!(!refuses_canonical_credentials(&other));
+        assert!(!refuses_canonical_credentials(
+            &canonical_request_capacity_error()
+        ));
+        assert!(matches!(
+            canonical_authentication_error(other),
+            crate::Error::AppForbidden {
+                code: "court_permission_required",
+                ..
+            }
+        ));
+    }
+
     fn standalone_auth_context() -> norito::core::DecodeBudgetContext {
         norito::core::DecodeBudgetContext::new(norito::canonical_decode_limits(48 * 1024 * 1024))
     }
@@ -3014,9 +3088,14 @@ mod tests {
         headers
     }
     fn assert_missing_account_rejection(error: crate::Error) {
+        assert!(refuses_canonical_credentials(&error));
         match error {
-            crate::Error::Query(ValidationFail::NotPermitted(message)) => {
-                assert_eq!(message, "canonical request account is not registered")
+            crate::Error::AppForbidden { code, message } => {
+                assert_eq!(code, "canonical_account_not_registered");
+                assert_eq!(
+                    message,
+                    "Operation is not permitted: canonical request account is not registered"
+                );
             }
             other => panic!("expected missing-account authentication rejection, got {other:?}"),
         }
@@ -5703,6 +5782,127 @@ mod tests {
             .collect();
         assert_eq!(verified.signer, in_member_order[0]);
         assert_eq!(verified.verified_signers, in_member_order);
+        // The same request is refused by a ledger that does not hold the account. The answer is
+        // the single-key one.
+        let missing = minimal_state_without_accounts_for_network(*state.network_id_ref());
+        let witness = multisig_witness(
+            missing.network_id_ref(),
+            &account,
+            &method,
+            &uri,
+            b"{\"deploy\":true}",
+            (timestamp_ms, "missing-multisig-account"),
+            &[&signer_one, &signer_two],
+            &policy,
+        );
+        let error = verify_canonical_request(
+            &missing,
+            &witness_headers(&account, &witness),
+            &method,
+            &uri,
+            b"{\"deploy\":true}",
+            None,
+            &standalone_auth_context(),
+        )
+        .expect_err("a multisig account that is not on the ledger");
+        assert_missing_account_rejection(error);
+    }
+    #[test]
+    fn an_account_signature_returns_its_key_or_the_fitting_refusal() {
+        let [signer, stranger] =
+            [0x31, 0x32].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519));
+        let account = AccountId::new(signer.public_key().clone());
+        let state = minimal_state_with_account(&account);
+        let message = b"one canonical request";
+        let signature = checked_signature(signer.private_key(), message);
+        let check = |state: &Arc<State>, account: &AccountId, key: &KeyPair, message: &[u8]| {
+            let view = state.query_view();
+            verify_account_signature(
+                view.world(),
+                state.network_id_ref(),
+                account,
+                &key.public_key().to_bytes().1,
+                signature.payload(),
+                message,
+                "test signature",
+            )
+        };
+        assert_eq!(
+            check(&state, &account, &signer, message).expect("the account's own key"),
+            (signer.public_key().clone(), false)
+        );
+        assert!(check(&state, &account, &stranger, message).is_err());
+        assert!(check(&state, &account, &signer, b"another request").is_err());
+
+        let missing = AccountId::new(stranger.public_key().clone());
+        assert_missing_account_rejection(
+            check(&state, &missing, &stranger, message).expect_err("not on the ledger"),
+        );
+        let member = MultisigMember::new(signer.public_key().clone(), 1).expect("member");
+        let policy = MultisigPolicy::new(1, vec![member]).expect("policy");
+        let shared = AccountId::new_multisig(policy);
+        let refused = check(
+            &minimal_state_with_account(&shared),
+            &shared,
+            &signer,
+            message,
+        );
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::Error::Query(ValidationFail::NotPermitted(reason)))
+                    if reason == "multisig accounts must use X-Iroha-Witness"
+            ),
+            "{refused:?}"
+        );
+    }
+    #[test]
+    fn a_multisig_witness_returns_its_members_or_the_fitting_refusal() {
+        let signers =
+            [0x33, 0x34].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519));
+        let members = signers
+            .iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
+            .collect();
+        let policy = MultisigPolicy::new(2, members).expect("policy");
+        let account = AccountId::new_multisig(policy.clone());
+        let state = minimal_state_with_account(&account);
+        let uri: Uri = "/v1/gov/referenda".parse().expect("uri");
+        let check = |state: &Arc<State>, signers: &[&KeyPair]| {
+            let witness = multisig_witness(
+                state.network_id_ref(),
+                &account,
+                &Method::GET,
+                &uri,
+                b"",
+                (crate::utils::unix_now_ms(), "direct-witness"),
+                signers,
+                &policy,
+            );
+            verify_multisig_witness_authorization(
+                state,
+                &account,
+                &witness,
+                "test witness",
+                "test signature",
+                &standalone_auth_context(),
+            )
+        };
+        let [first, second] = &signers;
+        let in_member_order = policy
+            .members()
+            .iter()
+            .map(|member| member.public_key().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            check(&state, &[first, second]).expect("both members"),
+            in_member_order
+        );
+        assert!(check(&state, &[first]).is_err(), "one of two is too few");
+        assert_missing_account_rejection(
+            check(&minimal_state_without_accounts(), &[first, second])
+                .expect_err("not on the ledger"),
+        );
     }
     #[test]
     fn verify_accepts_sdk_signed_multisig_witness_and_rejects_conflicting_frame() {

@@ -975,7 +975,7 @@ def test_native_mapping_failure_prevents_a_passing_audit_output(selected, monkey
 def kotodama_generator(selected):
     root = selected.root / 'crates/kotodama_lang'
     # Explicit expected originals: do not derive the fixture from the allowlist.
-    originals = ['Cargo.toml', 'build.rs', 'grammar/v1.lex',
+    originals = ['Cargo.toml', 'build.rs', 'grammar/v1.lex', 'src/i18n/generator.rs',
                  'src/i18n/translations/messages.v1.tsv',
                  'src/assets/diagnostics_v1/diagnostic_explanations_v1.tsv',
                  'src/assets/diagnostics_v1/compile_fail_cases_v1.tsv',
@@ -988,7 +988,7 @@ def kotodama_generator(selected):
     out = selected.root / 'target/debug/build/kotodama_lang-1234abcd/out'
     out.mkdir(parents=True)
     outputs = [out / name for name in ('kotodama_diagnostic_explanations.rs',
-               'kotodama_i18n_v1_offsets.bin', 'kotodama_v1_lexical.rs')]
+               'kotodama_i18n_v1.rs', 'kotodama_v1_lexical.rs')]
     for path in outputs:
         path.write_bytes(('actual generated fixture: ' + path.name).encode())
     package = 'path+file://' + str(root) + '#2.0.0-rc.2.0'
@@ -1020,7 +1020,7 @@ def test_kotodama_exact_outputs_bind_all_generator_originals(selected, kotodama_
 
 
 @pytest.mark.parametrize('missing', [
-    'Cargo.toml', 'build.rs', 'grammar/v1.lex', 'src/i18n/translations/messages.v1.tsv',
+    'Cargo.toml', 'build.rs', 'grammar/v1.lex', 'src/i18n/generator.rs', 'src/i18n/translations/messages.v1.tsv',
     'src/assets/diagnostics_v1/diagnostic_explanations_v1.tsv',
     'src/assets/diagnostics_v1/compile_fail_cases_v1.tsv',
     'src/assets/diagnostics_v1/secret_reject_cases_v1.tsv',

@@ -3200,11 +3200,11 @@
       },
       {
         "name": "pre_state_root",
-        "type": "Hash"
+        "type": "KeyedStateRoot"
       },
       {
         "name": "post_state_root",
-        "type": "Hash"
+        "type": "KeyedStateRoot"
       },
       {
         "name": "transaction_set_digest",
@@ -16025,6 +16025,7 @@
       }
     ]
   },
+  "KeyedStateRoot": "Array<u8, 32>",
   "KotobaTranslation": {
     "Struct": [
       {

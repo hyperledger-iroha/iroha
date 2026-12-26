@@ -455,8 +455,9 @@ assertions enabled, enforces the pinned Norito schema manifest (`verifyNoritoSch
 in sync. Lint and JVM publishing are covered by the default CI task list above, and
 `:android:testDebugUnitTest` exercises the Android-only harness alongside the shared tests.
 
-Set `NORITO_JAVA_VERSION=<version>` to exercise a different Norito drop; the manifest guard fails if
-it diverges from `schemas/norito_schema_manifest.json`.
+Set the Gradle property `-PnoritoJavaVersion=<version>` to select the Norito
+artifact version. The composite build resolves the codec from `../norito_java`
+and checks its version against `schemas/norito_schema_manifest.json`.
 
 `PlatformHttpTransportExecutor` now prefers the Android OkHttp factory when present (substituted in
 core tests), falling back to the JDK client elsewhere. The Android module exposes

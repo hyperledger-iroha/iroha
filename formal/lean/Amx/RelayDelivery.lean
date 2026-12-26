@@ -6,6 +6,10 @@ A transition projects a successful durable operation. Signing, source/debit auth
 journal storage and native compare-and-publish must succeed for a replacement. Refusal,
 ambiguous transport and restarts that recover the same durable state may stutter. An
 independently observed handoff effect or expiry decision has a different completion rule.
+Validated backpressure preserves the selected identity. Its dispatch accounting is
+below this projection. The extra lookup of a reopened ambiguous Settle uses the
+same search and prefix steps. An identical send does not change the identity
+ordinal, and the extra lookup cannot take the replacement step.
 
 The archive is the immutable authenticated destination history. A row models the checked
 external transaction preimage and its execution proof. `prior` is proof history of selected
@@ -14,6 +18,7 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay.rs::const MAX_CARRIER_IDENTITIES:
 -- Rust: crates/irohad/src/amx_relay.rs::fn build_transaction<'a>(
 -- Rust: crates/irohad/src/amx_relay.rs::async fn deliver(
+-- Rust: crates/irohad/src/amx_relay.rs::fn uncertain_settlement(
 -- Rust: crates/irohad/src/amx_relay.rs::async fn run_delivery(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn new(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn select_carrier_identity_native(

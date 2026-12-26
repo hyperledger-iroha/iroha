@@ -19765,8 +19765,8 @@ fn axt_envelope_with_unverified_spend(
         )),
         quorum_certificate_digest: Hash::new(b"state-test-axt-qc"),
         committee_digest: Hash::new(b"state-test-axt-committee"),
-        pre_state_root: Hash::new(b"state-test-axt-prestate"),
-        post_state_root: Hash::new(b"state-test-axt-poststate"),
+        pre_state_root: Hash::new(b"state-test-axt-prestate").into(),
+        post_state_root: Hash::new(b"state-test-axt-poststate").into(),
         transaction_set_digest: Hash::new(b"state-test-axt-transactions"),
         da_manifest_digest: Hash::new(b"state-test-axt-da"),
     };

@@ -146,8 +146,8 @@ fn check_deposit(
 /// Defers when the original local read cannot complete. Rejects absent committed
 /// state, malformed bounds, deposits outside the active staking owner lane,
 /// noncanonical custody, unavailable records, insufficient unreserved deposit
-/// funds, a registered validator or bound peer, a full lane, closed or
-/// over-capacity nominations and stale inputs.
+/// funds, a registered validator or bound peer, a full lane, unavailable stake-share
+/// slots, closed nominations and stale inputs.
 pub fn prepare_public_lane_plan(
     state: &impl StateReadOnly,
     request: PublicLanePreparationRequestV1,
@@ -261,15 +261,13 @@ pub fn prepare_public_lane_plan(
                 delegation::check_new_share_capacity(world, &key, policy, occupied)?;
             }
             if intent.staker != intent.validator {
-                // The floor applies to the resulting active position. Pending
-                // unbonds count against the cap, but cannot meet the floor.
+                // Only active stake counts toward the nomination floor.
                 let bonded = match existing {
                     Some(share) => quantity_add(&share.bonded, &intent.amount)?,
                     None => intent.amount.clone(),
                 };
                 delegation::check_minimum(&bonded, &parameters.min_nomination_bond)?;
-                let terms = delegation::registered_terms(record)?;
-                delegation::check_capacity(world, record, &intent.amount, terms)?;
+                delegation::registered_terms(record)?;
             }
             monetary(
                 context.staker_asset,

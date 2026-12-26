@@ -60,16 +60,10 @@ class RevokeRolePermissionInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RevokeRolePermissionInstruction {
-            val dest = require(arguments, "destination")
-            val perm = require(arguments, "permission")
+            val dest = arguments.requiredArgument("destination")
+            val perm = arguments.requiredArgument("permission")
             val payload = arguments["permission_payload"]?.takeIf { it.isNotBlank() }
             return RevokeRolePermissionInstruction(dest, perm, payload, LinkedHashMap(arguments))
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun requireNotBlank(value: String?, name: String): String {

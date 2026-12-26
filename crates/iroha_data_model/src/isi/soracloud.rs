@@ -13,8 +13,8 @@ use crate::{
         SecretEnvelopeV1, SoraAppInfraManifestV1, SoraAppInfraMutationPreconditionV1,
         SoraDeploymentBundleV1, SoraInrouHostCapabilityRecordV1, SoraInrouReplicaRuntimeStateV1,
         SoraOrderedMailboxResultV1, SoraRuntimeReceiptV1, SoraServiceMailboxMessageV1,
-        SoraServiceMutationPreconditionV1, SoraStateEncryptionV1, SoraStateMutationOperationV1,
-        SoraUploadedModelBundleV1, SoracloudFheBootstrapKeyProofV1,
+        SoraServiceMutationPreconditionV1, SoraServiceRuntimeStateV1, SoraStateEncryptionV1,
+        SoraStateMutationOperationV1, SoraUploadedModelBundleV1, SoracloudFheBootstrapKeyProofV1,
         SoracloudFheFullBootstrapExecutionProofV1, SoracloudFheGovernedMaterialV1,
         SoracloudFheInputAdmissionProofV1, SoracloudFhePolicyReferenceV1,
         SoracloudFhePublicKeyProofV1,
@@ -1527,6 +1527,34 @@ impl PartialOrd for AdvanceSoracloudRollout {
         Some(encoded_order(self, other))
     }
 }
+/// Upsert authoritative node/runtime state for a Soracloud service.
+///
+/// `CanManageSoracloud` holders may reconcile any service. Other callers must
+/// be active public-lane validators assigned to the exact service revision.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::isi::soracloud::SetSoracloudRuntimeState")]
+pub struct SetSoracloudRuntimeState {
+    /// Runtime state to persist.
+    pub state: SoraServiceRuntimeStateV1,
+}
+impl crate::seal::Instruction for SetSoracloudRuntimeState {}
+impl PartialOrd for SetSoracloudRuntimeState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(encoded_order(self, other))
+    }
+}
 /// Record one host observation of a placed Inrou replica.
 ///
 /// The observation must describe the deployment's current process generation and be newer than
@@ -2062,6 +2090,9 @@ impl_soracloud_decode_from_slice!(AdvanceSoracloudRollout {
     promote_to_percent: Option<u8>,
     governance_tx_hash: Hash,
     provenance: ManifestProvenance,
+});
+impl_soracloud_decode_from_slice!(SetSoracloudRuntimeState {
+    state: SoraServiceRuntimeStateV1,
 });
 impl_soracloud_decode_from_slice!(SetSoracloudInrouReplicaRuntimeState {
     state: SoraInrouReplicaRuntimeStateV1,
@@ -2717,6 +2748,7 @@ mod tests {
             "service lease-usage instruction"
         );
         assert_unknown_rejected!(RecordSoracloudMailboxMessage, "mailbox-record instruction");
+        assert_unknown_rejected!(SetSoracloudRuntimeState, "runtime-state instruction");
         assert_unknown_rejected!(RecordSoracloudRuntimeReceipt, "runtime-receipt instruction");
         assert_unknown_rejected!(
             ApplySoracloudOrderedMailboxResult,
@@ -2991,6 +3023,26 @@ mod tests {
         norito::json::from_str::<ReconcileSoracloudInrouPlacements>(r#"{"retired_v0":true}"#)
             .expect_err("Inrou placement reconciliation must reject object fields");
     }
+    #[test]
+    fn service_runtime_state_preserves_its_strict_baseline_frame() {
+        let instruction = SetSoracloudRuntimeState {
+            state: SoraServiceRuntimeStateV1 {
+                schema_version: crate::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
+                service_name: name("portal"),
+                active_service_version: "2026.5".to_owned(),
+                health_status: crate::soracloud::SoraServiceHealthStatusV1::Healthy,
+                load_factor_bps: 100,
+                materialized_bundle_hash: hash("admitted"),
+            },
+        };
+        let registry = crate::isi::registry::default();
+        let id = "soracloud::SetSoracloudRuntimeState";
+        assert_slice_roundtrip(instruction.clone());
+        assert_instruction_json_closed(&instruction, "service runtime state");
+        assert_registry_decodes(&registry, id, instruction);
+        assert!(registry.decode(id, &[]).expect("registered").is_err());
+    }
+
     #[test]
     fn soracloud_default_registry_decodes_only_stable_ids() {
         let registry = crate::isi::registry::default();

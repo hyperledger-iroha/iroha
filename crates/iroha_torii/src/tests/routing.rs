@@ -123,6 +123,7 @@ mod tests {
             .to_bytes();
         let payload: norito::json::Value =
             norito::json::from_slice(&body).expect("decode status payload");
+        assert!(!body.contains(&b'\n'), "status polling uses compact JSON");
         assert_eq!(
             payload.get("build"),
             Some(

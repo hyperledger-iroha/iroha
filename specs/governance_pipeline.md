@@ -603,7 +603,11 @@ decision to the one-shot close transition.
 
 `CastPlainBallot`, `UpdatePlainConviction` and `CastZkBallot` must be the sole direct instruction in a
 signed transaction; contracts, triggers, IVM programs, and mixed instruction
-lists receive no ballot entrypoint binding. A penalized ballot still returns
+lists receive no ballot entrypoint binding. `governance_ballot_selector` is the one
+list of these three instructions. The entrypoint binding reads it, and so does the
+check that reserves FASTPQ source space for a penalty before the transaction runs. A
+bound instruction that this check does not know is a fault that stops the block, so
+a new kind of ballot belongs in that list and nowhere else. A penalized ballot still returns
 its normal transaction error. If the rejected overlay prevalidated a nonzero slash,
 the block rejection corridor replays that exact amount in a fresh state
 transaction before rejected-fee settlement, committing `LockSlashed` and
@@ -622,6 +626,85 @@ exact enclosed signed replay alias. Autonomous merge persists that decision in
 its certified execution transcript, and recovery does not reclassify it from
 post-state. Public transaction lookups accept either committed identity and
 project the canonical outer carrier.
+
+# Citizen referenda
+
+The baseline has no production instruction that creates a PLAIN referendum, so its
+ballots have no subject outside a bootstrap. The release addition
+`iroha.governance.referenda.v1` gives that right to citizens. A root that does not
+select it executes exactly as before: the instruction is unknown, both tables are
+empty and absent from snapshots, and every ballot keeps the baseline permission rule.
+
+`CreateCitizenReferendumV1 { referendum_id, title, question, details_digest,
+start_height, end_height }` is accepted when all of these hold:
+
+- the authority has a citizenship record of at least the configured bond, also when
+  that bond is zero, and becomes the recorded proposer;
+- `gov.plain_voting_enabled` is on;
+- the proposer has no other citizen referendum that is not closed;
+- the ID is a governance selector, is not shaped like a typed proposal fingerprint
+  (64 hexadecimal characters, with or without `0x`), and is used by no referendum,
+  election or lock set;
+- the title is one line of 1 to 160 UTF-8 bytes and the question has 1 to 2,000 UTF-8
+  bytes; neither has control, separator or text-direction characters that would show
+  one text and commit another, nor a space or line break at either end;
+- the window fits the limits below, which use the height `h` of the containing block,
+  `notice = max(1, gov.min_enactment_delay)` and `longest = max(1, gov.window_span)`.
+
+| Limit | Value |
+| --- | --- |
+| Earliest start | `h + notice`, so never the containing block |
+| Latest start | `h + max(longest, notice)` |
+| Shortest window, both ends counted | `min(notice, longest)` |
+| Longest window, both ends counted | `longest` |
+
+Creation freezes `PlainVotingContextV1::Conviction` from the current configuration and
+stores a `Proposed`, `Pending` PLAIN record in `world.governance_referenda`, the words
+and author in `world.citizen_referenda`, and the author's latest ID in
+`world.citizen_referendum_proposers`. Opening, tallying, closing and the return of
+bonds are the standalone rules above. A decision is recorded; it executes nothing.
+
+One bond backs one open referendum. Three rules keep that true for the account in
+`world.citizen_referendum_proposers`; a referendum is closed at the height that the
+executing block judges, not when its record is next written:
+
+- `UnregisterCitizen` is refused while the signer's own referendum is not closed, in
+  addition to the retained ballots and Parliament attempts.
+- A rekey (`ReplaceAccountController`, recovery, or a multisig signatory or quorum
+  change) moves the row and the `proposer` of every referendum the old ID created to
+  the new ID. It is refused while the new ID has an open referendum of its own.
+- `Unregister<Account>` is refused for every account that has a row, also after its
+  referendum closed, because the stored referenda name it.
+
+The addition rebinds `CastPlainBallot` and `UpdatePlainConviction`. For an ID in
+`world.citizen_referenda`, citizenship at the configured bond is the whole
+authorization. Every other ID runs the baseline body with its exact
+`CanSubmitGovernanceBallot` rule. A ballot by citizenship also has a longest lock,
+stated below. All other ballot rules, including the slash for a second choice, are
+the same code for both.
+
+Every retained ballot lock, of any referendum and any voter, takes one of the
+`fastpq_source.mandatory.max_retained_obligations` places, 64 in the bootstrap
+profile. The parameter is fixed at genesis. A ballot that needs a new place is refused
+while none is free; `UpdatePlainConviction` keeps the place of its lock and is never
+refused for this reason. The start of block `expiry_height + 1` returns the bond and
+frees the place. Closing the referendum does not.
+
+Because every citizen can take a place, a citizen referendum limits how long one is
+held. `duration_blocks` may not exceed the largest of:
+
+- `(max_conviction - 1) * conviction_step_blocks`, the shortest duration with full
+  conviction;
+- the shortest lock of a ballot in the first voting block: one conviction step, or
+  `end_height - start_height` if that is longer;
+- for an update, the duration of the lock that it replaces.
+
+A longer lock would add no weight. The limit does not depend on the block that
+includes the ballot, and the shortest lock never rises while the window runs, so a
+ballot that was built for one block is not refused for its duration in a later one.
+Every lock was stored under the same limit, so the last item never raises it: the
+window and the frozen policy give one limit for every voter. A lock therefore expires
+at the latest that many blocks after `end_height`, however often its owner updates it.
 
 # SCCP-owned governance mechanisms
 

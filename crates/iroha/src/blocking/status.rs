@@ -31,6 +31,14 @@ impl Status<'_> {
         self.runtime.block_on(self.inner.get())?
     }
 
+    /// Read the newest ledger height as an untrusted hint without node telemetry.
+    ///
+    /// # Errors
+    /// Returns the asynchronous operation error or a typed runtime rejection.
+    pub fn latest_ledger_height(&self) -> Result<u64> {
+        self.runtime.block_on(self.inner.latest_ledger_height())?
+    }
+
     /// Read the node's active API version.
     ///
     /// # Errors

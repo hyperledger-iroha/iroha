@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -67,6 +68,22 @@ class LedgerTests(unittest.TestCase):
         workflow = (tests / "support/committee_ledger/workflow.rs").read_text()
         for name in ("IROHA_STAKING_LEDGER_DIR", ledger.STATUS, "pool.to", "wrapper.to", *status("x")):
             self.assertIn(name, workflow)
+
+    def test_pinned_targets_enable_their_required_cargo_features(self):
+        checkout = Path(__file__).resolve().parents[2]
+        folders = {"irohad": "crates/irohad/bins", "iroha_core": "crates/iroha_core",
+                   "integration_tests": "integration_tests"}
+        for kind, name, package, flags in ledger.BUILDS:
+            with self.subTest(name=name):
+                manifest = tomllib.loads((checkout / folders[package] / "Cargo.toml").read_text())
+                self.assertEqual(manifest["package"]["name"], package)
+                target, = (item for item in manifest[kind] if item["name"] == name)
+                enabled = set(manifest["features"].get("default", []))
+                if flags:
+                    option, features = flags
+                    self.assertEqual(option, "--features")
+                    enabled.update(features.split(","))
+                self.assertFalse(set(target.get("required-features", [])) - enabled)
 
     def test_init_builds_in_series_and_pins_every_copy(self):
         order = []

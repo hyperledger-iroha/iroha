@@ -39,6 +39,12 @@ qualification and four-validator delivery remain open.
 
 ## Immediate blockers
 
+The [governed layout candidate](specs/runtime_upgrades.md#governed-layout-replacement-candidate)
+has distinct wire contracts for 19 instructions and bounded migration programs
+for 16 keys and 13 values across 27 tables. Live activation still requires
+selection-bound instruction dispatch, typed State owners, snapshots and replay.
+The seven staking and epoch changes apply only to fresh genesis.
+
 SCCP uses native finality, original committee/staking custody and the 199-byte
 control leaf. Shared Keepalive and bounded due work, the native Prepare clock
 guard, fast-pause lifecycle consumers, retained pruning and reconciliation
@@ -523,8 +529,10 @@ flows still need qualification.
 The [Stock checkpoint addition](specs/runtime_upgrades.md#release-additions)
 keeps replay bytes in a distinct instruction and session table. Its governed
 cutover and retained-store recovery still need qualification on this candidate.
-The compiled first-release baseline matches the [catalog](specs/runtime_baseline_catalog.json)
-and its [409 instruction layouts](specs/runtime_baseline_instruction_layouts.tsv).
+The [foundation catalog](specs/runtime_baseline_catalog.json) binds 409 of the
+[410 strict transport IDs](specs/runtime_baseline_instruction_layouts.tsv).
+It excludes `soracloud::SetSoracloudRuntimeState`. For fresh genesis, 19 payloads
+use the [reviewed target layouts](specs/runtime_successor_instruction_layouts.tsv).
 The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
 accounts for 16 SCCP keys and 20 values that differ from the 460-position
 capture, including private settlement certificates with suite-tagged quorum
@@ -802,8 +810,9 @@ passes.
 
 - **Consensus/staking:** complete [Sumeragi S1–S9](specs/sumeragi_goals.md), signed
   RS16 availability at whole-node/network scope, DS-local State/AMX and E+2/beacon
-  custody. All seven [staking scenarios](specs/staking_validator_completion.md)
-  pass on the pinned working tree based on `36aad3b5af` with source manifest
+  custody. The [staking runner](scripts/validator_staking_network.py) now requires
+  nine disposable scenarios on one candidate. The seven earlier scenarios
+  passed on the pinned working tree based on `36aad3b5af` with source manifest
   `17dab7b660db`. Admission rejects an underfunded gas payer. Once funded,
   the operator bonds and pays both charges. All four peers recover the bond,
   gas credit and XOR burn after restart. Replaying two stopped peers reproduces
@@ -812,8 +821,11 @@ passes.
   at maturity, pays the remainder and checks both consumed withdrawals after
   restart. All eight processes confirm the nomination is gone. Retention and
   readiness renewal also pass. Historical lots and suspended readiness require governed
-  adoption. A separate retail payment still needs an enacted policy on peers.
-  Funded claims also need a closed earning month after the notice period.
+  adoption. That evidence excludes public onboarding from four to seven voters
+  and the four-peer Parliament votes on payouts and pricing. The
+  [resumable ledger](specs/staking_validator_completion.md#resumable-ledger-qualification)
+  still needs an enacted price, actual retail charges, a closed earning month
+  and funded claims after restart.
 - **Privacy/crypto:** no retained joint X509 maximum run for the current
   profile qualifies the 300-second deadline and all resource limits.
   Current Linux address-space enforcement, complete platform/delivery checks,

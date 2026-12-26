@@ -20,10 +20,12 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import asdict, dataclass
+import json
 import os
 from pathlib import Path
 import re
 import struct
+import subprocess
 import tempfile
 
 if __package__:
@@ -40,6 +42,7 @@ else:
     import parliament_ballot_worker_shapes as worker_shapes
 
 MAGIC, SLOTS = 0x31455449534C5250, 6
+SCHEMA = "parliament-ballot-site-counts-v2"
 PROOF_START = 443        # Offset of the proof in every canonical V1 envelope.
 AES_FIPS = {"aese", "aesd", "aesmc", "aesimc"}
 KECCAK = {"bcax", "rax1"}  # Only the SHA-3 extension kernel uses both.
@@ -134,21 +137,32 @@ def callee_names(image: worker_image.Image, function: worker_image.Function) -> 
     return [image.functions[target].name for target in image.callees(function) if target in image.functions]
 
 
+def check_addresses(addresses: list[int]) -> None:
+    """Match the observer's slots and aligned ARM64 instruction addresses."""
+    require(1 <= len(addresses) <= SLOTS
+            and all(type(a) is int and 0 < a < 1 << 64 and a % 4 == 0 for a in addresses)
+            and len(set(addresses)) == len(addresses), "invalid breakpoint set")
+
+
 def page(addresses: list[int]) -> bytes:
     """Encode the control page of one run."""
-    require(1 <= len(addresses) <= SLOTS and len(set(addresses)) == len(addresses), "invalid breakpoint set")
+    check_addresses(addresses)
     raw = struct.pack("<QQ", MAGIC, len(addresses)) + b"".join(struct.pack("<QQ", address, 0) for address in addresses)
     return raw.ljust(os.sysconf("SC_PAGESIZE"), b"\0")
 
 
 def read_page(raw: bytes, addresses: list[int]) -> dict[int, int]:
     """Decode the counts after the worker ended."""
+    check_addresses(addresses)
+    require(len(raw) == os.sysconf("SC_PAGESIZE"), "site file has the wrong size")
     magic, count = struct.unpack_from("<QQ", raw)
     rows = [struct.unpack_from("<QQ", raw, 16 + 16 * index) for index in range(SLOTS)]
     armed, = struct.unpack_from("<Q", raw, 16 + 16 * SLOTS)
     require(magic == MAGIC and count == len(addresses) and [row[0] for row in rows[:count]] == addresses,
             "site file differs from its request")
     require(armed == 1, "site counter was not armed")
+    require(not any(raw[16 + 16 * count:16 + 16 * SLOTS]) and not any(raw[24 + 16 * SLOTS:]),
+            "unused site slots or reserved bytes changed")
     return dict(rows[:count])
 
 
@@ -162,8 +176,8 @@ def fixture(directory: Path) -> tuple[str, dict, list[probe.Case]]:
 
 
 def run(worker: Path, library: Path, manifest: dict, case: probe.Case, addresses: list[int],
-        timeout: float) -> tuple[dict[int, int], dict]:
-    """Run one campaign case once with at most six counted sites."""
+        timeout: float) -> tuple[bytes, dict]:
+    """Preserve both control pages and child output before interpreting the result."""
     with tempfile.TemporaryDirectory(dir=worker.parent) as scratch:
         control, inputs = Path(scratch) / "sites.bin", []
         control.write_bytes(page(addresses))
@@ -184,12 +198,78 @@ def run(worker: Path, library: Path, manifest: dict, case: probe.Case, addresses
         finally:
             for name in additions:
                 del os.environ[name]
-        return read_page(control.read_bytes(), addresses), probe.validate(case, result)
+        return control.read_bytes(), result.supervisor_evidence
+
+
+def raw_page(value: str) -> bytes:
+    """Require an exact, canonical native page, including every reserved byte."""
+    require(type(value) is str and len(value) == 2 * os.sysconf("SC_PAGESIZE"), "wrong page length")
+    raw = bytes.fromhex(value)
+    require(raw.hex() == value, "noncanonical page encoding")
+    return raw
+
+
+def canonical(value) -> bytes:
+    """Distinguish integer counters and exit codes from booleans and floats."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def batch_digest(row: dict, case: probe.Case, sites: list[Site], index: int, batch: dict) -> str:
+    """Bind each observation to its ordered request. This is a checksum, not attestation."""
+    request = [SCHEMA, row["fixture"], row["seats"], case.name, case.options, case.code,
+               case.stage, case.outcome, row["envelope_sha256"], row["context_sha256"],
+               index, [asdict(site) for site in sites]]
+    return probe.digest(canonical([request, batch["page_hex"], batch["child"]]))
+
+
+def verify_batch(row: dict, case: probe.Case, sites: list[Site], index: int, batch: dict) -> dict[int, int]:
+    """Replay this exact child exit and debit before using any of its counts."""
+    require(isinstance(batch, dict) and batch.keys() == {"page_hex", "child", "sha256"},
+            "missing or extra batch evidence")
+    counts = read_page(raw_page(batch["page_hex"]), [site.address for site in sites])
+    child = batch["child"]
+    require(isinstance(child, dict) and type(child.get("raw_exit")) is int
+            and isinstance(child.get("raw_stdout"), str) and isinstance(child.get("raw_stderr"), str),
+            "missing raw child output")
+    process = subprocess.CompletedProcess([], child["raw_exit"], child["raw_stdout"], child["raw_stderr"])
+    result = probe.supervisor.finish(process, raw_page(child.get("fatal_control_hex")), sum(case.lengths))
+    require(canonical(child) == canonical(result.supervisor_evidence), "supervisor evidence differs")
+    probe.validate(case, result)
+    require(batch["sha256"] == batch_digest(row, case, sites, index, batch), "batch checksum differs")
+    return counts
+
+
+def verify_pages(row: dict, sites: list[Site], expected_case: probe.Case) -> dict[int, int]:
+    """Re-derive a full site's counts from raw bytes and the trusted executable and case."""
+    case = expected_case
+    require(isinstance(row, dict) and row.keys() == {"fixture", "seats", "case", "outcome", "stage",
+            "envelope_sha256", "context_sha256", "pages", "counts"}, "missing or extra case evidence")
+    variant = "late-invalid" if case.stage == "proof" else "valid"
+    require(type(row["seats"]) is int and row["seats"] in (3, 500, 1000)
+            and row["fixture"] == f"s{row['seats']}-{variant}" and row["case"] == case.name
+            and row["outcome"] == case.outcome and row["stage"] == case.stage,
+            "counted case or outcome differs")
+    for name, content in (("envelope", case.envelope), ("context", case.context)):
+        require(row[name + "_sha256"] == (probe.digest(content) if content is not None else None),
+                f"counted another {name}")
+    addresses = [site.address for site in sites]
+    require(addresses and addresses == sorted(set(addresses)), "invalid site inventory")
+    pages = row["pages"]
+    require(isinstance(pages, list) and len(pages) == (len(sites) + SLOTS - 1) // SLOTS,
+            "missing or extra counter pages")
+    counts = {}
+    for index, batch in enumerate(pages):
+        part = sites[index * SLOTS:(index + 1) * SLOTS]
+        counts.update(verify_batch(row, case, part, index, batch))
+    require(canonical(row["counts"]) == canonical({f"{address:#x}": n for address, n in counts.items()}),
+            "retained counts differ from raw pages")
+    return counts
 
 
 def totals(sites: list[Site], counts: dict[int, int]) -> dict[str, int]:
     """Add the work of all counted blocks. Every site must have a count."""
     require(set(counts) == {site.address for site in sites}, "a kernel block was not counted")
+    require(all(type(n) is int and 0 <= n < 1 << 64 for n in counts.values()), "invalid execution count")
     result = Counter()
     for site in sites:
         for unit, amount in site.units.items():
@@ -305,29 +385,45 @@ def required(case: probe.Case, permutations: dict[str, int]) -> dict[str, int]:
     return {**work, "proof_verifications": int(backend), "keccak_f1600": 0 if stage == "admission" else permutations[stage]}
 
 
-def campaign(worker: Path, mode: str, library: Path, fixtures: list[Path], timeout: float) -> dict:
-    """Count all kernel blocks in every case of every fixture."""
+def campaign(worker: Path, mode: str, library: Path, fixtures: list[Path], timeout: float,
+             *, failure_output: Path | None = None) -> dict:
+    """Count all kernel blocks. Preserve a partial, explicitly failed record on errors."""
+    require(fixtures and 0 < timeout < float("inf"), "missing fixtures or invalid timeout")
     image = worker_image.Image.load(worker)
     sites = inventory(image, mode)
-    addresses = [site.address for site in sites]
-    rows = []
-    for directory in fixtures:
-        name, manifest, cases = fixture(directory)
-        for case in cases:
-            counts = {}
-            for first in range(0, len(addresses), SLOTS):
-                part, _ = run(worker, library, manifest, case, addresses[first:first + SLOTS], timeout)
-                counts.update(part)
-            rows.append({"fixture": name, "seats": manifest["seats"], "case": case.name,
-                         "outcome": case.outcome, "stage": case.stage,
-                         "envelope_sha256": None if case.envelope is None else probe.digest(case.envelope),
-                         "context_sha256": None if case.context is None else probe.digest(case.context),
-                         "counts": {f"{address:#x}": count for address, count in sorted(counts.items())}})
-            print(name, case.name, "counted", flush=True)
-    require(probe.digest(worker.read_bytes()) == image.sha256, "worker changed during the campaign")
-    return {"schema": "parliament-ballot-site-counts-v1", "mode": mode, "worker_sha256": image.sha256,
+    data = {"schema": SCHEMA, "mode": mode, "worker_sha256": image.sha256,
             "counter_sha256": probe.digest(library.read_bytes()),
-            "sites": [{**asdict(site), "address": f"{site.address:#x}"} for site in sites], "cases": rows}
+            "sites": [{**asdict(site), "address": f"{site.address:#x}"} for site in sites], "cases": []}
+    seen = set()
+    try:
+        for directory in fixtures:
+            name, manifest, cases = fixture(directory)
+            require(cases and name not in seen and len({case.name for case in cases}) == len(cases),
+                    "missing or duplicate campaign cases")
+            seen.add(name)
+            for case in cases:
+                row = {"fixture": name, "seats": manifest["seats"], "case": case.name,
+                       "outcome": case.outcome, "stage": case.stage,
+                       "envelope_sha256": None if case.envelope is None else probe.digest(case.envelope),
+                       "context_sha256": None if case.context is None else probe.digest(case.context),
+                       "pages": [], "counts": {}}
+                data["cases"].append(row)
+                for index, first in enumerate(range(0, len(sites), SLOTS)):
+                    part = sites[first:first + SLOTS]
+                    raw, child = run(worker, library, manifest, case, [site.address for site in part], timeout)
+                    batch = {"page_hex": raw.hex(), "child": child}
+                    row["pages"].append(batch)
+                    batch["sha256"] = batch_digest(row, case, part, index, batch)
+                    counts = verify_batch(row, case, part, index, batch)
+                    row["counts"].update({f"{address:#x}": n for address, n in counts.items()})
+                print(name, case.name, "counted", flush=True)
+        require(probe.digest(worker.read_bytes()) == image.sha256, "worker changed during the campaign")
+        require(probe.digest(library.read_bytes()) == data["counter_sha256"], "counter changed during the campaign")
+    except (ValueError, OSError, TypeError, KeyError) as error:
+        if failure_output is not None:
+            probe.save_json(failure_output, {**data, "schema": SCHEMA + "-failed", "failure": str(error)})
+        raise
+    return data
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -340,7 +436,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=300)
     args = parser.parse_args(argv)
-    probe.save_json(args.output, campaign(args.worker, args.mode, args.counter, args.fixture, args.timeout))
+    if args.output.exists() or args.output.is_symlink():
+        parser.error("output must be a fresh path")
+    probe.save_json(args.output, campaign(args.worker, args.mode, args.counter, args.fixture, args.timeout,
+                                          failure_output=args.output))
     return 0
 
 

@@ -104,7 +104,7 @@ pub fn validate_public_lane_stake_reserves(
         .as_ref()
         .map(|params| &params.xor_asset_definition_id);
     (|| -> Result<(), String> {
-    let mut by_validator = BTreeMap::<(LaneId, AccountId), (Quantity, Quantity, Quantity, Quantity)>::new();
+    let mut by_validator = BTreeMap::<(LaneId, AccountId), (Quantity, Quantity, Quantity)>::new();
     for (key, share) in world.public_lane_stake_shares().iter() {
         if !public_lane_stake_share_matches_key(key, share) {
             return Err("staking custody source contains a noncanonical share".to_owned());
@@ -139,9 +139,7 @@ pub fn validate_public_lane_stake_reserves(
                 return Err("staking liability lot starts after the exit boundary".to_owned());
             }
         }
-        let (bonded, self_bonded, pending, nominated) = by_validator
-            .entry(validator_key)
-            .or_insert_with(|| (Quantity::zero(), Quantity::zero(), Quantity::zero(), Quantity::zero()));
+        let (bonded, self_bonded, pending) = by_validator.entry(validator_key).or_default();
         *bonded = bonded
             .checked_add(&share.bonded)
             .map_err(|_| "staking bonded total overflowed".to_owned())?;
@@ -154,8 +152,6 @@ pub fn validate_public_lane_stake_reserves(
             if signed.is_none() || signed != DelegationTerms::read(&validator.metadata).map_err(str::to_owned)? {
                 return Err("staking nomination does not match signed delegation terms".to_owned());
             }
-            *nominated = nominated.checked_add(&share.bonded)
-                .map_err(|_| "staking nomination overflowed".to_owned())?;
         }
         for (request_id, request) in &share.pending_unbonds {
             if request_id != &request.request_id
@@ -180,10 +176,6 @@ pub fn validate_public_lane_stake_reserves(
             if request.lots.last_key_value().is_some_and(|(&start, _)| start > latest) {
                 return Err("pending stake lot starts after the unbond window".to_owned());
             }
-            if key.2 != validator.validator {
-                *nominated = nominated.checked_add(&request.amount)
-                    .map_err(|_| "staking pending nomination overflowed".to_owned())?;
-            }
             *pending = pending
                 .checked_add(&request.amount)
                 .map_err(|_| "staking pending-unbond total overflowed".to_owned())?;
@@ -197,13 +189,8 @@ pub fn validate_public_lane_stake_reserves(
             return Err("staking custody source contains a noncanonical validator".to_owned());
         }
         validate_validator_tenure(validator).map_err(str::to_owned)?;
-        let terms = DelegationTerms::read(&validator.metadata).map_err(str::to_owned)?;
-        let (bonded, self_bonded, pending, nominated) = by_validator
-            .remove(key)
-            .unwrap_or_else(|| (Quantity::zero(), Quantity::zero(), Quantity::zero(), Quantity::zero()));
-        if !nominated.is_zero() && !terms.is_some_and(|terms| terms.covers(&nominated)) {
-            return Err("staking nominations exceed validator capacity".to_owned());
-        }
+        DelegationTerms::read(&validator.metadata).map_err(str::to_owned)?;
+        let (bonded, self_bonded, pending) = by_validator.remove(key).unwrap_or_default();
         if bonded != validator.total_stake || self_bonded != validator.self_stake {
             return Err("staking validator totals do not match canonical shares".to_owned());
         }
@@ -520,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn restored_nominations_require_matching_terms_bounded_pending_principal_and_exact_lots() {
+    fn restored_nominations_require_matching_commission_and_exact_lots() {
         let (world, _) = fixture();
         let key = (LaneId::SINGLE, ALICE_ID.clone(), BOB_ID.clone());
         let mut block = world.block();
@@ -536,13 +523,8 @@ mod tests {
                 .contains("signed delegation terms")
         );
         let mut terms = crate::smartcontracts::isi::staking::tests::delegation_fixture_terms();
-        terms.insert(DelegationTerms::LIMIT.parse().unwrap(), 24_999_999_999_u64);
+        terms.insert(DelegationTerms::COMMISSION.parse().unwrap(), 10_u32);
         let operator = (key.0, key.1.clone());
-        block
-            .public_lane_validators
-            .get_mut(&operator)
-            .unwrap()
-            .metadata = terms.clone();
         block
             .public_lane_stake_shares
             .get_mut(&key)
@@ -552,17 +534,11 @@ mod tests {
             validate_public_lane_stake_reserves(&block)
                 .unwrap_err()
                 .to_string()
-                .contains("exceed validator capacity")
+                .contains("signed delegation terms")
         );
-        terms.insert(DelegationTerms::LIMIT.parse().unwrap(), 25_000_000_000_u64);
         block
             .public_lane_validators
             .get_mut(&operator)
-            .unwrap()
-            .metadata = terms.clone();
-        block
-            .public_lane_stake_shares
-            .get_mut(&key)
             .unwrap()
             .metadata = terms;
         validate_public_lane_stake_reserves(&block).unwrap();

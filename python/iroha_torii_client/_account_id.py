@@ -1,12 +1,9 @@
 """The Python SDK's one owner of account-ID encoding and of every read out of an ID.
 
-The Rust native owner admits, parses and renders identities: anonymous HTTP
-transport does not load native code, and account construction, parsing and
-I105 rendering require the separate ``iroha-native`` wheel. The pure readers in
-this module (class, curve, key, multisig policy, I105 text) and the Norito
-``AccountId`` codec work on bytes that owner already admitted; every SDK site
-that writes or reads an ``AccountId`` by hand calls them
-(``specs/account_id_commitment.md`` section 6.7).
+This module uses the separate ``iroha-native`` wheel for native byte validation
+and canonical I105 parsing and rendering. Anonymous HTTP transport does not
+load native code. The structural readers and Norito codec use the Python
+``AccountIdBytes`` parser (``specs/account_id_commitment.md`` section 6.7).
 
 An ``AccountId`` is the 50-byte commitment of ``account_id_commitment.py``: it
 carries no key or policy, so this module reads only its class and curve, binds

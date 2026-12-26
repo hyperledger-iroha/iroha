@@ -452,6 +452,10 @@ carrier lookup for a reveal. Held refusals have no prepared owner.
 Serial preparation leaves misses lazy, and active codec budgets keep
 the work on the caller's thread.
 
+Signed duplicate detection borrows the covered envelope hashes in a
+preallocated membership index. The caller checks inputs in block order
+and drops the index before building the entrypoint root.
+
 ## Network admission after block-start effects
 
 The ordered executor repeats envelope admission against the actual block-start
@@ -736,6 +740,14 @@ uses both full comparisons. A packed 64-bit word enters Montgomery form
 by multiplying by `B⁵ mod q` and cancelling one low limb for `B = 2⁶⁴`.
 The result represents the word times `B⁴ mod q`.
 
+Outside metered codec scopes, the BLS and Ed25519 batch passes use the
+authority's curve only to skip impossible members. Each candidate must
+still pass the full pre-signature checks before key use. For at least
+128 inputs, the pipeline pool can run the Ed25519 checks in windows of
+1,024. The caller collects eligible inputs in their original order across
+windows and handles any slot whose worker had an active codec scope.
+Metered calls and scratch allocation misses keep the serial checks.
+
 For a multi-group block, workers can order missing Ed25519 equations by
 public key to reuse fixed-base tables for interleaved signers. Each job borrows
 only its original proof slot. Complete batch checks, input order, bisection
@@ -800,7 +812,10 @@ The compact empty tape has two fixed framing sizes, one per route shape.
 An unmetered root can reuse these codec measurements. During publication,
 checking each pending baseline also determines whether its key adds a row.
 The census counts explicit journal rows during verification, distinguishing
-an explicitly empty entry from one with no stored row.
+an explicitly empty entry from one with no stored row. At an unmetered
+root it compares the next covered row directly when the full key matches
+the inventory. It checks the complete live commitment and inventory entry.
+A gap or reordered key uses the keyed lookup without advancing the cursor.
 
 For at least 256 entries at an unmetered root, the census can seal
 independent immutable tapes on the existing execution pool. The first
@@ -895,10 +910,18 @@ registry wire ID, and compares its length, balance scope variant and signed
 mantissa width for nonnegative values that fit a u64. A limit miss uses the
 ordinary writer to preserve its first refusal.
 
-For an unmerged proposal, the encoder can write canonical fields and
+For an unmerged proposal, the initial unmetered write can use the exact
+wire length just measured during selection. The proposer rechecks the
+archive and block limits before allocation. A retry without completed
+bytes measures the source again. The encoder can write canonical fields and
 patch lengths and checksum in the reserved destination. A size mismatch,
 merged suffix or active codec budget uses the ordinary writer. This
 preserves the original custody and availability checks.
+
+The borrowed proposal prefix uses the same routing encoder as the full
+execution context. When every route field matches, it encodes one row
+and substitutes each entrypoint's original hash. A different route,
+active codec budget or scratch miss keeps ordinary row serialization.
 
 The output owner holds a single State transaction and its witness overlay.
 Refusal or unwind before application drops both. Proof preverification in
@@ -982,6 +1005,11 @@ No preimage, authorization or reservation can cross a sibling boundary in
 this scratch space. The State child also keeps one successful FASTPQ source
 inline. A distinct source or an error promotes the observations to the
 ordered accumulator. The block checks each surviving source at apply.
+
+After World apply moves external events to the block, a sibling can reuse
+the empty external buffer and any drained internal event buffer. Only
+buffers with capacity at most eight return to the block. Discard and
+unwind drop the child's buffers along with its unpublished events.
 
 Each worker can retain the canonical physical retail activation key for
 recent asset definitions. Each policy read still checks the live contract
@@ -1837,6 +1865,12 @@ for execution and blocks whose full estimated path fits the signed cadence.
 These counts include blocks whose background work did not settle before the
 sampling deadline. The report gives their number separately as `unsettled`.
 Smaller blocks can fit the cadence without carrying 20,000 transfers per second.
+
+For `--one-second` runs at the full 20,000-input limit, `budgets[].full_block`
+also reports the number of settled blocks, their maximum execution and
+path times, and how many fit the default 500 ms fresh proposal hint. The
+`within_hint_and_cadence` count requires the same settled block to fit
+both the execution hint and the 1,000 ms path budget.
 
 The benchmark does not measure ingress, gossip, queue selection, vote exchange, peer
 validation of a received block, or the network's finality. It bounds what one validator's

@@ -353,6 +353,7 @@ impl_direct_instruction_box!(
     crate::isi::kaigi_session::RefundKaigiUsageV1,
     crate::isi::kaigi_session::PruneKaigiV1,
 );
+impl_direct_instruction_box!(crate::isi::citizen_referendum::CreateCitizenReferendumV1);
 impl_direct_instruction_box!(
     crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
     crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
@@ -488,6 +489,7 @@ impl_direct_instruction_box!(crate::isi::soracloud::RollbackSoracloudModelWeight
 impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudUploadedModelBundle);
 impl_direct_instruction_box!(crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle);
 impl_direct_instruction_box!(crate::isi::soracloud::AdvanceSoracloudRollout);
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudRuntimeState);
 impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState);
 impl_direct_instruction_box!(crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState);
 impl_direct_instruction_box!(crate::isi::soracloud::ReportSoracloudServiceLeaseUsage);
@@ -2493,6 +2495,7 @@ pub mod bond;
 pub mod bridge;
 /// Shared chain-level due-work maintenance.
 pub mod chain;
+pub mod citizen_referendum;
 /// Confidential registry management instructions.
 pub mod confidential;
 /// Content lane instructions.
@@ -2507,11 +2510,15 @@ pub mod escrow;
 pub mod escrow_control;
 /// Hidden-function-backed identifier policy instructions.
 pub mod identifier;
+pub mod installed_sccp;
+pub mod installed_settlement;
+pub mod installed_soracloud;
 /// KAGEMUSHA wallet ledger boundary.
 pub mod kagemusha_wallet;
 /// Kaigi collaboration instructions.
 pub mod kaigi;
 pub mod kaigi_session;
+pub mod layout_successors;
 /// Mint and burn instruction variants and helpers.
 pub mod mint_burn;
 /// Musubi package registry instructions.
@@ -3466,7 +3473,8 @@ pub mod prelude {
             MutateSoracloudState, RecordSoracloudAgentAutonomyExecution,
             RecordSoracloudDecryptionRequest, RecordSoracloudMailboxMessage,
             RecordSoracloudRuntimeReceipt, ReportSoracloudServiceLeaseUsage,
-            RollbackSoracloudService, RunSoracloudFheJob, UpgradeSoracloudService,
+            RollbackSoracloudService, RunSoracloudFheJob, SetSoracloudRuntimeState,
+            UpgradeSoracloudService,
         },
         soradns::{
             AddReleaseSigner, PublishDirectory, RemoveReleaseSigner, RevokeResolver,

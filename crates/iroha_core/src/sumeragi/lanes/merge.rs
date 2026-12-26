@@ -423,12 +423,13 @@ impl MergeBudget {
     /// A local packing hint for ordinary Global work sharing a block with
     /// certified lanes. Count only ready, directly routed inputs on this page.
     /// A hint neither authorizes execution nor advances the Global FIFO cursor.
-    pub(super) fn direct_share(
+    pub(super) fn direct_share<'a>(
         self,
-        inputs: &super::routing::RoutingInputs<'_, impl WorldReadOnly>,
+        inputs: &super::routing::RoutingInputs<'a, impl WorldReadOnly>,
         height: u64,
         pending: &[crate::queue::QueuedTransaction],
         now: Duration,
+        literals: &mut super::routing::QueueLiterals<'a>,
     ) -> Result<usize, crate::execution_attempt::ExecutionDeferred> {
         let lanes = inputs
             .lanes
@@ -448,7 +449,7 @@ impl MergeBudget {
             {
                 continue;
             }
-            if let Some(lane) = inputs.route(tx.as_accepted(), height)?
+            if let Some(lane) = inputs.route_with_literals(tx.as_accepted(), height, literals)?
                 && inputs.global_candidate(lane, created)
             {
                 direct += 1;

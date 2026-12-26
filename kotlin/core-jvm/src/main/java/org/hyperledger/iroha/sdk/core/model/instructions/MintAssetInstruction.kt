@@ -43,17 +43,9 @@ class MintAssetInstruction(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): MintAssetInstruction {
-            val assetId = requireArg(arguments, "asset")
-            val quantity = requireArg(arguments, "quantity")
+            val assetId = arguments.requiredArgument("asset")
+            val quantity = arguments.requiredArgument("quantity")
             return MintAssetInstruction(assetId = assetId, quantity = quantity)
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            if (value.isNullOrBlank()) {
-                throw IllegalArgumentException("Instruction argument '$key' is required")
-            }
-            return value
         }
     }
 }

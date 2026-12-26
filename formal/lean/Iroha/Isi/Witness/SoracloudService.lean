@@ -276,6 +276,19 @@ theorem fheRevoke_succeeds : (Fhe.Revoke.exec alice ⟨7, 4, 1, 55, true, fun _ 
     richWorld = true := by decide +kernel
 witness "soracloud::RevokeSoracloudFhePolicy" := fheRevoke_succeeds
 
+theorem setRuntime_succeeds : (Receipts.SetRuntime.exec alice ⟨⟨7, 1, 0, 100, 1⟩, true⟩).succeeds
+    richWorld = true := by decide +kernel
+witness "soracloud::SetSoracloudRuntimeState" := setRuntime_succeeds
+
+/-- A release grant alone cannot report runtime state. Even a manager must name the active
+revision and its admitted bundle, with load at most 10,000 basis points. -/
+theorem setRuntime_rejections :
+    (Receipts.SetRuntime.exec maintainer ⟨runtimeRow, true⟩).succeeds releaseWorld = false ∧
+    (Receipts.SetRuntime.exec alice ⟨runtimeRow, true⟩).succeeds upgraded = false ∧
+    (Receipts.SetRuntime.exec alice ⟨{ runtimeRow with bundleHash := 2 }, true⟩).succeeds world = false ∧
+    (Receipts.SetRuntime.exec alice ⟨{ runtimeRow with loadBps := 10001 }, true⟩).succeeds world = false := by
+  decide +kernel
+
 /-- A certified query receipt of handler 10. -/
 def receipt : Receipt := ⟨1, 7, 1, 10, .query, 3, none, none, 0⟩
 

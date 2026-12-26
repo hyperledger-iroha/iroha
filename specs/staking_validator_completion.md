@@ -59,7 +59,7 @@ a hand-written genesis.
 | Monetary fees | Exact signed effects, bounded claims with retained dust, and principal distinct from assessed fees | Monetary plans and native effect checks are present. Required explicit fee-reward claim bindings and additive shared custody are implemented; canonical reward-currency admission, current-policy integration, multisig/proved execution and paid network coverage remain under validation |
 | Production progress | One funded original execution reaches durable Apply; native lane runner is the sole production owner | Native execution/context retention, deterministic history and Kura's fail-stop gate are integrated. Complete original-pool funding through World/DA/proof graphs, publication, replay and retained-generation reclamation remains open |
 | Operator/client delivery | Canonical signing, provisioning, status, SDK and fixture workflows | Candidate and credential commands and native evidence readers are present. Same-source native artifacts, regenerated fixtures, complete SDK consumers and operator network qualification remain open |
-| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties and withdrawal, funded rewards on an aged network and maintained formal, DA, workspace and SDK gates | All seven disposable scenarios pass on [the pinned staking candidate](../status.md#remaining-production-risks), including a separate gas asset, all-seat restart and two-store proof verification. The broader release checks, enacted retail payments and the aged-network reward gate below remain open. |
+| Unchanged network qualification | Real 4→7→4 network, faults, replay, restart, penalties and withdrawal, funded rewards on an aged network and maintained formal, DA, workspace and SDK gates | Seven scenarios passed on [the pinned staking candidate](../status.md#remaining-production-risks), including a separate gas asset, all-seat restart and two-store proof verification. The [current runner](../scripts/validator_staking_network.py) also requires public onboarding and two Parliament enactments. Qualification of all nine together and the aged-network reward gate remain open. |
 
 Rewards automatically accrue from authenticated funded XOR conversion using
 historical validator and nominator exposure. Committee preparation
@@ -399,9 +399,10 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   `integration_tests/tests/sumeragi_npos_committee_transition.rs` define pools of
   five, seven, eight and eleven candidates, missing incumbent keys, missing target
   custody, real-XOR 4→7 and 4→7→4 transitions and a four-seat self-bond with a
-  separate gas asset. The 4→7 case starts three observers after height five,
-  omits their addresses from the founders’ trusted peers and authenticates
-  the first paid seven-seat block through a newly admitted voter. Run all nine with
+  separate gas asset. The 4→7 cases start three or four observers after height five,
+  omit their addresses from the founders’ trusted peers and authenticate
+  the first paid seven-seat block through a newly admitted voter. The eight-candidate
+  test requires overlapping funded nominations to decide the winners. Run all ten with
   `python3 scripts/validator_staking_network.py` from the chosen checkout.
   The runner builds the daemon, ceremony, broker and harness with the locked
   dependencies and requires an exact passing result for every named case.
@@ -426,17 +427,13 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   full bond for release and its operator then double-signs (below); the
   remainder is withdrawn after replacement and retained liability expiry, with
   separately settled native fees. The same owner separately nominates one XOR
-  to a returning validator under matching signed capacity and commission terms.
-  This fills the nominee's signed limit. A second returning operator who
-  accepted delegations keeps treasury and escrow observations available.
-  The exiting operator must refuse a new self bond. The nominee must refuse
-  another deposit while the first is active and while it is pending withdrawal,
-  including after restart. Only a typed refusal for the expected reason counts.
-  At the seven-voter restart, the owner's withdrawal and the nomination
-  withdrawal must identify the same certified tip on both sides of the
-  capacity refusal. Only the nomination plan's expiry may change. An expired
-  plan must fail before the fresh plan pays the same retained request.
-  At that payment tip the original nominee must have room for one XOR again.
+  to a returning validator under the same signed commission. The same
+  validator accepts treasury previews and new nomination previews while
+  the original nomination is active, pending withdrawal and paid out.
+  The exiting operator must refuse a new self bond for the expected reason.
+  At the seven-voter restart, both withdrawals and a new nomination preview
+  must identify the same certified tip. Only the plans' expiry may change.
+  An expired plan must fail before the fresh plan pays the retained request.
   Every subsequent preview of that bond must match the original request,
   peer, activation height, amounts and custody accounts. Only its expiry
   may advance with the observed height.
@@ -604,10 +601,10 @@ node's own certificates (certificates are per node, `specs/sumeragi.md` §12.7):
 | --- | --- | --- |
 | Dynamic validator election | The native E+2 selector/producer, retained epoch graph, BLS-authenticated control paths and immediate next-epoch application barrier are integrated. TODO: qualify complete preparation and certified retention with the exact authenticated BLS committee on actual networks. Registration alone must never add voting authority. | Core/data model, Sumeragi and deployment |
 | Prepared beacon transition | The signed encrypted all-edge DKG model and reducer bind the frozen exact roster and fail closed before finalization if an edge or acceptance is absent. The deterministic Core fixture still constructs secrets centrally; daemon per-seat custody, authenticated exchange, genesis orchestration, current/pending session restart and atomic activation need qualification. Parliament creates no pulse demand: its sortition waits governance-locally for the consensus-native epoch-end pulse ([ballot design](parliament_private_ballot_design.md) section 9). Do not bypass finalized pulse or certificate checks. | Beacon, Parliament, Sumeragi and daemon |
-| Staking under the enacted validation-fee policy | `RetailMonthlyAllowance` covers calendar maintenance, included payments, overage and institutional per-payment fees. Certified-chain fixtures pair signed nominations with institutional and retail payments, including stale quotes, rollback and replay. TODO: qualify payer bounds and distinct fee-asset custody on peers after enactment, including retail allowances, bounded claims and multisig/proved overlays. Staking principal cannot satisfy a fee obligation. | Core/native execution and fees |
+| Staking under the enacted validation-fee policy | `RetailMonthlyAllowance` covers calendar maintenance, included payments, overage and institutional per-payment fees. Certified-chain fixtures pair signed nominations with institutional and retail payments, including stale quotes, rollback and replay. The disposable governance scenario stops before activation. TODO: qualify payer bounds and distinct fee-asset custody on peers after activation, including retail allowances, bounded claims and multisig/proved overlays. Staking principal cannot satisfy a fee obligation. | Core/native execution and fees |
 | Production liveness | Complete the original Validate-to-Apply owner, admitted resources, durable publication and autonomous lane runner together. TODO: qualify silent authors, saturation, final-transaction progress and retirement/restart cuts, with named deterministic regressions and mutation controls. | Core/Sumeragi, Queue, Kura and formal owners |
-| Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake and commission cohorts. TODO: qualify monthly funding, multiple nominator claims and restart together on an authentically aged real network; the reward gate below rules out a fresh disposable network. | Core finalized service, fee conversion and staking custody |
-| Network qualification | The paid rotation covers nomination and self-bond exits, a slash during unbonding, withdrawal of the remainder, Parliament sortition, all-seat restarts, replay rejection and refusal of an unfunded claim. The retention cases cover five, eight and eleven candidates, withheld incumbent and target custody, readiness renewal and replay. The gas case checks a second asset and cross-peer replay. TODO: qualify faults, DA, formal and workspace gates on the same candidate as the seven peer scenarios. | Integration, release and subsystem owners |
+| Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake and commission cohorts. TODO: qualify monthly funding, signed claims by a validator and two distinct original nominators, replay refusal and restart together on the aged ledger. | Core finalized service, fee conversion and staking custody |
+| Network qualification | The paid rotation covers nomination and self-bond exits, a slash during unbonding, withdrawal of the remainder, Parliament sortition, all-seat restarts, replay rejection and refusal of an unfunded claim. The retention cases cover five, eight and eleven candidates, withheld incumbent and target custody, readiness renewal and replay. The gas case checks a second asset and cross-peer replay. TODO: qualify faults, DA, formal and workspace gates on the same candidate as all nine peer scenarios, including onboarding and governance. | Integration, release and subsystem owners |
 
 The current fee owners are `iroha_data_model::validation_fee`,
 `iroha_core::retail_fee` and the common numeric-asset mutation path. The native
@@ -709,9 +706,9 @@ notice interval is a consumer-protection rule and is not a test parameter. Do
 not seed an enacted registry or pending credit, shorten the notice, or
 substitute a fabricated chain clock for this gate.
 
-The fresh committee scenarios therefore qualify absence: no validation-fee
-registry exists, and after genuine service, a slash and a pending withdrawal the
-node refuses to prepare a reward claim: `POST /v1/nexus/staking/prepare` answers
+The paid rotation runs without a validation-fee registry. After genuine service,
+a slash and a pending withdrawal, the node refuses to prepare a reward claim.
+`POST /v1/nexus/staking/prepare` answers
 HTTP 409 with the error code `staking_preparation_refused` and the reason "no
 funded reward entitlement is available to claim". Principal and slashed stake
 can therefore never be paid out as a reward. A refused preparation is a typed
@@ -735,11 +732,22 @@ the one staking gate a disposable run cannot close.
 
 `scripts/validator_staking_ledger.py` carries one private four-validator ledger
 through the gate above while real time passes. `init` builds and pins every
-executable and records the source manifest. `advance` starts the peers from
+executable and records the source manifest. This includes building the Core
+evidence verifier with `dev-tools`. The first `advance` must enact both policies
+on this ledger even if a disposable network already passed the governance test.
+
+The [price proposal](../integration_tests/tests/support/committee_ledger.rs)
+selects the first Honiara month boundary at least 32 days after proposal
+creation. This reserves two days for voting. For a given boundary, create the
+proposal at least 32 days beforehand and finalize enactment at least 30 days
+beforehand. A later proposal targets a later month even if voting is quick.
+
+`advance` starts the peers from
 their durable stores and does whatever the certified blocks show is still
 undone: both enactments, the payments before activation, every charge and
-refusal, the settlement, and the claims with their refused replays. It then
-restarts all peers, writes the resume time to `status.json` and stops them. The
+refusal, the settlement, and the claims with their refused replays. It records
+the next step in `status.json` before checking restart and clean shutdown.
+Require a successful session result as well as the expected status. The
 ledger needs no process while it waits, because an idle chain creates no block.
 `repin` builds a newer release for the next sessions and keeps the record of
 each earlier one. `verify` runs the evidence verifier with all four staking
@@ -750,6 +758,20 @@ genesis and derives the next step from them, so an interrupted session repeats
 nothing that was applied. Ballot secrets live only in memory. A session that
 stops during a ballot lets that attempt end under the protocol's own rules, and
 the next one starts a new attempt.
+
+Before activation, the [fee checks](../integration_tests/tests/support/committee_ledger/fees.rs)
+require the inactive-policy conflict on both quotes and wallet status. They
+also require certified enrollment refusals from the wallet and the issuer.
+After activation, a refused self-enrollment must leave the wallet without
+an allowance. Each payment receipt must match the billing month and policy
+revision in the signed assessment.
+
+After a conversion, the [claim checks](../integration_tests/tests/support/committee_ledger/rewards.rs)
+finish any interrupted replay before waiting up to one epoch for unpaid
+stakers to receive their allocations. Only a later certified refusal of
+the exact paid plan, while still valid, counts as a replay. The reason
+must identify missing reserved credit or a stale monetary plan. If the
+plan expires before that proof is obtained, replay qualification stays open.
 
 The ledger is a private loopback network. One operator holds the genesis key,
 all four validator seats, every juror key and all release-key shares, and the
@@ -873,11 +895,11 @@ maximum committee size and target epoch length. Later configuration changes
 govern subsequent selections. Current custody and complete credentials still
 must satisfy the frozen attempt at activation. Mandatory finality-authorized
 slashing remains executable; voluntary withdrawals and rebinding cannot release
-the boundary's retained obligations. The native selector ranks already eligible
-candidates uniformly using network, selection epoch, target epoch, authenticated
-seed and canonical peer identity, then freezes the largest allowed exact `3f+1`
-committee. Stake gates eligibility and does not multiply votes. Target BLS
-credentials and beacon shares are prepared during E+1.
+the boundary's retained obligations. The native selector uses
+[sequential Phragmén](npos_election.md) on self-bonds and nomination lots to
+freeze the largest allowed exact `3f+1` committee. The authenticated seed breaks
+equal scores. Every elected validator has one vote. Target BLS credentials and
+beacon shares are prepared during E+1.
 
 If credentials were available, a target missing its proof at certified cancellation
 must renew with the same peer and the certified cutoff hash. If no credentials
@@ -888,8 +910,10 @@ Fresh global registrations require the greater of the registration and self-bond
 floors. Review a proposed floor against independently estimated operator control
 with `python3 scripts/validator_staking_concentration.py --committee-size 4 --eligible-identities 8 --operator-identities 2 --registration-floor 1 --self-bond-floor 1.000000001`.
 In this example two identities cost at least 2.000000002 XOR in fresh principal
-and exceed one seat with probability 3/14 on one uniform draw. The pool includes
-those two identities after eligibility and deferral. Peer keys alone cannot
+and exceed one seat with probability 3/14 **only under a uniform tie** such as
+eight identical self-bonds and no nominations. A weighted election needs the
+actual approval graph. The pool includes those two identities after eligibility
+and deferral. Peer keys alone cannot
 establish independence. This calculation does not change governed network policy.
 
 The unimplemented concentration, seat-band and entity-correlation settings have

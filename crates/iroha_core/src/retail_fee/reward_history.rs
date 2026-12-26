@@ -48,6 +48,9 @@ pub fn oldest_unsettled_policy_month(
     now_ms: u64,
 ) -> Result<u64, FeeReadError> {
     let current_month = honiara_month_bounds(now_ms)?.0;
+    let oldest = super::amx::pending_assessments(world)
+        .map(|assessment| assessment.billing_month_start_ms)
+        .fold(current_month, u64::min);
     let start: StatePath = FRONTIER_PREFIX
         .parse()
         .expect("canonical retail frontier prefix");
@@ -57,7 +60,7 @@ pub fn oldest_unsettled_policy_month(
         .next()
         .filter(|(path, _)| path.as_ref().starts_with(FRONTIER_PREFIX))
     else {
-        return Ok(current_month);
+        return Ok(oldest);
     };
     let period = path
         .as_ref()
@@ -70,7 +73,7 @@ pub fn oldest_unsettled_policy_month(
     if present != 1 || honiara_month_bounds(period)?.0 != period || period > current_month {
         return Err("malformed retail policy frontier".to_owned().into());
     }
-    Ok(period)
+    Ok(period.min(oldest))
 }
 
 /// Last earning month durably sealed against any further authentic fee credit.
@@ -132,7 +135,8 @@ pub(super) fn update(
 
 /// Permanently close a completed earning month only after every wallet has passed it.
 ///
-/// The ordered index makes this constant work. New enrollment starts in the
+/// The ordered index plus the bounded AMX escrow set cover wallet maintenance
+/// and pending payments that can still earn fees. New enrollment starts in the
 /// current month; reopening settles its retained period first. Queued original-
 /// month credits must be flushed before the durable closure seal can advance.
 pub fn reward_history_is_closed(
@@ -154,6 +158,8 @@ pub fn reward_history_is_closed(
         >= honiara_month_bounds(stx.block_unix_timestamp_ms())
             .map_err(invalid)?
             .0
+        || super::amx::pending_assessments(&stx.world)
+            .any(|assessment| assessment.billing_month_start_ms <= period)
         || stx
             .world
             .retail_fee_pending_credits
@@ -208,6 +214,14 @@ pub fn validate_reward_history_frontier(world: &impl WorldReadOnly) -> Result<()
         && honiara_month_bounds(period)?.0 != period
     {
         return Err("noncanonical closed reward history month".to_owned().into());
+    }
+    for assessment in super::amx::pending_assessments(world) {
+        let month = assessment.billing_month_start_ms;
+        if honiara_month_bounds(month)?.0 != month || closed.is_some_and(|end| month <= end) {
+            return Err("pending AMX payment lost its open earning month"
+                .to_owned()
+                .into());
+        }
     }
     for (path, bytes) in world.smart_contract_state().iter() {
         if path.as_ref().starts_with(STATE_PREFIX) {

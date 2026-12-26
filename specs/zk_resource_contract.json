@@ -16999,6 +16999,16 @@
       },
       {
         "path": "crates/norito/src/core.rs",
+        "reason": "Norito batches records only when both lengths fit in single-byte varints. Longer records use the ordinary encoder with the same admission rules.",
+        "symbols": [
+          "BYTE_RECORD_MAX_LEN"
+        ],
+        "exprs": {
+          "BYTE_RECORD_MAX_LEN": "126"
+        }
+      },
+      {
+        "path": "crates/norito/src/core.rs",
         "reason": "Codec-internal decode guards (archive length, nesting depth, header padding, varint width). Each chain bound above is measured on the framed encoding and is far below them; they never decide admission.",
         "symbols": [
           "DEFAULT_MAX_ARCHIVE_LEN",
@@ -17682,6 +17692,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/state.rs",
+        "reason": "Transaction scratch reuses empty event vectors up to this capacity after moving external events to the block and consuming internal events. Larger vectors are dropped. The capacity limits only the allocation retained for reuse.",
+        "symbols": [
+          "MAX_RETAINED_EVENT_CAPACITY"
+        ],
+        "exprs": {
+          "MAX_RETAINED_EVENT_CAPACITY": "8"
+        }
+      },
+      {
         "path": "crates/fastpq_isi/src/resource_limits.rs",
         "reason": "FASTPQ proof geometry and proof-frame ceilings derived from the transition capacity work_budget.fastpq_default_max_transitions. B.1 and B.2 own the proof-size accounting.",
         "symbols": [
@@ -17890,6 +17910,18 @@
         ],
         "exprs": {
           "MAX_GENESIS_TRANSACTIONS": "16"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/block.rs",
+        "reason": "Local Ed25519 candidate preparation stages at most one window at a time and splits worker ranges at this grain. The caller visits every candidate in input order across windows and can prepare them serially. Batch membership and transaction admission use the same gate in both paths.",
+        "symbols": [
+          "WINDOW",
+          "GRAIN"
+        ],
+        "exprs": {
+          "WINDOW": "1_024",
+          "GRAIN": "32"
         }
       },
       {
@@ -29094,16 +29126,6 @@
         ]
       },
       {
-        "path": "crates/iroha_data_model/src/nexus/staking/delegation.rs",
-        "reason": "DelegationTerms uses this metadata key to read the validator's nomination capacity in XOR minor units. It names a stake amount and sets no byte limit.",
-        "symbols": [
-          "LIMIT"
-        ],
-        "exprs": {
-          "LIMIT": "\"delegation_limit_xor_minor\""
-        }
-      },
-      {
         "path": "crates/iroha_data_model/src/nexus/staking/lots.rs",
         "reason": "Each bonded position or pending unbond request retains at most 64 distinct liability start heights. This bounds stake history independently of proof and transaction bytes.",
         "symbols": [
@@ -30396,6 +30418,28 @@
           ]
         },
         {
+          "reason": "Four grains select parallel preparation of Ed25519 candidates when a worker pool and scratch are available. Shorter inputs use the same ordered serial walk.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/block.rs",
+              "sites": {
+                "count >= 4 * GRAIN": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A test-only admission fixture spans the 1,024-slot staging window to check that skipped and refused inputs preserve group boundaries. The iterator length sets only the test population.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/block/valid/admission_batching.rs",
+              "sites": {
+                "txs.iter().cycle().take(1_029)": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Block heights and generations compared with the first heights after genesis (2 is the first block that follows genesis): a reader that serves no evidence at the genesis height, a proof whose window opens after genesis, a generation that has a predecessor. They select which history exists and bound no size, count or work. Runtime records (keyed State and lifecycle activation heights, the retirement history start, the Taira activation, keyed State and Parliament bootstrap effective heights, keyed-row and lifecycle-runtime witnesses), the game-partition capture, checkpoint transfer, the certified current cut, the KAGEMUSHA suffix custody record and the ledger State-rows and SNS lease readers compare heights with 2 in the same way. The native provider capture of a retained World also starts at the first height after genesis.",
           "files": [
             {
@@ -31334,7 +31378,7 @@
             {
               "path": "crates/iroha_core/src/validation_fee_rewards/exposure.rs",
               "sites": {
-                "commission_bps >= 10_000": 1
+                "commission_bps > 10_000": 1
               }
             },
             {
@@ -31346,7 +31390,7 @@
             {
               "path": "crates/iroha_data_model/src/nexus/staking/delegation.rs",
               "sites": {
-                "commission_bps >= 10_000": 1
+                "commission_bps > 10_000": 1
               }
             },
             {
@@ -31417,7 +31461,7 @@
             {
               "path": "crates/iroha_data_model/src/validation_fee_rewards.rs",
               "sites": {
-                "cohort.commission_bps >= 10_000": 1,
+                "cohort.commission_bps > 10_000": 1,
                 "value.scale > 18": 1,
                 "xor_scale > 18": 2
               }

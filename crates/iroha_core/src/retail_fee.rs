@@ -1,4 +1,5 @@
 //! Consensus-owned Bokolo monthly accounting, native collection and fee assessments.
+mod amx;
 mod native_maintenance;
 mod reward_history;
 use crate::execution_attempt::{
@@ -6,6 +7,10 @@ use crate::execution_attempt::{
 };
 use crate::state::{StateTransaction, WorldReadOnly, WorldTransaction};
 use crate::tx::TransactionRejectionReason;
+pub(crate) use amx::{
+    admit_native_amx_fee, commit_native_amx_payment, native_amx_funding_amount,
+    native_amx_leg_supported, payment_asset, pending_native_amx_fees,
+};
 use iroha_crypto::Hash;
 use iroha_data_model::{
     account::AccountId, asset::AssetId, isi::error::InstructionExecutionError, prelude::*,
@@ -188,6 +193,13 @@ pub(crate) fn prepare_rekey(
     new: &AccountId,
 ) -> Result<(), InstructionExecutionError> {
     ensure_not_rekeyed(&stx.world, new)?;
+    if crate::sumeragi::amx::retained_account(&stx.world, old)
+        || crate::sumeragi::amx::retained_account(&stx.world, new)
+    {
+        return Err(invalid(
+            "AMX custody or a pending transfer retains this account",
+        ));
+    }
     if account_state(&stx.world, new)
         .map_err(|error| world_read_error(&stx.world, error))?
         .is_some()
@@ -207,10 +219,8 @@ pub(crate) fn prepare_rekey(
             .map_err(|error| world_read_error(&stx.world, error))?
             .and_then(|r| r.head().map(|e| e.policy.clone()))
             .ok_or_else(|| invalid("retail recovery requires its protected policy"))?;
-        settle_balance(
-            &mut stx.world,
-            &AssetId::new(policy.ds_asset_id, old.clone()),
-        )?;
+        let id = payment_asset(&stx.world, &policy.ds_asset_id, old);
+        settle_balance(&mut stx.world, &id)?;
     }
     Ok(())
 }
@@ -355,32 +365,6 @@ pub fn policy_at(
         .map(|entry| entry.policy.clone()))
 }
 
-/// Decide whether the narrow native AMX transfer host can escrow this leg without inventing
-/// a customer assessment or treating its custody account as a retail merchant.
-///
-/// Enrolled wallet legs and every registered retail monetary asset return a business `No`.
-/// TODO(S6): admit the original signed assessment and frozen payment/fee obligations into the
-/// funded escrow before supporting these legs. A permissionless relayer supplies no assessment.
-pub(crate) fn native_amx_leg_supported(
-    world: &impl WorldReadOnly,
-    source: &AssetId,
-    destination: &AccountId,
-) -> Result<bool, FeeReadError> {
-    if account_state(world, source.account())?.is_some()
-        || account_state(world, destination)?.is_some()
-    {
-        return Ok(false);
-    }
-    let Some(registry) = registry(world)? else {
-        return Ok(true);
-    };
-    registry.validate().map_err(|error| error.to_string())?;
-    Ok(!registry
-        .registered_policies
-        .iter()
-        .any(|entry| &entry.policy.ds_asset_id == source.definition()))
-}
-
 #[cfg(test)]
 #[test]
 fn native_amx_enrolled_leg_is_no_without_effects_and_original_decoder_refusal_stays_local() {
@@ -410,11 +394,17 @@ fn native_amx_enrolled_leg_is_no_without_effects_and_original_decoder_refusal_st
         iroha_test_samples::ALICE_ID.clone(),
     );
     let destination = iroha_test_samples::BOB_ID.clone();
+    let leg = iroha_data_model::sumeragi_amx::AmxTransferLegV1 {
+        source,
+        destination: destination.clone(),
+        retail_assessment: None,
+        amount: Quantity::from(1_u32),
+    };
     let record =
         RetailFeeAccountStateV1::enroll(destination.clone(), 1_793_451_600_000, 10_000).unwrap();
     let original = norito::to_bytes(&record).unwrap();
     write_account(&mut transaction.world, &record).unwrap();
-    assert!(!native_amx_leg_supported(&transaction.world, &source, &destination).unwrap());
+    assert!(!native_amx_leg_supported(&transaction.world, &leg, 1, 1_793_451_600_000).unwrap());
     assert_eq!(
         transaction
             .world
@@ -424,7 +414,7 @@ fn native_amx_enrolled_leg_is_no_without_effects_and_original_decoder_refusal_st
     );
     let refusal = norito::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX),
-        || native_amx_leg_supported(&transaction.world, &source, &destination),
+        || native_amx_leg_supported(&transaction.world, &leg, 1, 1_793_451_600_000),
     )
     .unwrap_err();
     let ExecutionAttemptError::Deferred(original_refusal) = refusal else {
@@ -445,7 +435,7 @@ fn native_amx_enrolled_leg_is_no_without_effects_and_original_decoder_refusal_st
     )
     .unwrap();
     assert_eq!(restored.decode_refusal(), Some(&observed));
-    assert!(!native_amx_leg_supported(&transaction.world, &source, &destination).unwrap());
+    assert!(!native_amx_leg_supported(&transaction.world, &leg, 1, 1_793_451_600_000).unwrap());
     assert_eq!(
         transaction
             .world
@@ -612,6 +602,22 @@ fn set_balance(
     world.track_nonzero_asset_holder(id);
     Ok(())
 }
+
+/// Ordinary collections cannot consume capacity committed to a pending Yes.
+/// Certified collection itself consumes the reservation in its settlement overlay.
+fn credit_treasury(
+    world: &mut WorldTransaction<'_, '_>,
+    treasury: &AssetId,
+    value: u64,
+) -> Result<(), InstructionExecutionError> {
+    if pending_native_amx_fees(world, treasury)
+        .map_err(|error| world_read_error(world, error))?
+        .is_some()
+    {
+        world.ensure_numeric_asset_holding_limit(treasury, &quantity(value))?;
+    }
+    set_balance(world, treasury, value)
+}
 fn funds_available(
     world: &impl WorldReadOnly,
     id: &AssetId,
@@ -768,10 +774,7 @@ fn settle_balance_until(
             .policy
             .clone();
         if receipt.collected_minor > 0 {
-            let treasury = AssetId::new(
-                policy.ds_asset_id.clone(),
-                policy.treasury_account_id.clone(),
-            );
+            let treasury = payment_asset(world, &policy.ds_asset_id, &policy.treasury_account_id);
             let before = stored_balance(world, &treasury)?;
             let receipt_id = retail_fee_receipt_id_v1(
                 id.account(),
@@ -791,6 +794,8 @@ fn settle_balance_until(
                 before,
             )?;
             source_balance -= receipt.collected_minor;
+            // Maintenance is a mandatory protocol collection. A later
+            // discretionary holding cap cannot trap settlement of a prior Yes.
             set_balance(
                 world,
                 &treasury,
@@ -937,7 +942,12 @@ pub(crate) fn enroll(
     if account == &policy.treasury_account_id {
         return Err(invalid("fee treasury cannot be retail enrolled"));
     }
-    let id = AssetId::new(policy.ds_asset_id, account.clone());
+    if crate::sumeragi::amx::retained_account(&stx.world, account) {
+        return Err(invalid(
+            "AMX custody or a pending transfer retains this account",
+        ));
+    }
+    let id = payment_asset(&stx.world, &policy.ds_asset_id, account);
     let record = RetailFeeAccountStateV1::enroll(
         account.clone(),
         stx.block_unix_timestamp_ms(),
@@ -971,7 +981,7 @@ pub fn status(
         .clone();
     let available = funds_available(
         world,
-        &AssetId::new(asset, account.clone()),
+        &payment_asset(world, &asset, account),
         record.balance_minor,
     )?;
     project(world, record, now_ms, available).map(|(record, _)| Some(record))
@@ -1011,6 +1021,17 @@ pub fn quote(
     }
     let account = status(world, &request.account_id, now_ms)?;
     let (start, end) = honiara_month_bounds(now_ms)?;
+    if amx::pending_assessments(world).any(|pending| {
+        pending.retail_enrolled
+            && pending.account_id == request.account_id
+            && pending.billing_month_start_ms == start
+    }) {
+        return Err(
+            "a pending AMX payment reserves this wallet's current allowance"
+                .to_owned()
+                .into(),
+        );
+    }
     let used = account.as_ref().map_or(0, |state| state.payments_used);
     let count = request.qualifying_payments();
     let fee = if account.is_some() {
@@ -1345,10 +1366,8 @@ pub(crate) fn finalize(
             let remaining = from.checked_sub(assessment.fee_minor).ok_or_else(|| {
                 rejection("insufficient available funds for principal and assessed fee")
             })?;
-            let treasury = AssetId::new(
-                policy.ds_asset_id.clone(),
-                policy.treasury_account_id.clone(),
-            );
+            let treasury =
+                payment_asset(&stx.world, &policy.ds_asset_id, &policy.treasury_account_id);
             let to = stored_balance(&stx.world, &treasury).map_err(|e| rejection(e.to_string()))?;
             queue_collection_transcript(
                 &mut stx.world,
@@ -1361,7 +1380,7 @@ pub(crate) fn finalize(
             )
             .map_err(|e| rejection(e.to_string()))?;
             set_balance(&mut stx.world, source, remaining).map_err(|e| rejection(e.to_string()))?;
-            set_balance(
+            credit_treasury(
                 &mut stx.world,
                 &treasury,
                 to.checked_add(assessment.fee_minor)
@@ -1422,14 +1441,12 @@ pub(crate) fn settle_idle_account(
     record: RetailFeeAccountStateV1,
 ) -> Result<(), FeeReadError> {
     let through = idle_settlement_boundary(&record, stx.block_unix_timestamp_ms())?;
-    settle_balance_until(
-        &mut stx.world,
-        &AssetId::new(policy.ds_asset_id.clone(), record.account_id),
-        through,
-    )
-    .map_err(|error| match stx.ensure_execution_ready() {
-        Err(original) => ExecutionAttemptError::Deferred(original),
-        Ok(()) => ExecutionAttemptError::Rejected(error.to_string()),
+    let id = payment_asset(&stx.world, &policy.ds_asset_id, &record.account_id);
+    settle_balance_until(&mut stx.world, &id, through).map_err(|error| {
+        match stx.ensure_execution_ready() {
+            Err(original) => ExecutionAttemptError::Deferred(original),
+            Ok(()) => ExecutionAttemptError::Rejected(error.to_string()),
+        }
     })
 }
 fn idle_settlement_boundary(record: &RetailFeeAccountStateV1, now_ms: u64) -> Result<u64, String> {
@@ -1456,7 +1473,7 @@ fn admitted_idle_boundary(
     available_entries: u64,
 ) -> Result<(u64, u64, bool), FeeReadError> {
     let through = idle_settlement_boundary(record, stx.block_unix_timestamp_ms())?;
-    let id = AssetId::new(policy.ds_asset_id.clone(), record.account_id.clone());
+    let id = payment_asset(&stx.world, &policy.ds_asset_id, &record.account_id);
     let (_, receipts) = project(
         &stx.world,
         record.clone(),
@@ -1561,15 +1578,13 @@ pub(crate) fn process_idle_accounts(
                 if complete {
                     settle_idle_account(&mut stx, &policy, record)?;
                 } else {
-                    settle_balance_until(
-                        &mut stx.world,
-                        &AssetId::new(policy.ds_asset_id.clone(), record.account_id),
-                        through,
-                    )
-                    .map_err(|error| match stx.ensure_execution_ready() {
-                        Err(original) => ExecutionAttemptError::Deferred(original),
-                        Ok(()) => ExecutionAttemptError::Rejected(error.to_string()),
-                    })?;
+                    let id = payment_asset(&stx.world, &policy.ds_asset_id, &record.account_id);
+                    settle_balance_until(&mut stx.world, &id, through).map_err(
+                        |error| match stx.ensure_execution_ready() {
+                            Err(original) => ExecutionAttemptError::Deferred(original),
+                            Ok(()) => ExecutionAttemptError::Rejected(error.to_string()),
+                        },
+                    )?;
                 }
                 available_entries -= entries;
                 last_processed = Some(key);
@@ -1853,6 +1868,11 @@ pub(crate) fn close_account(
     stx: &mut StateTransaction<'_, '_>,
     account: &AccountId,
 ) -> Result<(), InstructionExecutionError> {
+    if crate::sumeragi::amx::retained_account(&stx.world, account) {
+        return Err(invalid(
+            "AMX custody or a pending transfer retains this account",
+        ));
+    }
     let Some(policy) = policy_at(
         &stx.world,
         stx.block_height(),
@@ -1862,10 +1882,8 @@ pub(crate) fn close_account(
     else {
         return Ok(());
     };
-    settle_balance(
-        &mut stx.world,
-        &AssetId::new(policy.ds_asset_id, account.clone()),
-    )?;
+    let id = payment_asset(&stx.world, &policy.ds_asset_id, account);
+    settle_balance(&mut stx.world, &id)?;
     let Some(mut record) =
         account_state(&stx.world, account).map_err(|error| world_read_error(&stx.world, error))?
     else {
@@ -1900,7 +1918,7 @@ pub(crate) fn reopen_account(
     else {
         return Err(invalid("retail reopening requires active policy"));
     };
-    let asset = AssetId::new(policy.ds_asset_id, account.clone());
+    let asset = payment_asset(&stx.world, &policy.ds_asset_id, account);
     settle_balance(&mut stx.world, &asset)?;
     let mut record = account_state(&stx.world, account)
         .map_err(|error| world_read_error(&stx.world, error))?
