@@ -307,6 +307,24 @@ mod tests {
     }
 
     #[test]
+    fn parliament_bootstrap_leaves_npos_to_a_second_decision() {
+        let catalog = release_catalog().unwrap();
+        let parliament = additions::PARLIAMENT_ANONYMOUS.module;
+        let (first, _) = catalog.build_foundation(&[parliament]).unwrap();
+        assert!(parliament_runtime_enactment::selected_in(catalog, &first).unwrap());
+        assert!(!nomination_weighted_election(&first).unwrap());
+        let (second, _) = catalog
+            .build_foundation(&[parliament, NPOS_ELECTION.module])
+            .unwrap();
+        assert!(parliament_runtime_enactment::selected_in(catalog, &second).unwrap());
+        assert!(nomination_weighted_election(&second).unwrap());
+        assert_eq!(first.installed_storage, second.installed_storage);
+        assert_eq!(first.kernel, second.kernel);
+        assert_eq!(first.services_profile, second.services_profile);
+        assert_eq!(catalog.unsupported(&second), None);
+    }
+
+    #[test]
     fn npos_election_services_compose_in_either_activation_order() {
         let catalog = release_catalog().unwrap();
         let election = NPOS_ELECTION.module;

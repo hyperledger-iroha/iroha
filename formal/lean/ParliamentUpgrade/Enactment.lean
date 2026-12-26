@@ -86,7 +86,10 @@ structure Context where
   network : Nat
   global : Bool
   qualification : Option Nat
+  /-- Authorization pinned to this particular deployment, from its verified receipt. -/
   ownerAuthorization : Nat
+  /-- Recognized by the header parser, never sufficient for the active deployment. -/
+  otherOwnerAuthorization : Nat
   activeBootstrap : Option Nat
   /-- The exact selected result owner, including compiled service closure and table. -/
   selected : Bool

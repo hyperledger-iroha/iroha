@@ -93,7 +93,7 @@ private theorem gate_accepts {c cert before} (hg : rustGate c cert before = some
     simpa [rustGate, hd, guard_seq, ht] using hg
 
 private def Active (c : Context) (h : Host) : Purpose → Bool
-  | .bootstrap _ plan => h.authorityReadable && c.activeBootstrap == some plan
+  | .bootstrap owner plan => h.authorityReadable && (owner == c.ownerAuthorization && c.activeBootstrap == some plan)
   | _ => true
 
 private theorem authorized_of_active {h c p} (prod : rustProduction c p)
@@ -211,7 +211,7 @@ private theorem prepare_available {c cert before v row} (dirty : Option Record)
     simp [rustGate, id, terminal, prod, (due_refines _ _).mpr timed, guard]
   refine ⟨?_, gate, sel⟩
   have active : (match cert.purpose with
-    | .bootstrap _ plan => c.activeBootstrap == some plan
+    | .bootstrap owner plan => owner == c.ownerAuthorization && c.activeBootstrap == some plan
     | _ => true) = true := by
     cases hp : cert.purpose <;> simp_all [authorized]
   cases head : observed c before.record with

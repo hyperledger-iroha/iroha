@@ -568,3 +568,22 @@ fn the_family_activation_never_carries_the_spartan_addition() {
             .unwrap()
     );
 }
+
+#[test]
+fn only_parliament_recognizes_the_2536_genesis() {
+    use iroha_crypto::{Hash, HashOf};
+    let chain = ChainId::from("fc56984b-2be7-431d-840e-21514d1883f0");
+    let bytes = [
+        0x25, 0x36, 0xf5, 0x96, 0x28, 0xad, 0x89, 0x45, 0x1c, 0x8b, 0x54, 0xa4, 0x3a, 0xd3, 0x7d,
+        0x59, 0xc7, 0xa0, 0x02, 0x38, 0x1d, 0x38, 0x04, 0x1a, 0x68, 0x26, 0x24, 0x62, 0x4f, 0xfa,
+        0xee, 0x5b,
+    ];
+    let network =
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(bytes)));
+    assert!(is_deployment(&chain, network));
+    assert!(!super::super::taira_activation::is_taira(&chain, network));
+    assert!(!is_deployment(&ChainId::from("other-chain"), network));
+    let foreign =
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x61; 32])));
+    assert!(!is_deployment(&chain, foreign));
+}

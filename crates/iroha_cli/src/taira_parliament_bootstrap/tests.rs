@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::taira_read_scope::tests::{CANDIDATE_SCOPED, candidate_keyed};
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+use iroha_data_model::governance::anonymous_ballot::TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1;
 use iroha_data_model::runtime::{
     definition::{DefinitionDescriptorV1, DefinitionId, RootSelectionV1},
     lifecycle::{RestrictionKindV1, SelectionTransitionV1},
@@ -179,6 +180,8 @@ fn the_certificate_requires_all_four_and_the_named_authorization() {
     // Another owner authorization never prepares.
     let mut other = fixture.context.clone();
     other.authorization_digest_hex = [0x46; 32];
+    assert!(prepare(&other, &fixture.roster, fixture.now_ms).is_err());
+    other.authorization_digest_hex = iroha_data_model::governance::anonymous_ballot::TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1;
     assert!(prepare(&other, &fixture.roster, fixture.now_ms).is_err());
     // An expired plan never prepares.
     assert!(

@@ -1,5 +1,28 @@
 # Certified anonymous Parliament activation on Taira
 
+The deployment scope is the complete chain and genesis pair. Two independent owner
+decisions exist, each for one four-seat certificate. Neither authorizes a transaction on
+the other deployment. Both are limited to anonymous Parliament and its required
+dependencies. Other certified installation paths retain their original genesis checks.
+
+## Public Taira 2536
+
+On 2026-12-26 the owner confirmed the [limited 2536 decision](owner-authorization-parliament-bootstrap-2536-20261226.json).
+Its exact SHA-256 is `faabe5d361e065695f1f0592bbae86fe9969ebdfbe7bacdaab61528c1073aa36`.
+The model pins the digest, the complete genesis and chain, the predecessor selection
+and the SHA-256 of the 50 canonical account ID bytes of the signer of the sole
+committed transaction in [block 1,860](https://taira.sora.org/v1/explorer/blocks/1860).
+Only that account may exercise the bootstrap proposer authority. The signed notice
+is 100 blocks, 86,400,000 ms from scheduling and a 3,600,000 ms approval cushion.
+The certified schedule uses a single effective height. A subsequent ordinary runtime
+proposal takes its own notice and support window from committed policy.
+
+This owner decision is distinct from the signatures, support attestations and the
+activation receipt. Its digest cannot activate `iroha.npos.election.v1`. That addition
+requires a separate anonymous runtime-upgrade proposal and a binding Parliament result.
+
+## Original Taira 4978
+
 The network owner authorized one four-seat Taira certificate on 2026-12-02. Its only use is to
 activate the anonymous Parliament family `iroha.governance.parliament.anonymous.v1` and what that
 family strictly needs. The retained authorization is
@@ -25,7 +48,7 @@ draft, `POST /v1/runtime/upgrades/draft`, with that addition. It contains:
   `iroha.governance.parliament.transition.submit.v1`. A deprecated interface takes the closure.
   An effective admission closure or stronger restriction keeps its original height.
 
-The change set contains no Spartan definition, parameter or SCCP change. The release compiles this
+The change set contains no election, Spartan, parameter or SCCP change. The release compiles this
 composition before Spartan's, so `iroha.kagemusha.spartan.v1` can still be drafted against the
 post-bootstrap selection.
 
@@ -44,21 +67,21 @@ from the baseline, so registering it changes no historical identity. The canonic
 
 Its identity and signing preimage use their own `iroha:runtime:taira-parliament-bootstrap` domains.
 
-The certificate must be the sole instruction of a direct external transaction on the universal
+A four-seat signature from another plan has no effect. The certificate must be the sole instruction of a direct external transaction on the universal
 root. The boundary requires the exact Taira deployment and the scheduled roster. It also checks the
 expiry and the notice, and that the proposer account exists. It recomputes the change set from
 committed State and refuses any difference. The publication list contains exactly the definitions
 missing at P. It is empty if P already holds them all. The handler calls `change_set::enact` and
 retains the certificate at `runtime/taira_parliament_bootstrap/certificate`.
 
-The first committed schedule consumes the authorization. No later certificate is accepted, even
+The first committed schedule on each deployment consumes its own authorization. No later certificate is accepted, even
 after a lapse. Every validator attests as usual, and `activate_due` applies the change set at its
 height. `iroha taira parliament-bootstrap prepare|sign|assemble` builds the certificate offline from
 the drafted change-set JSON.
 
 ## Authority after activation
 
-Core verifies the retained certificate on Taira’s universal root, then joins its signed change set
+Core verifies the retained certificate and its deployment-specific digest on Taira’s universal root, then joins its signed change set
 and notice to the record activated at the plan’s effective height. Both snapshot cuts check the
 plan against their own height and original World rows. Local codec refusals defer the check.
 

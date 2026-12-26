@@ -292,3 +292,56 @@ fn certificate_decoder_retains_enclosing_resource_refusal() {
     );
     assert!(TairaParliamentBootstrapCertificateV1::from_bytes(&bytes).is_ok());
 }
+
+#[test]
+fn taira_2536_scope_is_bound_to_one_owner_decision() {
+    use crate::governance::anonymous_ballot::ParliamentNetworkBootstrapV1;
+    use sha2::{Digest, Sha256};
+    let decision = include_bytes!(
+        "../../../../../specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json"
+    );
+    let digest: [u8; 32] = Sha256::digest(decision).into();
+    assert_eq!(digest, TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1);
+    let recorded = ParliamentNetworkBootstrapV1 {
+        authorization_digest: digest,
+        plan: [7; 32],
+    };
+    assert!(recorded.is_recognized());
+    assert!(
+        !ParliamentNetworkBootstrapV1 {
+            plan: [0; 32],
+            ..recorded
+        }
+        .is_recognized()
+    );
+    let mut p = plan();
+    p.authorization_digest = digest;
+    assert!(p.signing_bytes().is_err(), "different genesis");
+    p.chain_id = ChainId::from("fc56984b-2be7-431d-840e-21514d1883f0");
+    p.network_id = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(
+        TAIRA_2536_NETWORK,
+    )));
+    p.change_set.network = p.network_id;
+    p.change_set.predecessor = SelectionId(TAIRA_2536_PREDECESSOR);
+    p.notice = TAIRA_2536_NOTICE;
+    // Compare the public commitment without retaining the live account in this fixture.
+    assert!(p.matches_2536_decision(TAIRA_2536_PROPOSER_SHA256));
+    assert!(
+        p.signing_bytes().is_err(),
+        "synthetic proposer cannot sign a live plan"
+    );
+    for change in [
+        |p: &mut TairaParliamentBootstrapPlanV1| p.chain_id = ChainId::from("other-chain"),
+        |p: &mut TairaParliamentBootstrapPlanV1| p.network_id = network(9),
+        |p: &mut TairaParliamentBootstrapPlanV1| p.notice.ms -= 1,
+        |p: &mut TairaParliamentBootstrapPlanV1| p.change_set.predecessor.0[1] ^= 1,
+        |p: &mut TairaParliamentBootstrapPlanV1| {
+            p.authorization_digest = TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+        },
+    ] {
+        let mut wrong = p.clone();
+        change(&mut wrong);
+        assert!(!wrong.matches_2536_decision(TAIRA_2536_PROPOSER_SHA256));
+        assert!(wrong.validate().is_err());
+    }
+}
