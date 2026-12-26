@@ -502,8 +502,8 @@ class IrohaCli:
 
     def version(self):
         """
-        Appends the 'version' command to the command list and executes it.
+        Appends the 'tools version' command to the command list and executes it.
         """
-        self.command.append("version")
+        self.command.extend(["tools", "version"])
         self.execute()
         return self
