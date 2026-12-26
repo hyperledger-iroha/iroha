@@ -625,6 +625,35 @@ mod tests {
     }
 
     #[test]
+    fn operator_bad_body_leaves_the_signed_nonce_available() {
+        let key_pair = KeyPair::random();
+        let auth = auth_with_capacity(&key_pair, 1);
+        let uri: crate::Uri = iroha_torii_shared::uri::CONFIGURATION.parse().unwrap();
+        let method = crate::Method::POST;
+        let body = b"{}";
+        let headers = signed_request_headers(&key_pair, &method, &uri, body);
+
+        let bad = auth
+            .authorize_bytes(&headers, &method, &uri, b"[]")
+            .expect_err("signature binds the original body");
+        assert_eq!(bad.code, "operator_signature_bad");
+        auth.authorize_bytes(&headers, &method, &uri, body)
+            .expect("the verified request can still claim its nonce");
+
+        let next = signed_request_headers(&key_pair, &method, &uri, body);
+        let full = auth
+            .authorize_bytes(&next, &method, &uri, body)
+            .expect_err("live entry holds the only slot");
+        assert_eq!(full.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(full.code, "operator_signature_replay_cache_full");
+        let replay = auth
+            .authorize_bytes(&headers, &method, &uri, body)
+            .expect_err("the original entry still identifies a replay");
+        assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(replay.code, "operator_signature_replay");
+    }
+
+    #[test]
     fn operator_signatures_reject_nonce_retention_below_skew_window() {
         let key_pair = KeyPair::random();
         let mut cfg = ToriiOperatorSignatures::default();

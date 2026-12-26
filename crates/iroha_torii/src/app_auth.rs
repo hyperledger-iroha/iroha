@@ -713,6 +713,21 @@ mod tests {
 
     const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
 
+    fn account_header(account: &AccountId) -> axum::http::HeaderValue {
+        // I105 includes kana. Preserve UTF-8 octets as in Torii's forwarded account header.
+        let literal = account.canonical_i105().expect("i105 account");
+        axum::http::HeaderValue::from_bytes(literal.as_bytes()).expect("I105 header bytes")
+    }
+
+    #[test]
+    fn account_header_round_trips_canonical_i105_as_utf8() {
+        let account = ALICE_ID.clone();
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
+        let decoded = parse_required_header_text(&headers, HEADER_ACCOUNT).expect("UTF-8 header");
+        assert_eq!(decoded, account.canonical_i105().expect("canonical I105"));
+    }
+
     fn minimal_state_with_account(account: &AccountId) -> Arc<State> {
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let domain = Domain::new(domain_id.clone()).build(account);
@@ -806,12 +821,8 @@ mod tests {
         let nonce = "accept-valid-signature";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -891,12 +902,8 @@ mod tests {
         let timestamp_ms = now_unix_ms();
         let nonce = "wrong-signature";
         let bad_sig = Signature::new(KeyPair::random().private_key(), b"forged");
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(bad_sig.payload())).unwrap(),
@@ -931,12 +938,8 @@ mod tests {
         let nonce = "mismatched-path-account";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -969,12 +972,8 @@ mod tests {
             .expect("uri");
         let message = canonical_request_message(&method, &uri, &[]);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -1004,12 +1003,8 @@ mod tests {
         let nonce = "replayed-nonce";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -1111,7 +1106,17 @@ mod tests {
 
     #[test]
     fn configure_preserves_replay_cache_entries() {
-        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let narrow = CanonicalRequestAuthConfig {
+            max_clock_skew: Duration::from_secs(60),
+            nonce_ttl: Duration::from_secs(121),
+            ..CanonicalRequestAuthConfig::default()
+        };
+        let wide = CanonicalRequestAuthConfig {
+            max_clock_skew: Duration::from_secs(120),
+            nonce_ttl: Duration::from_secs(300),
+            ..narrow
+        };
+        let _guard = test_guard(narrow);
         let account = ALICE_ID.clone();
         let state = minimal_state_with_account(&account);
         let method = Method::GET;
@@ -1119,44 +1124,55 @@ mod tests {
             .parse()
             .expect("uri");
         let timestamp_ms = now_unix_ms();
-        let nonce = format!("configure-preserves-replay-cache-{timestamp_ms}");
-        let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, &nonce);
-        let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
-        headers.insert(
-            HEADER_SIGNATURE,
-            axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
-                .unwrap(),
-        );
-        headers.insert(
-            HEADER_TIMESTAMP_MS,
-            axum::http::HeaderValue::from_str(&timestamp_ms.to_string()).unwrap(),
-        );
-        headers.insert(
-            HEADER_NONCE,
-            axum::http::HeaderValue::from_str(&nonce).unwrap(),
-        );
+        let signed_headers = |nonce: &str| {
+            let message =
+                canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
+            let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
+            let mut headers = HeaderMap::new();
+            headers.insert(HEADER_ACCOUNT, account_header(&account));
+            headers.insert(
+                HEADER_SIGNATURE,
+                signature_header_value(&signature).parse().unwrap(),
+            );
+            headers.insert(
+                HEADER_TIMESTAMP_MS,
+                timestamp_ms.to_string().parse().unwrap(),
+            );
+            headers.insert(HEADER_NONCE, nonce.parse().unwrap());
+            headers
+        };
+        let verify = |headers: &HeaderMap| {
+            verify_canonical_request(&state, headers, &method, &uri, &[], Some(&account))
+        };
+        let lifetime = |nonce: &str| {
+            let key = Hash::new(format!("{account}:{nonce}").as_bytes());
+            auth_runtime_snapshot().1.retained_for(key.into())
+        };
+        let first = format!("before-reload-{timestamp_ms}");
+        let headers = signed_headers(&first);
+        assert!(verify(&headers).expect("initial signature").is_some());
+        assert_eq!(lifetime(&first), Some(narrow.nonce_ttl));
 
-        verify_canonical_request(&state, &headers, &method, &uri, &[], None)
-            .expect("first request must pass");
-        configure(CanonicalRequestAuthConfig {
-            max_clock_skew: Duration::from_secs(120),
-            ..CanonicalRequestAuthConfig::default()
-        })
-        .expect("valid reconfigured app-auth window");
-        let err = verify_canonical_request(&state, &headers, &method, &uri, &[], None)
-            .expect_err("replay must still fail after reconfigure");
-        match err {
-            crate::Error::Query(ValidationFail::NotPermitted(msg)) => {
-                assert!(msg.contains("nonce already used"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        configure(wide).expect("widen the accepted timestamp window");
+        assert_eq!(lifetime(&first), Some(wide.nonce_ttl));
+        assert!(matches!(
+            verify(&headers),
+            Err(crate::Error::Query(ValidationFail::NotPermitted(msg))) if msg.contains("nonce already used")
+        ));
+
+        configure(narrow).expect("restore the shorter window");
+        let second = format!("after-reload-{timestamp_ms}");
+        assert!(
+            verify(&signed_headers(&second))
+                .expect("new signature")
+                .is_some()
+        );
+        assert_eq!(lifetime(&second), Some(narrow.nonce_ttl));
+        assert_eq!(lifetime(&first), Some(wide.nonce_ttl));
+        assert!(matches!(
+            verify(&headers),
+            Err(crate::Error::Query(ValidationFail::NotPermitted(msg))) if msg.contains("nonce already used")
+        ));
     }
 
     #[test]
@@ -1176,12 +1192,8 @@ mod tests {
         let nonce = "stale-timestamp";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -1226,12 +1238,8 @@ mod tests {
         let nonce = "multisig-http-auth";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(signer_one.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -1283,11 +1291,7 @@ mod tests {
 
     fn witness_headers(account: &AccountId, witness: &CanonicalRequestWitnessV1) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account.canonical_i105().expect("i105 account"))
-                .expect("valid account header"),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(account));
         headers.insert(
             HEADER_WITNESS,
             axum::http::HeaderValue::from_str(

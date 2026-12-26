@@ -113,6 +113,14 @@ impl ReplayCache {
         inner.capacity = capacity;
     }
 
+    /// Inspect a finite entry lifetime without advancing the shared cache's clock.
+    #[cfg(test)]
+    pub(crate) fn retained_for(&self, key: Key) -> Option<Duration> {
+        let inner = self.inner.lock().expect("replay cache test lock");
+        let entry = inner.entries.get(&key)?;
+        entry.expires_at?.checked_duration_since(entry.inserted_at)
+    }
+
     /// Honor the verifier's policy snapshot even if a reload shortened the TTL.
     pub(crate) fn check_and_insert(&self, key: Key, minimum_ttl: Duration) -> NonceCheck {
         self.check_and_insert_at(key, minimum_ttl, Instant::now)
@@ -194,7 +202,9 @@ mod tests {
         let cache = ReplayCache::new(SHORT, TWO);
         let start = Instant::now();
         assert_eq!(cache.check_and_insert_at([1; 32], SHORT, || start), Fresh);
+        assert_eq!(cache.retained_for([1; 32]), Some(SHORT));
         cache.configure_at(LONG, TWO, || start + Duration::from_secs(1));
+        assert_eq!(cache.retained_for([1; 32]), Some(LONG));
         assert_eq!(
             cache.check_and_insert_at([1; 32], LONG, || start + SHORT),
             Replayed
